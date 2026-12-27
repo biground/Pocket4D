@@ -698,15 +698,8 @@ impl WorkbenchShell {
                         &origin,
                     )
                 };
-                if is_new_local_agy
-                    && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
-                {
-                    self.pending_agy_mode_switch =
-                        Some((target_thread_id.clone(), safe_mode.clone()));
-                    self.dispatch_core_command(UiCommand::SetAgySessionMode {
-                        thread_id: target_thread_id.clone(),
-                        mode_id: safe_mode,
-                    });
+                if is_new_local_agy {
+                    let _ = self.store.take_safe_agy_new_thread_mode_pref();
                 } else if is_new_local_codex {
                     let _ = self.store.take_codex_new_thread_permission_pref();
                 }

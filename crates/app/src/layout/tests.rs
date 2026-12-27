@@ -5097,8 +5097,13 @@ fn wo_017_new_session_mode_remembers_last_started_harness_mode_and_blocks_auto()
     assert!(compose_src.contains("record_last_new_session_mode_preference"));
     assert!(compose_src.contains("resolve_draft_new_session_mode_for_record"));
     assert!(compose_src.contains("mark_user_picked_mode_in_draft"));
+    assert!(compose_src.contains("StageNewAgyThreadPermission"));
     let events_src = include_str!("events.rs");
     assert!(events_src.contains("apply_new_session_default_mode_policy"));
+    assert!(
+        !events_src.contains("UiCommand::SetAgySessionMode"),
+        "events.rs must NOT dispatch late SetAgySessionMode after PromptSubmitted; AGY initial mode is staged before submit in compose.rs"
+    );
     let theme_src = include_str!("../theme/mod.rs");
     assert!(theme_src.contains("last_new_session_mode_agy"));
     assert!(theme_src.contains("record_last_new_session_mode_preference"));

@@ -567,6 +567,13 @@ pub enum UiCommand {
     StageNewCodexThreadPermission {
         mode_id: Option<String>,
     },
+    /// Stages the preferred safe initial execution/permission mode for a brand-new `agy` thread
+    /// draft; consumed when the subsequent `SubmitPrompt*` creates the `agy` thread so the first
+    /// `agy acp --stdio` launch carries `--dangerously-skip-permissions` (or applies safe non-`auto`
+    /// ACP modes such as `plan` / `accept-edits`) before Turn 1 starts. Rejects `auto`.
+    StageNewAgyThreadPermission {
+        mode_id: Option<String>,
+    },
     /// Edits a previous user message in a local idle `agy` thread by cloning & truncating its
     /// native SQLite history (or starting a fresh session for Turn 1), truncating Workbench SQLite
     /// from that message onwards, and immediately rerunning with `new_content` (`WO-029`).
@@ -1012,6 +1019,7 @@ impl UiCommand {
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
             Self::SetThreadPermissionMode { .. } => "SetThreadPermissionMode",
             Self::StageNewCodexThreadPermission { .. } => "StageNewCodexThreadPermission",
+            Self::StageNewAgyThreadPermission { .. } => "StageNewAgyThreadPermission",
             Self::EditAndRerunAgyMessage { .. } => "EditAndRerunAgyMessage",
             Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
             Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",

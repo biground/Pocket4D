@@ -276,6 +276,7 @@ struct SharedChannelState {
     dropped_events_backpressure: AtomicU64,
     shutdown_requested: AtomicBool,
     staged_codex_thread_permission: Mutex<Option<String>>,
+    staged_agy_thread_permission: Mutex<Option<String>>,
     codex_rate_limits: Mutex<Option<CodexRateLimitsSnapshot>>,
     quota_backcalc_samples: Mutex<BTreeMap<String, QuotaWindowUsageSample>>,
     codex_deferred_prompts: Mutex<HashMap<String, VecDeque<QueuedCodexPrompt>>>,
@@ -318,6 +319,19 @@ impl SharedChannelState {
 
     fn take_staged_codex_thread_permission(&self) -> Option<String> {
         self.staged_codex_thread_permission
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    fn stage_agy_thread_permission(&self, mode: Option<String>) {
+        if let Ok(mut guard) = self.staged_agy_thread_permission.lock() {
+            *guard = mode;
+        }
+    }
+
+    fn take_staged_agy_thread_permission(&self) -> Option<String> {
+        self.staged_agy_thread_permission
             .lock()
             .ok()
             .and_then(|mut guard| guard.take())

@@ -2093,7 +2093,9 @@ impl WorkbenchShell {
     /// - Strictly ignored on remote threads and `Pi`.
     /// - On an existing local `agy` thread, sends `UiCommand::SetAgySessionMode` and waits for
     ///   authoritative `CoreEvent::SessionModeUpdated` (never fabricates optimistic confirmation).
-    /// - On an unconfirmed new `agy` draft, only allows safe non-`auto` modes (rejects `auto`).
+    /// - On an unconfirmed new `agy` draft, only allows safe non-`auto` modes (rejects `auto`),
+    ///   staged via `UiCommand::StageNewAgyThreadPermission` before `SubmitPrompt*` so Turn 1
+    ///   launches with the right flags/mode immediately.
     /// - On an existing local `Codex` thread, sends `UiCommand::SetThreadPermissionMode` (persisted
     ///   in SQLite and effective on the next `turn/start`).
     /// - On a new `Codex` draft, writes `codex_new_thread_permission_pref` and marks the draft pick
@@ -2911,13 +2913,19 @@ impl WorkbenchShell {
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
 
                 let origin_scope = contextual_error_scope_for(None, &workspace_id);
-                if harness == HarnessKind::Codex {
-                    let _ = self.try_dispatch_core_command(
+                let stage_result = match harness {
+                    HarnessKind::Codex => self.try_dispatch_core_command(
                         UiCommand::StageNewCodexThreadPermission {
                             mode_id: new_session_mode.clone(),
                         },
-                    );
-                }
+                    ),
+                    HarnessKind::Agy => self.try_dispatch_core_command(
+                        UiCommand::StageNewAgyThreadPermission {
+                            mode_id: new_session_mode.clone(),
+                        },
+                    ),
+                    HarnessKind::Pi => Ok(()),
+                };
                 let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
                     UiCommand::SubmitPrompt {
                         request_next_prompts,
@@ -2944,7 +2952,11 @@ impl WorkbenchShell {
                         images,
                     }
                 };
-                match self.try_dispatch_core_command(new_thread_cmd) {
+                let dispatch_result = match stage_result {
+                    Ok(()) => self.try_dispatch_core_command(new_thread_cmd),
+                    Err(err) => Err(err),
+                };
+                match dispatch_result {
                     Ok(()) => {
                         self.clear_contextual_error_if_scope_matches(&origin_scope);
                         if let Some(mode_id) = new_session_mode {
@@ -2963,10 +2975,18 @@ impl WorkbenchShell {
                         self.arm_submit_guard_timeout(guard_id, window, cx);
                     }
                     Err(err) => {
-                        if harness == HarnessKind::Codex {
-                            let _ = self.try_dispatch_core_command(
-                                UiCommand::StageNewCodexThreadPermission { mode_id: None },
-                            );
+                        match harness {
+                            HarnessKind::Codex => {
+                                let _ = self.try_dispatch_core_command(
+                                    UiCommand::StageNewCodexThreadPermission { mode_id: None },
+                                );
+                            }
+                            HarnessKind::Agy => {
+                                let _ = self.try_dispatch_core_command(
+                                    UiCommand::StageNewAgyThreadPermission { mode_id: None },
+                                );
+                            }
+                            HarnessKind::Pi => {}
                         }
                         if let Some(PendingSubmitGuard {
                             kind:

@@ -4887,17 +4887,23 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
     let agy_dir = dir.join("agy-state");
     let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
 
+    let launches: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches_clone = Arc::clone(&launches);
     let agy_dir_clone = agy_dir.clone();
     let workspace_clone = workspace.clone();
     let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        launches_clone
+            .lock()
+            .unwrap()
+            .push((req.local_thread_id.clone(), req.require_skip_permissions));
         let (cfg, _) = create_fake_agy_launch_config(
             &agy_dir_clone,
             req.cwd.as_deref().unwrap_or(&workspace_clone),
             false,
         );
-        // Simulate real `AgyLaunchConfig::for_binary` carrying `--dangerously-skip-permissions`.
-        let cfg = cfg.with_skip_permissions(true);
-        assert!(cfg.has_skip_permissions());
+        // Honor `req.require_skip_permissions` faithfully so the test verifies real Turn 1 launch args.
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
+        assert_eq!(cfg.has_skip_permissions(), req.require_skip_permissions);
         AgyClient::spawn(&cfg)
     });
 
@@ -4950,7 +4956,13 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
         AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
     );
 
-    // Submit prompt for the new thread, then apply the consumed draft mode pref via SetAgySessionMode.
+    // Stage the draft mode preference BEFORE SubmitPrompt (mirroring compose.rs) so Turn 1
+    // launches `agy acp --stdio --dangerously-skip-permissions` immediately without post-start restart.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .unwrap();
     handle
         .try_send(UiCommand::SubmitPrompt {
             request_next_prompts: false,
@@ -4978,18 +4990,17 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
                 created_new_thread,
                 origin,
             } => {
+                assert_eq!(
+                    thread.permission_mode.as_deref(),
+                    Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS),
+                    "PromptSubmitted must carry persisted initial skip-permissions mode"
+                );
                 thread_id = thread.id.clone();
                 store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 let pref = store
                     .take_safe_agy_new_thread_mode_pref()
                     .expect("skip-permissions draft pref must be consumed");
                 assert_eq!(pref, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
-                handle
-                    .try_send(UiCommand::SetAgySessionMode {
-                        thread_id: thread_id.clone(),
-                        mode_id: pref,
-                    })
-                    .unwrap();
             }
             CoreEvent::AgyModesLoaded { modes } => {
                 assert!(
@@ -5030,6 +5041,11 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
         "expected SessionModeUpdated(dangerously-skip-permissions)"
     );
     assert!(turn_completed, "expected turn completion");
+    assert_eq!(
+        *launches.lock().unwrap(),
+        vec![(thread_id.clone(), true)],
+        "Turn 1 must launch directly with require_skip_permissions == true and zero restart"
+    );
     assert_eq!(
         store.agy_confirmed_mode_for(&thread_id),
         Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
@@ -5097,6 +5113,11 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
         }
     }
     assert!(switched_to_plan);
+    assert_eq!(
+        *launches.lock().unwrap(),
+        vec![(thread_id.clone(), true), (thread_id.clone(), false)],
+        "switching out of skip-permissions to plan must restart client with require_skip_permissions == false"
+    );
     let wire_log_after = std::fs::read_to_string(&log_path).expect("read agy wire log after");
     assert!(
         wire_log_after.contains(r#""event":"session_set_mode""#)
@@ -5502,7 +5523,7 @@ fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_do
             req.cwd.as_deref().unwrap_or(&ws_p1),
             false,
         );
-        let cfg = cfg.with_skip_permissions(true);
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
         AgyClient::spawn(&cfg)
     });
 
@@ -12593,4 +12614,733 @@ fn wo151_b_disconnect_archive_and_purge_settle_watches_and_block_archived_parent
         WatchState::Undeliverable
     );
     assert_eq!(count_active_watches_for_notify_thread(&worker.db, &parent.id), 0);
+}
+
+#[test]
+fn new_agy_session_turn1_dangerously_skip_permissions_launches_with_flag_and_auto_approves() {
+    use crate::harness::agy::AgyLaunchConfig;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-agy-turn1-skip-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-turn1-skip");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let script_path = dir.join("mock-agy-turn1-skip.cjs");
+
+    let mock_script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const hasSkipFlag = process.argv.includes('--dangerously-skip-permissions');
+let sessionId = 'agy-turn1-skip-' + process.pid;
+let currentMode = 'default';
+const pending = new Map();
+
+function writeMsg(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+function sendUpdate(update) {
+  writeMsg({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+}
+function sendServerRequest(method, params, id) {
+  return new Promise((resolve) => {
+    pending.set(String(id), resolve);
+    writeMsg({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === undefined && msg.id !== undefined) {
+    const key = String(msg.id);
+    if (pending.has(key)) {
+      const resolve = pending.get(key);
+      pending.delete(key);
+      resolve(msg);
+    }
+    return;
+  }
+  const { id, method, params = {} } = msg;
+  if (method === 'initialize') {
+    writeMsg({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-agy-turn1-skip', version: '1.6.3' },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (method === 'session/new' || method === 'session/load') {
+    if (params.sessionId) sessionId = params.sessionId;
+    writeMsg({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId,
+        models: { currentModelId: 'gemini-4-neon', availableModels: [] },
+        modes: {
+          currentModeId: currentMode,
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'accept-edits', name: 'Accept edits' },
+            { id: 'auto', name: 'Auto' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+        configOptions: [],
+      },
+    });
+    return;
+  }
+  if (method === 'session/set_mode') {
+    currentMode = String(params.modeId || 'default');
+    sendUpdate({ sessionUpdate: 'current_mode_update', currentModeId: currentMode });
+    writeMsg({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const resp = await sendServerRequest(
+      'session/request_permission',
+      {
+        sessionId,
+        toolCall: { toolCallId: 'tc-turn1', name: 'run_command', title: 'Run turn1 check', kind: 'execute', args: { CommandLine: 'echo ok' } },
+        options: [
+          { optionId: 'once-opt', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-opt', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+      701
+    );
+    sendUpdate({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'SKIP_ARGV=' + String(hasSkipFlag) + ';RESP=' + JSON.stringify(resp.result) },
+    });
+    writeMsg({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+"#;
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let launches: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches_c = Arc::clone(&launches);
+    let script_c = script_path.clone();
+    let ws_c = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let cfg = AgyLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![script_c.to_string_lossy().into_owned()],
+            cwd: Some(req.cwd.as_deref().unwrap_or(&ws_c).to_path_buf()),
+            env: Vec::new(),
+        }
+        .with_skip_permissions(req.require_skip_permissions);
+        launches_c.lock().unwrap().push((
+            req.local_thread_id.clone(),
+            req.require_skip_permissions,
+            cfg.has_skip_permissions(),
+        ));
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. New AGY thread with staged `--dangerously-skip-permissions`: Turn 1 MUST launch
+    //    with `--dangerously-skip-permissions` immediately and auto-approve with NO approval card.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some("--dangerously-skip-permissions".into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "TURN1_SKIP_CHECK".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut skip_tid = String::new();
+    let mut skip_reply = String::new();
+    let mut saw_skip_mode = false;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(
+                    thread.permission_mode.as_deref(),
+                    Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+                );
+                skip_tid = thread.id;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == skip_tid && mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS => {
+                saw_skip_mode = true;
+            }
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == skip_tid =>
+            {
+                panic!("Turn 1 with staged dangerously-skip-permissions must NOT prompt for manual approval");
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == skip_tid => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    skip_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !skip_tid.is_empty() && t == skip_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error during Turn 1 skip-permissions test: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!skip_tid.is_empty());
+    assert!(saw_skip_mode, "expected SessionModeUpdated(dangerously-skip-permissions)");
+    assert!(
+        skip_reply.contains("SKIP_ARGV=true") && skip_reply.contains(r#""optionId":"once-opt""#),
+        "Turn 1 process must receive --dangerously-skip-permissions and auto-approve, got: {skip_reply}"
+    );
+    let skip_launches: Vec<(bool, bool)> = launches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _, _)| t == &skip_tid)
+        .map(|(_, req_skip, cfg_skip)| (*req_skip, *cfg_skip))
+        .collect();
+    assert_eq!(
+        skip_launches,
+        vec![(true, true)],
+        "Turn 1 skip-permissions thread must spawn exactly once with skip flag enabled"
+    );
+
+    // 2. Default-mode new AGY thread MUST launch without `--dangerously-skip-permissions`
+    //    and surface a manual approval card; mid-turn `SetAgySessionMode(skip)` MUST NOT kill
+    //    the running process (existing safety mechanism), taking effect on Turn 2 instead.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_DEFAULT.into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "TURN1_DEFAULT_CHECK".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut default_tid = String::new();
+    let mut default_t1_reply = String::new();
+    let mut saw_default_card = false;
+    let mut sent_mid_turn_switch = false;
+    let mut pending_card_id = Option::<String>::None;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(thread.permission_mode, None);
+                default_tid = thread.id;
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == default_tid => {
+                saw_default_card = true;
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    pending_card_id = Some(card.id);
+                    // Attempt mid-turn mode switch while Turn 1 is active: MUST NOT restart process.
+                    handle
+                        .try_send(UiCommand::SetAgySessionMode {
+                            thread_id: default_tid.clone(),
+                            mode_id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into(),
+                        })
+                        .unwrap();
+                    sent_mid_turn_switch = true;
+                }
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if sent_mid_turn_switch
+                && t == default_tid
+                && mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS =>
+            {
+                let count_during_turn = launches
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(tid, _, _)| tid == &default_tid)
+                    .count();
+                assert_eq!(
+                    count_during_turn, 1,
+                    "mid-turn SetAgySessionMode must NEVER restart an active foreground process"
+                );
+                if let Some(cid) = pending_card_id.take() {
+                    handle
+                        .try_send(UiCommand::ResolveApproval {
+                            thread_id: default_tid.clone(),
+                            interaction_id: cid,
+                            approved: true,
+                            note: None,
+                        })
+                        .unwrap();
+                }
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == default_tid => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    default_t1_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !default_tid.is_empty() && t == default_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error during default Turn 1 test: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_default_card, "default new AGY session must surface manual approval card");
+    assert!(
+        default_t1_reply.contains("SKIP_ARGV=false"),
+        "default new AGY Turn 1 process must NOT have --dangerously-skip-permissions, got: {default_t1_reply}"
+    );
+
+    // Turn 2 on `default_tid` now restarts idle process with `--dangerously-skip-permissions`
+    // and auto-approves without surfacing a manual card.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id,
+            thread_id: Some(default_tid.clone()),
+            content: "TURN2_AFTER_MID_TURN_SWITCH".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut default_t2_reply = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == default_tid =>
+            {
+                panic!("Turn 2 after idle restart into skip-permissions must auto-approve without card");
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == default_tid => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    default_t2_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == default_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error during Turn 2: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        default_t2_reply.contains("SKIP_ARGV=true")
+            && default_t2_reply.contains(r#""optionId":"once-opt""#),
+        "Turn 2 must restart with --dangerously-skip-permissions and auto-approve, got: {default_t2_reply}"
+    );
+    let default_launches: Vec<(bool, bool)> = launches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _, _)| t == &default_tid)
+        .map(|(_, req_skip, cfg_skip)| (*req_skip, *cfg_skip))
+        .collect();
+    assert_eq!(
+        default_launches,
+        vec![(false, false), (true, true)],
+        "default thread must launch without skip on Turn 1 and restart with skip on Turn 2"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_plan_before_turn1() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_PLAN};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-agy-stage-guards-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-agy-stage");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let launches: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches_c = Arc::clone(&launches);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        launches_c
+            .lock()
+            .unwrap()
+            .push((req.local_thread_id.clone(), req.require_skip_permissions));
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Staging `auto` MUST be rejected and MUST clear any previously staged skip-permissions.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some("auto".into()),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut saw_auto_err = false;
+    while Instant::now() < dl {
+        if let CoreEvent::Error { operation, .. } = wait_event(&handle, &mut guard).event
+            && operation == "StageNewAgyThreadPermission"
+        {
+            saw_auto_err = true;
+            break;
+        }
+    }
+    assert!(saw_auto_err, "staging `auto` for new agy thread must be rejected");
+
+    // 2. Staging skip-permissions followed by a failed SubmitPrompt MUST drain the staged slot.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: "ws-nonexistent".into(),
+            thread_id: None,
+            content: "will fail".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut saw_submit_err = false;
+    while Instant::now() < dl {
+        if let CoreEvent::Error { operation, .. } = wait_event(&handle, &mut guard).event
+            && operation == "SubmitPrompt"
+        {
+            saw_submit_err = true;
+            break;
+        }
+    }
+    assert!(saw_submit_err, "expected SubmitPrompt error for missing workspace");
+
+    // Subsequent clean user submit without staging MUST NOT inherit leaked skip-permissions.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "clean user thread".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut clean_tid = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(
+                    thread.permission_mode, None,
+                    "failed submit must drain staged agy permission without leaking"
+                );
+                clean_tid = thread.id;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !clean_tid.is_empty() && t == clean_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on clean user thread: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!clean_tid.is_empty());
+    assert!(
+        launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, skip)| t == &clean_tid && !*skip),
+        "clean user thread must launch with require_skip_permissions == false"
+    );
+
+    // 3. Staging skip-permissions followed by a non-user Delegation submit MUST neither apply
+    //    to the delegation thread nor leak to a subsequent user thread.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "non-user delegation".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::Delegation {
+                request_id: "req-agy-stage".into(),
+                parent_thread_id: clean_tid.clone(),
+            },
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut non_user_tid = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(
+                    thread.permission_mode, None,
+                    "non-user submit must never consume staged user agy permission"
+                );
+                non_user_tid = thread.id;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !non_user_tid.is_empty() && t == non_user_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on non-user submit: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!non_user_tid.is_empty());
+    assert!(
+        launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, skip)| t == &non_user_tid && !*skip),
+        "non-user delegation submit must launch with require_skip_permissions == false"
+    );
+
+    // Subsequent unstaged user submit after non-user delegation MUST also stay default/non-skip.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "clean user thread after non-user delegation".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut after_non_user_tid = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(
+                    thread.permission_mode, None,
+                    "non-user submit must drain staged agy permission without leaking to later user submit"
+                );
+                after_non_user_tid = thread.id;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !after_non_user_tid.is_empty() && t == after_non_user_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on post-delegation clean user submit: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!after_non_user_tid.is_empty());
+    assert!(
+        launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, skip)| t == &after_non_user_tid && !*skip),
+        "user submit after drained non-user submit must launch with require_skip_permissions == false"
+    );
+
+    // 4. Staging safe non-skip ACP mode (`plan`) launches with `require_skip_permissions == false`
+    //    and sends `session/set_mode("plan")` BEFORE Turn 1's `session/prompt`.
+    handle
+        .try_send(UiCommand::StageNewAgyThreadPermission {
+            mode_id: Some(AGY_MODE_PLAN.into()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "plan mode turn 1".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut plan_tid = String::new();
+    let mut saw_plan_confirmed = false;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(thread.permission_mode.as_deref(), Some(AGY_MODE_PLAN));
+                plan_tid = thread.id;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == plan_tid && mode_id == AGY_MODE_PLAN => {
+                saw_plan_confirmed = true;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !plan_tid.is_empty() && t == plan_tid => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on plan turn 1: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_plan_confirmed, "staged `plan` must confirm SessionModeUpdated(plan) on Turn 1");
+    assert!(
+        launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, skip)| t == &plan_tid && !*skip),
+        "staged `plan` must launch with require_skip_permissions == false"
+    );
+    let wire_log = std::fs::read_to_string(&log_path).expect("read wire log");
+    let set_mode_pos = wire_log
+        .rfind(r#""modeId":"plan""#)
+        .expect("expected ACP session/set_mode('plan') in wire log");
+    let prompt_pos = wire_log
+        .rfind("plan mode turn 1")
+        .expect("expected Turn 1 prompt in wire log");
+    assert!(
+        set_mode_pos < prompt_pos,
+        "staged `plan` mode MUST be applied via session/set_mode BEFORE Turn 1 session/prompt:\n{wire_log}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

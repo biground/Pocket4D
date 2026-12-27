@@ -439,10 +439,15 @@ impl CoreWorker {
         request_next_prompts: bool,
         now: i64,
     ) {
-        // B2: Drain any staged new-thread Codex permission at entry so pre-flight validation
+        // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
             self.shared.take_staged_codex_thread_permission()
+        } else {
+            None
+        };
+        let staged_agy_permission = if thread_id.is_none() && harness == HarnessKind::Agy {
+            self.shared.take_staged_agy_thread_permission()
         } else {
             None
         };
@@ -611,6 +616,24 @@ impl CoreWorker {
                     let _ = self.db.update_thread_permission_mode(
                         &thread.id,
                         Some(&staged_mode),
+                        now,
+                    );
+                    thread.permission_mode = Some(staged_mode);
+                } else if origin.is_user()
+                    && created_new_thread
+                    && thread.harness == HarnessKind::Agy
+                    && let Some(staged_mode) = staged_agy_permission
+                    && crate::model::AgyModeOption::is_safe_initial_mode_id(&staged_mode)
+                    && !staged_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)
+                    && self
+                        .db
+                        .update_thread_permission_mode(&thread.id, Some(&staged_mode), now)
+                        .is_ok()
+                {
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "agy.mode.initial",
+                        &serde_json::json!({ "mode_id": staged_mode }).to_string(),
                         now,
                     );
                     thread.permission_mode = Some(staged_mode);
@@ -1379,6 +1402,30 @@ impl CoreWorker {
                     }
                     None => {
                         self.shared.stage_codex_thread_permission(None);
+                    }
+                }
+                return;
+            }
+            UiCommand::StageNewAgyThreadPermission { mode_id } => {
+                match mode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => {
+                        let normalized = crate::model::AgyModeOption::normalize_mode_id(raw);
+                        if !crate::model::AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                            self.shared.stage_agy_thread_permission(None);
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("新会话未确认前不可预设该 agy 模式：{raw}"),
+                            });
+                            return;
+                        }
+                        if normalized.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT) {
+                            self.shared.stage_agy_thread_permission(None);
+                        } else {
+                            self.shared.stage_agy_thread_permission(Some(normalized));
+                        }
+                    }
+                    None => {
+                        self.shared.stage_agy_thread_permission(None);
                     }
                 }
                 return;
@@ -2896,6 +2943,7 @@ impl CoreWorker {
             | UiCommand::SetAgySessionMode { .. }
             | UiCommand::SetThreadPermissionMode { .. }
             | UiCommand::StageNewCodexThreadPermission { .. }
+            | UiCommand::StageNewAgyThreadPermission { .. }
             | UiCommand::EditAndRerunAgyMessage { .. }
             | UiCommand::CheckDisconnectRecovery { .. }
             | UiCommand::ConfirmDisconnectRetry { .. }
