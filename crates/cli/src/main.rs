@@ -1400,18 +1400,12 @@ fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, CliError> {
 }
 
 fn normalize_thinking_level_flag(raw: &str, flag: &str) -> Result<&'static str, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => Ok("off"),
-        "low" => Ok("low"),
-        "medium" => Ok("medium"),
-        "high" => Ok("high"),
-        "xhigh" | "extra_high" | "extra-high" => Ok("xhigh"),
-        "max" => Ok("max"),
-        "ultra" => Ok("ultra"),
-        other => Err(CliError::usage(format!(
-            "invalid thinking level '{other}' for '{flag}' (expected off, low, medium, high, xhigh, max, or ultra)"
-        ))),
-    }
+    workbench_core::model::ThinkingLevel::from_code(raw)
+        .map(workbench_core::model::ThinkingLevel::code)
+        .ok_or_else(|| CliError::usage(format!(
+            "invalid thinking level '{}' for '{flag}' (expected off, minimal, low, medium, high, xhigh, max, or ultra)",
+            raw.trim()
+        )))
 }
 
 fn validate_cli_git_ref_flag(raw: &str, flag: &str) -> Result<String, CliError> {
@@ -1480,7 +1474,7 @@ fn usage_text() -> &'static str {
         "  -h, --help               Show this help\n",
         "  -V, --version            Show version\n\n",
         "SUBCOMMANDS:\n",
-        "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]\n",
+        "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]\n",
         "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
         "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
         "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
@@ -2304,7 +2298,7 @@ mod tests {
         // Also assert every subcommand phrase actually appears in the injected instructions.
         for phrase in [
             "delegate start --prompt",
-            "--thinking off/low/medium/high/xhigh/max/ultra",
+            "--thinking off/minimal/low/medium/high/xhigh/max/ultra",
             "thread status",
             "thread read --thread-id",
             "thread send --thread-id",
@@ -2324,6 +2318,7 @@ mod tests {
     #[test]
     fn wo_058_cli_parses_xhigh_max_and_ultra_thinking_flags() {
         for (input, expected) in [
+            ("minimal", "minimal"),
             ("xhigh", "xhigh"),
             ("XHIGH", "xhigh"),
             ("extra_high", "xhigh"),

@@ -224,7 +224,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     },
                     "thinking_level": {
                         "type": "string",
-                        "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
+                        "enum": crate::model::ThinkingLevel::ALL.iter().map(|level| level.code()).collect::<Vec<_>>(),
                         "description": "Optional reasoning/thinking level for the delegated child session."
                     },
                     "workspace_id": {

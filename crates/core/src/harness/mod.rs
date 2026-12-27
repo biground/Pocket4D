@@ -137,7 +137,7 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "at $P4D_CLI_PATH (in PowerShell use $env:P4D_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
     "Real p4d-cli subcommands: ",
-    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true]; ",
+    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/minimal/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
     "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
     "thread send --thread-id ID_OR_URI --message TEXT [--host ID] [--workspace ID]; ",
@@ -930,26 +930,15 @@ pub const fn codex_reasoning_effort(level: Option<ThinkingLevel>) -> Option<&'st
     match level {
         None => None,
         Some(ThinkingLevel::Off) => Some("none"),
-        Some(ThinkingLevel::Low) => Some("low"),
-        Some(ThinkingLevel::Medium) => Some("medium"),
-        Some(ThinkingLevel::High) => Some("high"),
-        Some(ThinkingLevel::XHigh) => Some("xhigh"),
-        Some(ThinkingLevel::Max) => Some("max"),
-        Some(ThinkingLevel::Ultra) => Some("ultra"),
+        Some(level) => Some(level.code()),
     }
 }
 
 /// Parses a Codex `ReasoningEffort` wire string into a workbench [`ThinkingLevel`].
 pub fn thinking_level_from_codex_effort(raw: &str) -> Option<ThinkingLevel> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ThinkingLevel::Off),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" | "extra_high" | "extra-high" => Some(ThinkingLevel::XHigh),
-        "max" => Some(ThinkingLevel::Max),
-        "ultra" => Some(ThinkingLevel::Ultra),
-        _ => None,
+        "none" => Some(ThinkingLevel::Off),
+        _ => ThinkingLevel::from_code(raw),
     }
 }
 
@@ -1005,6 +994,7 @@ pub fn resolve_codex_reasoning_effort_for_model(
     };
     let matched = match level {
         ThinkingLevel::Off => find_effort(|c| c == "none" || c == "off"),
+        ThinkingLevel::Minimal => find_effort(|c| c == "minimal"),
         ThinkingLevel::Low => find_effort(|c| c == "low"),
         ThinkingLevel::Medium => find_effort(|c| c == "medium"),
         ThinkingLevel::High => find_effort(|c| c == "high"),
@@ -1190,49 +1180,25 @@ pub fn validate_agy_supports_images(
 
 /// Maps workbench [`ThinkingLevel`] to Pi RPC `set_thinking_level` wire values.
 pub const fn pi_thinking_level_str(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Ultra => "xhigh",
-    }
+    level.code()
 }
 
 /// Parses Pi RPC thinking-level strings (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
 pub fn thinking_level_from_pi(raw: &str) -> Option<ThinkingLevel> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" | "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" | "max" => Some(ThinkingLevel::Max),
-        "ultra" => Some(ThinkingLevel::Ultra),
-        _ => None,
-    }
+    ThinkingLevel::from_code(raw)
 }
 
 /// Maps workbench [`ThinkingLevel`] to agy ACP `thought_level` config option values.
 pub const fn agy_thought_level_str(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Ultra => "xhigh",
-    }
+    level.code()
 }
 
 /// Parses agy ACP `thought_level` values (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
 pub fn thinking_level_from_agy(raw: &str) -> Option<ThinkingLevel> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(ThinkingLevel::Off),
-        "minimal" | "low" => Some(ThinkingLevel::Low),
-        "medium" | "med" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" | "max" => Some(ThinkingLevel::Max),
-        "ultra" => Some(ThinkingLevel::Ultra),
-        _ => None,
+        "none" => Some(ThinkingLevel::Off),
+        "med" => Some(ThinkingLevel::Medium),
+        _ => ThinkingLevel::from_code(raw),
     }
 }
 
@@ -2355,11 +2321,18 @@ org.gnome.system.proxy.https port 8443
             )
             .is_err()
         );
+    }
 
-        // 4. Pi & agy retain their original xhigh <-> Max mapping untouched.
-        assert_eq!(pi_thinking_level_str(ThinkingLevel::Max), "xhigh");
-        assert_eq!(thinking_level_from_pi("xhigh"), Some(ThinkingLevel::Max));
-        assert_eq!(agy_thought_level_str(ThinkingLevel::Max), "xhigh");
-        assert_eq!(thinking_level_from_agy("xhigh"), Some(ThinkingLevel::Max));
+    #[test]
+    fn model_thinking_levels_round_trip_without_merging_distinct_choices() {
+        for code in [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ] {
+            let level = ThinkingLevel::from_code(code).unwrap_or_else(|| panic!("missing {code}"));
+            assert_eq!(thinking_level_from_pi(code), Some(level));
+            assert_eq!(pi_thinking_level_str(level), code);
+            assert_eq!(thinking_level_from_agy(code), Some(level));
+            assert_eq!(agy_thought_level_str(level), code);
+        }
     }
 }

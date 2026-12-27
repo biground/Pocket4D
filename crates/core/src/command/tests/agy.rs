@@ -69,7 +69,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
             content: "FULL_PROJECTION".into(),
             harness: HarnessKind::Agy,
             model_id: Some("gemini-4-hydrogen".into()),
-            thinking_level: Some(ThinkingLevel::Max),
+            thinking_level: Some(ThinkingLevel::XHigh),
             origin: SubmitOrigin::default(),
             references: Vec::new(),
         })
@@ -113,7 +113,7 @@ fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume(
                 harness: HarnessKind::Agy,
                 levels,
             } => {
-                if levels.contains(&ThinkingLevel::High) && levels.contains(&ThinkingLevel::Max)
+                if levels.contains(&ThinkingLevel::High) && levels.contains(&ThinkingLevel::XHigh)
                 {
                     saw_levels = true;
                 }

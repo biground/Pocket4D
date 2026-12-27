@@ -977,15 +977,7 @@ pub fn apply_new_session_default_thinking_to_store(
     let desired = prefs
         .desired_new_session_thinking(harness)
         .unwrap_or_default();
-    let target = if allowed.contains(&desired) {
-        desired
-    } else if allowed.contains(&ThinkingLevel::High) {
-        ThinkingLevel::High
-    } else if let Some(&first) = allowed.first() {
-        first
-    } else {
-        desired
-    };
+    let target = desired.clamped_to(harness, &allowed);
     if store.thinking_level == target {
         return false;
     }

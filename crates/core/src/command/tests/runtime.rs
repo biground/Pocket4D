@@ -327,6 +327,7 @@ fn wo147_full_pi_queue_model_update_refreshes_stats_and_shuts_down() {
             id: "model".into(),
             name: None,
             reasoning: false,
+            supported_thinking_levels: vec![ThinkingLevel::Off],
             api: None,
             context_window: Some(4096),
             supports_image: None,

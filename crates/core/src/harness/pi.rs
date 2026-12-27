@@ -1192,6 +1192,8 @@ pub struct PiNativeModel {
     pub id: String,
     pub name: Option<String>,
     pub reasoning: bool,
+    #[serde(default)]
+    pub supported_thinking_levels: Vec<ThinkingLevel>,
     pub api: Option<String>,
     pub context_window: Option<u64>,
     #[serde(default)]
@@ -1247,7 +1249,7 @@ impl PiNativeModel {
             harness: HarnessKind::Pi,
             context_window_tokens: self.context_window,
             supports_image: self.supports_image,
-            supported_thinking_levels: Vec::new(),
+            supported_thinking_levels: self.supported_thinking_levels.clone(),
         }
     }
 }
@@ -1304,26 +1306,37 @@ pub fn validate_pi_thinking_level(
     requested_model: Option<&str>,
     level: ThinkingLevel,
 ) -> Result<&'static str, HarnessError> {
-    if !available_levels.is_empty() && !available_levels.contains(&level) {
-        let supported: Vec<&str> = available_levels.iter().map(|l| l.code()).collect();
-        return Err(HarnessError::new(format!(
-            "Pi 当前会话不支持思考档位 '{}'（支持列表：[{}]）",
-            level.code(),
-            supported.join(", ")
-        )));
-    }
+    let model = requested_model
+        .and_then(|mid| split_pi_model_ref(mid, catalog))
+        .and_then(|(provider, id)| {
+            catalog
+                .iter()
+                .find(|m| m.provider == provider && m.id == id)
+        });
     if level != ThinkingLevel::Off
-        && let Some(model_ref) = requested_model.map(str::trim).filter(|s| !s.is_empty())
-        && let Some((provider, id)) = split_pi_model_ref(model_ref, catalog)
-        && let Some(found) = catalog.iter().find(|m| {
-            m.provider.eq_ignore_ascii_case(&provider) && m.id.eq_ignore_ascii_case(&id)
-        })
+        && let Some(found) = model
         && !found.reasoning
     {
         return Err(HarnessError::new(format!(
             "Pi 模型 '{}' 不支持思考模式（无法启用思考档位 '{}'）",
             found.model_ref(),
             level.code()
+        )));
+    }
+    let available_levels = model
+        .map(|m| m.supported_thinking_levels.as_slice())
+        .filter(|levels| !levels.is_empty())
+        .unwrap_or(available_levels);
+    if !available_levels.is_empty() && !available_levels.contains(&level) {
+        // Older workbench versions persisted Pi's xhigh as Max.
+        if level == ThinkingLevel::Max && available_levels.contains(&ThinkingLevel::XHigh) {
+            return Ok("xhigh");
+        }
+        let supported: Vec<&str> = available_levels.iter().map(|l| l.code()).collect();
+        return Err(HarnessError::new(format!(
+            "Pi 当前会话不支持思考档位 '{}'（支持列表：[{}]）",
+            level.code(),
+            supported.join(", ")
         )));
     }
     Ok(crate::harness::pi_thinking_level_str(level))
@@ -2739,11 +2752,7 @@ impl PiClient {
         let models = data
             .get("models")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(parse_pi_native_model)
-                    .collect::<Vec<_>>()
-            })
+            .map(|arr| parse_pi_model_catalog(arr))
             .unwrap_or_default();
         Ok(models)
     }
@@ -4076,6 +4085,39 @@ fn parse_blocking_extension_ui_request(
     })
 }
 
+fn parse_pi_model_catalog(entries: &[Value]) -> Vec<PiNativeModel> {
+    // Older Pi catalogs have no maps at all and rely on get_available_thinking_levels.
+    let has_maps = entries
+        .iter()
+        .any(|entry| entry["thinkingLevelMap"].is_object());
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let mut model = parse_pi_native_model(entry)?;
+            if has_maps && model.reasoning && !entry["thinkingLevelMap"].is_object() {
+                model.supported_thinking_levels = pi_model_thinking_levels(&Value::Null);
+            }
+            Some(model)
+        })
+        .collect()
+}
+
+// Pi's getSupportedThinkingLevels uses the map keys for RPC. Null disables a
+// level and extended levels require an explicit entry.
+fn pi_model_thinking_levels(map: &Value) -> Vec<ThinkingLevel> {
+    ThinkingLevel::ALL
+        .iter()
+        .copied()
+        .filter(|level| match map.get(level.code()) {
+            Some(value) => !value.is_null(),
+            None => !matches!(
+                level,
+                ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Ultra
+            ),
+        })
+        .collect()
+}
+
 fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
     let obj = val.as_object()?;
     let id = obj
@@ -4100,6 +4142,14 @@ fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
         .get("reasoning")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let supported_thinking_levels = if !reasoning {
+        vec![ThinkingLevel::Off]
+    } else {
+        obj.get("thinkingLevelMap")
+            .filter(|map| map.is_object())
+            .map(pi_model_thinking_levels)
+            .unwrap_or_default()
+    };
     let api = obj
         .get("api")
         .and_then(Value::as_str)
@@ -4135,6 +4185,7 @@ fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
         id,
         name,
         reasoning,
+        supported_thinking_levels,
         api,
         context_window,
         supports_image,
@@ -5690,6 +5741,70 @@ mod tests {
     }
 
     #[test]
+    fn model_thinking_levels_use_pi_defaults_for_unmapped_models_in_modern_catalogs() {
+        let entries = [
+            json!({"id":"extended","reasoning":true,"thinkingLevelMap":{"max":"max"}}),
+            json!({"id":"standard","reasoning":true}),
+        ];
+        let models = parse_pi_model_catalog(&entries);
+        assert_eq!(
+            models[1].to_model_option().supported_thinking_levels,
+            [
+                ThinkingLevel::Off,
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ]
+        );
+        assert!(
+            parse_pi_model_catalog(&entries[1..])[0]
+                .supported_thinking_levels
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn model_thinking_levels_from_pi_map_override_another_sessions_levels() {
+        let model = parse_pi_native_model(&json!({
+            "provider": "test", "id": "group/flash", "reasoning": true,
+            "thinkingLevelMap": {
+                "off": null, "minimal": "minimal", "low": "low", "medium": null,
+                "high": "high", "xhigh": "extra", "max": "max"
+            }
+        }))
+        .unwrap();
+        let levels = model.to_model_option().supported_thinking_levels;
+        assert_eq!(
+            levels.iter().map(|level| level.code()).collect::<Vec<_>>(),
+            ["minimal", "low", "high", "xhigh", "max"]
+        );
+        let catalog = [model];
+        let other = [ThinkingLevel::Medium, ThinkingLevel::High];
+        for level in levels {
+            assert_eq!(
+                validate_pi_thinking_level(&catalog, &other, Some("test/group/flash"), level)
+                    .unwrap(),
+                level.code()
+            );
+        }
+        assert!(
+            validate_pi_thinking_level(
+                &catalog,
+                &other,
+                Some("group/flash"),
+                ThinkingLevel::Medium,
+            )
+            .is_err()
+        );
+        let plain = parse_pi_native_model(&json!({"id": "plain", "reasoning": false})).unwrap();
+        assert_eq!(
+            plain.to_model_option().supported_thinking_levels,
+            [ThinkingLevel::Off]
+        );
+    }
+
+    #[test]
     fn v3_04_pi_split_model_ref_never_guesses_fallback_and_validates_thinking_level() {
         let catalog = vec![
             PiNativeModel {
@@ -5697,6 +5812,7 @@ mod tests {
                 id: "claude-sonnet-4".into(),
                 name: Some("Claude Sonnet 4".into()),
                 reasoning: true,
+                supported_thinking_levels: Vec::new(),
                 api: None,
                 context_window: Some(200_000),
                 supports_image: Some(true),
@@ -5706,6 +5822,7 @@ mod tests {
                 id: "gpt-4o-mini".into(),
                 name: Some("GPT-4o Mini".into()),
                 reasoning: false,
+                supported_thinking_levels: Vec::new(),
                 api: None,
                 context_window: Some(128_000),
                 supports_image: Some(true),
@@ -5796,6 +5913,7 @@ mod tests {
             id: id.into(),
             name: Some(id.into()),
             reasoning,
+            supported_thinking_levels: Vec::new(),
             api: None,
             context_window: Some(128_000),
             supports_image: Some(false),

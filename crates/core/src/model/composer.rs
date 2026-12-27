@@ -79,6 +79,7 @@ impl ModelOption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThinkingLevel {
     Off,
+    Minimal,
     Low,
     Medium,
     #[default]
@@ -91,6 +92,7 @@ pub enum ThinkingLevel {
 impl ThinkingLevel {
     pub const ALL: &'static [Self] = &[
         Self::Off,
+        Self::Minimal,
         Self::Low,
         Self::Medium,
         Self::High,
@@ -102,6 +104,7 @@ impl ThinkingLevel {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "关闭",
+            Self::Minimal => "极低",
             Self::Low => "低",
             Self::Medium => "中",
             Self::High => "高",
@@ -114,6 +117,7 @@ impl ThinkingLevel {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -130,6 +134,7 @@ impl ThinkingLevel {
     pub fn from_code(code: &str) -> Option<Self> {
         match code.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
+            "minimal" => Some(Self::Minimal),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
@@ -140,9 +145,29 @@ impl ThinkingLevel {
         }
     }
 
+    /// Keep saved choices valid across model changes and catalog refreshes.
+    pub fn clamped_to(self, harness: HarnessKind, levels: &[Self]) -> Self {
+        if levels.is_empty() || levels.contains(&self) {
+            return self;
+        }
+        // Older Pi and agy sessions stored xhigh as Max.
+        if matches!(harness, HarnessKind::Pi | HarnessKind::Agy)
+            && self == Self::Max
+            && levels.contains(&Self::XHigh)
+        {
+            return Self::XHigh;
+        }
+        if levels.contains(&Self::High) {
+            Self::High
+        } else {
+            levels[0]
+        }
+    }
+
     pub const fn next(self) -> Self {
         match self {
-            Self::Off => Self::Low,
+            Self::Off => Self::Minimal,
+            Self::Minimal => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
             Self::High => Self::XHigh,
@@ -159,7 +184,7 @@ impl std::str::FromStr for ThinkingLevel {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::from_code(s).ok_or_else(|| {
             format!(
-                "unsupported thinking level '{}' (expected off, low, medium, high, xhigh, max, or ultra)",
+                "unsupported thinking level '{}' (expected off, minimal, low, medium, high, xhigh, max, or ultra)",
                 s.trim()
             )
         })
@@ -682,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_level_cycles_through_all_seven_levels_and_returns_to_start() {
+    fn thinking_level_cycles_through_all_levels_and_returns_to_start() {
         let mut level = ThinkingLevel::Off;
         let mut seen = Vec::new();
         for _ in 0..ThinkingLevel::ALL.len() {
@@ -690,7 +715,7 @@ mod tests {
             level = level.next();
         }
         assert_eq!(seen.as_slice(), ThinkingLevel::ALL);
-        assert_eq!(ThinkingLevel::ALL.len(), 7);
+        assert_eq!(ThinkingLevel::ALL.len(), 8);
         assert_eq!(level, ThinkingLevel::Off);
     }
 

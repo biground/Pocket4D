@@ -4416,6 +4416,11 @@ impl WorkbenchStore {
 
     /// Lists composer thinking levels scoped to [`Self::active_harness`].
     pub fn active_thinking_levels(&self) -> Vec<ThinkingLevel> {
+        if (self.active_remote_thread.is_some() || self.remote_new_thread_draft.is_some())
+            && let Some(model) = self.active_selected_model()
+        {
+            return self.available_thinking_levels_for_model(model.harness, Some(&model.id));
+        }
         self.available_thinking_levels_for(self.active_harness())
     }
 
@@ -4463,13 +4468,7 @@ impl WorkbenchStore {
         }
         let allowed_levels =
             self.available_thinking_levels_for_model(harness, Some(&self.selected_model_id));
-        if !allowed_levels.contains(&self.thinking_level) {
-            self.thinking_level = if allowed_levels.contains(&ThinkingLevel::High) {
-                ThinkingLevel::High
-            } else {
-                allowed_levels[0]
-            };
-        }
+        self.thinking_level = self.thinking_level.clamped_to(harness, &allowed_levels);
     }
 
     pub fn selected_model(&self) -> Option<&ModelOption> {
@@ -4486,13 +4485,8 @@ impl WorkbenchStore {
 
     pub fn select_model(&mut self, model_id: &str) -> bool {
         let active_harness = self.active_harness();
-        let matched = self
-            .available_models
-            .iter()
-            .find(|m| m.id == model_id)
-            .or_else(|| {
-                find_model_option_for_harness(&self.available_models, active_harness, model_id)
-            })
+        let matched = find_model_option_for_harness(&self.available_models, active_harness, model_id)
+            .or_else(|| self.available_models.iter().find(|m| m.id == model_id))
             .map(|m| (m.harness, m.id.clone()));
         if let Some((model_harness, canonical_id)) = matched {
             self.selected_model_id = canonical_id.clone();
@@ -4503,16 +4497,11 @@ impl WorkbenchStore {
             }
             let allowed_levels =
                 self.available_thinking_levels_for_model(model_harness, Some(&canonical_id));
-            if !allowed_levels.is_empty() && !allowed_levels.contains(&self.thinking_level) {
-                let clamped = if allowed_levels.contains(&ThinkingLevel::High) {
-                    ThinkingLevel::High
-                } else {
-                    allowed_levels[0]
-                };
-                self.thinking_level = clamped;
-                if let Some(thread) = self.active_thread_mut() {
-                    thread.thinking_level = Some(clamped);
-                }
+            let clamped = self
+                .thinking_level
+                .clamped_to(model_harness, &allowed_levels);
+            if clamped != self.thinking_level {
+                self.set_thinking_level(clamped);
             }
             true
         } else {
@@ -4537,16 +4526,9 @@ impl WorkbenchStore {
         }
         let allowed_levels =
             self.available_thinking_levels_for_model(next_harness, Some(&next_id));
-        if !allowed_levels.is_empty() && !allowed_levels.contains(&self.thinking_level) {
-            let clamped = if allowed_levels.contains(&ThinkingLevel::High) {
-                ThinkingLevel::High
-            } else {
-                allowed_levels[0]
-            };
-            self.thinking_level = clamped;
-            if let Some(thread) = self.active_thread_mut() {
-                thread.thinking_level = Some(clamped);
-            }
+        let clamped = self.thinking_level.clamped_to(next_harness, &allowed_levels);
+        if clamped != self.thinking_level {
+            self.set_thinking_level(clamped);
         }
         self.available_models.get(next_idx)
     }
@@ -8382,13 +8364,7 @@ impl WorkbenchStore {
         self.harness_thinking_levels.insert(harness, levels);
         if self.active_harness() == harness {
             let allowed = self.available_thinking_levels_for(harness);
-            if !allowed.is_empty() && !allowed.contains(&self.thinking_level) {
-                self.thinking_level = if allowed.contains(&ThinkingLevel::High) {
-                    ThinkingLevel::High
-                } else {
-                    allowed[0]
-                };
-            }
+            self.thinking_level = self.thinking_level.clamped_to(harness, &allowed);
         }
     }
 
@@ -8438,13 +8414,7 @@ impl WorkbenchStore {
         self.available_models = merged;
         if active_harness == harness {
             let allowed = self.available_thinking_levels_for(harness);
-            if !allowed.is_empty() && !allowed.contains(&self.thinking_level) {
-                self.thinking_level = if allowed.contains(&ThinkingLevel::High) {
-                    ThinkingLevel::High
-                } else {
-                    allowed[0]
-                };
-            }
+            self.thinking_level = self.thinking_level.clamped_to(harness, &allowed);
         }
     }
 
@@ -12314,6 +12284,51 @@ mod tests {
             assert_eq!(normalize_local_workspace_path("/work/repo/"), "/work/repo");
             assert_eq!(normalize_local_workspace_path("/"), "/");
         }
+    }
+
+    #[test]
+    fn model_thinking_levels_restore_legacy_max_only_when_xhigh_is_the_top_choice() {
+        for harness in [HarnessKind::Pi, HarnessKind::Agy] {
+            let mut store = WorkbenchStore::empty_for_persistence();
+            store.set_new_thread_harness(harness);
+            store.apply_thinking_levels_loaded(
+                harness,
+                vec![ThinkingLevel::High, ThinkingLevel::XHigh],
+            );
+            store.ensure_composer_matches_harness(harness, None, Some(ThinkingLevel::Max));
+            assert_eq!(store.thinking_level, ThinkingLevel::XHigh);
+            store.apply_thinking_levels_loaded(
+                harness,
+                vec![ThinkingLevel::XHigh, ThinkingLevel::Max],
+            );
+            store.ensure_composer_matches_harness(harness, None, Some(ThinkingLevel::Max));
+            assert_eq!(store.thinking_level, ThinkingLevel::Max);
+        }
+    }
+
+    #[test]
+    fn model_thinking_levels_stay_with_active_harness_for_shared_ids() {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.set_new_thread_harness(HarnessKind::Agy);
+        for (harness, level) in [
+            (HarnessKind::Agy, ThinkingLevel::XHigh),
+            (HarnessKind::Pi, ThinkingLevel::Max),
+        ] {
+            store.apply_models_loaded(
+                harness,
+                vec![ModelOption {
+                    id: "shared".into(),
+                    label: "Shared".into(),
+                    harness,
+                    context_window_tokens: None,
+                    supports_image: None,
+                    supported_thinking_levels: vec![level],
+                }],
+            );
+        }
+        assert!(store.select_model("shared"));
+        assert_eq!(store.active_harness(), HarnessKind::Agy);
+        assert_eq!(store.active_thinking_levels(), [ThinkingLevel::XHigh]);
     }
 
     #[test]

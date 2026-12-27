@@ -376,10 +376,21 @@ impl CoreWorker {
             let desired_thinking: Option<String> = file_cfg
                 .and_then(|c| c.thinking_level.clone())
                 .or_else(|| {
-                    saved_meta
+                    let saved = saved_meta.as_ref()?.thinking_level?;
+                    let levels = desired_model
                         .as_ref()
-                        .and_then(|m| m.thinking_level)
-                        .map(|lvl| pi_thinking_level_str(lvl).to_string())
+                        .and_then(|(provider, id)| {
+                            self.pi_catalog
+                                .iter()
+                                .find(|m| &m.provider == provider && &m.id == id)
+                        })
+                        .map(|m| m.supported_thinking_levels.as_slice())
+                        .filter(|levels| !levels.is_empty())
+                        .unwrap_or(&self.pi_thinking_levels);
+                    Some(
+                        pi_thinking_level_str(saved.clamped_to(HarnessKind::Pi, levels))
+                            .to_string(),
+                    )
                 });
 
             if let Some((ref provider, ref model_id)) = desired_model {

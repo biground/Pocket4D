@@ -1990,6 +1990,10 @@ impl WorkbenchShell {
                     .find(|m| m.harness == target_harness && m.id == model_id)
                     .map(|m| m.label.clone())
                     .unwrap_or_else(|| model_id.clone());
+                let levels = self
+                    .store
+                    .available_thinking_levels_for_model(target_harness, Some(&model_id));
+                staged.thinking_level = staged.thinking_level.clamped_to(target_harness, &levels);
                 staged.model_id = Some(model_id);
                 staged.model_label = resolved_label;
             }
@@ -1998,13 +2002,7 @@ impl WorkbenchShell {
             return;
         }
         if self.store.select_model(&model_id) {
-            let model_harness = self
-                .store
-                .available_models
-                .iter()
-                .find(|m| m.id == model_id)
-                .map(|m| m.harness)
-                .unwrap_or_else(|| self.store.active_harness());
+            let model_harness = self.store.active_harness();
             if self.is_new_session_draft() {
                 self.model_sync
                     .mark_user_picked_in_draft(model_harness, model_id.clone());

@@ -7878,11 +7878,27 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
     );
 
     // Active composer displays remote thread's effective config without overwriting local defaults.
+    for (id, level) in [
+        ("remote-M1", ThinkingLevel::Low),
+        ("remote-M2", ThinkingLevel::XHigh),
+    ] {
+        store
+            .available_models
+            .push(workbench_core::model::ModelOption {
+                id: id.into(),
+                label: id.into(),
+                harness: HarnessKind::Codex,
+                context_window_tokens: None,
+                supports_image: None,
+                supported_thinking_levels: vec![level],
+            });
+    }
     assert_eq!(
         store.active_selected_model().map(|m| m.id),
         Some("remote-M1".to_string())
     );
     assert_eq!(store.active_thinking_level(), ThinkingLevel::Low);
+    assert_eq!(store.active_thinking_levels(), [ThinkingLevel::Low]);
     assert_eq!(store.selected_model_id, "local-codex-default");
     assert_eq!(store.thinking_level, ThinkingLevel::Medium);
 
@@ -7898,6 +7914,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         Some("remote-M2".to_string())
     );
     assert_eq!(store.active_thinking_level(), ThinkingLevel::XHigh);
+    assert_eq!(store.active_thinking_levels(), [ThinkingLevel::XHigh]);
     assert_eq!(store.selected_model_id, "local-codex-default");
     assert_eq!(store.thinking_level, ThinkingLevel::Medium);
 

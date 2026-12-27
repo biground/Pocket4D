@@ -424,6 +424,29 @@ pub fn project_agy_config_options(
     }
     let current_thinking = thought_opt.and_then(|opt| thinking_level_from_agy(&opt.current_value));
 
+    // ACP lists base IDs in the model selector, but encodes each model's
+    // efforts in availableModels (e.g. gemini-4-neon-xhigh). The live
+    // thought_level selector only describes the current model.
+    if model_opt.is_some() {
+        for model in &mut models {
+            if current_model.as_deref() == Some(&model.id) && !levels.is_empty() {
+                model.supported_thinking_levels = levels.clone();
+                continue;
+            }
+            let variants: Vec<_> = available_models
+                .iter()
+                .filter_map(|entry| entry.model_id.rsplit_once('-'))
+                .filter(|(base, _)| *base == model.id)
+                .filter_map(|(_, suffix)| thinking_level_from_agy(suffix))
+                .collect();
+            model.supported_thinking_levels = ThinkingLevel::ALL
+                .iter()
+                .copied()
+                .filter(|level| variants.contains(level))
+                .collect();
+        }
+    }
+
     (models, levels, current_model, current_thinking)
 }
 
@@ -486,6 +509,15 @@ pub fn resolve_agy_thought_level_target(
             .find(|c| thinking_level_from_agy(&c.value) == Some(level))
         {
             return Some((opt.id.clone(), mapped.value.clone()));
+        }
+        // Older workbench versions persisted agy's xhigh as Max.
+        if level == ThinkingLevel::Max
+            && let Some(legacy) = opt
+                .options
+                .iter()
+                .find(|c| thinking_level_from_agy(&c.value) == Some(ThinkingLevel::XHigh))
+        {
+            return Some((opt.id.clone(), legacy.value.clone()));
         }
         if opt.options.is_empty() {
             return Some((opt.id.clone(), desired.to_string()));
@@ -4892,6 +4924,79 @@ mod tests {
     use super::test_fixture::create_fake_agy_launch_config;
     use super::*;
     use crate::process::{ProcessTreeSampler, discover_agy_binary_detailed};
+
+    #[test]
+    fn model_thinking_levels_follow_agy_variants_when_switching_models() {
+        let session = parse_session_open_result(
+            json!({
+                "sessionId": "probe",
+                "models": {"currentModelId": "carbon-high", "availableModels": [
+                    {"modelId": "neon-xhigh"}, {"modelId": "neon-high"},
+                    {"modelId": "neon-low"}, {"modelId": "neon-max"},
+                    {"modelId": "carbon-high"}, {"modelId": "carbon-low"}
+                ]},
+                "configOptions": [
+                    {"id": "model", "currentValue": "carbon", "options": [
+                        {"value": "carbon"}, {"value": "neon"}
+                    ]},
+                    {"id": "thought_level", "currentValue": "high", "options": [
+                        {"value": "low"}, {"value": "high"}
+                    ]}
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        let (models, levels, _, _) = session.project_catalog();
+        let mut store = crate::model::WorkbenchStore::empty_for_persistence();
+        store.set_new_thread_harness(HarnessKind::Agy);
+        store.apply_models_loaded(HarnessKind::Agy, models);
+        store.apply_thinking_levels_loaded(HarnessKind::Agy, levels);
+        assert!(store.select_model("neon"));
+        assert_eq!(
+            store.active_thinking_levels(),
+            [
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh,
+                ThinkingLevel::Max,
+            ]
+        );
+        store.set_thinking_level(ThinkingLevel::XHigh);
+        assert!(store.select_model("carbon"));
+        assert_eq!(
+            store.active_thinking_levels(),
+            [ThinkingLevel::Low, ThinkingLevel::High]
+        );
+        assert_eq!(store.thinking_level, ThinkingLevel::High);
+    }
+
+    #[test]
+    fn model_thinking_levels_resolve_exact_agy_wire_values() {
+        let opts = parse_config_options(Some(&json!([{
+            "id": "thought_level", "currentValue": "xhigh", "options": [
+                {"value": "none"}, {"value": "minimal"}, {"value": "low"},
+                {"value": "xhigh"}, {"value": "max"}, {"value": "ultra"}
+            ]
+        }])));
+        let (_, levels, _, current) = project_agy_config_options(&opts, &[], None);
+        assert_eq!(current, Some(ThinkingLevel::XHigh));
+        let values: Vec<_> = levels
+            .into_iter()
+            .map(|level| resolve_agy_thought_level_target(&opts, level).unwrap().1)
+            .collect();
+        assert_eq!(values, ["none", "minimal", "low", "xhigh", "max", "ultra"]);
+        let legacy = parse_config_options(Some(&json!([{
+            "id": "thought_level", "options": [{"value": "high"}, {"value": "xhigh"}]
+        }])));
+        assert_eq!(
+            resolve_agy_thought_level_target(&legacy, ThinkingLevel::Max)
+                .unwrap()
+                .1,
+            "xhigh"
+        );
+        assert!(resolve_agy_thought_level_target(&legacy, ThinkingLevel::Ultra).is_none());
+    }
 
     #[test]
     fn agy_acp_client_covers_all_methods_updates_steer_cancel_and_zero_job_survivors() {

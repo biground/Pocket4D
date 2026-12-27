@@ -1432,7 +1432,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
         })
     };
 
-    // 1. Create an empty Pi session, switch to custom model + Max(xhigh) thinking, send ZERO messages.
+    // 1. Create an empty Pi session, switch to custom model + xhigh thinking, send ZERO messages.
     let (ws_id, thread_id, orig_sid, orig_file) = {
         let handle = CoreRuntime::spawn_file_with_factories(
             db_path.clone(),
@@ -1493,7 +1493,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
             .try_send(UiCommand::UpdateThreadConfig {
                 thread_id: tid.clone(),
                 model_id: Some("openai/gpt-5.3-codex".into()),
-                thinking_level: Some(ThinkingLevel::Max),
+                thinking_level: Some(ThinkingLevel::XHigh),
             })
             .unwrap();
         loop {
@@ -1505,7 +1505,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
                 && t == tid
             {
                 assert_eq!(model_id.as_deref(), Some("openai/gpt-5.3-codex"));
-                assert_eq!(thinking_level, Some(ThinkingLevel::Max));
+                assert_eq!(thinking_level, Some(ThinkingLevel::XHigh));
                 break;
             }
         }
@@ -1567,7 +1567,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
                     thinking_level,
                 } if t == thread_id => {
                     assert_eq!(model_id.as_deref(), Some("openai/gpt-5.3-codex"));
-                    assert_eq!(thinking_level, Some(ThinkingLevel::Max));
+                    assert_eq!(thinking_level, Some(ThinkingLevel::XHigh));
                     saw_config_resynced = true;
                 }
                 CoreEvent::ProcessReclaimUpdated(report)
@@ -1646,7 +1646,7 @@ fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_
         .unwrap();
     assert_eq!(meta.native_session_id.as_deref(), Some(orig_sid.as_str()));
     assert_eq!(meta.model_id.as_deref(), Some("openai/gpt-5.3-codex"));
-    assert_eq!(meta.thinking_level, Some(ThinkingLevel::Max));
+    assert_eq!(meta.thinking_level, Some(ThinkingLevel::XHigh));
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2786,7 +2786,7 @@ fn m4_10_pi_unpersisted_empty_session_cold_resume_preserves_config_without_enoen
         "expected model restoration after unpersisted empty-session cold start: {calls:?}"
     );
     assert!(
-        calls.iter().any(|c| c == "set_thinking:xhigh"),
+        calls.iter().any(|c| c == "set_thinking:max"),
         "expected thinking restoration after unpersisted empty-session cold start: {calls:?}"
     );
 

@@ -150,7 +150,10 @@ impl WorkbenchShell {
             .and_then(|s| s.thinking_level)
             .or_else(|| cfg.and_then(|c| c.thinking_level))
             .unwrap_or(ThinkingLevel::High);
-        (model_id, model_label, thinking)
+        let levels = self
+            .store
+            .available_thinking_levels_for_model(harness, model_id.as_deref());
+        (model_id, model_label, thinking.clamped_to(harness, &levels))
     }
 
     pub(crate) fn is_handoff_divider_expanded(&self, edge_id: &str) -> bool {

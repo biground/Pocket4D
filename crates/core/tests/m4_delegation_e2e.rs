@@ -1818,7 +1818,7 @@ fn m4_10_pi_jsonl_v3_cold_resume_empty_config_and_post_resume_delegation() {
         "cold resume must restore empty-session model: {restored_cfg:?}"
     );
     assert!(
-        restored_cfg.iter().any(|c| c == "set_thinking:xhigh"),
+        restored_cfg.iter().any(|c| c == "set_thinking:max"),
         "cold resume must restore empty-session thinking level: {restored_cfg:?}"
     );
 

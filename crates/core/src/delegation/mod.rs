@@ -1677,7 +1677,7 @@ mod tests {
         assert!(delegate_schema.get("thinking_level").is_some());
         assert_eq!(
             delegate_schema["thinking_level"]["enum"],
-            json!(["off", "low", "medium", "high", "xhigh", "max", "ultra"])
+            json!(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
         );
 
         let read_schema = &tools
