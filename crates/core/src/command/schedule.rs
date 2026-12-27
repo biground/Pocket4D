@@ -485,6 +485,39 @@ impl CoreWorker {
         Ok(latest_task)
     }
 
+    /// Atomically creates a brand-new scheduled task via pure `INSERT` (never overwriting an
+    /// existing `task_id`), syncs it with the OS scheduler, and emits `ScheduledTaskUpserted`
+    /// (`R-223` round-2).
+    pub(super) fn handle_create_scheduled_task(
+        &mut self,
+        draft: ScheduledTaskDraft,
+        now: i64,
+    ) -> Result<ScheduledTaskRecord, StoreError> {
+        let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        let tz = local_tz_offset_minutes_at(now);
+        if clean.enabled || matches!(clean.spec, ScheduleSpec::Cron { .. }) {
+            validate_schedule_spec_for_save(&clean.spec, now, tz)
+                .map_err(StoreError::InvalidInput)?;
+        }
+
+        let task = self.db.create_scheduled_task(&clean, now)?;
+        self.sync_single_task_with_os(&task.id, now);
+
+        let latest_task = self
+            .db
+            .get_scheduled_task(&task.id)?
+            .unwrap_or(task);
+
+        self.emit_all_scheduled_tasks();
+        self.emit_scheduled_task_runs(&latest_task.id, 12);
+        self.emit(CoreEvent::ScheduledTaskUpserted {
+            task: latest_task.clone(),
+            triggered_run: None,
+            trigger_error: None,
+        });
+        Ok(latest_task)
+    }
+
     pub(super) fn handle_set_scheduled_task_enabled(
         &mut self,
         task_id: &str,
@@ -1554,37 +1587,6 @@ impl CoreWorker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                // R-223 P1-4: `schedule create` must reject an already-existing `task_id` with
-                // 409 Conflict rather than silently overwriting the existing scheduled task.
-                if let Some(ref explicit_id) = id {
-                    match self.db.get_scheduled_task(explicit_id) {
-                        Ok(Some(_)) => {
-                            return SessionToolReply::err(
-                                409,
-                                serde_json::json!({
-                                    "ok": false,
-                                    "status_code": 409,
-                                    "error": "already_exists",
-                                    "message": format!(
-                                        "scheduled task '{explicit_id}' already exists; use 'schedule update' to modify it"
-                                    ),
-                                }),
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return SessionToolReply::err(
-                                500,
-                                serde_json::json!({
-                                    "ok": false,
-                                    "status_code": 500,
-                                    "error": "store_error",
-                                    "message": err.to_string(),
-                                }),
-                            );
-                        }
-                    }
-                }
                 let enabled = arguments
                     .get("enabled")
                     .and_then(serde_json::Value::as_bool)
@@ -1603,19 +1605,49 @@ impl CoreWorker {
                     spec,
                     enabled,
                 };
-                match self.handle_upsert_scheduled_task(draft, false, now) {
+                // R-223 round-2: Use atomic `create_scheduled_task` (`INSERT` without `ON CONFLICT
+                // DO UPDATE`) so concurrent `schedule create` calls on the same `task_id` map
+                // deterministically to 409 `already_exists` with zero TOCTOU overwrite.
+                match self.handle_create_scheduled_task(draft, now) {
                     Ok(task) => SessionToolReply::ok(serde_json::json!({
                         "ok": true,
                         "mode": "live_desktop",
                         "task": task,
                     })),
-                    Err(msg) => SessionToolReply::err(
+                    Err(StoreError::AlreadyExists(msg)) => SessionToolReply::err(
+                        409,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 409,
+                            "error": "already_exists",
+                            "message": msg,
+                        }),
+                    ),
+                    Err(StoreError::NotFound(msg)) => SessionToolReply::err(
+                        404,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 404,
+                            "error": "not_found",
+                            "message": msg,
+                        }),
+                    ),
+                    Err(StoreError::InvalidInput(msg)) => SessionToolReply::err(
                         400,
                         serde_json::json!({
                             "ok": false,
                             "status_code": 400,
                             "error": "schedule_create_failed",
                             "message": msg,
+                        }),
+                    ),
+                    Err(err) => SessionToolReply::err(
+                        500,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 500,
+                            "error": "store_error",
+                            "message": err.to_string(),
                         }),
                     ),
                 }

@@ -1053,5 +1053,174 @@ fn r_223_cli_formatter_update_resets_model_thinking_permission_fallbacks_and_ena
     );
     assert!(updated["task"]["next_run_at_ms"].is_i64());
 
+    // 3. R-223 round-2 observation: restoring default 4 fallback triggers from a subset via
+    // `format_scheduled_task_cli_command_with_tz` in `update` mode MUST emit `--fallback-on` so
+    // the previous subset (`rate_limit`) is NOT inherited!
+    let (code, subset_upd, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "update",
+            "--task-id",
+            &task_id,
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--fallback",
+            "pi:office/cpa/gpt-6.3-astra:max",
+            "--fallback-on",
+            "rate_limit",
+        ],
+    );
+    assert_eq!(code, 0, "subset update failed: {subset_upd}");
+    assert_eq!(
+        subset_upd["task"]["fallback_triggers"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let restore_defaults_draft = ScheduledTaskDraft {
+        id: Some(task_id.clone()),
+        workspace_id: reset_draft.workspace_id,
+        name: "恢复默认四项触发条件".into(),
+        prompt: "检查触发恢复".into(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        permission_mode: None,
+        fallback_models: vec![ScheduledTaskFallbackTarget {
+            harness: HarnessKind::Pi,
+            model_id: Some("office/cpa/gpt-6.3-astra".into()),
+            thinking_level: Some(ThinkingLevel::Max),
+        }],
+        fallback_triggers: vec![
+            ScheduledTaskFallbackTrigger::RateLimit,
+            ScheduledTaskFallbackTrigger::QuotaExhausted,
+            ScheduledTaskFallbackTrigger::Unavailable,
+            ScheduledTaskFallbackTrigger::StartupTimeout,
+        ],
+        spec: ScheduleSpec::Daily { hour: 10, minute: 30 },
+        enabled: true,
+    };
+    let restore_cmd = format_scheduled_task_cli_command_with_tz(
+        &restore_defaults_draft,
+        Some(&task_id),
+        CliShellKind::Bash,
+        tz,
+    );
+    assert!(
+        restore_cmd.contains("--fallback-on 'rate_limit,quota_exhausted,unavailable,startup_timeout'"),
+        "update formatter must explicitly emit default 4 triggers: {restore_cmd}"
+    );
+    let mut restore_words = split_bash_words(&restore_cmd);
+    assert_eq!(restore_words.remove(0), "p4d-cli");
+    restore_words.push("--db-path".into());
+    restore_words.push(db_str.clone());
+    restore_words.push("--no-os-sync".into());
+    let restore_refs: Vec<&str> = restore_words.iter().map(String::as_str).collect();
+    let (code, restored, _) = run_cli_raw(None, &restore_refs);
+    assert_eq!(code, 0, "restore defaults update failed: {restored}");
+    assert_eq!(
+        restored["task"]["fallback_triggers"].as_array().map(Vec::len),
+        Some(4),
+        "default 4 triggers must overwrite prior 1-item subset: {restored}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r_223_r2_cli_concurrent_create_same_task_id_exactly_one_wins() {
+    let dir = temp_test_dir("r223-concurrent-cli");
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("create repo dir");
+    let db_str = db_path.to_string_lossy().into_owned();
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    // Pre-initialize schema + workspace row so both CLI processes race directly on
+    // `INSERT INTO scheduled_tasks` rather than schema bootstrap.
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("init db");
+        let now = unix_epoch_ms();
+        db.open_or_create_project(&ws_str, now).expect("seed workspace");
+    }
+
+    let spawn_create = |label: &str| {
+        let mut cmd = Command::new(CLI_BIN);
+        cmd.args([
+            "schedule",
+            "create",
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--task-id",
+            "sched-cli-race-1",
+            "--workspace",
+            &ws_str,
+            "--name",
+            &format!("并发任务-{label}"),
+            "--prompt",
+            &format!("并发提示词-{label}"),
+            "--daily",
+            "09:00",
+        ])
+        .env("P4D_DISABLE_OS_SCHEDULER_SYNC", "1")
+        .env_remove(ENV_P4D_CONTROL_PIPE)
+        .env_remove(ENV_P4D_SESSION_TOKEN)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
+        .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
+        .env_remove(ENV_WORKBENCH_PARENT_PID)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        cmd.spawn().expect("spawn concurrent p4d-cli create")
+    };
+
+    // Launch both processes concurrently before awaiting either.
+    let child_a = spawn_create("A");
+    let child_b = spawn_create("B");
+    let out_a = child_a.wait_with_output().expect("wait A");
+    let out_b = child_b.wait_with_output().expect("wait B");
+
+    let parse_res = |label: &str, out: std::process::Output| {
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let body: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+            panic!("process {label} non-JSON stdout (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}")
+        });
+        (label.to_string(), code, body)
+    };
+    let results = [parse_res("A", out_a), parse_res("B", out_b)];
+
+    let winners: Vec<_> = results.iter().filter(|(_, code, _)| *code == 0).collect();
+    let conflicts: Vec<_> = results.iter().filter(|(_, code, _)| *code == 4).collect();
+    assert_eq!(
+        winners.len(),
+        1,
+        "expected exactly 1 winning create, got results: {results:?}"
+    );
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "expected exactly 1 conflicting create (exit 4), got results: {results:?}"
+    );
+    assert_eq!(conflicts[0].2["ok"], false);
+    assert_eq!(conflicts[0].2["status_code"], 409);
+    assert_eq!(conflicts[0].2["error"], "already_exists");
+
+    // Verify persisted task matches winning process verbatim (zero overwrite!)
+    let winner_label = &winners[0].0;
+    let db = WorkbenchDb::open(&db_path).expect("verify db");
+    let persisted = db
+        .get_scheduled_task("sched-cli-race-1")
+        .expect("read task")
+        .expect("task exists");
+    assert_eq!(persisted.name, format!("并发任务-{winner_label}"));
+    assert_eq!(persisted.prompt, format!("并发提示词-{winner_label}"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

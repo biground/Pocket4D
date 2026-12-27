@@ -932,33 +932,6 @@ fn run_schedule_action(
             let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
                 CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
             })?;
-            // R-223 P1-4: `schedule create` must reject an already-existing `--task-id` with 409
-            // Conflict rather than silently overwriting the existing task.
-            if let Some(ref explicit_id) = task_id
-                && db
-                    .get_scheduled_task(explicit_id)
-                    .map_err(|err| {
-                        CliError::runtime(
-                            EXIT_ERROR,
-                            format!("check existing scheduled task: {err}"),
-                        )
-                    })?
-                    .is_some()
-            {
-                emit_json_value(
-                    &json!({
-                        "ok": false,
-                        "mode": "offline",
-                        "status_code": 409,
-                        "error": "already_exists",
-                        "message": format!(
-                            "scheduled task '{explicit_id}' already exists; use 'schedule update' to modify it"
-                        ),
-                    }),
-                    format,
-                )?;
-                return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
-            }
             let now = unix_epoch_ms();
             let tz = local_tz_offset_minutes_at(now);
             let (project, _) = match db.resolve_or_open_schedule_workspace(&workspace, now) {
@@ -1015,8 +988,23 @@ fn run_schedule_action(
                 spec,
                 enabled,
             };
-            let task = match db.upsert_scheduled_task(&draft, now) {
+            // R-223 round-2: Atomic `INSERT` (`create_scheduled_task`) eliminates TOCTOU races
+            // when concurrent `schedule create` processes specify the same `--task-id`.
+            let task = match db.create_scheduled_task(&draft, now) {
                 Ok(t) => t,
+                Err(StoreError::AlreadyExists(msg)) => {
+                    emit_json_value(
+                        &json!({
+                            "ok": false,
+                            "mode": "offline",
+                            "status_code": 409,
+                            "error": "already_exists",
+                            "message": msg,
+                        }),
+                        format,
+                    )?;
+                    return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+                }
                 Err(StoreError::InvalidInput(msg)) => {
                     emit_json_value(
                         &json!({

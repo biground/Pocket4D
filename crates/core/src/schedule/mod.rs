@@ -1876,16 +1876,22 @@ pub fn format_scheduled_task_cli_command_with_tz(
             parts.push("--fallback".into());
             parts.push(quote_cli_arg(&fb.to_cli_spec(), shell));
         }
-        let clean_triggers = normalize_fallback_triggers(&draft.fallback_triggers);
-        if clean_triggers != default_fallback_triggers() {
-            let csv = clean_triggers
-                .iter()
-                .map(|t| t.code())
-                .collect::<Vec<_>>()
-                .join(",");
-            parts.push("--fallback-on".into());
-            parts.push(quote_cli_arg(&csv, shell));
-        }
+    }
+
+    let clean_triggers = normalize_fallback_triggers(&draft.fallback_triggers);
+    let emit_fallback_on = if edit_id.is_some() {
+        !clean_fallbacks.is_empty() || !draft.fallback_triggers.is_empty()
+    } else {
+        !clean_fallbacks.is_empty() && clean_triggers != default_fallback_triggers()
+    };
+    if emit_fallback_on {
+        let csv = clean_triggers
+            .iter()
+            .map(|t| t.code())
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push("--fallback-on".into());
+        parts.push(quote_cli_arg(&csv, shell));
     }
 
     if !draft.enabled {
@@ -2313,6 +2319,39 @@ mod tests {
             assert!(!create_cmd.contains("--clear-permission"));
             assert!(!create_cmd.contains("--clear-fallbacks"));
             assert!(!create_cmd.contains("--enabled"));
+
+            // R-223 round-2: In `update` mode, whenever fallback models or explicit triggers are
+            // present, ALWAYS emit `--fallback-on <csv>` (even for default 4) so restoring
+            // defaults overwrites any prior subset instead of inheriting it.
+            let restore_defaults = ScheduledTaskDraft {
+                fallback_models: vec![ScheduledTaskFallbackTarget {
+                    harness: HarnessKind::Pi,
+                    model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                    thinking_level: Some(ThinkingLevel::Max),
+                }],
+                fallback_triggers: default_fallback_triggers(),
+                ..reset_draft.clone()
+            };
+            let upd_restore = format_scheduled_task_cli_command_with_tz(
+                &restore_defaults,
+                Some("sched-42"),
+                shell,
+                UTC8,
+            );
+            assert!(
+                upd_restore.contains("--fallback-on 'rate_limit,quota_exhausted,unavailable,startup_timeout'"),
+                "expected explicit --fallback-on with default 4 triggers in update mode: {upd_restore}"
+            );
+            let create_defaults = format_scheduled_task_cli_command_with_tz(
+                &restore_defaults,
+                None,
+                shell,
+                UTC8,
+            );
+            assert!(
+                !create_defaults.contains("--fallback-on"),
+                "create mode can omit redundant default --fallback-on: {create_defaults}"
+            );
         }
     }
 }

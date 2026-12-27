@@ -303,6 +303,106 @@ impl WorkbenchDb {
             .ok_or_else(|| StoreError::NotFound(format!("scheduled task '{task_id}'")))
     }
 
+    /// Atomically inserts a brand-new scheduled task using pure `INSERT INTO scheduled_tasks`
+    /// (without `ON CONFLICT DO UPDATE`), returning [`StoreError::AlreadyExists`] when
+    /// `SQLITE_CONSTRAINT_PRIMARYKEY` / `SQLITE_CONSTRAINT_UNIQUE` triggers (`R-223` round-2).
+    pub fn create_scheduled_task(
+        &mut self,
+        draft: &ScheduledTaskDraft,
+        now_ms: i64,
+    ) -> Result<ScheduledTaskRecord, StoreError> {
+        let tz = local_tz_offset_minutes_at(now_ms);
+        self.create_scheduled_task_with_tz(draft, now_ms, tz)
+    }
+
+    /// Deterministic timezone variant of [`Self::create_scheduled_task`] for unit tests.
+    pub fn create_scheduled_task_with_tz(
+        &mut self,
+        draft: &ScheduledTaskDraft,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<ScheduledTaskRecord, StoreError> {
+        let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        let ws_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            params![clean.workspace_id],
+            |r| r.get(0),
+        )?;
+        if !ws_exists {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{}' not found",
+                clean.workspace_id
+            )));
+        }
+
+        let spec_json = serde_json::to_string(&clean.spec)?;
+        let fallback_models_json = serde_json::to_string(&clean.fallback_models)?;
+        let fallback_triggers_json = serde_json::to_string(&clean.fallback_triggers)?;
+        let schedule_kind = clean.spec.kind_code();
+        let enabled_int = if clean.enabled { 1_i64 } else { 0_i64 };
+        let initial_sync_state = if clean.enabled {
+            OsSyncState::Pending
+        } else {
+            OsSyncState::Disabled
+        };
+
+        let task_id = clean
+            .id
+            .unwrap_or_else(|| next_unique_id("sched", now_ms));
+        let next_run_at_ms = if clean.enabled {
+            compute_next_run_at_ms(&clean.spec, now_ms, None, tz_offset_minutes)
+        } else {
+            None
+        };
+
+        let insert_res = self.conn.execute(
+            "INSERT INTO scheduled_tasks (
+                id, workspace_id, name, prompt, harness, model_id, thinking_level, permission_mode,
+                schedule_kind, schedule_spec_json, enabled, next_run_at_ms,
+                os_scheduler_backend, os_sync_state, created_at_ms, updated_at_ms,
+                fallback_models_json, fallback_triggers_json
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                'none', ?13, ?14, ?14,
+                ?15, ?16
+             )",
+            params![
+                task_id,
+                clean.workspace_id,
+                clean.name,
+                clean.prompt,
+                clean.harness.code(),
+                clean.model_id,
+                clean.thinking_level.map(ThinkingLevel::code),
+                clean.permission_mode,
+                schedule_kind,
+                spec_json,
+                enabled_int,
+                next_run_at_ms,
+                initial_sync_state.code(),
+                now_ms,
+                fallback_models_json,
+                fallback_triggers_json,
+            ],
+        );
+
+        match insert_res {
+            Ok(_) => self
+                .get_scheduled_task(&task_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("scheduled task '{task_id}'"))),
+            Err(rusqlite::Error::SqliteFailure(sqlite_err, _))
+                if sqlite_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    || sqlite_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            {
+                Err(StoreError::AlreadyExists(format!(
+                    "scheduled task '{task_id}' already exists; use 'schedule update' to modify it"
+                )))
+            }
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
     /// Fetches a single persisted scheduled task by ID.
     pub fn get_scheduled_task(
         &self,
@@ -1485,5 +1585,73 @@ mod tests {
             apply_migration_022_in_tx(&tx).expect("idempotent re-run must succeed");
             tx.commit().expect("commit");
         }
+    }
+
+    #[test]
+    fn r_223_r2_atomic_create_scheduled_task_concurrent_threads_exactly_one_succeeds() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("concurrent-create.db");
+        let t0 = local_civil_to_epoch_ms(2026, 12, 28, 8, 0, UTC8);
+
+        let ws_id = {
+            let mut db = WorkbenchDb::open(&db_path).expect("seed db");
+            db.open_or_create_project("/tmp/r223-concurrent", t0)
+                .expect("project")
+                .id
+        };
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let db_p = db_path.clone();
+            let ws = ws_id.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut db = WorkbenchDb::open(&db_p).expect("open thread db");
+                let draft = ScheduledTaskDraft {
+                    id: Some("sched-race-atomic".into()),
+                    workspace_id: ws,
+                    name: format!("并发任务-{idx}"),
+                    prompt: format!("并发提示词-{idx}"),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+                    enabled: true,
+                };
+                b.wait();
+                (idx, db.create_scheduled_task_with_tz(&draft, t0 + idx as i64, UTC8))
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for h in handles {
+            let (idx, res) = h.join().expect("thread join");
+            match res {
+                Ok(task) => winners.push((idx, task)),
+                Err(StoreError::AlreadyExists(_)) => conflicts += 1,
+                Err(other) => panic!("unexpected error for thread {idx}: {other:?}"),
+            }
+        }
+
+        assert_eq!(winners.len(), 1, "exactly 1 thread must win atomic INSERT");
+        assert_eq!(conflicts, 3, "all 3 losing threads must get AlreadyExists");
+
+        let (winner_idx, winner_task) = &winners[0];
+        let verify_db = WorkbenchDb::open(&db_path).expect("reopen verify");
+        let persisted = verify_db
+            .get_scheduled_task("sched-race-atomic")
+            .expect("query persisted")
+            .expect("row exists");
+        assert_eq!(persisted.name, format!("并发任务-{winner_idx}"));
+        assert_eq!(persisted.prompt, format!("并发提示词-{winner_idx}"));
+        assert_eq!(persisted.name, winner_task.name);
+        assert_eq!(persisted.prompt, winner_task.prompt);
     }
 }

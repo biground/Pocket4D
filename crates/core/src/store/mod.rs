@@ -143,6 +143,7 @@ pub enum StoreError {
     Io(std::io::Error),
     InvalidInput(String),
     NotFound(String),
+    AlreadyExists(String),
 }
 
 impl fmt::Display for StoreError {
@@ -153,6 +154,7 @@ impl fmt::Display for StoreError {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
         }
     }
 }
