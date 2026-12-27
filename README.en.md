@@ -9,10 +9,10 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses (formerly SchrodingerBox).<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11"><img alt="Latest Release · v0.1.11" src="https://img.shields.io/badge/Release-v0.1.11-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.11/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.11/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.11/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12"><img alt="Latest Release · v0.1.12" src="https://img.shields.io/badge/Release-v0.1.12-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.12/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.12/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.12/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -47,17 +47,20 @@ Pocket4D (`p4d`) is a desktop workbench that schedules coding agents through eac
 
 ## Features
 
-- **Parallel delegation & session tree** — Child sessions can delegate further. The sidebar shows the full hierarchy, and Git worktrees isolate concurrent edits. Register a persistent [Watch](./crates/core/src/watch) to wake the parent automatically when a child finishes.
-- **Desktop layout** — The resizable settings window opens at 1200×800 by default. The sidebar limits running summaries and each title or summary in a hover tooltip to one line. Tool cards retain the full command.
+- **In-place cross-engine handoff** — Retry rate-limited turns with a single click on a fallback harness, or switch in place between Codex, Pi, and Antigravity mid-conversation while preserving prior native sessions so you can switch back anytime. The sidebar keeps each handoff chain on one row and top tabs update their harness badge in place.
+- **Parallel delegation & lifecycle-bound Watch** — Child sessions can delegate further, the sidebar shows the full hierarchy, and Git worktrees isolate concurrent edits. Persistent [Watch](./crates/core/src/watch) removes wall-clock timeouts and settles all abnormal terminal states across all three harnesses, with a dedicated **Watching** status in the sidebar for supervising sessions. **Fork from here** uses a unified truncation boundary across Codex, Pi, and Antigravity with no trailing message leaks.
+- **System-level scheduled tasks** — Integrates with Windows Task Scheduler, macOS `launchd`, and Linux `systemd`/`crontab` ([`crates/core/src/schedule`](./crates/core/src/schedule)) so jobs trigger independently even after the app closes or the machine reboots. A dedicated **Scheduled Tasks** sidebar section stays silent on healthy runs and highlights failures clearly.
+- **Native desktop todo notifications & deep links** — Sends OS-native notifications when unfocused, displays pending todo counts on the taskbar badge, and jumps directly to the target host, session, or approval card when clicking `p4d-notify://` notifications.
+- **Desktop layout & pinned session order** — The resizable settings window opens at 1200×800 by default. Pinned main sessions keep a fixed order without jumping on selection or activity and support persistent drag-and-drop reordering. The sidebar limits running summaries and hover tooltip lines to one line while tool cards retain the full command.
 - **Unified composer** — Switch models, edit queued messages, or drag in another session to reference its context. Press `Enter` to submit a draft containing only annotations. Use `Ctrl+Enter` (`Cmd+Enter` on macOS) to bypass the queue and send the draft immediately or steer a running turn.
 - **[Composer predictions](#composer-predictions)** — Type a prefix to match frequent phrases from your history or the names of changed files. Local completions use no model tokens. Opt into predictions from the main model to see suggested follow-ups even when the composer is empty.
 - **Right panel & global scratchpad** — Four tabs stay visible in the right panel. **Review**, **Files**, and **Session** follow the current session. **Scratchpad** saves text and attachments for reuse across sessions. If the composer already contains a draft, you can save it before replacing it.
 - **File links in chat** — Click a local path or `file:///` link to reveal and highlight the target in **Files** without launching the system’s default app. This also works for build artifacts such as `.apk` files in Git-ignored directories like `dist/`. Files outside the workspace require an explicit action to locate or open.
 - **Quotes, annotations & side conversations** — Select text to quote it, annotate it, or ask follow-up questions in a separate read-only `/btw` session. The exchange stays out of the main session history. You can quote the conclusion back in the main session.
 - **Local search & usage ledger** — SQLite FTS5 indexes user prompts and final assistant replies locally. Track token counts and estimated spend across custom date ranges, then export to CSV.
-- **Quota panel & pace forecast** — The 480 px icon-first quota popover displays unified Antigravity and Codex window cards with a 2 px remaining-time baseline tick, pace-based depletion ETA or headroom estimates, local spend back-calculation, and a single-row context, cost, and speed telemetry strip.
-- **Background watchdog** — Detects stalled sessions and can ask a model for a second opinion. Sessions waiting on human approval are exempt from timeouts.
-- **Remote access** — Open **Settings → Remote access** to share this computer, connect to a remote host, or configure the MCP gateway. Limit workspaces, harnesses, models, and actions before pairing. Edit or revoke access at any time.
+- **Quota panel & pace forecast** — The 480 px icon-first quota popover displays unified Antigravity and Codex window cards with a 2 px remaining-time baseline tick, pace-based depletion ETA or headroom estimates, local spend back-calculation, and a single-row context, cost, and active-stream TPS strip whose last readings and snapshots persist across session reclaim and restarts.
+- **Background watchdog** — Defaults to non-terminal stall alerts for idle sessions and can ask a model for a second opinion. Sessions waiting on human approval are exempt from timeouts.
+- **Remote access & turnkey self-hosted relay** — Open **Settings → Remote access** to share this computer, connect to a remote host, or configure the MCP gateway. Deploy your own relay with [`scripts/install-relay.sh`](./scripts/install-relay.sh) or [`Dockerfile`](./crates/relay/Dockerfile) / [`docker-compose.yml`](./crates/relay/docker-compose.yml), generate a `p4d-relay://` URI with `p4d-relay link`, and paste it for one-click import in desktop Settings. Limit workspaces, harnesses, models, and actions before pairing, and edit or revoke access at any time.
 - **Android client v2** — Scan the desktop QR code or paste a `p4dpair2:` code (legacy `sbpair2:` / `wbpair2:` codes remain supported) to follow streaming output, send messages, and handle approvals. A foreground service keeps the connection open in the background. Tap a completion or approval notification to open the session.
 - **Android themes & sessions** — The dark matte graphite and light warm paper themes match the desktop palette. Home shows only main sessions by default. Open the **Subsessions** drawer inside a session to browse the delegation tree, filter by **Pending**, or view **Scheduled & automated** tasks for the workspace.
 - **Android file previews & downloads** — With [desktop permission](#remote-access), the native viewer lets you preview and download images, PDFs, text (including code and Markdown), and HTML. The HTML sandbox disables scripts and network access.
@@ -112,16 +115,17 @@ The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [
 
 ## Install
 
-> Upgrading in place from legacy SchrodingerBox to Pocket4D (`p4d`) automatically preserves and migrates your local SQLite database, Ed25519 peer identity, paired hosts, and preferences on both desktop and Android. `v0.1.11` is the last pre-rebrand release; subsequent releases ship `p4d-*` packages and `Pocket4D.app`.
+> `v0.1.12` is the inaugural official release of Pocket4D (`p4d`). Upgrading in place from legacy SchrodingerBox (`v0.1.11` and earlier) automatically preserves and migrates your local SQLite database (`~/.sb` → `~/.p4d`), Ed25519 peer identity, paired hosts, and preferences on both desktop and Android.
 
-| Platform | [v0.1.11 historical downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11) | Installation |
+| Platform | [v0.1.12 prebuilt downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-windows-x64-v0.1.11.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb_0.1.11_amd64.deb) | `sudo apt install ./p4d_*_amd64.deb` (or `sb_*_amd64.deb` for legacy releases) |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-linux-x64-v0.1.11.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/sb-macos-arm64-v0.1.11.tar.gz) | Extract the ZIP and drag `Pocket4D.app` (formerly `SchrodingerBox.app`) to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-windows-x64-v0.1.12-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-windows-x64-v0.1.12.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d_0.1.12_amd64.deb) | `sudo apt install ./p4d_0.1.12_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-linux-x64-v0.1.12.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-macos-arm64-v0.1.12.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-macos-arm64-v0.1.12.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Android · ARM64 | [v0.1.12 Release page](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12) | Download the APK from the release page when attached, or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1) (preserves legacy `applicationId` for in-place upgrades). |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.11/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
@@ -148,7 +152,7 @@ For Codex, Pi, and Agy, dedicated sentinel markers separate predictions from the
 
 Open **Settings → Remote access** (`远程访问`) and choose a tab.
 
-- **Share this computer** (`共享本机`) — Choose a self-hosted encrypted relay, the same Wi-Fi network, Tailscale, or a custom public address. For a self-hosted relay, you can copy an AI deployment prompt. New grants include all shared workspaces, harnesses, models, and basic actions by default. Narrow the scope before generating a single-use code. The device access switch controls both direct and relayed connections.
+- **Share this computer** (`共享本机`) — Choose a self-hosted encrypted relay, the same Wi-Fi network, Tailscale, or a custom public address. For a self-hosted relay, deploy with [`scripts/install-relay.sh`](./scripts/install-relay.sh) or Docker Compose, generate a `p4d-relay://` URI via `p4d-relay link`, and paste it into Settings for one-click import (or copy the AI deployment prompt). New grants include all shared workspaces, harnesses, models, and basic actions by default. Narrow the scope before generating a single-use code. The device access switch controls both direct and relayed connections.
 - **Read original files** (`读取文件原件`) — This separate permission (`allow_read_file_bytes`) is off by default. To let Android read original files, open **Share this computer**, enable **Restrict access** (`限制访问范围`), expand the individual permissions, and select **Read original files**. Transfers stay within authorized workspaces and use SHA-256 verification, with a maximum of 192 KiB per chunk and 16 MiB per file.
 - **Remote hosts** (`远程主机`) — On another desktop, paste the `p4dpair2:` code and review the permissions before connecting. The desktop app includes a dependency-free QR code generator for mobile pairing. It issues `p4dpair2:` and `p4dpair1:` codes and still accepts legacy `sbpair2:`, `sbpair1:`, `wbpair2:`, and `wbpair1:` codes.
 - **MCP gateway** (`MCP 网关`) — The gateway is off by default. Enable it and enter the local endpoint (default `http://127.0.0.1:41235/mcp`) and Bearer token in your client. The tab includes a generic MCP configuration and a ChatGPT Dot subscription prompt. For cloud clients, use Tailscale Funnel to expose a public HTTPS endpoint.
@@ -185,8 +189,8 @@ The Android client supports ARM64 devices running Android 9 or later. On Windows
 - **Broader harness support** — Expand beyond Codex, Antigravity, and Pi; candidates include Claude Code, Gemini CLI, OpenCode, Cursor, and Aider.
 - **In-app diff review & commits** — Review changes and commit to Git directly from the diff view.
 - **Batch task tracking** — Coordinate groups of parallel child tasks with `watch-all`.
-- **Cross-harness context handoff** — Transfer up to 16 KiB of structured context between harnesses without loss.
-- **Native notifications & lightweight control** — Add native desktop notifications and a lightweight messaging control channel.
+- **Structured cross-harness context summaries** — Build on in-place cross-engine handoff to transfer up to 16 KiB of structured context automatically across harnesses.
+- **Lightweight control channel** — Build on native desktop notifications with a lightweight messaging control channel.
 
 ---
 
