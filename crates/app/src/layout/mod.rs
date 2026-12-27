@@ -1383,8 +1383,14 @@ pub struct WorkbenchShell {
     scheduled_tasks_section_collapsed: bool,
     scheduled_task_modal: Option<crate::sidebar::ScheduledTaskModalState>,
     scheduled_task_name_input: Entity<InputState>,
-    scheduled_task_schedule_input: Entity<InputState>,
+    scheduled_task_time_input: Entity<InputState>,
+    scheduled_task_interval_input: Entity<InputState>,
+    scheduled_task_date_input: Entity<InputState>,
+    scheduled_task_cron_input: Entity<InputState>,
+    scheduled_task_ws_search_input: Entity<InputState>,
     scheduled_task_prompt_textarea: Entity<TextareaState>,
+    scheduled_task_cli_copied_task: Option<Task<()>>,
+    scheduled_task_last_name_placeholder: String,
     mention_menu_manual_open: bool,
     mention_menu_dismissed_text: Option<String>,
     mention_menu_selected_index: usize,
@@ -1728,19 +1734,29 @@ impl WorkbenchShell {
                 .submit_on_enter(false)
         });
         let scheduled_task_name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如：每日代码巡检 / 每小时健康检查")
-                .clean_on_escape()
+            InputState::new(window, cx).placeholder("自动命名")
         });
-        let scheduled_task_schedule_input = cx.new(|cx| {
+        let scheduled_task_time_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("09:00")
+        });
+        let scheduled_task_interval_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("2")
+        });
+        let scheduled_task_date_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("YYYY-MM-DD")
+        });
+        let scheduled_task_cron_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("0 9 * * 1-5")
+        });
+        let scheduled_task_ws_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("09:00")
+                .placeholder("搜索工作区或路径…")
                 .clean_on_escape()
         });
         let scheduled_task_prompt_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("输入定时到达时自动发送给执行引擎的提示词…")
-                .auto_grow(3, 8)
+                .placeholder("说明...")
+                .auto_grow(4, 9)
                 .submit_on_enter(false)
         });
         let user_message_edit_textarea = cx.new(|cx| {
@@ -2006,6 +2022,152 @@ impl WorkbenchShell {
                         this.confirm_annotation_popover(window, cx);
                     }
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_prompt_textarea,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.feedback = None;
+                        }
+                        this.sync_scheduled_task_name_placeholder(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary
+                            && !*shift
+                            && !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.confirm_sheet.is_none() && !m.saving) =>
+                    {
+                        this.save_scheduled_task_modal(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_name_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.feedback = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                    {
+                        this.save_scheduled_task_modal(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_time_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.time_draft = val;
+                            modal.feedback = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        this.normalize_scheduled_task_modal_time_input(window, cx);
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if !state.read(cx).is_composing() =>
+                    {
+                        let ok = this.normalize_scheduled_task_modal_time_input(window, cx);
+                        if *secondary && !*shift {
+                            this.save_scheduled_task_modal(cx);
+                        } else if ok {
+                            if let Some(modal) = this.scheduled_task_modal.as_mut()
+                                && modal.active_picker
+                                    == Some(crate::sidebar::ScheduledTaskModalPicker::Time)
+                            {
+                                modal.active_picker = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_interval_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.interval_value_draft = val;
+                            modal.feedback = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                    {
+                        this.save_scheduled_task_modal(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_date_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.once_date_draft = val;
+                            modal.feedback = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                    {
+                        this.save_scheduled_task_modal(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_cron_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(modal) = this.scheduled_task_modal.as_mut() {
+                            modal.cron_expr_draft = val;
+                            modal.feedback = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                    {
+                        this.save_scheduled_task_modal(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &scheduled_task_ws_search_input,
+                window,
+                |this, _state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) && this.scheduled_task_modal.is_some() {
+                        cx.notify();
+                    }
                 },
             ),
         ];
@@ -2455,8 +2617,14 @@ impl WorkbenchShell {
             scheduled_tasks_section_collapsed: false,
             scheduled_task_modal: None,
             scheduled_task_name_input,
-            scheduled_task_schedule_input,
+            scheduled_task_time_input,
+            scheduled_task_interval_input,
+            scheduled_task_date_input,
+            scheduled_task_cron_input,
+            scheduled_task_ws_search_input,
             scheduled_task_prompt_textarea,
+            scheduled_task_cli_copied_task: None,
+            scheduled_task_last_name_placeholder: "自动命名".to_string(),
             mention_menu_manual_open: false,
             mention_menu_dismissed_text: None,
             mention_menu_selected_index: 0,
@@ -2822,7 +2990,11 @@ impl WorkbenchShell {
             || self.slash_template_model_input.read(cx).is_composing()
             || self.slash_template_body_textarea.read(cx).is_composing()
             || self.scheduled_task_name_input.read(cx).is_composing()
-            || self.scheduled_task_schedule_input.read(cx).is_composing()
+            || self.scheduled_task_time_input.read(cx).is_composing()
+            || self.scheduled_task_interval_input.read(cx).is_composing()
+            || self.scheduled_task_date_input.read(cx).is_composing()
+            || self.scheduled_task_cron_input.read(cx).is_composing()
+            || self.scheduled_task_ws_search_input.read(cx).is_composing()
             || self.scheduled_task_prompt_textarea.read(cx).is_composing()
             || self.user_message_edit_textarea.read(cx).is_composing()
             || self
@@ -2857,6 +3029,38 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    fn sync_scheduled_task_name_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+        let desired = crate::sidebar::extract_auto_task_name(&prompt)
+            .unwrap_or_else(|| "自动命名".to_string());
+        if self.scheduled_task_last_name_placeholder != desired {
+            self.scheduled_task_last_name_placeholder = desired.clone();
+            self.scheduled_task_name_input
+                .update(cx, |inp, cx| inp.set_placeholder(desired, window, cx));
+        }
+    }
+
+    fn normalize_scheduled_task_modal_time_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let raw = self.scheduled_task_time_input.read(cx).value().to_string();
+        match crate::sidebar::parse_and_normalize_hh_mm(&raw) {
+            Ok((_, _, normalized)) => {
+                if raw != normalized {
+                    self.scheduled_task_time_input
+                        .update(cx, |inp, cx| inp.set_value(normalized.clone(), window, cx));
+                }
+                if let Some(modal) = self.scheduled_task_modal.as_mut() {
+                    modal.time_draft = normalized;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn open_create_scheduled_task_modal(
         &mut self,
         window: &mut Window,
@@ -2865,6 +3069,7 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
+        self.scheduled_task_cli_copied_task = None;
         let ws_id = if !self.store.active_workspace_id.trim().is_empty() {
             self.store.active_workspace_id.clone()
         } else {
@@ -2875,17 +3080,46 @@ impl WorkbenchShell {
                 .unwrap_or_else(|| workbench_core::model::UNCATEGORIZED_WORKSPACE_ID.to_string())
         };
         let harness = self.resolved_default_harness_for(&ws_id, cx);
-        let modal = crate::sidebar::ScheduledTaskModalState::new_default(ws_id, harness);
+        let ui_prefs = crate::theme::current_ui_preferences(cx);
+        let allowed_thinking = self.store.available_thinking_levels_for_model(harness, None);
+        let default_thinking = ui_prefs
+            .default_thinking_levels
+            .get(&harness)
+            .copied()
+            .unwrap_or(ThinkingLevel::High)
+            .clamped_to(harness, &allowed_thinking);
         let now_ms = workbench_core::store::unix_epoch_ms();
         let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
-        let default_sched = modal.schedule_mode.default_input_value(now_ms, tz);
+        let modal = crate::sidebar::ScheduledTaskModalState::new_default(
+            ws_id,
+            harness,
+            None,
+            Some(default_thinking),
+            now_ms,
+            tz,
+        );
+        let time_val = modal.time_draft.clone();
+        let interval_val = modal.interval_value_draft.clone();
+        let date_val = modal.once_date_draft.clone();
+        let cron_val = modal.cron_expr_draft.clone();
         self.scheduled_task_modal = Some(modal);
         self.scheduled_task_name_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.scheduled_task_schedule_input
-            .update(cx, |inp, cx| inp.set_value(default_sched, window, cx));
-        self.scheduled_task_prompt_textarea
-            .update(cx, |ta, cx| ta.set_value("", window, cx));
+        self.scheduled_task_time_input
+            .update(cx, |inp, cx| inp.set_value(time_val, window, cx));
+        self.scheduled_task_interval_input
+            .update(cx, |inp, cx| inp.set_value(interval_val, window, cx));
+        self.scheduled_task_date_input
+            .update(cx, |inp, cx| inp.set_value(date_val, window, cx));
+        self.scheduled_task_cron_input
+            .update(cx, |inp, cx| inp.set_value(cron_val, window, cx));
+        self.scheduled_task_ws_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.scheduled_task_prompt_textarea.update(cx, |ta, cx| {
+            ta.set_value("", window, cx);
+            ta.focus(window, cx);
+        });
+        self.sync_scheduled_task_name_placeholder(window, cx);
         cx.notify();
     }
 
@@ -2901,23 +3135,126 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
+        self.scheduled_task_cli_copied_task = None;
         let now_ms = workbench_core::store::unix_epoch_ms();
         let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
-        let modal = crate::sidebar::ScheduledTaskModalState::from_record(&task);
-        let sched_val =
-            crate::sidebar::ScheduledTaskModalMode::format_spec_for_input(&task.spec, tz);
+        let modal = crate::sidebar::ScheduledTaskModalState::from_record(&task, now_ms, tz);
+        let time_val = modal.time_draft.clone();
+        let interval_val = modal.interval_value_draft.clone();
+        let date_val = modal.once_date_draft.clone();
+        let cron_val = modal.cron_expr_draft.clone();
         self.scheduled_task_modal = Some(modal);
         self.scheduled_task_name_input
             .update(cx, |inp, cx| inp.set_value(task.name, window, cx));
-        self.scheduled_task_schedule_input
-            .update(cx, |inp, cx| inp.set_value(sched_val, window, cx));
-        self.scheduled_task_prompt_textarea
-            .update(cx, |ta, cx| ta.set_value(task.prompt, window, cx));
+        self.scheduled_task_time_input
+            .update(cx, |inp, cx| inp.set_value(time_val, window, cx));
+        self.scheduled_task_interval_input
+            .update(cx, |inp, cx| inp.set_value(interval_val, window, cx));
+        self.scheduled_task_date_input
+            .update(cx, |inp, cx| inp.set_value(date_val, window, cx));
+        self.scheduled_task_cron_input
+            .update(cx, |inp, cx| inp.set_value(cron_val, window, cx));
+        self.scheduled_task_ws_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.scheduled_task_prompt_textarea.update(cx, |ta, cx| {
+            ta.set_value(task.prompt, window, cx);
+            ta.focus(window, cx);
+        });
+        self.sync_scheduled_task_name_placeholder(window, cx);
         cx.notify();
     }
 
-    pub fn close_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
+    pub fn force_close_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
         self.scheduled_task_modal = None;
+        self.scheduled_task_cli_copied_task = None;
+        cx.notify();
+    }
+
+    /// Layered dismiss with dirty-form guard (shared by `×`, `取消`, backdrop click, and `Esc`).
+    pub fn close_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+        let name = self.scheduled_task_name_input.read(cx).value().to_string();
+        let Some(modal) = self.scheduled_task_modal.as_mut() else {
+            return;
+        };
+        if modal.confirm_sheet.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if modal.fallback_model_picker_slot.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if modal.active_picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if modal.saving {
+            return;
+        }
+        if modal.is_dirty(&prompt, &name) {
+            modal.confirm_sheet = Some(crate::sidebar::ScheduledTaskConfirmKind::DiscardChanges);
+            cx.notify();
+            return;
+        }
+        self.force_close_scheduled_task_modal(cx);
+    }
+
+    pub fn toggle_scheduled_task_modal_picker(
+        &mut self,
+        picker: crate::sidebar::ScheduledTaskModalPicker,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            if modal.active_picker == Some(picker) {
+                modal.active_picker = None;
+            } else {
+                modal.active_picker = Some(picker);
+            }
+            modal.fallback_model_picker_slot = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_time_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = self
+            .scheduled_task_modal
+            .as_ref()
+            .is_some_and(|m| m.active_picker != Some(crate::sidebar::ScheduledTaskModalPicker::Time));
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.active_picker = opening.then_some(crate::sidebar::ScheduledTaskModalPicker::Time);
+            modal.fallback_model_picker_slot = None;
+        }
+        if opening {
+            self.scheduled_task_time_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_scheduled_task_modal_workspace_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = self.scheduled_task_modal.as_ref().is_some_and(|m| {
+            m.active_picker != Some(crate::sidebar::ScheduledTaskModalPicker::Workspace)
+        });
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.active_picker =
+                opening.then_some(crate::sidebar::ScheduledTaskModalPicker::Workspace);
+            modal.fallback_model_picker_slot = None;
+        }
+        if opening {
+            self.scheduled_task_ws_search_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+                inp.focus(window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -2928,39 +3265,243 @@ impl WorkbenchShell {
     ) {
         if let Some(modal) = self.scheduled_task_modal.as_mut() {
             modal.workspace_id = workspace_id;
+            modal.active_picker = None;
             modal.feedback = None;
             cx.notify();
         }
     }
 
-    pub fn set_scheduled_task_modal_harness(
+    pub fn set_scheduled_task_modal_model(
         &mut self,
         harness: HarnessKind,
+        model_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = self
+            .store
+            .available_thinking_levels_for_model(harness, model_id.as_deref());
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.select_model(harness, model_id, &allowed);
+            modal.active_picker = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_scheduled_task_modal_thinking(
+        &mut self,
+        thinking: Option<ThinkingLevel>,
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.scheduled_task_modal.as_mut() {
-            modal.harness = harness;
+            modal.thinking_level = thinking;
+            modal.active_picker = None;
             modal.feedback = None;
             cx.notify();
         }
+    }
+
+    pub fn toggle_scheduled_task_modal_fallback_enabled(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.toggle_fallback_enabled(&self.store);
+            cx.notify();
+        }
+    }
+
+    pub fn add_scheduled_task_modal_fallback(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.add_fallback_target(&self.store);
+            cx.notify();
+        }
+    }
+
+    pub fn remove_scheduled_task_modal_fallback(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.remove_fallback_target(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_scheduled_task_modal_fallback_harness(
+        &mut self,
+        idx: usize,
+        harness: HarnessKind,
+        cx: &mut Context<Self>,
+    ) {
+        let default_model = self
+            .store
+            .models_for_harness(harness)
+            .into_iter()
+            .next()
+            .map(|m| m.id);
+        let allowed = self
+            .store
+            .available_thinking_levels_for_model(harness, default_model.as_deref());
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.set_fallback_target_model(idx, harness, default_model, &allowed);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_fallback_model_picker(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.fallback_model_picker_slot = if modal.fallback_model_picker_slot == Some(idx) {
+                None
+            } else {
+                Some(idx)
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn set_scheduled_task_modal_fallback_model(
+        &mut self,
+        idx: usize,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = self
+            .store
+            .available_thinking_levels_for_model(harness, model_id.as_deref());
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.set_fallback_target_model(idx, harness, model_id, &allowed);
+            cx.notify();
+        }
+    }
+
+    pub fn set_scheduled_task_modal_fallback_thinking(
+        &mut self,
+        idx: usize,
+        thinking: Option<ThinkingLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.set_fallback_target_thinking(idx, thinking);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_fallback_trigger(
+        &mut self,
+        trigger: workbench_core::schedule::ScheduledTaskFallbackTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.toggle_fallback_trigger(trigger);
+            cx.notify();
+        }
+    }
+
+    pub fn select_scheduled_task_modal_permission(
+        &mut self,
+        mode: crate::theme::DefaultApprovalMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.active_picker = None;
+            if mode.is_dangerous()
+                && modal.permission_mode != Some(crate::theme::DefaultApprovalMode::FullAutoDangerous)
+            {
+                modal.confirm_sheet =
+                    Some(crate::sidebar::ScheduledTaskConfirmKind::FullAutoPermission);
+            } else {
+                modal.set_permission_mode(mode);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_scheduled_task_modal_custom_name(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheduled_task_name_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.feedback = None;
+        }
+        cx.notify();
     }
 
     pub fn set_scheduled_task_modal_mode(
         &mut self,
         mode: crate::sidebar::ScheduledTaskModalMode,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.scheduled_task_modal.as_mut() {
-            modal.schedule_mode = mode;
-            modal.feedback = None;
-            let now_ms = workbench_core::store::unix_epoch_ms();
-            let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
-            let default_val = mode.default_input_value(now_ms, tz);
-            self.scheduled_task_schedule_input
-                .update(cx, |inp, cx| inp.set_value(default_val, window, cx));
+            modal.switch_mode(mode);
             cx.notify();
         }
+    }
+
+    pub fn set_scheduled_task_modal_interval_unit(
+        &mut self,
+        unit: crate::sidebar::ScheduledIntervalUnit,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.interval_unit = unit;
+            modal.active_picker = None;
+            modal.feedback = None;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_scheduled_task_modal_once_preset(
+        &mut self,
+        date_iso: String,
+        time_hm: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheduled_task_date_input
+            .update(cx, |inp, cx| inp.set_value(date_iso.clone(), window, cx));
+        self.scheduled_task_time_input
+            .update(cx, |inp, cx| inp.set_value(time_hm.clone(), window, cx));
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.once_date_draft = date_iso;
+            modal.time_draft = time_hm;
+            modal.active_picker = None;
+            modal.feedback = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_scheduled_task_modal_cron_preset(
+        &mut self,
+        expr: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheduled_task_cron_input
+            .update(cx, |inp, cx| inp.set_value(expr.clone(), window, cx));
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.cron_expr_draft = expr;
+            modal.active_picker = None;
+            modal.feedback = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_scheduled_task_modal_quick_time(
+        &mut self,
+        time_hm: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheduled_task_time_input
+            .update(cx, |inp, cx| inp.set_value(time_hm.clone(), window, cx));
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.time_draft = time_hm;
+            modal.active_picker = None;
+            modal.feedback = None;
+        }
+        cx.notify();
     }
 
     pub fn toggle_scheduled_task_modal_weekday(
@@ -2985,67 +3526,202 @@ impl WorkbenchShell {
         }
     }
 
-    pub fn save_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.scheduled_task_modal.clone() else {
+    pub fn toggle_scheduled_task_modal_peek_runs(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.peek_next_runs = !modal.peek_next_runs;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_advanced(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.advanced_open = !modal.advanced_open;
+            modal.active_picker = None;
+            modal.fallback_model_picker_slot = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_cli_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.cli_preview_open = !modal.cli_preview_open;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_scheduled_task_modal_sync_detail(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.sync_detail_open = !modal.sync_detail_open;
+            cx.notify();
+        }
+    }
+
+    pub fn copy_scheduled_task_modal_cli_command(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.scheduled_task_modal.as_mut() else {
             return;
         };
-        let name = self.scheduled_task_name_input.read(cx).value().to_string();
-        let raw_sched = self
-            .scheduled_task_schedule_input
-            .read(cx)
-            .value()
-            .to_string();
-        let prompt = self
-            .scheduled_task_prompt_textarea
-            .read(cx)
-            .value()
-            .to_string();
+        let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+        let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
         let now_ms = workbench_core::store::unix_epoch_ms();
         let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
-        let spec = match crate::sidebar::parse_scheduled_task_modal_spec(
-            modal.schedule_mode,
-            &raw_sched,
-            &modal.weekdays,
+        let cmd = modal.format_equivalent_cli_command(
+            &prompt,
+            &custom_name,
+            crate::sidebar::default_cli_shell_kind(),
             tz,
-        ) {
-            Ok(spec) => spec,
-            Err(err) => {
-                if let Some(m) = self.scheduled_task_modal.as_mut() {
-                    m.feedback = Some((false, err));
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd));
+        modal.cli_copied = true;
+        self.scheduled_task_cli_copied_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(m) = this.scheduled_task_modal.as_mut() {
+                    m.cli_copied = false;
                 }
+                this.scheduled_task_cli_copied_task = None;
                 cx.notify();
-                return;
-            }
-        };
-        let draft = workbench_core::schedule::ScheduledTaskDraft {
-            id: modal.editing_task_id.clone(),
-            workspace_id: modal.workspace_id,
-            name,
-            prompt,
-            harness: modal.harness,
-            model_id: None,
-            thinking_level: None,
-            permission_mode: None,
-            fallback_models: Vec::new(),
-            fallback_triggers: Vec::new(),
-            spec,
-            enabled: modal.enabled,
-        };
-        let normalized = match draft.normalized() {
-            Ok(d) => d,
-            Err(err) => {
-                if let Some(m) = self.scheduled_task_modal.as_mut() {
-                    m.feedback = Some((false, err));
-                }
-                cx.notify();
-                return;
-            }
-        };
-        if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::UpsertScheduledTask { draft: normalized });
-        }
-        self.scheduled_task_modal = None;
+            });
+        }));
         cx.notify();
+    }
+
+    pub fn request_run_scheduled_task_once_from_modal(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+        let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            if modal.editing_task_id.is_none() || modal.saving || modal.is_dirty(&prompt, &custom_name) {
+                return;
+            }
+            modal.active_picker = None;
+            modal.confirm_sheet = Some(crate::sidebar::ScheduledTaskConfirmKind::RunOnce);
+            cx.notify();
+        }
+    }
+
+    pub fn request_delete_scheduled_task_from_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            if modal.editing_task_id.is_none() || modal.saving {
+                return;
+            }
+            modal.active_picker = None;
+            modal.confirm_sheet = Some(crate::sidebar::ScheduledTaskConfirmKind::DeleteTask);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_scheduled_task_modal_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.scheduled_task_modal.as_mut()
+            && modal.confirm_sheet.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_scheduled_task_modal_action(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self
+            .scheduled_task_modal
+            .as_mut()
+            .and_then(|m| m.confirm_sheet.take())
+        else {
+            return;
+        };
+        match kind {
+            crate::sidebar::ScheduledTaskConfirmKind::DiscardChanges => {
+                self.force_close_scheduled_task_modal(cx);
+            }
+            crate::sidebar::ScheduledTaskConfirmKind::FullAutoPermission => {
+                if let Some(modal) = self.scheduled_task_modal.as_mut() {
+                    modal.set_permission_mode(crate::theme::DefaultApprovalMode::FullAutoDangerous);
+                }
+                cx.notify();
+            }
+            crate::sidebar::ScheduledTaskConfirmKind::RunOnce => {
+                if let Some(task_id) = self
+                    .scheduled_task_modal
+                    .as_ref()
+                    .and_then(|m| m.editing_task_id.clone())
+                {
+                    self.run_scheduled_task_now(task_id, cx);
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        "已触发单次运行，正在后台创建会话",
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            crate::sidebar::ScheduledTaskConfirmKind::DeleteTask => {
+                if let Some(task_id) = self
+                    .scheduled_task_modal
+                    .as_ref()
+                    .and_then(|m| m.editing_task_id.clone())
+                {
+                    self.delete_scheduled_task(task_id, cx);
+                    self.force_close_scheduled_task_modal(cx);
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        "已删除定时任务（历史会话已保留）",
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn save_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
+        if self.scheduled_task_modal.as_ref().is_none_or(|m| m.saving) {
+            return;
+        }
+        let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+        let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
+        let time_val = self.scheduled_task_time_input.read(cx).value().to_string();
+        let interval_val = self.scheduled_task_interval_input.read(cx).value().to_string();
+        let date_val = self.scheduled_task_date_input.read(cx).value().to_string();
+        let cron_val = self.scheduled_task_cron_input.read(cx).value().to_string();
+
+        if let Some(modal) = self.scheduled_task_modal.as_mut() {
+            modal.time_draft = time_val;
+            modal.interval_value_draft = interval_val;
+            modal.once_date_draft = date_val;
+            modal.cron_expr_draft = cron_val;
+        }
+
+        let now_ms = workbench_core::store::unix_epoch_ms();
+        let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
+        let normalized = match self
+            .scheduled_task_modal
+            .as_ref()
+            .expect("modal checked above")
+            .build_draft(&prompt, &custom_name, now_ms, tz)
+        {
+            Ok(draft) => draft,
+            Err(err) => {
+                if let Some(m) = self.scheduled_task_modal.as_mut() {
+                    m.feedback = Some((false, err));
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        if self.core_handle.is_some() {
+            if let Some(m) = self.scheduled_task_modal.as_mut() {
+                m.saving = true;
+                m.feedback = None;
+                m.active_picker = None;
+                m.confirm_sheet = None;
+                m.fallback_model_picker_slot = None;
+            }
+            self.dispatch_core_command(UiCommand::UpsertScheduledTaskWithOptions {
+                draft: normalized,
+                run_immediately: false,
+            });
+            cx.notify();
+        } else {
+            self.force_close_scheduled_task_modal(cx);
+        }
     }
 
     pub fn select_scheduled_task_run_thread(

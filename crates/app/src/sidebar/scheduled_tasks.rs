@@ -19,179 +19,1365 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
-use workbench_core::model::{HarnessKind, WorkbenchStore, compact_single_line};
+use workbench_core::model::{
+    HarnessKind, ModelOption, ThinkingLevel, WorkbenchStore, WorkspaceProject, compact_single_line,
+    display_harness_name,
+};
 use workbench_core::schedule::{
-    OsSyncState, ScheduleSpec, ScheduleWeekday, ScheduledRunStatus, ScheduledTaskRecord,
-    ScheduledTaskRunRecord, epoch_ms_to_local_parts, format_next_run_compact,
-    format_schedule_spec_summary, local_civil_to_epoch_ms, local_tz_offset_minutes_at,
+    CliShellKind, MAX_INTERVAL_MINUTES, MAX_SCHEDULE_FALLBACK_TARGETS, MIN_INTERVAL_MINUTES,
+    OsSyncState, ScheduleSpec, ScheduleWeekday, ScheduledRunStatus, ScheduledTaskDraft,
+    ScheduledTaskFallbackTarget, ScheduledTaskFallbackTrigger, ScheduledTaskRecord,
+    ScheduledTaskRunRecord, civil_from_days, compute_upcoming_runs_at_ms,
+    default_fallback_triggers, derive_scheduled_task_name_from_prompt, epoch_ms_to_local_parts,
+    format_next_run_compact, format_schedule_spec_summary,
+    format_scheduled_task_cli_command_with_tz, local_civil_to_epoch_ms,
+    local_tz_offset_minutes_at, normalize_fallback_targets, normalize_fallback_triggers,
+    validate_civil_date, validate_schedule_spec_for_save, weekday_from_days,
 };
 use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::MIN_FONT_SIZE_DIP;
 
 use crate::layout::WorkbenchShell;
 use crate::sidebar::{SidebarHarnessIcon, render_doing_glint, render_harness_icon};
-use crate::theme::{GpuiTheme, TurnOutcome};
+use crate::theme::{DefaultApprovalMode, GpuiTheme, TurnOutcome};
 
-/// Schedule input mode selected in the scheduled-task create/edit modal.
+/// Quick-pick common local times shown inside the inline time picker (`WO-224`).
+pub const QUICK_SCHEDULE_TIMES: [&str; 8] = [
+    "08:00", "09:00", "10:00", "12:00", "14:00", "18:00", "21:00", "22:00",
+];
+
+/// Quick-pick common 5-field cron presets (`WO-224`).
+pub const QUICK_SCHEDULE_CRONS: [(&str, &str); 4] = [
+    ("0 9 * * 1-5", "每个工作日 09:00"),
+    ("0 */2 * * *", "每 2 小时整点"),
+    ("30 18 * * 5", "每周五 18:30"),
+    ("0 9 1 * *", "每月 1 日 09:00"),
+];
+
+/// Schedule repeat mode selected in the Codex-minimal scheduled-task create/edit modal (`WO-224`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScheduledTaskModalMode {
-    Interval,
     #[default]
     Daily,
+    Workdays,
     Weekly,
+    Interval,
     Once,
     Cron,
 }
 
 impl ScheduledTaskModalMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Daily,
-        Self::Interval,
+        Self::Workdays,
         Self::Weekly,
+        Self::Interval,
         Self::Once,
         Self::Cron,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn code(self) -> &'static str {
         match self {
-            Self::Interval => "间隔",
-            Self::Daily => "每天",
-            Self::Weekly => "每周",
-            Self::Once => "单次",
-            Self::Cron => "Cron",
+            Self::Daily => "daily",
+            Self::Workdays => "workdays",
+            Self::Weekly => "weekly",
+            Self::Interval => "interval",
+            Self::Once => "once",
+            Self::Cron => "cron",
         }
     }
 
-    pub const fn input_hint(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Interval => "间隔分钟数，例如 30（每 30 分钟）或 120（每 2 小时）",
-            Self::Daily => "本地时间 HH:MM，例如 09:00",
-            Self::Weekly => "本地时间 HH:MM，例如 09:30（搭配下方星期多选）",
-            Self::Once => "本地日期时间 YYYY-MM-DD HH:MM，例如 2026-12-26 09:00",
-            Self::Cron => "5 段 Cron（分 时 日 月 周），例如 0 9 * * 1-5",
+            Self::Daily => "每天",
+            Self::Workdays => "工作日",
+            Self::Weekly => "每周",
+            Self::Interval => "间隔",
+            Self::Once => "单次",
+            Self::Cron => "自定义 Cron",
         }
+    }
+
+    pub const fn subtitle(self) -> Option<&'static str> {
+        match self {
+            Self::Daily | Self::Weekly => None,
+            Self::Workdays => Some("周一至周五"),
+            Self::Interval => Some("按分钟、小时或天循环"),
+            Self::Once => Some("仅在指定日期运行一次"),
+            Self::Cron => Some("5 段标准表达式"),
+        }
+    }
+
+    pub const fn uses_time_row(self) -> bool {
+        matches!(
+            self,
+            Self::Daily | Self::Workdays | Self::Weekly | Self::Once
+        )
     }
 
     pub fn from_spec(spec: &ScheduleSpec) -> Self {
         match spec {
             ScheduleSpec::Interval { .. } => Self::Interval,
             ScheduleSpec::Daily { .. } => Self::Daily,
-            ScheduleSpec::Weekly { .. } => Self::Weekly,
+            ScheduleSpec::Weekly { weekdays, .. } => {
+                let unique: BTreeSet<ScheduleWeekday> = weekdays.iter().copied().collect();
+                let workdays: BTreeSet<ScheduleWeekday> = [
+                    ScheduleWeekday::Mon,
+                    ScheduleWeekday::Tue,
+                    ScheduleWeekday::Wed,
+                    ScheduleWeekday::Thu,
+                    ScheduleWeekday::Fri,
+                ]
+                .into_iter()
+                .collect();
+                if unique == workdays {
+                    Self::Workdays
+                } else {
+                    Self::Weekly
+                }
+            }
             ScheduleSpec::Once { .. } => Self::Once,
             ScheduleSpec::Cron { .. } => Self::Cron,
         }
     }
+}
 
-    pub fn default_input_value(self, now_ms: i64, tz_offset_minutes: i32) -> String {
+/// Unit selected for [`ScheduledTaskModalMode::Interval`] (`WO-224`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScheduledIntervalUnit {
+    Minutes,
+    #[default]
+    Hours,
+    Days,
+}
+
+impl ScheduledIntervalUnit {
+    pub const ALL: [Self; 3] = [Self::Minutes, Self::Hours, Self::Days];
+
+    pub const fn code(self) -> &'static str {
         match self {
-            Self::Interval => "60".to_string(),
-            Self::Daily => "09:00".to_string(),
-            Self::Weekly => "09:00".to_string(),
-            Self::Once => {
-                let target = now_ms + 3_600_000;
-                let (y, m, d, hh, mm, _, _) = epoch_ms_to_local_parts(target, tz_offset_minutes);
-                format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
-            }
-            Self::Cron => "0 9 * * 1-5".to_string(),
+            Self::Minutes => "minutes",
+            Self::Hours => "hours",
+            Self::Days => "days",
         }
     }
 
-    pub fn format_spec_for_input(spec: &ScheduleSpec, tz_offset_minutes: i32) -> String {
-        match spec {
-            ScheduleSpec::Interval { every_minutes } => every_minutes.to_string(),
-            ScheduleSpec::Daily { hour, minute } => format!("{hour:02}:{minute:02}"),
-            ScheduleSpec::Weekly { hour, minute, .. } => format!("{hour:02}:{minute:02}"),
-            ScheduleSpec::Once { run_at_ms } => {
-                let (y, m, d, hh, mm, _, _) =
-                    epoch_ms_to_local_parts(*run_at_ms, tz_offset_minutes);
-                format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
-            }
-            ScheduleSpec::Cron { expr } => expr.clone(),
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minutes => "分钟",
+            Self::Hours => "小时",
+            Self::Days => "天",
+        }
+    }
+
+    pub const fn factor_minutes(self) -> u32 {
+        match self {
+            Self::Minutes => 1,
+            Self::Hours => 60,
+            Self::Days => 1440,
+        }
+    }
+
+    pub const fn from_total_minutes(every_minutes: u32) -> (u32, Self) {
+        if every_minutes >= 1440 && every_minutes.is_multiple_of(1440) {
+            (every_minutes / 1440, Self::Days)
+        } else if every_minutes >= 60 && every_minutes.is_multiple_of(60) {
+            (every_minutes / 60, Self::Hours)
+        } else {
+            (every_minutes, Self::Minutes)
         }
     }
 }
 
-/// Modal editor state owned by `WorkbenchShell` for creating or editing a scheduled task.
+/// Single-active inline expandable picker inside the scheduled-task modal (`WO-224`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledTaskModalPicker {
+    Repeat,
+    IntervalUnit,
+    OnceQuick,
+    CronQuick,
+    Time,
+    Workspace,
+    Model,
+    Thinking,
+    Fallback,
+    Permission,
+}
+
+/// Minimal inline confirmation sheet displayed over the scheduled-task modal (`WO-224`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledTaskConfirmKind {
+    DiscardChanges,
+    FullAutoPermission,
+    RunOnce,
+    DeleteTask,
+}
+
+/// Outcome returned when applying a [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-224`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledTaskUpsertOutcome {
+    /// Task persisted and OS scheduler synced cleanly — close the modal.
+    CloseCleanly,
+    /// Task persisted locally (ID now locked) but OS sync failed or drifted — stay open.
+    KeepOpenWithSyncError,
+}
+
+/// Pure responsive layout geometry computed from `(viewport_w, viewport_h)` (`WO-224`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScheduledTaskModalLayout {
+    pub modal_w: f32,
+    pub modal_max_h: f32,
+    pub outer_pad_x: f32,
+    pub outer_pad_y: f32,
+    pub body_pad_x: f32,
+    pub header_pad_top: f32,
+    pub footer_pad_bottom: f32,
+    pub prompt_min_h: f32,
+    pub prompt_max_h: f32,
+    pub picker_max_h: f32,
+    pub compact_narrow: bool,
+    pub compact_short: bool,
+    pub footer_stacked: bool,
+    pub font_size_px: f32,
+    pub title_font_size_px: f32,
+}
+
+/// Computes deterministic responsive modal geometry for any viewport size (`WO-224`).
+///
+/// Guarantees:
+/// - `modal_w = (viewport_w - 32.0).clamp(320.0, 504.0)`
+/// - `modal_max_h = (viewport_h - 48.0).clamp(360.0, 760.0)`
+/// - `compact_narrow` activates when `modal_w < 420.0` (narrow viewports `< 452px`)
+/// - `footer_stacked` activates when `modal_w < 400.0` so edit-mode left/right controls never clip
+/// - All text sizes strictly obey `>= MIN_FONT_SIZE_DIP (15.0px)`
+pub fn compute_scheduled_task_modal_layout(
+    viewport_w: f32,
+    viewport_h: f32,
+    ui_font_size_px: f32,
+) -> ScheduledTaskModalLayout {
+    let safe_vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        1280.0
+    };
+    let safe_vh = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        800.0
+    };
+    let modal_w = (safe_vw - 32.0).clamp(320.0, 504.0);
+    let modal_max_h = (safe_vh - 48.0).clamp(360.0, 760.0);
+    let compact_narrow = modal_w < 420.0;
+    let compact_short = modal_max_h < 500.0;
+    let footer_stacked = modal_w < 400.0;
+    let outer_pad_x = if safe_vw < 420.0 { 12.0 } else { 16.0 };
+    let outer_pad_y = if safe_vh < 560.0 { 12.0 } else { 24.0 };
+    let body_pad_x = if compact_narrow { 16.0 } else { 24.0 };
+    let header_pad_top = if compact_short { 14.0 } else { 20.0 };
+    let footer_pad_bottom = if compact_short { 14.0 } else { 20.0 };
+    let prompt_min_h = if compact_short { 76.0 } else { 102.0 };
+    let prompt_max_h = if compact_short { 132.0 } else { 200.0 };
+    let picker_max_h = (modal_max_h * 0.42).clamp(140.0, 250.0);
+    let font_size_px = ui_font_size_px.max(MIN_FONT_SIZE_DIP);
+    let title_font_size_px = (font_size_px + 1.0).max(16.0);
+
+    ScheduledTaskModalLayout {
+        modal_w,
+        modal_max_h,
+        outer_pad_x,
+        outer_pad_y,
+        body_pad_x,
+        header_pad_top,
+        footer_pad_bottom,
+        prompt_min_h,
+        prompt_max_h,
+        picker_max_h,
+        compact_narrow,
+        compact_short,
+        footer_stacked,
+        font_size_px,
+        title_font_size_px,
+    }
+}
+
+/// Modal editor state owned by `WorkbenchShell` for creating or editing a scheduled task (`WO-224`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledTaskModalState {
     pub editing_task_id: Option<String>,
     pub workspace_id: String,
     pub harness: HarnessKind,
+    pub model_id: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Plan A: New tasks default to `Some(DefaultApprovalMode::AutoWorkspace)`.
+    pub permission_mode: Option<DefaultApprovalMode>,
+    /// Preserved verbatim `permission_mode` from an existing task record while untouched on edit.
+    pub preserved_permission_raw: Option<String>,
+    pub fallback_enabled: bool,
+    pub fallback_models: Vec<ScheduledTaskFallbackTarget>,
+    pub fallback_triggers: Vec<ScheduledTaskFallbackTrigger>,
+    /// Optional expanded sub-picker for a fallback entry's model list (`Some(slot_index)`).
+    pub fallback_model_picker_slot: Option<usize>,
+
+    // Non-destructive schedule drafts preserved across repeat-mode switches
     pub schedule_mode: ScheduledTaskModalMode,
+    pub time_draft: String,
     pub weekdays: BTreeSet<ScheduleWeekday>,
+    pub interval_value_draft: String,
+    pub interval_unit: ScheduledIntervalUnit,
+    pub once_date_draft: String,
+    pub cron_expr_draft: String,
     pub enabled: bool,
+
+    // Progressive disclosure & transient UI state
+    pub advanced_open: bool,
+    pub peek_next_runs: bool,
+    pub cli_preview_open: bool,
+    pub cli_copied: bool,
+    pub active_picker: Option<ScheduledTaskModalPicker>,
+    pub confirm_sheet: Option<ScheduledTaskConfirmKind>,
+
+    // Save / OS sync confirmation loop & dirty-form tracking
+    pub saving: bool,
+    pub sync_error_summary: Option<String>,
+    pub sync_error_detail: Option<String>,
+    pub sync_detail_open: bool,
+    pub baseline_fingerprint: String,
     pub feedback: Option<(bool, String)>,
 }
 
-impl ScheduledTaskModalState {
-    pub fn new_default(workspace_id: String, harness: HarnessKind) -> Self {
-        let mut weekdays = BTreeSet::new();
-        weekdays.insert(ScheduleWeekday::Mon);
-        weekdays.insert(ScheduleWeekday::Wed);
-        weekdays.insert(ScheduleWeekday::Fri);
-        Self {
-            editing_task_id: None,
-            workspace_id,
-            harness,
-            schedule_mode: ScheduledTaskModalMode::Daily,
-            weekdays,
-            enabled: true,
-            feedback: None,
-        }
-    }
+fn default_weekdays_set() -> BTreeSet<ScheduleWeekday> {
+    [
+        ScheduleWeekday::Mon,
+        ScheduleWeekday::Wed,
+        ScheduleWeekday::Fri,
+    ]
+    .into_iter()
+    .collect()
+}
 
-    pub fn from_record(task: &ScheduledTaskRecord) -> Self {
-        let mut weekdays = BTreeSet::new();
-        if let ScheduleSpec::Weekly {
-            weekdays: ref days, ..
-        } = task.spec
-        {
-            for &wd in days {
-                weekdays.insert(wd);
+/// Formats `YYYY-MM-DD` for tomorrow in local timezone `tz_offset_minutes`.
+pub fn format_tomorrow_local_date(now_ms: i64, tz_offset_minutes: i32) -> String {
+    let (_, _, _, _, _, _, days) = epoch_ms_to_local_parts(now_ms, tz_offset_minutes);
+    let (y, m, d) = civil_from_days(days + 1);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Parses a persisted or CLI `permission_mode` string into a [`DefaultApprovalMode`].
+pub fn parse_scheduled_permission_mode(raw: &str) -> Option<DefaultApprovalMode> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "auto_workspace" | "auto-workspace" | "accept-edits" | "codex-auto" => {
+            Some(DefaultApprovalMode::AutoWorkspace)
+        }
+        "plan_only" | "plan-only" | "plan" | "read-only" => Some(DefaultApprovalMode::PlanOnly),
+        "on_request" | "on-request" | "ask" | "default" | "codex-ask" => {
+            Some(DefaultApprovalMode::OnRequest)
+        }
+        "dangerously_skip_permissions"
+        | "dangerously-skip-permissions"
+        | "full_auto_dangerous"
+        | "full-auto-dangerous"
+        | "full-auto"
+        | "codex-full-access" => Some(DefaultApprovalMode::FullAutoDangerous),
+        _ => DefaultApprovalMode::from_key(&trimmed),
+    }
+}
+
+/// Maps a [`DefaultApprovalMode`] to the canonical wire string persisted for `harness`.
+pub const fn scheduled_permission_wire_value(
+    mode: DefaultApprovalMode,
+    harness: HarnessKind,
+) -> &'static str {
+    match harness {
+        HarnessKind::Codex => mode.codex_mode_id(),
+        HarnessKind::Agy => mode.agy_mode_id(),
+        HarnessKind::Pi => mode.key(),
+    }
+}
+
+/// Concise UI label for a permission choice inside the scheduled-task modal.
+pub const fn scheduled_permission_label(mode: DefaultApprovalMode) -> &'static str {
+    match mode {
+        DefaultApprovalMode::AutoWorkspace => "工作区自动",
+        DefaultApprovalMode::PlanOnly => "计划只读",
+        DefaultApprovalMode::OnRequest => "按需审批",
+        DefaultApprovalMode::FullAutoDangerous => "完全自动",
+    }
+}
+
+/// Concise UI subtitle for a permission choice inside the scheduled-task modal.
+pub const fn scheduled_permission_desc(mode: DefaultApprovalMode) -> &'static str {
+    match mode {
+        DefaultApprovalMode::AutoWorkspace => "无人值守默认，允许工作区内读写与常规命令",
+        DefaultApprovalMode::PlanOnly => "仅读取与分析，不修改任何文件",
+        DefaultApprovalMode::OnRequest => "无人值守遇到确认可能等待超时",
+        DefaultApprovalMode::FullAutoDangerous => "高危：跳过全部确认，需二次确认",
+    }
+}
+
+/// Ordered 4-option list presented in the scheduled-task permission selector.
+pub const SCHEDULED_PERMISSION_OPTIONS: [DefaultApprovalMode; 4] = [
+    DefaultApprovalMode::AutoWorkspace,
+    DefaultApprovalMode::PlanOnly,
+    DefaultApprovalMode::OnRequest,
+    DefaultApprovalMode::FullAutoDangerous,
+];
+
+/// Extracts an optional concise auto-title (<= 24 chars) from the first non-empty line of `prompt`.
+/// Returns `None` when `prompt` has no usable text so the UI can show `"自动命名"`.
+pub fn extract_auto_task_name(prompt: &str) -> Option<String> {
+    let first = prompt.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let stripped = trimmed
+            .trim_start_matches(['#', '>', '*', '-', '•'])
+            .trim();
+        let cleaned = if stripped.is_empty() { trimmed } else { stripped };
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!collapsed.is_empty()).then_some(collapsed)
+    })?;
+    let chars: Vec<char> = first.chars().collect();
+    if chars.len() > 24 {
+        Some(chars.into_iter().take(24).collect())
+    } else {
+        Some(first)
+    }
+}
+
+/// Returns the default CLI shell syntax for the current operating system.
+pub const fn default_cli_shell_kind() -> CliShellKind {
+    if cfg!(windows) {
+        CliShellKind::PowerShell
+    } else {
+        CliShellKind::Bash
+    }
+}
+
+/// Normalizes full-width digits/colon and parses `HH:MM` (accepts `9:00`, `09:30`, `09：30`).
+pub fn parse_and_normalize_hh_mm(raw: &str) -> Result<(u8, u8, String), String> {
+    let normalized_chars: String = raw
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '：' => ':',
+            '０'..='９' => char::from_u32((ch as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(ch),
+            other => other,
+        })
+        .collect();
+    let (h_str, m_str) = normalized_chars
+        .split_once(':')
+        .ok_or_else(|| "时间格式无效，请输入 00:00–23:59".to_string())?;
+    let h_trim = h_str.trim();
+    let m_trim = m_str.trim();
+    if h_trim.is_empty()
+        || h_trim.len() > 2
+        || m_trim.len() != 2
+        || !h_trim.bytes().all(|b| b.is_ascii_digit())
+        || !m_trim.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("时间格式无效，请输入 00:00–23:59".into());
+    }
+    let hour = h_trim
+        .parse::<u8>()
+        .map_err(|_| "时间格式无效，请输入 00:00–23:59".to_string())?;
+    let minute = m_trim
+        .parse::<u8>()
+        .map_err(|_| "时间格式无效，请输入 00:00–23:59".to_string())?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("时间超出范围：{hour:02}:{minute:02}"));
+    }
+    Ok((hour, minute, format!("{hour:02}:{minute:02}")))
+}
+
+/// Strictly parses a `YYYY-MM-DD` local calendar date, rejecting impossible dates like `2027-02-29`.
+pub fn parse_strict_local_date(raw: &str) -> Result<(i32, u32, u32), String> {
+    let normalized: String = raw
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '－' | '—' | '/' => '-',
+            '０'..='９' => char::from_u32((ch as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(ch),
+            other => other,
+        })
+        .collect();
+    let segs: Vec<&str> = normalized.split('-').collect();
+    if segs.len() != 3 || segs[0].len() != 4 || segs[1].is_empty() || segs[2].is_empty() {
+        return Err("日期格式应为 YYYY-MM-DD".into());
+    }
+    if !segs
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("日期格式应为 YYYY-MM-DD".into());
+    }
+    let year = segs[0]
+        .parse::<i32>()
+        .map_err(|_| "年份格式无效".to_string())?;
+    let month = segs[1]
+        .parse::<u32>()
+        .map_err(|_| "月份格式无效".to_string())?;
+    let day = segs[2]
+        .parse::<u32>()
+        .map_err(|_| "日期格式无效".to_string())?;
+    validate_civil_date(year, month, day)?;
+    Ok((year, month, day))
+}
+
+/// Formats a timezone label matching the Codex minimal time trigger (e.g. `中国时间` / `UTC+08:00`).
+pub fn format_tz_display_label(tz_offset_minutes: i32) -> String {
+    if tz_offset_minutes == 8 * 60 {
+        "中国时间".to_string()
+    } else {
+        let sign = if tz_offset_minutes >= 0 { '+' } else { '-' };
+        let abs = tz_offset_minutes.abs();
+        format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+    }
+}
+
+/// Formats an upcoming run timestamp relative to `now_ms` (`今天 09:00` / `明天 09:00` / `12月29日 周二 09:00`).
+pub fn format_relative_run_time(run_ms: i64, now_ms: i64, tz_offset_minutes: i32) -> String {
+    let (ny, _, _, _, _, _, now_days) = epoch_ms_to_local_parts(now_ms, tz_offset_minutes);
+    let (ry, rm, rd, rh, rmin, _, run_days) = epoch_ms_to_local_parts(run_ms, tz_offset_minutes);
+    let diff = run_days - now_days;
+    match diff {
+        0 => format!("今天 {rh:02}:{rmin:02}"),
+        1 => format!("明天 {rh:02}:{rmin:02}"),
+        2 => format!("后天 {rh:02}:{rmin:02}"),
+        _ if ry == ny => {
+            let wd = weekday_from_days(run_days).zh_short();
+            format!("{rm}月{rd}日 {wd} {rh:02}:{rmin:02}")
+        }
+        _ => format!("{ry}年{rm}月{rd}日 {rh:02}:{rmin:02}"),
+    }
+}
+
+/// Redacts obvious bearer tokens / API keys / secrets before presenting OS sync diagnostics.
+pub fn sanitize_sync_error_text(raw: &str) -> String {
+    let collapsed = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut sanitized = Vec::new();
+    let mut redact_next = false;
+    for token in collapsed.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if redact_next {
+            sanitized.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if lower == "bearer" || lower == "--token" {
+            sanitized.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = token.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("password")
+                || kl.contains("apikey")
+                || kl.contains("api_key")
+            {
+                sanitized.push(format!("{k}=[REDACTED]"));
+                continue;
             }
         }
-        if weekdays.is_empty() {
-            weekdays.insert(ScheduleWeekday::Mon);
-            weekdays.insert(ScheduleWeekday::Wed);
-            weekdays.insert(ScheduleWeekday::Fri);
-        }
-        Self {
-            editing_task_id: Some(task.id.clone()),
-            workspace_id: task.workspace_id.clone(),
-            harness: task.harness,
-            schedule_mode: ScheduledTaskModalMode::from_spec(&task.spec),
-            weekdays,
-            enabled: task.enabled,
-            feedback: None,
+        sanitized.push(token.to_string());
+    }
+    sanitized.join(" ")
+}
+
+/// Builds a concise single-line sanitized OS sync failure headline.
+pub fn summarize_os_sync_error(state: OsSyncState, raw_error: Option<&str>) -> String {
+    let cleaned = raw_error
+        .map(sanitize_sync_error_text)
+        .filter(|s| !s.is_empty());
+    match state {
+        OsSyncState::Drift => "已保存至本地，检测到系统计划任务偏移".to_string(),
+        _ => {
+            if let Some(ref err) = cleaned {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("access is denied")
+                    || lower.contains("0x80070005")
+                    || lower.contains("permission denied")
+                    || err.contains("拒绝访问")
+                {
+                    return "已保存至本地，系统调度同步失败（拒绝访问）".to_string();
+                }
+                if lower.contains("not found")
+                    || lower.contains("enoent")
+                    || err.contains("找不到")
+                {
+                    return "已保存至本地，系统调度器命令不可用".to_string();
+                }
+                return format!(
+                    "已保存至本地，系统同步失败（{}）",
+                    compact_single_line(err, 48)
+                );
+            }
+            "已保存至本地，系统调度同步失败".to_string()
         }
     }
 }
 
-/// Parses modal schedule inputs into a validated [`ScheduleSpec`].
-pub fn parse_scheduled_task_modal_spec(
+/// Live schedule validation & preview projection rendered on the quiet status line (`WO-224`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleModalEvaluation {
+    pub spec: Result<ScheduleSpec, String>,
+    pub upcoming_runs: Vec<i64>,
+    pub summary: String,
+    pub status_line: String,
+    pub peek_line: Option<String>,
+    pub can_peek: bool,
+}
+
+impl ScheduledTaskModalState {
+    /// Creates the default Codex-minimal modal state for a brand-new task (Plan A: `AutoWorkspace`).
+    pub fn new_default(
+        workspace_id: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Self {
+        let mut state = Self {
+            editing_task_id: None,
+            workspace_id,
+            harness,
+            model_id: model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            thinking_level,
+            permission_mode: Some(DefaultApprovalMode::AutoWorkspace),
+            preserved_permission_raw: None,
+            fallback_enabled: false,
+            fallback_models: Vec::new(),
+            fallback_triggers: default_fallback_triggers(),
+            fallback_model_picker_slot: None,
+            schedule_mode: ScheduledTaskModalMode::Daily,
+            time_draft: "09:00".to_string(),
+            weekdays: default_weekdays_set(),
+            interval_value_draft: "2".to_string(),
+            interval_unit: ScheduledIntervalUnit::Hours,
+            once_date_draft: format_tomorrow_local_date(now_ms, tz_offset_minutes),
+            cron_expr_draft: "0 9 * * 1-5".to_string(),
+            enabled: true,
+            advanced_open: false,
+            peek_next_runs: false,
+            cli_preview_open: false,
+            cli_copied: false,
+            active_picker: None,
+            confirm_sheet: None,
+            saving: false,
+            sync_error_summary: None,
+            sync_error_detail: None,
+            sync_detail_open: false,
+            baseline_fingerprint: String::new(),
+            feedback: None,
+        };
+        state.baseline_fingerprint = state.fingerprint("", "");
+        state
+    }
+
+    /// Hydrates edit-mode state losslessly from a persisted [`ScheduledTaskRecord`], preserving
+    /// `model_id`, `thinking_level`, `permission_mode`, `fallback_models`, and `fallback_triggers`.
+    pub fn from_record(
+        task: &ScheduledTaskRecord,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Self {
+        let mode = ScheduledTaskModalMode::from_spec(&task.spec);
+        let mut weekdays = default_weekdays_set();
+        let mut time_draft = "09:00".to_string();
+        let mut interval_value_draft = "2".to_string();
+        let mut interval_unit = ScheduledIntervalUnit::Hours;
+        let mut once_date_draft = format_tomorrow_local_date(now_ms, tz_offset_minutes);
+        let mut cron_expr_draft = "0 9 * * 1-5".to_string();
+
+        match &task.spec {
+            ScheduleSpec::Daily { hour, minute } => {
+                time_draft = format!("{hour:02}:{minute:02}");
+            }
+            ScheduleSpec::Weekly {
+                weekdays: days,
+                hour,
+                minute,
+            } => {
+                time_draft = format!("{hour:02}:{minute:02}");
+                if !days.is_empty() {
+                    weekdays = days.iter().copied().collect();
+                }
+            }
+            ScheduleSpec::Interval { every_minutes } => {
+                let (val, unit) = ScheduledIntervalUnit::from_total_minutes(*every_minutes);
+                interval_value_draft = val.to_string();
+                interval_unit = unit;
+            }
+            ScheduleSpec::Once { run_at_ms } => {
+                let (y, m, d, hh, mm, _, _) =
+                    epoch_ms_to_local_parts(*run_at_ms, tz_offset_minutes);
+                once_date_draft = format!("{y:04}-{m:02}-{d:02}");
+                time_draft = format!("{hh:02}:{mm:02}");
+            }
+            ScheduleSpec::Cron { expr } => {
+                cron_expr_draft = expr.clone();
+            }
+        }
+
+        let preserved_permission_raw = task
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let permission_mode = preserved_permission_raw
+            .as_deref()
+            .and_then(parse_scheduled_permission_mode);
+        let fallback_enabled = !task.fallback_models.is_empty();
+        let fallback_models = task.fallback_models.clone();
+        let fallback_triggers = normalize_fallback_triggers(&task.fallback_triggers);
+
+        let (sync_error_summary, sync_error_detail) =
+            if matches!(task.os_sync_state, OsSyncState::Error | OsSyncState::Drift) {
+                let summary =
+                    summarize_os_sync_error(task.os_sync_state, task.os_sync_error.as_deref());
+                let detail = task
+                    .os_sync_error
+                    .as_deref()
+                    .map(sanitize_sync_error_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| task.os_sync_state.label_zh().to_string());
+                (Some(summary), Some(detail))
+            } else {
+                (None, None)
+            };
+
+        let mut state = Self {
+            editing_task_id: Some(task.id.clone()),
+            workspace_id: task.workspace_id.clone(),
+            harness: task.harness,
+            model_id: task.model_id.clone(),
+            thinking_level: task.thinking_level,
+            permission_mode,
+            preserved_permission_raw,
+            fallback_enabled,
+            fallback_models,
+            fallback_triggers,
+            fallback_model_picker_slot: None,
+            schedule_mode: mode,
+            time_draft,
+            weekdays,
+            interval_value_draft,
+            interval_unit,
+            once_date_draft,
+            cron_expr_draft,
+            enabled: task.enabled,
+            advanced_open: false,
+            peek_next_runs: false,
+            cli_preview_open: false,
+            cli_copied: false,
+            active_picker: None,
+            confirm_sheet: None,
+            saving: false,
+            sync_error_summary,
+            sync_error_detail,
+            sync_detail_open: false,
+            baseline_fingerprint: String::new(),
+            feedback: None,
+        };
+        state.baseline_fingerprint = state.fingerprint(&task.prompt, &task.name);
+        state
+    }
+
+    /// Computes the canonical form fingerprint used for dirty detection & Plan B `运行一次` gating.
+    pub fn fingerprint(&self, prompt: &str, custom_name: &str) -> String {
+        let wds: Vec<&str> = self.weekdays.iter().map(|d| d.code()).collect();
+        let fbs: Vec<String> = self
+            .fallback_models
+            .iter()
+            .map(ScheduledTaskFallbackTarget::to_cli_spec)
+            .collect();
+        let trigs: Vec<&str> = self.fallback_triggers.iter().map(|t| t.code()).collect();
+        format!(
+            "{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.editing_task_id,
+            prompt,
+            custom_name,
+            self.workspace_id,
+            self.harness,
+            self.model_id,
+            self.thinking_level,
+            self.effective_permission_mode(),
+            self.fallback_enabled,
+            fbs.join(";"),
+            trigs.join(","),
+            self.schedule_mode.code(),
+            self.time_draft,
+            wds.join(","),
+            self.interval_value_draft,
+            self.interval_unit.code(),
+            self.once_date_draft,
+            self.cron_expr_draft,
+            self.enabled,
+        )
+    }
+
+    pub fn is_dirty(&self, prompt: &str, custom_name: &str) -> bool {
+        self.fingerprint(prompt, custom_name) != self.baseline_fingerprint
+    }
+
+    pub fn mark_clean(&mut self, prompt: &str, custom_name: &str) {
+        self.baseline_fingerprint = self.fingerprint(prompt, custom_name);
+    }
+
+    /// Resolves the persisted `permission_mode` value, preserving untouched raw strings on edit.
+    pub fn effective_permission_mode(&self) -> Option<String> {
+        if let Some(ref raw) = self.preserved_permission_raw
+            && !raw.trim().is_empty()
+        {
+            return Some(raw.clone());
+        }
+        self.permission_mode
+            .map(|mode| scheduled_permission_wire_value(mode, self.harness).to_string())
+    }
+
+    /// Human-readable permission label shown in the `权限模式` row.
+    pub fn permission_display_label(&self) -> String {
+        if let Some(mode) = self.permission_mode {
+            scheduled_permission_label(mode).to_string()
+        } else if let Some(ref raw) = self.preserved_permission_raw {
+            raw.clone()
+        } else {
+            "默认（未指定）".to_string()
+        }
+    }
+
+    /// Switches repeat mode non-destructively while retaining every other mode's draft values.
+    pub fn switch_mode(&mut self, mode: ScheduledTaskModalMode) {
+        self.schedule_mode = mode;
+        self.active_picker = None;
+        self.feedback = None;
+    }
+
+    /// Selects a new engine + optional explicit model ID, clamping `thinking_level` against
+    /// `allowed_thinking` when an explicit thinking level was selected.
+    pub fn select_model(
+        &mut self,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        allowed_thinking: &[ThinkingLevel],
+    ) {
+        let harness_changed = self.harness != harness;
+        self.harness = harness;
+        self.model_id = model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(current_thinking) = self.thinking_level {
+            self.thinking_level = Some(current_thinking.clamped_to(harness, allowed_thinking));
+        }
+        if harness_changed && self.permission_mode.is_some() {
+            // Re-map preset permission onto the newly selected engine while keeping the user's tier.
+            self.preserved_permission_raw = None;
+        }
+        self.feedback = None;
+    }
+
+    /// Explicitly chooses a permission tier (clearing any preserved raw override).
+    pub fn set_permission_mode(&mut self, mode: DefaultApprovalMode) {
+        self.permission_mode = Some(mode);
+        self.preserved_permission_raw = None;
+        self.feedback = None;
+    }
+
+    /// Toggles the fallback chain switch; populates a sensible non-primary default backup when enabled.
+    pub fn toggle_fallback_enabled(&mut self, store: &WorkbenchStore) {
+        self.fallback_enabled = !self.fallback_enabled;
+        if self.fallback_enabled {
+            if self.fallback_models.is_empty() {
+                self.fallback_models
+                    .push(default_fallback_candidate(self.harness, self.model_id.as_deref(), store, &[]));
+            }
+            if self.fallback_triggers.is_empty() {
+                self.fallback_triggers = default_fallback_triggers();
+            }
+        } else {
+            self.fallback_model_picker_slot = None;
+        }
+        self.feedback = None;
+    }
+
+    /// Adds a second fallback target up to [`MAX_SCHEDULE_FALLBACK_TARGETS`] (2).
+    pub fn add_fallback_target(&mut self, store: &WorkbenchStore) {
+        if self.fallback_models.len() >= MAX_SCHEDULE_FALLBACK_TARGETS {
+            return;
+        }
+        self.fallback_enabled = true;
+        let next = default_fallback_candidate(
+            self.harness,
+            self.model_id.as_deref(),
+            store,
+            &self.fallback_models,
+        );
+        self.fallback_models.push(next);
+        self.feedback = None;
+    }
+
+    /// Removes fallback target at `idx` (retaining at least 1 entry while enabled; removing last disables).
+    pub fn remove_fallback_target(&mut self, idx: usize) {
+        if idx < self.fallback_models.len() {
+            self.fallback_models.remove(idx);
+        }
+        if self.fallback_models.is_empty() {
+            self.fallback_enabled = false;
+        }
+        self.fallback_model_picker_slot = None;
+        self.feedback = None;
+    }
+
+    /// Updates fallback slot `idx` harness/model and clamps its thinking level against `allowed_thinking`.
+    pub fn set_fallback_target_model(
+        &mut self,
+        idx: usize,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        allowed_thinking: &[ThinkingLevel],
+    ) {
+        let Some(target) = self.fallback_models.get_mut(idx) else {
+            return;
+        };
+        target.harness = harness;
+        target.model_id = model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(level) = target.thinking_level {
+            target.thinking_level = Some(level.clamped_to(harness, allowed_thinking));
+        }
+        self.fallback_model_picker_slot = None;
+        self.feedback = None;
+    }
+
+    /// Updates fallback slot `idx` thinking level.
+    pub fn set_fallback_target_thinking(&mut self, idx: usize, thinking: Option<ThinkingLevel>) {
+        if let Some(target) = self.fallback_models.get_mut(idx) {
+            target.thinking_level = thinking;
+            self.feedback = None;
+        }
+    }
+
+    /// Toggles one fallback trigger condition (keeps at least 1 trigger active).
+    pub fn toggle_fallback_trigger(&mut self, trigger: ScheduledTaskFallbackTrigger) {
+        if let Some(pos) = self.fallback_triggers.iter().position(|t| *t == trigger) {
+            if self.fallback_triggers.len() > 1 {
+                self.fallback_triggers.remove(pos);
+            }
+        } else {
+            self.fallback_triggers.push(trigger);
+        }
+        self.feedback = None;
+    }
+
+    /// Evaluates the current schedule fields against `now_ms` & `tz_offset_minutes` using Core's
+    /// `validate_schedule_spec_for_save`, `compute_upcoming_runs_at_ms`, and `format_schedule_spec_summary`.
+    pub fn evaluate_schedule(
+        &self,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> ScheduleModalEvaluation {
+        let parsed = parse_modal_fields_to_spec(
+            self.schedule_mode,
+            &self.time_draft,
+            &self.weekdays,
+            &self.interval_value_draft,
+            self.interval_unit,
+            &self.once_date_draft,
+            &self.cron_expr_draft,
+            tz_offset_minutes,
+        );
+        let validated = parsed.and_then(|spec| {
+            validate_schedule_spec_for_save(&spec, now_ms, tz_offset_minutes)
+        });
+        match validated {
+            Ok(spec) => {
+                let upcoming_runs =
+                    compute_upcoming_runs_at_ms(&spec, now_ms, None, tz_offset_minutes, 3);
+                let summary = format_schedule_spec_summary(&spec, tz_offset_minutes);
+                let first_run = upcoming_runs
+                    .first()
+                    .map(|&ts| format_relative_run_time(ts, now_ms, tz_offset_minutes))
+                    .unwrap_or_else(|| "即将运行".to_string());
+                let status_line = if self.enabled {
+                    format!("下次运行：{first_run} · {summary}")
+                } else {
+                    format!("已暂停 · 启用后将于 {first_run} 运行（{summary}）")
+                };
+                let can_peek = upcoming_runs.len() > 1;
+                let peek_line = can_peek.then(|| {
+                    let rest = upcoming_runs[1..]
+                        .iter()
+                        .map(|&ts| format_relative_run_time(ts, now_ms, tz_offset_minutes))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    format!("后续：{rest}")
+                });
+                ScheduleModalEvaluation {
+                    spec: Ok(spec),
+                    upcoming_runs,
+                    summary,
+                    status_line,
+                    peek_line,
+                    can_peek,
+                }
+            }
+            Err(err) => ScheduleModalEvaluation {
+                spec: Err(err.clone()),
+                upcoming_runs: Vec::new(),
+                summary: String::new(),
+                status_line: err,
+                peek_line: None,
+                can_peek: false,
+            },
+        }
+    }
+
+    /// Builds a validated [`ScheduledTaskDraft`] ready for `UpsertScheduledTaskWithOptions`.
+    pub fn build_draft(
+        &self,
+        prompt: &str,
+        custom_name: &str,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<ScheduledTaskDraft, String> {
+        let eval = self.evaluate_schedule(now_ms, tz_offset_minutes);
+        let spec = eval.spec?;
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() {
+            return Err("请填写定时任务说明".into());
+        }
+        let resolved_name = {
+            let trimmed = custom_name.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                extract_auto_task_name(trimmed_prompt)
+                    .unwrap_or_else(|| derive_scheduled_task_name_from_prompt(trimmed_prompt))
+            }
+        };
+        let primary = ScheduledTaskFallbackTarget {
+            harness: self.harness,
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level,
+        };
+        let fallback_models = if self.fallback_enabled {
+            normalize_fallback_targets(&primary, &self.fallback_models)
+        } else {
+            Vec::new()
+        };
+        let fallback_triggers = if self.fallback_enabled {
+            normalize_fallback_triggers(&self.fallback_triggers)
+        } else {
+            default_fallback_triggers()
+        };
+        let draft = ScheduledTaskDraft {
+            id: self.editing_task_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            name: resolved_name,
+            prompt: trimmed_prompt.to_string(),
+            harness: self.harness,
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level,
+            permission_mode: self.effective_permission_mode(),
+            fallback_models,
+            fallback_triggers,
+            spec,
+            enabled: self.enabled,
+        };
+        draft.normalized()
+    }
+
+    /// Generates an equivalent `p4d-cli schedule create/update ...` command for live preview/copy
+    /// even before the user finishes typing a prompt or fixing an intermediate field.
+    pub fn format_equivalent_cli_command(
+        &self,
+        prompt: &str,
+        custom_name: &str,
+        shell: CliShellKind,
+        tz_offset_minutes: i32,
+    ) -> String {
+        let spec = parse_modal_fields_to_spec(
+            self.schedule_mode,
+            &self.time_draft,
+            &self.weekdays,
+            &self.interval_value_draft,
+            self.interval_unit,
+            &self.once_date_draft,
+            &self.cron_expr_draft,
+            tz_offset_minutes,
+        )
+        .unwrap_or(ScheduleSpec::Daily { hour: 9, minute: 0 });
+        let name = {
+            let trimmed = custom_name.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                extract_auto_task_name(prompt).unwrap_or_default()
+            }
+        };
+        let primary = ScheduledTaskFallbackTarget {
+            harness: self.harness,
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level,
+        };
+        let fallback_models = if self.fallback_enabled {
+            normalize_fallback_targets(&primary, &self.fallback_models)
+        } else {
+            Vec::new()
+        };
+        let fallback_triggers = if self.fallback_enabled {
+            normalize_fallback_triggers(&self.fallback_triggers)
+        } else {
+            Vec::new()
+        };
+        let draft = ScheduledTaskDraft {
+            id: self.editing_task_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            name,
+            prompt: prompt.trim().to_string(),
+            harness: self.harness,
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level,
+            permission_mode: self.effective_permission_mode(),
+            fallback_models,
+            fallback_triggers,
+            spec,
+            enabled: self.enabled,
+        };
+        format_scheduled_task_cli_command_with_tz(
+            &draft,
+            self.editing_task_id.as_deref(),
+            shell,
+            tz_offset_minutes,
+        )
+    }
+
+    /// Formats the compact one-line collapsed summary shown on the right side of「高级 ∨」.
+    pub fn collapsed_advanced_summary(&self, store: &WorkbenchStore) -> String {
+        let ws_name = workspace_display_name(store, &self.workspace_id);
+        let model_short = short_model_display(store, self.harness, self.model_id.as_deref());
+        let mut text = match self.thinking_level {
+            Some(lvl) => format!("{ws_name} · {model_short} ({})", lvl.label()),
+            None => format!("{ws_name} · {model_short}"),
+        };
+        if self.fallback_enabled && !self.fallback_models.is_empty() {
+            let fb0 = &self.fallback_models[0];
+            let fb_short = short_model_display(store, fb0.harness, fb0.model_id.as_deref());
+            if self.fallback_models.len() > 1 {
+                text.push_str(&format!(" ↪ {fb_short}+{}", self.fallback_models.len() - 1));
+            } else {
+                text.push_str(&format!(" ↪ {fb_short}"));
+            }
+        }
+        text
+    }
+
+    /// Applies an authoritative [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-223`/`WO-224`).
+    ///
+    /// On OS sync `Error` or `Drift` (or `trigger_error`), locks `editing_task_id = Some(task.id)`
+    /// so retries update the same task without creating duplicates, clears `saving`, updates the
+    /// baseline fingerprint (since SQLite persisted the record), and surfaces a single-line red bar.
+    pub fn apply_upsert_receipt(
+        &mut self,
+        task: &ScheduledTaskRecord,
+        trigger_error: Option<&str>,
+        prompt: &str,
+        custom_name: &str,
+    ) -> ScheduledTaskUpsertOutcome {
+        self.saving = false;
+        self.editing_task_id = Some(task.id.clone());
+        self.mark_clean(prompt, custom_name);
+
+        let has_sync_problem = matches!(task.os_sync_state, OsSyncState::Error | OsSyncState::Drift);
+        let trigger_err = trigger_error
+            .map(sanitize_sync_error_text)
+            .filter(|s| !s.is_empty());
+
+        if has_sync_problem || trigger_err.is_some() {
+            let summary = if has_sync_problem {
+                summarize_os_sync_error(task.os_sync_state, task.os_sync_error.as_deref())
+            } else {
+                format!(
+                    "已保存，立即触发失败（{}）",
+                    compact_single_line(trigger_err.as_deref().unwrap_or("未知错误"), 44)
+                )
+            };
+            let raw_detail = task
+                .os_sync_error
+                .as_deref()
+                .map(sanitize_sync_error_text)
+                .filter(|s| !s.is_empty())
+                .or(trigger_err)
+                .unwrap_or_else(|| task.os_sync_state.label_zh().to_string());
+            self.sync_error_summary = Some(summary);
+            self.sync_error_detail = Some(format!(
+                "{raw_detail} · 任务 ID {} 已锁定，重试不会重复建单",
+                task.id
+            ));
+            self.sync_detail_open = false;
+            ScheduledTaskUpsertOutcome::KeepOpenWithSyncError
+        } else {
+            self.sync_error_summary = None;
+            self.sync_error_detail = None;
+            self.sync_detail_open = false;
+            ScheduledTaskUpsertOutcome::CloseCleanly
+        }
+    }
+
+    /// Applies a core save error (`CoreEvent::Error`) while keeping the modal open with drafts intact.
+    pub fn apply_save_error(&mut self, raw_message: &str) {
+        self.saving = false;
+        let sanitized = sanitize_sync_error_text(raw_message);
+        self.sync_error_summary = Some(format!(
+            "保存失败：{}",
+            compact_single_line(&sanitized, 56)
+        ));
+        self.sync_error_detail = Some(sanitized);
+        self.sync_detail_open = false;
+    }
+}
+
+fn default_fallback_candidate(
+    primary_harness: HarnessKind,
+    primary_model: Option<&str>,
+    store: &WorkbenchStore,
+    existing: &[ScheduledTaskFallbackTarget],
+) -> ScheduledTaskFallbackTarget {
+    let preferred_order = match primary_harness {
+        HarnessKind::Agy => [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
+        HarnessKind::Codex => [HarnessKind::Agy, HarnessKind::Pi, HarnessKind::Codex],
+        HarnessKind::Pi => [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::Pi],
+    };
+    let primary = ScheduledTaskFallbackTarget {
+        harness: primary_harness,
+        model_id: primary_model.map(str::to_string),
+        thinking_level: None,
+    }
+    .normalized();
+    for h in preferred_order {
+        let model_id = store.models_for_harness(h).into_iter().next().map(|m| m.id);
+        let levels = store.available_thinking_levels_for_model(h, model_id.as_deref());
+        let thinking = levels
+            .iter()
+            .copied()
+            .find(|l| *l == ThinkingLevel::High)
+            .or_else(|| levels.first().copied());
+        let candidate = ScheduledTaskFallbackTarget {
+            harness: h,
+            model_id,
+            thinking_level: thinking,
+        };
+        if candidate.harness != primary.harness
+            && !existing.iter().any(|e| e.harness == candidate.harness && e.model_id == candidate.model_id)
+        {
+            return candidate;
+        }
+    }
+    ScheduledTaskFallbackTarget {
+        harness: preferred_order[0],
+        model_id: None,
+        thinking_level: Some(ThinkingLevel::High),
+    }
+}
+
+fn workspace_display_name(store: &WorkbenchStore, workspace_id: &str) -> String {
+    store
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .map(|w| w.name.clone())
+        .unwrap_or_else(|| workspace_id.to_string())
+}
+
+fn full_model_display(
+    store: &WorkbenchStore,
+    harness: HarnessKind,
+    model_id: Option<&str>,
+) -> String {
+    let eng = display_harness_name(harness);
+    match model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => format!("{eng} · 跟随默认"),
+        Some(id) => {
+            let label = store
+                .models_for_harness(harness)
+                .into_iter()
+                .find(|m| m.id.eq_ignore_ascii_case(id))
+                .map(|m| m.label)
+                .unwrap_or_else(|| id.to_string());
+            format!("{eng} · {label}")
+        }
+    }
+}
+
+fn short_model_display(
+    store: &WorkbenchStore,
+    harness: HarnessKind,
+    model_id: Option<&str>,
+) -> String {
+    match model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => format!("{} 默认", display_harness_name(harness)),
+        Some(id) => store
+            .models_for_harness(harness)
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(id))
+            .map(|m| m.label)
+            .unwrap_or_else(|| id.to_string()),
+    }
+}
+
+/// Parses separated Codex-minimal modal schedule fields into a [`ScheduleSpec`].
+#[allow(clippy::too_many_arguments)]
+pub fn parse_modal_fields_to_spec(
     mode: ScheduledTaskModalMode,
-    raw_value: &str,
+    raw_time: &str,
     weekdays: &BTreeSet<ScheduleWeekday>,
+    raw_interval_val: &str,
+    interval_unit: ScheduledIntervalUnit,
+    raw_once_date: &str,
+    raw_cron: &str,
     tz_offset_minutes: i32,
 ) -> Result<ScheduleSpec, String> {
-    let trimmed = raw_value.trim();
     match mode {
-        ScheduledTaskModalMode::Interval => {
-            let mins = trimmed
-                .parse::<u32>()
-                .map_err(|_| "请输入有效的正整数分钟数（如 30 或 120）".to_string())?;
-            ScheduleSpec::Interval {
-                every_minutes: mins,
+        ScheduledTaskModalMode::Daily => {
+            let (hour, minute, _) = parse_and_normalize_hh_mm(raw_time)?;
+            ScheduleSpec::Daily { hour, minute }.normalized()
+        }
+        ScheduledTaskModalMode::Workdays => {
+            let (hour, minute, _) = parse_and_normalize_hh_mm(raw_time)?;
+            ScheduleSpec::Weekly {
+                weekdays: vec![
+                    ScheduleWeekday::Mon,
+                    ScheduleWeekday::Tue,
+                    ScheduleWeekday::Wed,
+                    ScheduleWeekday::Thu,
+                    ScheduleWeekday::Fri,
+                ],
+                hour,
+                minute,
             }
             .normalized()
         }
-        ScheduledTaskModalMode::Daily => {
-            let (hour, minute) = parse_hh_mm(trimmed)?;
-            ScheduleSpec::Daily { hour, minute }.normalized()
-        }
         ScheduledTaskModalMode::Weekly => {
-            let (hour, minute) = parse_hh_mm(trimmed)?;
+            let (hour, minute, _) = parse_and_normalize_hh_mm(raw_time)?;
             let days: Vec<ScheduleWeekday> = weekdays.iter().copied().collect();
+            if days.is_empty() {
+                return Err("请至少选择一个运行星期".into());
+            }
             ScheduleSpec::Weekly {
                 weekdays: days,
                 hour,
@@ -199,30 +1385,28 @@ pub fn parse_scheduled_task_modal_spec(
             }
             .normalized()
         }
+        ScheduledTaskModalMode::Interval => {
+            let trimmed = raw_interval_val.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("间隔数值需为正整数".into());
+            }
+            let val = trimmed
+                .parse::<u32>()
+                .map_err(|_| "间隔数值需为正整数".to_string())?;
+            let total = val
+                .checked_mul(interval_unit.factor_minutes())
+                .ok_or_else(|| "间隔范围需在 1 分钟至 7 天（10080 分钟）之间".to_string())?;
+            if !(MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&total) {
+                return Err("间隔范围需在 1 分钟至 7 天（10080 分钟）之间".into());
+            }
+            ScheduleSpec::Interval {
+                every_minutes: total,
+            }
+            .normalized()
+        }
         ScheduledTaskModalMode::Once => {
-            let (date_part, time_part) = trimmed
-                .split_once(' ')
-                .or_else(|| trimmed.split_once('T'))
-                .ok_or_else(|| {
-                    "请按 YYYY-MM-DD HH:MM 格式输入执行时间（例如 2026-12-26 09:00）".to_string()
-                })?;
-            let date_segs: Vec<&str> = date_part.trim().split('-').collect();
-            if date_segs.len() != 3 {
-                return Err("日期格式应为 YYYY-MM-DD".into());
-            }
-            let year = date_segs[0]
-                .parse::<i32>()
-                .map_err(|_| "年份格式无效".to_string())?;
-            let month = date_segs[1]
-                .parse::<u32>()
-                .map_err(|_| "月份格式无效".to_string())?;
-            let day = date_segs[2]
-                .parse::<u32>()
-                .map_err(|_| "日期格式无效".to_string())?;
-            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-                return Err("日期超出合法范围".into());
-            }
-            let (hour, minute) = parse_hh_mm(time_part.trim())?;
+            let (year, month, day) = parse_strict_local_date(raw_once_date)?;
+            let (hour, minute, _) = parse_and_normalize_hh_mm(raw_time)?;
             let run_at_ms = local_civil_to_epoch_ms(
                 year,
                 month,
@@ -234,28 +1418,73 @@ pub fn parse_scheduled_task_modal_spec(
             ScheduleSpec::Once { run_at_ms }.normalized()
         }
         ScheduledTaskModalMode::Cron => ScheduleSpec::Cron {
-            expr: trimmed.to_string(),
+            expr: raw_cron.trim().to_string(),
         }
         .normalized(),
     }
 }
 
-fn parse_hh_mm(raw: &str) -> Result<(u8, u8), String> {
-    let (h_str, m_str) = raw
-        .split_once(':')
-        .ok_or_else(|| "时间格式应为 HH:MM（例如 09:00）".to_string())?;
-    let hour = h_str
-        .trim()
-        .parse::<u8>()
-        .map_err(|_| "小时格式无效（00-23）".to_string())?;
-    let minute = m_str
-        .trim()
-        .parse::<u8>()
-        .map_err(|_| "分钟格式无效（00-59）".to_string())?;
-    if hour > 23 || minute > 59 {
-        return Err(format!("时间超出范围：{hour:02}:{minute:02}"));
+/// Parses single-string modal schedule inputs into a validated [`ScheduleSpec`] (legacy test helper).
+#[cfg(test)]
+pub fn parse_scheduled_task_modal_spec(
+    mode: ScheduledTaskModalMode,
+    raw_value: &str,
+    weekdays: &BTreeSet<ScheduleWeekday>,
+    tz_offset_minutes: i32,
+) -> Result<ScheduleSpec, String> {
+    let trimmed = raw_value.trim();
+    match mode {
+        ScheduledTaskModalMode::Interval => parse_modal_fields_to_spec(
+            mode,
+            "09:00",
+            weekdays,
+            trimmed,
+            ScheduledIntervalUnit::Minutes,
+            "",
+            "",
+            tz_offset_minutes,
+        ),
+        ScheduledTaskModalMode::Daily
+        | ScheduledTaskModalMode::Workdays
+        | ScheduledTaskModalMode::Weekly => parse_modal_fields_to_spec(
+            mode,
+            trimmed,
+            weekdays,
+            "2",
+            ScheduledIntervalUnit::Hours,
+            "",
+            "",
+            tz_offset_minutes,
+        ),
+        ScheduledTaskModalMode::Once => {
+            let (date_part, time_part) = trimmed
+                .split_once(' ')
+                .or_else(|| trimmed.split_once('T'))
+                .ok_or_else(|| {
+                    "请按 YYYY-MM-DD HH:MM 格式输入执行时间（例如 2026-12-26 09:00）".to_string()
+                })?;
+            parse_modal_fields_to_spec(
+                mode,
+                time_part.trim(),
+                weekdays,
+                "2",
+                ScheduledIntervalUnit::Hours,
+                date_part.trim(),
+                "",
+                tz_offset_minutes,
+            )
+        }
+        ScheduledTaskModalMode::Cron => parse_modal_fields_to_spec(
+            mode,
+            "09:00",
+            weekdays,
+            "2",
+            ScheduledIntervalUnit::Hours,
+            "",
+            trimmed,
+            tz_offset_minutes,
+        ),
     }
-    Ok((hour, minute))
 }
 
 /// Pure policy deciding whether finishing a turn marks a thread unread (`WO-029` / `WO-159`).
@@ -1307,59 +2536,376 @@ pub fn render_scheduled_task_session_banner(
     )
 }
 
-/// Renders the root-level modal for creating or editing a system-level scheduled task (`WO-159`).
+/// Props bundled for rendering the Codex-minimal adaptive scheduled-task modal (`WO-224`).
+pub struct ScheduledTaskModalProps<'a> {
+    pub store: &'a WorkbenchStore,
+    pub state: &'a ScheduledTaskModalState,
+    pub prompt_textarea: &'a Entity<TextareaState>,
+    pub name_input: &'a Entity<InputState>,
+    pub time_input: &'a Entity<InputState>,
+    pub interval_input: &'a Entity<InputState>,
+    pub date_input: &'a Entity<InputState>,
+    pub cron_input: &'a Entity<InputState>,
+    pub ws_search_input: &'a Entity<InputState>,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
+fn engine_dot_color(theme: &GpuiTheme, harness: HarnessKind) -> gpui::Hsla {
+    match harness {
+        HarnessKind::Agy => theme.signal_running,
+        HarnessKind::Codex => theme.good,
+        HarnessKind::Pi => theme.brand,
+    }
+}
+
+fn render_codex_switch(
+    id: impl Into<SharedString>,
+    checked: bool,
+    theme: &GpuiTheme,
+    on_toggle: impl Fn(&mut WorkbenchShell, &gpui::ClickEvent, &mut gpui::Window, &mut Context<WorkbenchShell>)
+        + 'static,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let track_bg = if checked { theme.ink } else { theme.active };
+    let thumb_bg = if checked {
+        theme.ink_fg
+    } else {
+        theme.text_muted
+    };
+    div()
+        .id(id.into())
+        .w(px(38.))
+        .h(px(22.))
+        .rounded_full()
+        .flex_shrink_0()
+        .p(px(3.))
+        .bg(track_bg)
+        .border_1()
+        .border_color(if checked {
+            theme.ink.opacity(0.0)
+        } else {
+            theme.line_strong
+        })
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(checked, |s| s.justify_end())
+        .when(!checked, |s| s.justify_start())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(on_toggle))
+        .child(
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .bg(thumb_bg)
+                .shadow(theme.sh_xs.clone()),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_scheduled_task_modal(
+fn render_picker_option_row(
+    id: impl Into<SharedString>,
+    theme: &GpuiTheme,
+    font_px: gpui::Pixels,
+    label: String,
+    subtitle: Option<String>,
+    subtitle_tone: Option<gpui::Hsla>,
+    dot_color: Option<gpui::Hsla>,
+    tag: Option<&'static str>,
+    selected: bool,
+    on_click: impl Fn(&mut WorkbenchShell, &gpui::ClickEvent, &mut gpui::Window, &mut Context<WorkbenchShell>)
+        + 'static,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .w_full()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .bg(if selected {
+            theme.active
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .hover(|s| s.bg(theme.hover))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .on_click(cx.listener(on_click))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .when_some(dot_color, |row, color| {
+                            row.child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(color)
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(font_px)
+                                .font_weight(if selected {
+                                    gpui::FontWeight::MEDIUM
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(theme.text)
+                                .child(label),
+                        )
+                        .when_some(tag, |row, tag_text| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(font_px)
+                                    .text_color(theme.text_ghost)
+                                    .child(tag_text),
+                            )
+                        }),
+                )
+                .when_some(subtitle, |col, sub| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(font_px)
+                            .text_color(subtitle_tone.unwrap_or(theme.text_ghost))
+                            .child(sub),
+                    )
+                }),
+        )
+        .when(selected, |row| {
+            row.child(
+                svg()
+                    .path(IconName::Check.path())
+                    .size(px(14.))
+                    .text_color(theme.text)
+                    .flex_shrink_0(),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_inline_picker_shell(
+    id: impl Into<SharedString>,
+    theme: &GpuiTheme,
+    max_h_px: Option<f32>,
+    inner: gpui::Div,
+) -> AnyElement {
+    let mut box_el = div()
+        .id(id.into())
+        .w_full()
+        .border_t_1()
+        .border_color(theme.line_subtle)
+        .bg(theme.inset.opacity(0.72))
+        .px(px(8.))
+        .py(px(6.));
+    if let Some(mh) = max_h_px {
+        box_el = box_el.max_h(px(mh)).overflow_y_scroll();
+    }
+    box_el.child(inner).into_any_element()
+}
+
+fn sorted_workspaces_for_picker<'a>(
+    store: &'a WorkbenchStore,
+    search_query: &str,
+) -> Vec<(&'a WorkspaceProject, bool)> {
+    let q = search_query.trim().to_lowercase();
+    let active_ws = store.active_workspace_id.as_str();
+    let mut items: Vec<(&WorkspaceProject, bool)> = store
+        .workspaces
+        .iter()
+        .filter(|w| {
+            q.is_empty()
+                || w.name.to_lowercase().contains(&q)
+                || w.path.to_lowercase().contains(&q)
+        })
+        .map(|w| (w, !active_ws.is_empty() && w.id == active_ws))
+        .collect();
+    items.sort_by_key(|(_, is_current)| !*is_current);
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_catalog_list(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    selected_harness: HarnessKind,
+    selected_model_id: Option<&str>,
+    font_px: gpui::Pixels,
+    id_prefix: &'static str,
+    on_pick: impl Fn(HarnessKind, Option<String>, &mut WorkbenchShell, &mut Context<WorkbenchShell>)
+        + Clone
+        + 'static,
+    cx: &mut Context<WorkbenchShell>,
+) -> gpui::Div {
+    let mut col = div().w_full().flex().flex_col().gap(px(2.));
+    for harness in [HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi] {
+        let dot = engine_dot_color(theme, harness);
+        col = col.child(
+            div()
+                .px(px(10.))
+                .pt(px(6.))
+                .pb(px(2.))
+                .text_size(font_px)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_ghost)
+                .child(display_harness_name(harness)),
+        );
+        let default_selected = selected_harness == harness && selected_model_id.is_none();
+        let on_pick_default = on_pick.clone();
+        col = col.child(render_picker_option_row(
+            format!("{id_prefix}-{}-default", harness.code()),
+            theme,
+            font_px,
+            "跟随引擎默认".to_string(),
+            None,
+            None,
+            Some(dot),
+            None,
+            default_selected,
+            move |this, _, _, cx| on_pick_default(harness, None, this, cx),
+            cx,
+        ));
+
+        let models: Vec<ModelOption> = store.models_for_harness(harness);
+        // Preserve any saved model_id that is not currently present in the runtime catalog.
+        if selected_harness == harness
+            && let Some(saved_id) = selected_model_id.filter(|id| {
+                !id.trim().is_empty() && !models.iter().any(|m| m.id.eq_ignore_ascii_case(id))
+            })
+        {
+            let saved_owned = saved_id.to_string();
+            let on_pick_saved = on_pick.clone();
+            col = col.child(render_picker_option_row(
+                format!("{id_prefix}-{}-saved", harness.code()),
+                theme,
+                font_px,
+                saved_owned.clone(),
+                Some("已保存模型".to_string()),
+                None,
+                Some(dot),
+                None,
+                true,
+                move |this, _, _, cx| on_pick_saved(harness, Some(saved_owned.clone()), this, cx),
+                cx,
+            ));
+        }
+
+        for (idx, model) in models.into_iter().enumerate() {
+            let is_sel = selected_harness == harness
+                && selected_model_id.is_some_and(|id| id.eq_ignore_ascii_case(&model.id));
+            let mid = model.id.clone();
+            let on_pick_m = on_pick.clone();
+            col = col.child(render_picker_option_row(
+                format!("{id_prefix}-{}-{idx}", harness.code()),
+                theme,
+                font_px,
+                model.label,
+                None,
+                None,
+                Some(dot),
+                None,
+                is_sel,
+                move |this, _, _, cx| on_pick_m(harness, Some(mid.clone()), this, cx),
+                cx,
+            ));
+        }
+    }
+    col
+}
+
+fn render_fallback_editor(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     state: &ScheduledTaskModalState,
-    name_input: &Entity<InputState>,
-    schedule_input: &Entity<InputState>,
-    prompt_textarea: &Entity<TextareaState>,
+    layout: &ScheduledTaskModalLayout,
+    font_px: gpui::Pixels,
     cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let font_px = px(theme.typo.ui_size.max(MIN_FONT_SIZE_DIP));
-    let is_editing = state.editing_task_id.is_some();
-    let delete_id = state.editing_task_id.clone();
-    let run_id = state.editing_task_id.clone();
-    let enabled_now = state.enabled;
-    let on_bad_fg = gpui::Hsla::from(rgb(theme.palette.on_signal_fg(theme.palette.bad)));
-
-    div()
-        .id("scheduled-task-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(theme.bg.opacity(0.68))
+) -> AnyElement {
+    let mut panel = div()
+        .w_full()
         .flex()
-        .items_center()
-        .justify_center()
-        .p(px(20.))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.close_scheduled_task_modal(cx);
-        }))
+        .flex_col()
+        .gap(px(10.))
+        .p(px(6.))
+        // Header + toggle switch
         .child(
             div()
-                .id("scheduled-task-modal-card")
-                .w(px(620.))
-                .max_w_full()
-                .max_h(px(640.))
-                .rounded(theme.r_dock)
-                .bg(theme.floating)
-                .border_1()
-                .border_color(theme.line_strong)
-                .shadow(theme.sh_dock.clone())
-                .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
+                .w_full()
                 .flex()
-                .flex_col()
-                // Header
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
                 .child(
                     div()
-                        .px(px(18.))
-                        .py(px(14.))
-                        .border_b_1()
-                        .border_color(theme.line)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(font_px)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("限流或不可用时自动回退"),
+                )
+                .child(render_codex_switch(
+                    "sched-modal-fb-switch",
+                    state.fallback_enabled,
+                    theme,
+                    |this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_fallback_enabled(cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                )),
+        );
+
+    if state.fallback_enabled {
+        for (idx, fb) in state.fallback_models.iter().enumerate() {
+            let fb_harness = fb.harness;
+            let fb_model = fb.model_id.clone();
+            let fb_thinking = fb.thinking_level;
+            let can_remove = state.fallback_models.len() > 1;
+            let model_picker_open = state.fallback_model_picker_slot == Some(idx);
+            let allowed_thinking =
+                store.available_thinking_levels_for_model(fb_harness, fb_model.as_deref());
+            let models_for_h = store.models_for_harness(fb_harness);
+
+            let mut entry_card = div()
+                .w_full()
+                .p(px(10.))
+                .rounded(theme.r_control)
+                .bg(theme.panel)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                // Entry header
+                .child(
+                    div()
+                        .w_full()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1367,468 +2913,2613 @@ pub fn render_scheduled_task_modal(
                         .child(
                             div()
                                 .text_size(font_px)
+                                .text_color(theme.text_muted)
+                                .child(format!("备选 {}", idx + 1)),
+                        )
+                        .when(can_remove, |hdr| {
+                            hdr.child(
+                                div()
+                                    .id(SharedString::from(format!("sched-fb-rm-{idx}")))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).text_color(theme.bad))
+                                    .text_size(font_px)
+                                    .text_color(theme.text_faint)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_scheduled_task_modal_fallback(idx, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child("移除"),
+                            )
+                        }),
+                )
+                // Engine selector chips
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children([HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
+                            |h| {
+                                let selected = h == fb_harness;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sched-fb-{idx}-h-{}",
+                                        h.code()
+                                    )))
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.ink.opacity(0.0)
+                                    } else {
+                                        theme.line
+                                    })
+                                    .bg(if selected {
+                                        theme.ink
+                                    } else {
+                                        theme.floating
+                                    })
+                                    .text_size(font_px)
+                                    .text_color(if selected {
+                                        theme.ink_fg
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_scheduled_task_modal_fallback_harness(idx, h, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(display_harness_name(h))
+                            },
+                        )),
+                )
+                // Model row trigger
+                .child(
+                    div()
+                        .id(SharedString::from(format!("sched-fb-{idx}-model-trigger")))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.floating)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_scheduled_task_modal_fallback_model_picker(idx, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(font_px)
+                                .text_color(theme.text)
+                                .child(short_model_display(store, fb_harness, fb_model.as_deref())),
+                        )
+                        .child(
+                            svg()
+                                .path(if model_picker_open {
+                                    IconName::ChevronUp.path()
+                                } else {
+                                    IconName::ChevronDown.path()
+                                })
+                                .size(px(14.))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0(),
+                        ),
+                );
+
+            if model_picker_open {
+                let mut m_list = div().w_full().flex().flex_col().gap(px(2.));
+                m_list = m_list.child(render_picker_option_row(
+                    format!("sched-fb-{idx}-m-default"),
+                    theme,
+                    font_px,
+                    "跟随引擎默认".to_string(),
+                    None,
+                    None,
+                    Some(engine_dot_color(theme, fb_harness)),
+                    None,
+                    fb_model.is_none(),
+                    move |this, _, _, cx| {
+                        this.set_scheduled_task_modal_fallback_model(idx, fb_harness, None, cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+                if let Some(ref saved_id) = fb_model
+                    && !models_for_h
+                        .iter()
+                        .any(|m| m.id.eq_ignore_ascii_case(saved_id))
+                {
+                    let saved_owned = saved_id.clone();
+                    m_list = m_list.child(render_picker_option_row(
+                        format!("sched-fb-{idx}-m-saved"),
+                        theme,
+                        font_px,
+                        saved_owned.clone(),
+                        Some("已保存模型".to_string()),
+                        None,
+                        Some(engine_dot_color(theme, fb_harness)),
+                        None,
+                        true,
+                        move |this, _, _, cx| {
+                            this.set_scheduled_task_modal_fallback_model(
+                                idx,
+                                fb_harness,
+                                Some(saved_owned.clone()),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ));
+                }
+                for (mi, model) in models_for_h.into_iter().enumerate() {
+                    let selected = fb_model
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&model.id));
+                    let mid = model.id.clone();
+                    m_list = m_list.child(render_picker_option_row(
+                        format!("sched-fb-{idx}-m-{mi}"),
+                        theme,
+                        font_px,
+                        model.label,
+                        None,
+                        None,
+                        Some(engine_dot_color(theme, fb_harness)),
+                        None,
+                        selected,
+                        move |this, _, _, cx| {
+                            this.set_scheduled_task_modal_fallback_model(
+                                idx,
+                                fb_harness,
+                                Some(mid.clone()),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ));
+                }
+                entry_card = entry_card.child(
+                    div()
+                        .id(SharedString::from(format!("sched-fb-{idx}-m-scroll")))
+                        .w_full()
+                        .max_h(px((layout.picker_max_h * 0.72).clamp(110.0, 180.0)))
+                        .overflow_y_scroll()
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line_subtle)
+                        .p(px(4.))
+                        .child(m_list),
+                );
+            }
+
+            // Thinking level selector strip for this fallback entry
+            entry_card = entry_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sched-fb-{idx}-th-none")))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if fb_thinking.is_none() {
+                                theme.line_strong
+                            } else {
+                                theme.line
+                            })
+                            .bg(if fb_thinking.is_none() {
+                                theme.active
+                            } else {
+                                theme.floating
+                            })
+                            .text_size(font_px)
+                            .text_color(if fb_thinking.is_none() {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_scheduled_task_modal_fallback_thinking(idx, None, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child("默认强度"),
+                    )
+                    .children(allowed_thinking.into_iter().map(|lvl| {
+                        let selected = fb_thinking == Some(lvl);
+                        div()
+                            .id(SharedString::from(format!(
+                                "sched-fb-{idx}-th-{}",
+                                lvl.code()
+                            )))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if selected {
+                                theme.line_strong
+                            } else {
+                                theme.line
+                            })
+                            .bg(if selected {
+                                theme.active
+                            } else {
+                                theme.floating
+                            })
+                            .text_size(font_px)
+                            .text_color(if selected {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_scheduled_task_modal_fallback_thinking(
+                                    idx,
+                                    Some(lvl),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }))
+                            .child(lvl.label())
+                    })),
+            );
+
+            panel = panel.child(entry_card);
+        }
+
+        if state.fallback_models.len() < MAX_SCHEDULE_FALLBACK_TARGETS {
+            panel = panel.child(
+                div()
+                    .id("sched-modal-fb-add")
+                    .w_full()
+                    .py(px(6.))
+                    .rounded(theme.r_control)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .text_size(font_px)
+                    .text_color(theme.text_muted)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.add_scheduled_task_modal_fallback(cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::Plus.path())
+                            .size(px(13.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child("添加第二备选"),
+            );
+        }
+
+        // Trigger conditions multi-select pills
+        panel = panel.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(font_px)
+                        .text_color(theme.text_ghost)
+                        .child("触发条件"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(ScheduledTaskFallbackTrigger::ALL.into_iter().map(|trig| {
+                            let active = state.fallback_triggers.contains(&trig);
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sched-fb-trig-{}",
+                                    trig.code()
+                                )))
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if active {
+                                    theme.line_strong
+                                } else {
+                                    theme.line
+                                })
+                                .bg(if active {
+                                    theme.active
+                                } else {
+                                    theme.panel
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(font_px)
+                                .text_color(if active {
+                                    theme.text
+                                } else {
+                                    theme.text_faint
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_scheduled_task_modal_fallback_trigger(trig, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .when(active, |pill| {
+                                    pill.child(
+                                        svg()
+                                            .path(IconName::Check.path())
+                                            .size(px(12.))
+                                            .text_color(theme.text),
+                                    )
+                                })
+                                .child(trig.label_zh())
+                        })),
+                ),
+        );
+    } else {
+        panel = panel.child(
+            div()
+                .w_full()
+                .text_size(font_px)
+                .text_color(theme.text_ghost)
+                .child("开启后可在主模型限流 (429)、配额耗尽、服务不可用或启动超时时按序切换至备选模型。"),
+        );
+    }
+
+    render_inline_picker_shell("sched-picker-fallback", theme, None, panel)
+}
+
+fn render_inline_confirm_sheet(
+    theme: &GpuiTheme,
+    kind: ScheduledTaskConfirmKind,
+    font_px: gpui::Pixels,
+    title_font_px: gpui::Pixels,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let (title, desc, cancel_label, ok_label, is_danger) = match kind {
+        ScheduledTaskConfirmKind::DiscardChanges => (
+            "放弃未保存的更改？",
+            "当前表单内容尚未保存，关闭后将丢失本次编辑。",
+            "继续编辑",
+            "放弃",
+            false,
+        ),
+        ScheduledTaskConfirmKind::FullAutoPermission => (
+            "确认启用「完全自动」权限？",
+            "定时任务在无人值守运行时将跳过全部文件修改与命令执行确认，请确保提示词边界可控。",
+            "取消",
+            "确认启用",
+            true,
+        ),
+        ScheduledTaskConfirmKind::RunOnce => (
+            "按已保存版本运行一次？",
+            "将立即创建一条独立会话执行此定时任务，并消耗模型配额。",
+            "取消",
+            "确认运行",
+            false,
+        ),
+        ScheduledTaskConfirmKind::DeleteTask => (
+            "删除此定时任务？",
+            "将移除定时规则与调度记录；此前已生成的历史会话仍会保留。",
+            "取消",
+            "确认删除",
+            true,
+        ),
+    };
+    let on_bad_fg = gpui::Hsla::from(rgb(theme.palette.on_signal_fg(theme.palette.bad)));
+
+    div()
+        .id("sched-modal-confirm-scrim")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(theme.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.cancel_scheduled_task_modal_confirm(cx);
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .id("sched-modal-confirm-sheet")
+                .w_full()
+                .max_w(px(344.))
+                .rounded(theme.r_dock)
+                .bg(theme.raised)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .p(px(20.))
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(title_font_px)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(font_px)
+                        .text_color(theme.text_muted)
+                        .child(desc),
+                )
+                .child(
+                    div()
+                        .pt(px(6.))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("btn-sched-confirm-cancel")
+                                .h(px(36.))
+                                .px(px(16.))
+                                .rounded_full()
+                                .bg(theme.hover)
+                                .hover(|s| s.bg(theme.active))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(font_px)
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_scheduled_task_modal_confirm(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(cancel_label),
+                        )
+                        .child(
+                            div()
+                                .id("btn-sched-confirm-ok")
+                                .h(px(36.))
+                                .px(px(18.))
+                                .rounded_full()
+                                .bg(if is_danger { theme.bad } else { theme.ink })
+                                .hover(|s| s.opacity(0.9))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(font_px)
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_danger { on_bad_fg } else { theme.ink_fg })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_scheduled_task_modal_action(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(ok_label),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders the root-level Codex-minimal adaptive modal for creating or editing a system-level
+/// scheduled task (`WO-224`).
+pub fn render_scheduled_task_modal(
+    theme: &GpuiTheme,
+    props: ScheduledTaskModalProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let store = props.store;
+    let state = props.state;
+    let layout = compute_scheduled_task_modal_layout(
+        props.viewport_w,
+        props.viewport_h,
+        theme.typo.ui_size,
+    );
+    let font_px = px(layout.font_size_px);
+    let title_font_px = px(layout.title_font_size_px);
+    let now_ms = unix_epoch_ms();
+    let tz = local_tz_offset_minutes_at(now_ms);
+
+    let prompt_val = props.prompt_textarea.read(cx).value().to_string();
+    let custom_name_val = props.name_input.read(cx).value().to_string();
+    let ws_search_val = props.ws_search_input.read(cx).value().to_string();
+
+    let eval = state.evaluate_schedule(now_ms, tz);
+    let sched_valid = eval.spec.is_ok();
+    let is_editing = state.editing_task_id.is_some();
+    let is_dirty = state.is_dirty(&prompt_val, &custom_name_val);
+    let can_submit = !prompt_val.trim().is_empty() && sched_valid && !state.saving;
+
+    let tz_label = format_tz_display_label(tz);
+    let time_display = parse_and_normalize_hh_mm(&state.time_draft)
+        .map(|(_, _, norm)| format!("{tz_label} {norm}"))
+        .unwrap_or_else(|_| format!("{tz_label} {}", state.time_draft.trim()));
+
+    let adv_summary = state.collapsed_advanced_summary(store);
+    let ws_display = workspace_display_name(store, &state.workspace_id);
+    let model_display = full_model_display(store, state.harness, state.model_id.as_deref());
+    let thinking_display = state
+        .thinking_level
+        .map(|l| l.label().to_string())
+        .unwrap_or_else(|| "跟随默认".to_string());
+    let fallback_display = if !state.fallback_enabled || state.fallback_models.is_empty() {
+        "未开启".to_string()
+    } else {
+        let fb0 = &state.fallback_models[0];
+        let base = full_model_display(store, fb0.harness, fb0.model_id.as_deref());
+        let with_th = match fb0.thinking_level {
+            Some(lvl) => format!("{base} ({})", lvl.label()),
+            None => base,
+        };
+        if state.fallback_models.len() > 1 {
+            format!("{with_th} +{}", state.fallback_models.len() - 1)
+        } else {
+            with_th
+        }
+    };
+    let permission_display = state.permission_display_label();
+    let cli_preview_text = state.cli_preview_open.then(|| {
+        state.format_equivalent_cli_command(
+            &prompt_val,
+            &custom_name_val,
+            default_cli_shell_kind(),
+            tz,
+        )
+    });
+
+    let submit_label = if state.saving {
+        "保存中…"
+    } else if is_editing {
+        "保存"
+    } else if state.enabled {
+        "创建"
+    } else {
+        "保存为暂停"
+    };
+
+    // Quick once-date options
+    let plus30_ms = now_ms + 30 * 60_000;
+    let (p30_y, p30_m, p30_d, p30_h, p30_min, _, _) = epoch_ms_to_local_parts(plus30_ms, tz);
+    let plus60_ms = now_ms + 60 * 60_000;
+    let (p60_y, p60_m, p60_d, p60_h, p60_min, _, _) = epoch_ms_to_local_parts(plus60_ms, tz);
+    let (ty, tm, td, _, _, _, _) = epoch_ms_to_local_parts(now_ms, tz);
+    let today_iso = format!("{ty:04}-{tm:02}-{td:02}");
+    let tomorrow_iso = format_tomorrow_local_date(now_ms, tz);
+    let once_quick_presets = [
+        (
+            "plus30",
+            "30 分钟后",
+            format!("{p30_y:04}-{p30_m:02}-{p30_d:02}"),
+            format!("{p30_h:02}:{p30_min:02}"),
+        ),
+        (
+            "plus60",
+            "1 小时后",
+            format!("{p60_y:04}-{p60_m:02}-{p60_d:02}"),
+            format!("{p60_h:02}:{p60_min:02}"),
+        ),
+        ("tonight", "今晚 22:00", today_iso, "22:00".to_string()),
+        ("tomorrow", "明天 09:00", tomorrow_iso, "09:00".to_string()),
+    ];
+
+    let allowed_thinking =
+        store.available_thinking_levels_for_model(state.harness, state.model_id.as_deref());
+
+    // Build Core Schedule Grouped List Card
+    let mut schedule_card = div()
+        .id("sched-modal-schedule-card")
+        .mt(px(14.))
+        .w_full()
+        .rounded(theme.r_shell)
+        .border_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    // Row 1: Repeat
+    let repeat_open = state.active_picker == Some(ScheduledTaskModalPicker::Repeat);
+    schedule_card = schedule_card.child(
+        div()
+            .id("sched-modal-repeat-row")
+            .w_full()
+            .min_h(px(46.))
+            .px(px(16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.subtle_fill()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_scheduled_task_modal_picker(ScheduledTaskModalPicker::Repeat, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(font_px)
+                    .text_color(theme.text)
+                    .child("重复"),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(font_px)
+                            .text_color(theme.text_muted)
+                            .child(state.schedule_mode.label()),
+                    )
+                    .child(
+                        svg()
+                            .path(if repeat_open {
+                                IconName::ChevronUp.path()
+                            } else {
+                                IconName::ChevronDown.path()
+                            })
+                            .size(px(14.))
+                            .text_color(theme.text_faint)
+                            .flex_shrink_0(),
+                    ),
+            ),
+    );
+
+    if repeat_open {
+        let mut list = div().w_full().flex().flex_col().gap(px(2.));
+        for mode in ScheduledTaskModalMode::ALL {
+            list = list.child(render_picker_option_row(
+                format!("sched-modal-mode-{}", mode.code()),
+                theme,
+                font_px,
+                mode.label().to_string(),
+                mode.subtitle().map(str::to_string),
+                None,
+                None,
+                None,
+                state.schedule_mode == mode,
+                move |this, _, _, cx| {
+                    this.set_scheduled_task_modal_mode(mode, cx);
+                    cx.stop_propagation();
+                },
+                cx,
+            ));
+        }
+        schedule_card =
+            schedule_card.child(render_inline_picker_shell("sched-picker-repeat", theme, None, list));
+    }
+
+    // Conditional Sub-Row: Weekly weekday pills
+    if state.schedule_mode == ScheduledTaskModalMode::Weekly {
+        schedule_card = schedule_card.child(
+            div()
+                .id("sched-modal-weekly-row")
+                .w_full()
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(if layout.compact_narrow { 4. } else { 6. }))
+                .children(ScheduleWeekday::ALL.into_iter().map(|wd| {
+                    let selected = state.weekdays.contains(&wd);
+                    div()
+                        .id(SharedString::from(format!("sched-modal-wd-{}", wd.code())))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected {
+                            theme.ink.opacity(0.0)
+                        } else {
+                            theme.line
+                        })
+                        .bg(if selected {
+                            theme.ink
+                        } else {
+                            theme.panel.opacity(0.0)
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if selected {
+                                s.opacity(0.92)
+                            } else {
+                                s.bg(theme.subtle_fill()).text_color(theme.text)
+                            }
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(font_px)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if selected {
+                            theme.ink_fg
+                        } else {
+                            theme.text_muted
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_scheduled_task_modal_weekday(wd, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(wd.zh_char())
+                })),
+        );
+    }
+
+    // Conditional Sub-Row: Interval value + unit
+    if state.schedule_mode == ScheduledTaskModalMode::Interval {
+        let unit_open = state.active_picker == Some(ScheduledTaskModalPicker::IntervalUnit);
+        let invalid_interval = !sched_valid;
+        schedule_card = schedule_card.child(
+            div()
+                .id("sched-modal-interval-row")
+                .w_full()
+                .min_h(px(46.))
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .px(px(16.))
+                .py(px(6.))
+                .flex()
+                .when(layout.compact_narrow, |r| r.flex_col().items_stretch().gap(px(6.)))
+                .when(!layout.compact_narrow, |r| {
+                    r.flex_row().items_center().justify_between().gap(px(12.))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("频率"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(theme.r_control)
+                                .bg(if invalid_interval {
+                                    theme.bad.opacity(0.11)
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if invalid_interval {
+                                    theme.bad.opacity(0.45)
+                                } else {
+                                    theme.line
+                                })
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .child(
+                                    Input::new(props.interval_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(font_px),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sched-modal-interval-unit-btn")
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.subtle_fill()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(font_px)
+                                .text_color(theme.text_muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_scheduled_task_modal_picker(
+                                        ScheduledTaskModalPicker::IntervalUnit,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(state.interval_unit.label())
+                                .child(
+                                    svg()
+                                        .path(if unit_open {
+                                            IconName::ChevronUp.path()
+                                        } else {
+                                            IconName::ChevronDown.path()
+                                        })
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                ),
+        );
+        if unit_open {
+            let mut list = div().w_full().flex().flex_col().gap(px(2.));
+            for unit in ScheduledIntervalUnit::ALL {
+                list = list.child(render_picker_option_row(
+                    format!("sched-modal-unit-{}", unit.code()),
+                    theme,
+                    font_px,
+                    unit.label().to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    state.interval_unit == unit,
+                    move |this, _, _, cx| {
+                        this.set_scheduled_task_modal_interval_unit(unit, cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
+            schedule_card = schedule_card.child(render_inline_picker_shell(
+                "sched-picker-interval-unit",
+                theme,
+                None,
+                list,
+            ));
+        }
+    }
+
+    // Conditional Sub-Row: Once date (YYYY-MM-DD) + quick presets
+    if state.schedule_mode == ScheduledTaskModalMode::Once {
+        let once_quick_open = state.active_picker == Some(ScheduledTaskModalPicker::OnceQuick);
+        let invalid_once = !sched_valid;
+        schedule_card = schedule_card.child(
+            div()
+                .id("sched-modal-once-date-row")
+                .w_full()
+                .min_h(px(46.))
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .px(px(16.))
+                .py(px(6.))
+                .flex()
+                .when(layout.compact_narrow, |r| r.flex_col().items_stretch().gap(px(6.)))
+                .when(!layout.compact_narrow, |r| {
+                    r.flex_row().items_center().justify_between().gap(px(12.))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("日期"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w(px(136.))
+                                .max_w_full()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(theme.r_control)
+                                .bg(if invalid_once {
+                                    theme.bad.opacity(0.11)
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if invalid_once {
+                                    theme.bad.opacity(0.45)
+                                } else {
+                                    theme.line
+                                })
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .child(
+                                    Input::new(props.date_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(font_px),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sched-modal-once-quick-btn")
+                                .size(px(28.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.subtle_fill()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(|window, cx| Tooltip::new("快捷日期").build(window, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_scheduled_task_modal_picker(
+                                        ScheduledTaskModalPicker::OnceQuick,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if once_quick_open {
+                                            IconName::ChevronUp.path()
+                                        } else {
+                                            IconName::ChevronDown.path()
+                                        })
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                ),
+        );
+        if once_quick_open {
+            let mut list = div().w_full().flex().flex_col().gap(px(2.));
+            for (key, label, d_iso, t_hm) in once_quick_presets {
+                let sub = format!("{d_iso} {t_hm}");
+                list = list.child(render_picker_option_row(
+                    format!("sched-modal-once-q-{key}"),
+                    theme,
+                    font_px,
+                    label.to_string(),
+                    Some(sub),
+                    None,
+                    None,
+                    None,
+                    false,
+                    move |this, _, window, cx| {
+                        this.apply_scheduled_task_modal_once_preset(
+                            d_iso.clone(),
+                            t_hm.clone(),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
+            schedule_card = schedule_card.child(render_inline_picker_shell(
+                "sched-picker-once-quick",
+                theme,
+                None,
+                list,
+            ));
+        }
+    }
+
+    // Conditional Sub-Row: Cron 5-field expression + quick presets
+    if state.schedule_mode == ScheduledTaskModalMode::Cron {
+        let cron_quick_open = state.active_picker == Some(ScheduledTaskModalPicker::CronQuick);
+        let invalid_cron = !sched_valid;
+        schedule_card = schedule_card.child(
+            div()
+                .id("sched-modal-cron-row")
+                .w_full()
+                .min_h(px(46.))
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .px(px(16.))
+                .py(px(6.))
+                .flex()
+                .when(layout.compact_narrow, |r| r.flex_col().items_stretch().gap(px(6.)))
+                .when(!layout.compact_narrow, |r| {
+                    r.flex_row().items_center().justify_between().gap(px(12.))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("表达式"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .max_w(px(230.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(theme.r_control)
+                                .bg(if invalid_cron {
+                                    theme.bad.opacity(0.11)
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if invalid_cron {
+                                    theme.bad.opacity(0.45)
+                                } else {
+                                    theme.line
+                                })
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .child(
+                                    Input::new(props.cron_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(font_px),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sched-modal-cron-quick-btn")
+                                .size(px(28.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.subtle_fill()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(|window, cx| Tooltip::new("常用 Cron").build(window, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_scheduled_task_modal_picker(
+                                        ScheduledTaskModalPicker::CronQuick,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if cron_quick_open {
+                                            IconName::ChevronUp.path()
+                                        } else {
+                                            IconName::ChevronDown.path()
+                                        })
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                ),
+        );
+        if cron_quick_open {
+            let mut list = div().w_full().flex().flex_col().gap(px(2.));
+            for (idx, (expr, desc)) in QUICK_SCHEDULE_CRONS.into_iter().enumerate() {
+                let selected = state.cron_expr_draft.trim() == expr;
+                list = list.child(render_picker_option_row(
+                    format!("sched-modal-cron-q-{idx}"),
+                    theme,
+                    font_px,
+                    expr.to_string(),
+                    Some(desc.to_string()),
+                    None,
+                    None,
+                    None,
+                    selected,
+                    move |this, _, window, cx| {
+                        this.apply_scheduled_task_modal_cron_preset(expr.to_string(), window, cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
+            schedule_card = schedule_card.child(render_inline_picker_shell(
+                "sched-picker-cron-quick",
+                theme,
+                None,
+                list,
+            ));
+        }
+    }
+
+    // Row 2: Time (for daily / workdays / weekly / once)
+    if state.schedule_mode.uses_time_row() {
+        let time_open = state.active_picker == Some(ScheduledTaskModalPicker::Time);
+        let time_invalid = parse_and_normalize_hh_mm(&state.time_draft).is_err();
+        schedule_card = schedule_card.child(
+            div()
+                .id("sched-modal-time-row")
+                .w_full()
+                .min_h(px(46.))
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .px(px(16.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.subtle_fill()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_scheduled_task_modal_time_picker(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("时间"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_features(theme.tabular_nums())
+                                .text_size(font_px)
+                                .text_color(if time_invalid {
+                                    theme.bad
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(time_display),
+                        )
+                        .child(
+                            svg()
+                                .path(if time_open {
+                                    IconName::ChevronUp.path()
+                                } else {
+                                    IconName::ChevronDown.path()
+                                })
+                                .size(px(14.))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0(),
+                        ),
+                ),
+        );
+
+        if time_open {
+            let norm_time = parse_and_normalize_hh_mm(&state.time_draft)
+                .ok()
+                .map(|(_, _, n)| n);
+            let time_picker = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(theme.r_control)
+                        .bg(if time_invalid {
+                            theme.bad.opacity(0.11)
+                        } else {
+                            theme.panel
+                        })
+                        .border_1()
+                        .border_color(if time_invalid {
+                            theme.bad.opacity(0.45)
+                        } else {
+                            theme.line_strong
+                        })
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .child(
+                            Input::new(props.time_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(font_px),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(QUICK_SCHEDULE_TIMES.into_iter().map(|t| {
+                            let selected = norm_time.as_deref() == Some(t);
+                            div()
+                                .id(SharedString::from(format!("sched-modal-time-q-{t}")))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(theme.r_control)
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.line_strong
+                                } else {
+                                    theme.line.opacity(0.0)
+                                })
+                                .bg(if selected {
+                                    theme.active
+                                } else {
+                                    theme.panel
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(font_px)
+                                .text_color(if selected {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_scheduled_task_modal_quick_time(
+                                        t.to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(t)
+                        })),
+                );
+            schedule_card = schedule_card.child(render_inline_picker_shell(
+                "sched-picker-time",
+                theme,
+                None,
+                time_picker,
+            ));
+        }
+    }
+
+    // Build Advanced Collapsible Panel
+    let mut adv_panel = div()
+        .id("sched-modal-adv-panel")
+        .mt(px(8.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.));
+
+    if state.advanced_open {
+        // 1. Workspace
+        let ws_open = state.active_picker == Some(ScheduledTaskModalPicker::Workspace);
+        let mut ws_card = div()
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sched-modal-workspace-row")
+                    .w_full()
+                    .min_h(px(42.))
+                    .px(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.subtle_fill()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_scheduled_task_modal_workspace_picker(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(font_px)
+                            .text_color(theme.text)
+                            .child("工作区"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.text_muted)
+                                    .child(ws_display),
+                            )
+                            .child(
+                                svg()
+                                    .path(if ws_open {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            );
+        if ws_open {
+            let filtered_ws = sorted_workspaces_for_picker(store, &ws_search_val);
+            let mut ws_inner = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::Search.path())
+                                .size(px(13.))
+                                .text_color(theme.text_ghost)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(props.ws_search_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(font_px),
+                            ),
+                        ),
+                );
+            let mut ws_list = div()
+                .id("sched-picker-ws-list")
+                .w_full()
+                .max_h(px(layout.picker_max_h))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            if filtered_ws.is_empty() {
+                ws_list = ws_list.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_size(font_px)
+                        .text_color(theme.text_ghost)
+                        .child("无匹配工作区"),
+                );
+            } else {
+                for (ws, is_current) in filtered_ws {
+                    let ws_id = ws.id.clone();
+                    let selected = ws.id == state.workspace_id;
+                    ws_list = ws_list.child(render_picker_option_row(
+                        format!("sched-modal-ws-{}", ws.id),
+                        theme,
+                        font_px,
+                        ws.name.clone(),
+                        (!ws.path.trim().is_empty()).then(|| ws.path.clone()),
+                        None,
+                        None,
+                        is_current.then_some("当前"),
+                        selected,
+                        move |this, _, _, cx| {
+                            this.set_scheduled_task_modal_workspace(ws_id.clone(), cx);
+                            cx.stop_propagation();
+                        },
+                        cx,
+                    ));
+                }
+            }
+            ws_inner = ws_inner.child(ws_list);
+            ws_card = ws_card.child(render_inline_picker_shell(
+                "sched-picker-workspace",
+                theme,
+                None,
+                ws_inner,
+            ));
+        }
+        adv_panel = adv_panel.child(ws_card);
+
+        // 2. Model (Engine + Model)
+        let model_open = state.active_picker == Some(ScheduledTaskModalPicker::Model);
+        let mut model_card = div()
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sched-modal-model-row")
+                    .w_full()
+                    .min_h(px(42.))
+                    .px(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.subtle_fill()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_picker(ScheduledTaskModalPicker::Model, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(font_px)
+                            .text_color(theme.text)
+                            .child("模型"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.text_muted)
+                                    .child(model_display),
+                            )
+                            .child(
+                                svg()
+                                    .path(if model_open {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            );
+        if model_open {
+            let model_list = render_model_catalog_list(
+                theme,
+                store,
+                state.harness,
+                state.model_id.as_deref(),
+                font_px,
+                "sched-primary-m",
+                |h, mid, this, cx| {
+                    this.set_scheduled_task_modal_model(h, mid, cx);
+                    cx.stop_propagation();
+                },
+                cx,
+            );
+            model_card = model_card.child(render_inline_picker_shell(
+                "sched-picker-model",
+                theme,
+                Some(layout.picker_max_h),
+                model_list,
+            ));
+        }
+        adv_panel = adv_panel.child(model_card);
+
+        // 3. Thinking Level (dynamically synced with harness + model)
+        let thinking_open = state.active_picker == Some(ScheduledTaskModalPicker::Thinking);
+        let mut thinking_card = div()
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sched-modal-thinking-row")
+                    .w_full()
+                    .min_h(px(42.))
+                    .px(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.subtle_fill()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_picker(
+                            ScheduledTaskModalPicker::Thinking,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(font_px)
+                            .text_color(theme.text)
+                            .child("思考强度"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.text_muted)
+                                    .child(thinking_display),
+                            )
+                            .child(
+                                svg()
+                                    .path(if thinking_open {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            );
+        if thinking_open {
+            let mut list = div().w_full().flex().flex_col().gap(px(2.));
+            list = list.child(render_picker_option_row(
+                "sched-modal-th-default",
+                theme,
+                font_px,
+                "跟随默认".to_string(),
+                None,
+                None,
+                None,
+                None,
+                state.thinking_level.is_none(),
+                |this, _, _, cx| {
+                    this.set_scheduled_task_modal_thinking(None, cx);
+                    cx.stop_propagation();
+                },
+                cx,
+            ));
+            for lvl in allowed_thinking {
+                list = list.child(render_picker_option_row(
+                    format!("sched-modal-th-{}", lvl.code()),
+                    theme,
+                    font_px,
+                    lvl.label().to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    state.thinking_level == Some(lvl),
+                    move |this, _, _, cx| {
+                        this.set_scheduled_task_modal_thinking(Some(lvl), cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
+            thinking_card = thinking_card.child(render_inline_picker_shell(
+                "sched-picker-thinking",
+                theme,
+                None,
+                list,
+            ));
+        }
+        adv_panel = adv_panel.child(thinking_card);
+
+        // 4. Fallback chain (switch + 1-2 backups + triggers)
+        let fallback_open = state.active_picker == Some(ScheduledTaskModalPicker::Fallback);
+        let mut fallback_card = div()
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sched-modal-fallback-row")
+                    .w_full()
+                    .min_h(px(42.))
+                    .px(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.subtle_fill()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_picker(
+                            ScheduledTaskModalPicker::Fallback,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(font_px)
+                            .text_color(theme.text)
+                            .child("失败回退"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.text_muted)
+                                    .child(fallback_display),
+                            )
+                            .child(
+                                svg()
+                                    .path(if fallback_open {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            );
+        if fallback_open {
+            fallback_card = fallback_card.child(render_fallback_editor(
+                theme, store, state, &layout, font_px, cx,
+            ));
+        }
+        adv_panel = adv_panel.child(fallback_card);
+
+        // 5. Permission mode (Plan A: default AutoWorkspace, confirm on FullAutoDangerous)
+        let perm_open = state.active_picker == Some(ScheduledTaskModalPicker::Permission);
+        let mut perm_card = div()
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sched-modal-permission-row")
+                    .w_full()
+                    .min_h(px(42.))
+                    .px(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.subtle_fill()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_picker(
+                            ScheduledTaskModalPicker::Permission,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(font_px)
+                            .text_color(theme.text)
+                            .child("权限模式"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(
+                                        if state.permission_mode
+                                            == Some(DefaultApprovalMode::FullAutoDangerous)
+                                        {
+                                            theme.bad
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    )
+                                    .child(permission_display),
+                            )
+                            .child(
+                                svg()
+                                    .path(if perm_open {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            ),
+                    ),
+            );
+        if perm_open {
+            let mut list = div().w_full().flex().flex_col().gap(px(2.));
+            for mode in SCHEDULED_PERMISSION_OPTIONS {
+                let tone = match mode {
+                    DefaultApprovalMode::OnRequest => Some(theme.caution),
+                    DefaultApprovalMode::FullAutoDangerous => Some(theme.bad),
+                    _ => None,
+                };
+                list = list.child(render_picker_option_row(
+                    format!("sched-modal-perm-{}", mode.key()),
+                    theme,
+                    font_px,
+                    scheduled_permission_label(mode).to_string(),
+                    Some(scheduled_permission_desc(mode).to_string()),
+                    tone,
+                    None,
+                    None,
+                    state.permission_mode == Some(mode),
+                    move |this, _, _, cx| {
+                        this.select_scheduled_task_modal_permission(mode, cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                ));
+            }
+            perm_card = perm_card.child(render_inline_picker_shell(
+                "sched-picker-permission",
+                theme,
+                None,
+                list,
+            ));
+        }
+        adv_panel = adv_panel.child(perm_card);
+
+        // 6. Optional Task Name (auto-derived placeholder <=24 chars + quick reset)
+        let has_custom_name = !custom_name_val.trim().is_empty();
+        adv_panel = adv_panel.child(
+            div()
+                .id("sched-modal-name-row")
+                .w_full()
+                .min_h(px(42.))
+                .px(px(16.))
+                .py(px(if layout.compact_narrow { 8. } else { 4. }))
+                .rounded(theme.r_shell)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .when(layout.compact_narrow, |r| r.flex_col().items_stretch().gap(px(6.)))
+                .when(!layout.compact_narrow, |r| {
+                    r.flex_row().items_center().justify_between().gap(px(12.))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("任务名称"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .when(has_custom_name, |row| {
+                            row.child(
+                                div()
+                                    .id("btn-sched-name-reset")
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
+                                    .text_size(font_px)
+                                    .text_color(theme.text_faint)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_scheduled_task_modal_custom_name(window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child("自动"),
+                            )
+                        })
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(props.name_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(font_px),
+                            ),
+                        ),
+                ),
+        );
+
+        // 7. Enable Scheduled Task Switch
+        adv_panel = adv_panel.child(
+            div()
+                .id("sched-modal-enabled-row")
+                .w_full()
+                .min_h(px(42.))
+                .px(px(16.))
+                .rounded(theme.r_shell)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(font_px)
+                        .text_color(theme.text)
+                        .child("启用定时任务"),
+                )
+                .child(render_codex_switch(
+                    "btn-sched-modal-toggle-enabled",
+                    state.enabled,
+                    theme,
+                    |this, _, _, cx| {
+                        this.toggle_scheduled_task_modal_enabled(cx);
+                        cx.stop_propagation();
+                    },
+                    cx,
+                )),
+        );
+
+        // 8. Low-key 1-line CLI Utility Bar + optional expandable preview
+        adv_panel = adv_panel.child(
+            div()
+                .w_full()
+                .pt(px(2.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(2.))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("btn-sched-copy-cli")
+                                .px(px(4.))
+                                .py(px(3.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(font_px)
+                                .text_color(if state.cli_copied {
+                                    theme.good
+                                } else {
+                                    theme.text_faint
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_scheduled_task_modal_cli_command(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if state.cli_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Terminal.path()
+                                        })
+                                        .size(px(13.))
+                                        .text_color(if state.cli_copied {
+                                            theme.good
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .flex_shrink_0(),
+                                )
+                                .child(if state.cli_copied {
+                                    "已复制"
+                                } else {
+                                    "复制等效 CLI 命令"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-sched-preview-cli")
+                                .px(px(4.))
+                                .py(px(3.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(font_px)
+                                .text_color(theme.text_faint)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_scheduled_task_modal_cli_preview(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(if state.cli_preview_open { "收起" } else { "预览" })
+                                .child(
+                                    svg()
+                                        .path(if state.cli_preview_open {
+                                            IconName::ChevronUp.path()
+                                        } else {
+                                            IconName::ChevronDown.path()
+                                        })
+                                        .size(px(13.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                )
+                .when_some(cli_preview_text, |col, cmd| {
+                    col.child(
+                        div()
+                            .id("sched-modal-cli-preview")
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .overflow_x_scroll()
+                            .whitespace_nowrap()
+                            .font(theme.fonts.mono_font.clone())
+                            .text_size(font_px)
+                            .text_color(theme.text_muted)
+                            .child(cmd),
+                    )
+                }),
+        );
+    }
+
+    // Build OS Sync Error Strip (pinned right above footer when present)
+    let sync_error_strip = state.sync_error_summary.clone().map(|summary| {
+        let detail = state.sync_error_detail.clone();
+        let detail_open = state.sync_detail_open;
+        let saving = state.saving;
+        div()
+            .id("sched-modal-sync-error-bar")
+            .flex_shrink_0()
+            .mx(px(layout.body_pad_x))
+            .mt(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(theme.r_shell)
+            .bg(theme.bad.opacity(0.11))
+            .border_1()
+            .border_color(theme.bad.opacity(0.30))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(theme.bad)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.bad_ink)
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(detail.is_some(), |acts| {
+                                acts.child(
+                                    div()
+                                        .id("btn-sched-sync-detail")
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(theme.r_control)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.bad.opacity(0.16)))
+                                        .text_size(font_px)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.bad_ink)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_scheduled_task_modal_sync_detail(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(if detail_open { "收起" } else { "详情" }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-sched-sync-retry")
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(theme.r_control)
+                                    .when(!saving, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| s.bg(theme.bad.opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_scheduled_task_modal(cx);
+                                                cx.stop_propagation();
+                                            }))
+                                    })
+                                    .text_size(font_px)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if saving {
+                                        theme.bad_ink.opacity(0.55)
+                                    } else {
+                                        theme.bad_ink
+                                    })
+                                    .child(if saving { "同步中…" } else { "重试" }),
+                            ),
+                    ),
+            )
+            .when(detail_open, |bar| {
+                bar.when_some(detail, |bar, text| {
+                    bar.child(
+                        div()
+                            .w_full()
+                            .pt(px(5.))
+                            .border_t_1()
+                            .border_color(theme.bad.opacity(0.28))
+                            .font(theme.fonts.mono_font.clone())
+                            .text_size(font_px)
+                            .text_color(theme.text_muted)
+                            .child(text),
+                    )
+                })
+            })
+    });
+
+    // Build Footer (edit left actions + pill right actions, responsive stacking on narrow widths)
+    let edit_left_actions = is_editing.then(|| {
+        let run_disabled = is_dirty || state.saving;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("btn-sched-modal-run-once")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded_full()
+                    .text_size(font_px)
+                    .text_color(if run_disabled {
+                        theme.text_ghost.opacity(0.72)
+                    } else {
+                        theme.text_muted
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if run_disabled {
+                            "请先保存修改后再运行"
+                        } else {
+                            "按已保存配置立即运行一次"
+                        })
+                        .build(window, cx)
+                    })
+                    .when(!run_disabled, |btn| {
+                        btn.cursor_pointer()
+                            .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_run_scheduled_task_once_from_modal(cx);
+                                cx.stop_propagation();
+                            }))
+                    })
+                    .child("运行一次"),
+            )
+            .child(
+                div()
+                    .id("btn-sched-modal-delete")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bad.opacity(0.11)).text_color(theme.bad))
+                    .text_size(font_px)
+                    .text_color(theme.text_muted)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_delete_scheduled_task_from_modal(cx);
+                        cx.stop_propagation();
+                    }))
+                    .child("删除"),
+            )
+    });
+
+    let right_pills = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(10.))
+        .child(
+            div()
+                .id("btn-sched-modal-cancel")
+                .h(px(36.))
+                .px(px(18.))
+                .rounded_full()
+                .bg(theme.hover)
+                .hover(|s| s.bg(theme.active))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(font_px)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_scheduled_task_modal(cx);
+                    cx.stop_propagation();
+                }))
+                .child("取消"),
+        )
+        .child(
+            div()
+                .id("btn-sched-modal-save")
+                .h(px(36.))
+                .px(px(20.))
+                .rounded_full()
+                .bg(if can_submit {
+                    theme.ink
+                } else {
+                    theme.ink.opacity(0.38)
+                })
+                .when(can_submit, |btn| {
+                    btn.cursor_pointer()
+                        .hover(|s| s.opacity(0.88))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_scheduled_task_modal(cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(font_px)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.ink_fg)
+                .child(submit_label),
+        );
+
+    let footer = div()
+        .id("sched-modal-footer")
+        .flex_shrink_0()
+        .px(px(layout.body_pad_x))
+        .pt(px(14.))
+        .pb(px(layout.footer_pad_bottom))
+        .flex()
+        .when(layout.footer_stacked && is_editing, |f| {
+            f.flex_col().items_stretch().gap(px(10.))
+        })
+        .when(!(layout.footer_stacked && is_editing), |f| {
+            f.flex_row().items_center().justify_between().gap(px(12.))
+        })
+        .when_some(edit_left_actions, |f, left| f.child(left))
+        .child(
+            div()
+                .when(!(layout.footer_stacked && is_editing), |r| r.ml_auto())
+                .flex()
+                .justify_end()
+                .child(right_pills),
+        );
+
+    div()
+        .id("scheduled-task-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(theme.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(layout.outer_pad_x))
+        .py(px(layout.outer_pad_y))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_scheduled_task_modal(cx);
+        }))
+        .child(
+            div()
+                .id("scheduled-task-modal-card")
+                .relative()
+                .w(px(layout.modal_w))
+                .max_w_full()
+                .max_h(px(layout.modal_max_h))
+                .rounded(theme.r_dock)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line)
+                .shadow(theme.sh_overlay.clone())
+                .overflow_hidden()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                // Subtle 1px top highlight edge (`glass_edge`)
+                .child(div().h(px(1.)).w_full().bg(theme.glass_edge).flex_shrink_0())
+                // Fixed Minimal Header
+                .child(
+                    div()
+                        .id("sched-modal-header")
+                        .flex_shrink_0()
+                        .px(px(layout.body_pad_x))
+                        .pt(px(layout.header_pad_top))
+                        .pb(px(12.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(title_font_px)
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child(if is_editing {
-                                    "编辑系统级定时任务"
+                                    "编辑定时任务"
                                 } else {
-                                    "新建系统级定时任务"
+                                    "设置定时任务"
                                 }),
                         )
                         .child(
                             div()
                                 .id("btn-close-scheduled-task-modal")
-                                .size(px(28.))
-                                .rounded(theme.r_control)
+                                .size(px(30.))
+                                .rounded_full()
+                                .flex_shrink_0()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
+                                .hover(|s| s.bg(theme.subtle_fill()))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_scheduled_task_modal(cx);
+                                    cx.stop_propagation();
                                 }))
                                 .child(
                                     svg()
                                         .path(IconName::X.path())
-                                        .size(px(14.))
+                                        .size(px(15.))
                                         .text_color(theme.text_muted),
                                 ),
                         ),
                 )
-                // Form body
+                // Scrollable Body (`flex_1 min_h_0 overflow_y_scroll`)
                 .child(
                     div()
                         .id("scheduled-task-modal-body")
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_y_scroll()
-                        .p(px(18.))
+                        .px(px(layout.body_pad_x))
+                        .pt(px(2.))
+                        .pb(px(6.))
                         .flex()
                         .flex_col()
-                        .gap(px(12.))
-                        // Name
+                        // 1. Primary Prompt Textarea
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(font_px)
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("任务名称"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(theme.r_control)
-                                        .bg(theme.inset)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .child(
-                                            Input::new(name_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .text_size(font_px),
-                                        ),
-                                ),
-                        )
-                        // Workspace + Harness pickers
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(font_px)
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("目标工作区与执行引擎"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.))
-                                        .children(store.workspaces.iter().map(|ws| {
-                                            let active = ws.id == state.workspace_id;
-                                            let ws_id = ws.id.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "sched-modal-ws-{}",
-                                                    ws.id
-                                                )))
-                                                .px(px(10.))
-                                                .py(px(4.))
-                                                .rounded(theme.r_control)
-                                                .border_1()
-                                                .border_color(if active {
-                                                    theme.brand
-                                                } else {
-                                                    theme.line
-                                                })
-                                                .bg(if active {
-                                                    theme.accent_soft
-                                                } else {
-                                                    theme.panel
-                                                })
-                                                .cursor_pointer()
-                                                .text_size(font_px)
-                                                .text_color(theme.text)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_scheduled_task_modal_workspace(
-                                                        ws_id.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(ws.name.clone())
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.))
-                                        .children(
-                                            [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::Pi]
-                                                .into_iter()
-                                                .map(|h| {
-                                                    let active = h == state.harness;
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "sched-modal-harness-{}",
-                                                            h.code()
-                                                        )))
-                                                        .px(px(12.))
-                                                        .py(px(4.))
-                                                        .rounded(theme.r_control)
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            theme.brand
-                                                        } else {
-                                                            theme.line
-                                                        })
-                                                        .bg(if active {
-                                                            theme.accent_soft
-                                                        } else {
-                                                            theme.panel
-                                                        })
-                                                        .cursor_pointer()
-                                                        .text_size(font_px)
-                                                        .text_color(theme.text)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.set_scheduled_task_modal_harness(
-                                                                    h, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(h.label())
-                                                }),
-                                        ),
-                                ),
-                        )
-                        // Schedule mode + value
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(font_px)
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("调度周期（自动同步至系统原生任务调度器）"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.))
-                                        .children(ScheduledTaskModalMode::ALL.into_iter().map(
-                                            |mode| {
-                                                let active = mode == state.schedule_mode;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "sched-modal-mode-{mode:?}"
-                                                    )))
-                                                    .px(px(10.))
-                                                    .py(px(4.))
-                                                    .rounded(theme.r_control)
-                                                    .border_1()
-                                                    .border_color(if active {
-                                                        theme.brand
-                                                    } else {
-                                                        theme.line
-                                                    })
-                                                    .bg(if active {
-                                                        theme.accent_soft
-                                                    } else {
-                                                        theme.panel
-                                                    })
-                                                    .cursor_pointer()
-                                                    .text_size(font_px)
-                                                    .text_color(theme.text)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.set_scheduled_task_modal_mode(
-                                                                mode, window, cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(mode.label())
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(theme.r_control)
-                                        .bg(theme.inset)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .child(
-                                            Input::new(schedule_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .text_size(font_px),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(font_px)
-                                        .text_color(theme.text_muted)
-                                        .child(state.schedule_mode.input_hint()),
-                                )
-                                .when(state.schedule_mode == ScheduledTaskModalMode::Weekly, |box_el| {
-                                    box_el.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap(px(6.))
-                                            .children(ScheduleWeekday::ALL.into_iter().map(|wd| {
-                                                let selected = state.weekdays.contains(&wd);
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "sched-modal-wd-{}",
-                                                        wd.code()
-                                                    )))
-                                                    .px(px(10.))
-                                                    .py(px(4.))
-                                                    .rounded(theme.r_control)
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        theme.brand
-                                                    } else {
-                                                        theme.line
-                                                    })
-                                                    .bg(if selected {
-                                                        theme.accent_soft
-                                                    } else {
-                                                        theme.panel
-                                                    })
-                                                    .cursor_pointer()
-                                                    .text_size(font_px)
-                                                    .text_color(theme.text)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.toggle_scheduled_task_modal_weekday(
-                                                                wd, cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(wd.zh_short())
-                                            })),
-                                    )
-                                }),
-                        )
-                        // Prompt body
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(font_px)
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("定时执行提示词"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .py(px(8.))
-                                        .rounded(theme.r_control)
-                                        .bg(theme.inset)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .child(
-                                            Textarea::new(prompt_textarea)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .text_size(font_px),
-                                        ),
-                                ),
-                        )
-                        // Enable switch
-                        .child(
-                            div()
-                                .id("btn-sched-modal-toggle-enabled")
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(theme.r_control)
-                                .bg(theme.inset)
+                                .id("sched-modal-prompt-wrap")
+                                .w_full()
+                                .min_h(px(layout.prompt_min_h))
+                                .max_h(px(layout.prompt_max_h))
+                                .overflow_y_scroll()
+                                .rounded(theme.r_shell)
+                                .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.line)
+                                .px(px(14.))
+                                .py(px(10.))
+                                .child(
+                                    Textarea::new(props.prompt_textarea)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(font_px),
+                                ),
+                        )
+                        // 2. Core Schedule Grouped List Card
+                        .child(schedule_card)
+                        // 3. Single-Line Quiet Status Readout (turns soft red on invalid input)
+                        .child(
+                            div()
+                                .pt(px(8.))
+                                .px(px(4.))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("sched-modal-quiet-status")
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(font_px)
+                                        .text_color(if !sched_valid {
+                                            theme.bad
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .when(sched_valid && eval.can_peek, |s| {
+                                            s.cursor_pointer()
+                                                .hover(|h| h.text_color(theme.text_muted))
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("点击查看后续 2 次触发时间")
+                                                        .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_scheduled_task_modal_peek_runs(cx);
+                                                    cx.stop_propagation();
+                                                }))
+                                        })
+                                        .when(!sched_valid, |row| {
+                                            row.child(
+                                                div()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(theme.bad)
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .child(eval.status_line),
+                                        ),
+                                )
+                                .when(sched_valid && state.peek_next_runs, |wrap| {
+                                    wrap.when_some(eval.peek_line, |w, peek| {
+                                        w.child(
+                                            div()
+                                                .pl(px(11.))
+                                                .font_features(theme.tabular_nums())
+                                                .text_size(font_px)
+                                                .text_color(theme.text_ghost)
+                                                .child(peek),
+                                        )
+                                    })
+                                }),
+                        )
+                        // 4. Collapsible Advanced Toggle Row (Default Collapsed)
+                        .child(
+                            div()
+                                .id("btn-sched-modal-adv-toggle")
+                                .mt(px(14.))
+                                .w_full()
+                                .px(px(2.))
+                                .py(px(4.))
                                 .cursor_pointer()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.))
-                                .text_size(font_px)
-                                .text_color(theme.text)
+                                .justify_between()
+                                .gap(px(12.))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_scheduled_task_modal_enabled(cx);
+                                    this.toggle_scheduled_task_modal_advanced(cx);
+                                    cx.stop_propagation();
                                 }))
                                 .child(
-                                    svg()
-                                        .path(if enabled_now {
-                                            IconName::SquareCheck.path()
-                                        } else {
-                                            IconName::Square.path()
-                                        })
-                                        .size(px(16.))
-                                        .text_color(if enabled_now {
-                                            theme.brand
-                                        } else {
-                                            theme.text_muted
-                                        }),
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(font_px)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("高级")
+                                        .child(
+                                            svg()
+                                                .path(if state.advanced_open {
+                                                    IconName::ChevronUp.path()
+                                                } else {
+                                                    IconName::ChevronDown.path()
+                                                })
+                                                .size(px(14.))
+                                                .text_color(theme.text_faint),
+                                        ),
                                 )
-                                .child(if enabled_now {
-                                    "已启用（保存后自动注册至系统原生任务调度器，程序关闭后仍按时触发）"
-                                } else {
-                                    "已暂停（保存后从系统调度器移除，不自动执行）"
+                                .when(!state.advanced_open, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_right()
+                                            .text_size(font_px)
+                                            .text_color(theme.text_ghost)
+                                            .child(adv_summary),
+                                    )
                                 }),
                         )
-                        // Validation / error feedback
+                        // 5. Expanded Advanced Rows
+                        .when(state.advanced_open, |body| body.child(adv_panel))
+                        // Optional validation/transient feedback fallback
                         .when_some(state.feedback.clone(), |body, (ok, msg)| {
                             body.child(
                                 div()
+                                    .mt(px(8.))
                                     .px(px(10.))
                                     .py(px(6.))
                                     .rounded(theme.r_control)
                                     .bg(if ok {
-                                        theme.good.opacity(0.15)
+                                        theme.good.opacity(0.12)
                                     } else {
-                                        theme.bad.opacity(0.16)
+                                        theme.bad.opacity(0.11)
                                     })
                                     .border_1()
-                                    .border_color(if ok { theme.good } else { theme.bad })
+                                    .border_color(if ok {
+                                        theme.good.opacity(0.35)
+                                    } else {
+                                        theme.bad.opacity(0.35)
+                                    })
                                     .text_size(font_px)
                                     .text_color(if ok { theme.good_ink } else { theme.bad_ink })
                                     .child(msg),
                             )
                         }),
                 )
-                // Footer actions
-                .child(
-                    div()
-                        .px(px(18.))
-                        .py(px(12.))
-                        .border_t_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .when_some(delete_id, |foot, tid| {
-                            foot.child(
-                                div()
-                                    .id("btn-sched-modal-delete")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.bad)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .text_size(font_px)
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(on_bad_fg)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_scheduled_task(tid.clone(), cx);
-                                        this.close_scheduled_task_modal(cx);
-                                    }))
-                                    .child("删除任务"),
-                            )
-                        })
-                        .when_some(run_id, |foot, tid| {
-                            foot.child(
-                                div()
-                                    .id("btn-sched-modal-run-now")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.panel)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .text_size(font_px)
-                                    .text_color(theme.text)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_scheduled_task_now(tid.clone(), cx);
-                                        this.close_scheduled_task_modal(cx);
-                                    }))
-                                    .child("立即运行"),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("btn-sched-modal-cancel")
-                                .px(px(14.))
-                                .py(px(6.))
-                                .rounded(theme.r_control)
-                                .bg(theme.panel)
-                                .border_1()
-                                .border_color(theme.line)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .text_size(font_px)
-                                .text_color(theme.text)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_scheduled_task_modal(cx);
-                                }))
-                                .child("取消"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-sched-modal-save")
-                                .px(px(16.))
-                                .py(px(6.))
-                                .rounded(theme.r_control)
-                                .bg(theme.brand)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.brand_hover))
-                                .text_size(font_px)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.brand_fg)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_scheduled_task_modal(cx);
-                                }))
-                                .child("保存并同步"),
-                        ),
-                ),
+                // Pinned Single-Line OS Sync Failure Strip (Above Footer)
+                .children(sync_error_strip)
+                // Fixed Minimal Pill Footer
+                .child(footer)
+                // Inline Confirm Sheet Overlay (Dirty Discard / FullAuto / RunOnce / Delete)
+                .when_some(state.confirm_sheet, |card, kind| {
+                    card.child(render_inline_confirm_sheet(
+                        theme,
+                        kind,
+                        font_px,
+                        title_font_px,
+                        cx,
+                    ))
+                }),
         )
 }
 
@@ -2012,5 +5703,500 @@ mod tests {
             parse_scheduled_task_modal_spec(ScheduledTaskModalMode::Daily, "25:99", &wds, UTC8)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wo_224_minimal_state_machine_6_modes_tolerant_time_and_validation_errors() {
+        // 2026-12-25 is Friday 08:30 +08:00
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+
+        // 6 repeat modes
+        assert_eq!(ScheduledTaskModalMode::ALL.len(), 6);
+        assert_eq!(
+            ScheduledTaskModalMode::from_spec(&ScheduleSpec::Weekly {
+                weekdays: vec![
+                    ScheduleWeekday::Mon,
+                    ScheduleWeekday::Tue,
+                    ScheduleWeekday::Wed,
+                    ScheduleWeekday::Thu,
+                    ScheduleWeekday::Fri,
+                ],
+                hour: 9,
+                minute: 0,
+            }),
+            ScheduledTaskModalMode::Workdays
+        );
+        assert_eq!(
+            ScheduledTaskModalMode::from_spec(&ScheduleSpec::Weekly {
+                weekdays: vec![ScheduleWeekday::Mon, ScheduleWeekday::Thu],
+                hour: 9,
+                minute: 0,
+            }),
+            ScheduledTaskModalMode::Weekly
+        );
+
+        // Tolerant HH:MM normalization
+        assert_eq!(
+            parse_and_normalize_hh_mm("9:00").unwrap(),
+            (9, 0, "09:00".to_string())
+        );
+        assert_eq!(
+            parse_and_normalize_hh_mm("09：30").unwrap(),
+            (9, 30, "09:30".to_string())
+        );
+        assert_eq!(
+            parse_and_normalize_hh_mm("０８：０５").unwrap(),
+            (8, 5, "08:05".to_string())
+        );
+        assert!(parse_and_normalize_hh_mm("24:00").is_err());
+        assert!(parse_and_normalize_hh_mm("9:5").is_err());
+
+        // Auto-extracted task name <= 24 chars
+        assert_eq!(extract_auto_task_name("   \n  "), None);
+        assert_eq!(
+            extract_auto_task_name("# 每天巡检 CI 构建状态\n第二行").as_deref(),
+            Some("每天巡检 CI 构建状态")
+        );
+        let long = extract_auto_task_name("一二三四五六七八九十一二三四五六七八九十一二三四五六七八").unwrap();
+        assert_eq!(long.chars().count(), 24);
+
+        // Live evaluation uses compute_upcoming_runs_at_ms + format_schedule_spec_summary
+        let mut state = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Agy,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        state.time_draft = "9:00".into();
+        let ev = state.evaluate_schedule(now, UTC8);
+        assert!(ev.spec.is_ok());
+        assert_eq!(ev.upcoming_runs.len(), 3);
+        assert!(ev.status_line.contains("下次运行：今天 09:00"));
+        assert!(ev.status_line.contains("每天 09:00"));
+        assert!(ev.can_peek);
+        assert!(ev.peek_line.as_deref().is_some_and(|p| p.contains("明天 09:00")));
+
+        // Paused task readout stays informative
+        state.enabled = false;
+        let ev_paused = state.evaluate_schedule(now, UTC8);
+        assert!(ev_paused.status_line.starts_with("已暂停"));
+        state.enabled = true;
+
+        // Invalid cases: impossible calendar date 2027-02-29
+        state.switch_mode(ScheduledTaskModalMode::Once);
+        state.once_date_draft = "2027-02-29".into();
+        let ev_bad_date = state.evaluate_schedule(now, UTC8);
+        assert!(ev_bad_date.spec.is_err());
+        assert!(ev_bad_date.status_line.contains("2027-02-29"));
+        assert!(state.build_draft("检查构建", "", now, UTC8).is_err());
+
+        // Past once timestamp rejected
+        state.once_date_draft = "2026-12-25".into();
+        state.time_draft = "08:00".into();
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_err());
+
+        // Valid future leap day 2028-02-29 accepted
+        state.once_date_draft = "2028-02-29".into();
+        state.time_draft = "09:00".into();
+        let ev_leap = state.evaluate_schedule(now, UTC8);
+        assert!(ev_leap.spec.is_ok());
+        assert!(!ev_leap.can_peek);
+
+        // Out-of-range interval rejected (0 and > 7 days)
+        state.switch_mode(ScheduledTaskModalMode::Interval);
+        state.interval_value_draft = "0".into();
+        state.interval_unit = ScheduledIntervalUnit::Hours;
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_err());
+        state.interval_value_draft = "8".into();
+        state.interval_unit = ScheduledIntervalUnit::Days;
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_err());
+        state.interval_value_draft = "7".into();
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_ok());
+
+        // Empty weekly weekdays rejected
+        state.switch_mode(ScheduledTaskModalMode::Weekly);
+        state.weekdays.clear();
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_err());
+
+        // Unsolvable cron (Feb 31) rejected
+        state.switch_mode(ScheduledTaskModalMode::Cron);
+        state.cron_expr_draft = "0 9 31 2 *".into();
+        assert!(state.evaluate_schedule(now, UTC8).spec.is_err());
+    }
+
+    #[test]
+    fn wo_224_non_destructive_mode_switching_preserves_all_drafts() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut state = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Codex,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        state.time_draft = "14:35".into();
+        state.switch_mode(ScheduledTaskModalMode::Interval);
+        state.interval_value_draft = "3".into();
+        state.interval_unit = ScheduledIntervalUnit::Hours;
+
+        state.switch_mode(ScheduledTaskModalMode::Once);
+        state.once_date_draft = "2027-06-15".into();
+
+        state.switch_mode(ScheduledTaskModalMode::Cron);
+        state.cron_expr_draft = "30 18 * * 5".into();
+
+        state.switch_mode(ScheduledTaskModalMode::Weekly);
+        state.weekdays = [ScheduleWeekday::Tue, ScheduleWeekday::Thu]
+            .into_iter()
+            .collect();
+
+        state.switch_mode(ScheduledTaskModalMode::Workdays);
+        state.switch_mode(ScheduledTaskModalMode::Daily);
+
+        // Every mode's draft survived non-destructively
+        assert_eq!(state.time_draft, "14:35");
+        assert_eq!(state.interval_value_draft, "3");
+        assert_eq!(state.interval_unit, ScheduledIntervalUnit::Hours);
+        assert_eq!(state.once_date_draft, "2027-06-15");
+        assert_eq!(state.cron_expr_draft, "30 18 * * 5");
+        assert_eq!(
+            state.weekdays,
+            [ScheduleWeekday::Tue, ScheduleWeekday::Thu]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn wo_224_edit_roundtrip_preserves_model_thinking_permission_and_fallbacks() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut store = WorkbenchStore::with_demo_data();
+        store.available_models.push(ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            harness: HarnessKind::Agy,
+            context_window_tokens: Some(1_000_000),
+            supports_image: Some(true),
+            supported_thinking_levels: vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh,
+            ],
+        });
+        store.available_models.push(ModelOption {
+            id: "gpt-6.1-terra".into(),
+            label: "GPT-6.1 Terra".into(),
+            harness: HarnessKind::Codex,
+            context_window_tokens: Some(200_000),
+            supports_image: Some(true),
+            supported_thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::Low],
+        });
+
+        let mut record = sample_record(Some(ScheduledRunStatus::Succeeded), None);
+        record.harness = HarnessKind::Agy;
+        record.model_id = Some("gemini-4-neon".into());
+        record.thinking_level = Some(ThinkingLevel::XHigh);
+        record.permission_mode = Some("plan".into());
+        record.fallback_models = vec![
+            ScheduledTaskFallbackTarget {
+                harness: HarnessKind::Pi,
+                model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            },
+            ScheduledTaskFallbackTarget {
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        ];
+        record.fallback_triggers = vec![
+            ScheduledTaskFallbackTrigger::RateLimit,
+            ScheduledTaskFallbackTrigger::QuotaExhausted,
+        ];
+        record.spec = ScheduleSpec::Weekly {
+            weekdays: vec![
+                ScheduleWeekday::Mon,
+                ScheduleWeekday::Tue,
+                ScheduleWeekday::Wed,
+                ScheduleWeekday::Thu,
+                ScheduleWeekday::Fri,
+            ],
+            hour: 9,
+            minute: 15,
+        };
+
+        let mut modal = ScheduledTaskModalState::from_record(&record, now, UTC8);
+        assert_eq!(modal.schedule_mode, ScheduledTaskModalMode::Workdays);
+        assert_eq!(modal.time_draft, "09:15");
+        assert_eq!(modal.model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(modal.thinking_level, Some(ThinkingLevel::XHigh));
+        assert_eq!(modal.permission_mode, Some(DefaultApprovalMode::PlanOnly));
+        assert!(modal.fallback_enabled);
+        assert_eq!(modal.fallback_models.len(), 2);
+        assert_eq!(modal.fallback_triggers.len(), 2);
+        assert!(!modal.is_dirty(&record.prompt, &record.name));
+
+        // Round-trip build_draft preserves every single field losslessly
+        let draft = modal
+            .build_draft(&record.prompt, &record.name, now, UTC8)
+            .expect("roundtrip draft");
+        assert_eq!(draft.id.as_deref(), Some("sched-test-1"));
+        assert_eq!(draft.harness, HarnessKind::Agy);
+        assert_eq!(draft.model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(draft.thinking_level, Some(ThinkingLevel::XHigh));
+        assert_eq!(draft.permission_mode.as_deref(), Some("plan"));
+        assert_eq!(draft.fallback_models, record.fallback_models);
+        assert_eq!(draft.fallback_triggers, record.fallback_triggers);
+        assert_eq!(draft.spec, record.spec);
+
+        // Collapsed summary includes workspace, model, thinking, and fallback indicator
+        let summary = modal.collapsed_advanced_summary(&store);
+        assert!(summary.contains("Gemini 4 Neon"));
+        assert!(summary.contains("极高"));
+        assert!(summary.contains("↪"));
+        assert!(summary.contains("+1"));
+
+        // Switching to a model supporting only [Off, Low] clamps XHigh automatically
+        let allowed_terra =
+            store.available_thinking_levels_for_model(HarnessKind::Codex, Some("gpt-6.1-terra"));
+        modal.select_model(
+            HarnessKind::Codex,
+            Some("gpt-6.1-terra".into()),
+            &allowed_terra,
+        );
+        assert_eq!(modal.thinking_level, Some(ThinkingLevel::Off));
+
+        // Untouched custom CLI permission string is preserved verbatim on edit
+        let mut custom_perm_rec = record.clone();
+        custom_perm_rec.permission_mode = Some("custom-cli-mode".into());
+        let custom_modal = ScheduledTaskModalState::from_record(&custom_perm_rec, now, UTC8);
+        let custom_draft = custom_modal
+            .build_draft(&custom_perm_rec.prompt, &custom_perm_rec.name, now, UTC8)
+            .expect("custom perm draft");
+        assert_eq!(
+            custom_draft.permission_mode.as_deref(),
+            Some("custom-cli-mode")
+        );
+    }
+
+    #[test]
+    fn wo_224_adaptive_layout_geometry_across_all_viewport_sizes_and_font_floor() {
+        let cases = [
+            // (vw, vh, expected_w, expected_max_h, narrow, short, stacked)
+            (1440.0, 900.0, 504.0, 760.0, false, false, false),
+            (1366.0, 768.0, 504.0, 720.0, false, false, false),
+            (1024.0, 700.0, 504.0, 652.0, false, false, false),
+            (800.0, 600.0, 504.0, 552.0, false, false, false),
+            (520.0, 640.0, 488.0, 592.0, false, false, false),
+            (440.0, 600.0, 408.0, 552.0, true, false, false),
+            (400.0, 520.0, 368.0, 472.0, true, true, true),
+            (340.0, 380.0, 320.0, 360.0, true, true, true),
+        ];
+        for (vw, vh, exp_w, exp_h, exp_narrow, exp_short, exp_stacked) in cases {
+            let l = compute_scheduled_task_modal_layout(vw, vh, 12.0);
+            assert_eq!(l.modal_w, exp_w, "width mismatch at {vw}x{vh}");
+            assert_eq!(l.modal_max_h, exp_h, "max_h mismatch at {vw}x{vh}");
+            assert_eq!(l.compact_narrow, exp_narrow, "narrow mismatch at {vw}x{vh}");
+            assert_eq!(l.compact_short, exp_short, "short mismatch at {vw}x{vh}");
+            assert_eq!(
+                l.footer_stacked, exp_stacked,
+                "footer_stacked mismatch at {vw}x{vh}"
+            );
+            assert!((140.0..=250.0).contains(&l.picker_max_h));
+            // Readability floor: even if caller passed 12.0, font sizes stay >= 15.0px
+            assert!(l.font_size_px >= MIN_FONT_SIZE_DIP);
+            assert!(l.title_font_size_px >= 16.0);
+        }
+
+        // Defensive fallback on NaN / zero viewports
+        let fallback = compute_scheduled_task_modal_layout(f32::NAN, 0.0, 15.0);
+        assert_eq!(fallback.modal_w, 504.0);
+        assert_eq!(fallback.modal_max_h, 752.0);
+        assert!(fallback.font_size_px >= MIN_FONT_SIZE_DIP);
+    }
+
+    #[test]
+    fn wo_224_plan_a_default_permission_and_plan_b_dirty_run_once_guard() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+
+        // Plan A: new tasks default to AutoWorkspace across all 3 engines
+        let codex_new = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Codex,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        assert_eq!(
+            codex_new.permission_mode,
+            Some(DefaultApprovalMode::AutoWorkspace)
+        );
+        assert_eq!(
+            codex_new.effective_permission_mode().as_deref(),
+            Some("codex-auto")
+        );
+
+        let agy_new = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Agy,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        assert_eq!(
+            agy_new.effective_permission_mode().as_deref(),
+            Some("accept-edits")
+        );
+
+        let pi_new = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Pi,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        assert_eq!(
+            pi_new.effective_permission_mode().as_deref(),
+            Some("auto_workspace")
+        );
+        assert!(DefaultApprovalMode::FullAutoDangerous.is_dangerous());
+
+        // Plan B: edit modal starts clean (RunOnce allowed), any edit marks dirty (RunOnce gated)
+        let rec = sample_record(Some(ScheduledRunStatus::Succeeded), None);
+        let mut edit = ScheduledTaskModalState::from_record(&rec, now, UTC8);
+        assert!(!edit.is_dirty(&rec.prompt, &rec.name));
+        assert!(edit.is_dirty("修改后的提示词", &rec.name));
+        edit.time_draft = "10:30".into();
+        assert!(edit.is_dirty(&rec.prompt, &rec.name));
+        edit.mark_clean(&rec.prompt, &rec.name);
+        assert!(!edit.is_dirty(&rec.prompt, &rec.name));
+    }
+
+    #[test]
+    fn wo_224_os_sync_failure_keeps_modal_open_locks_id_and_sanitizes_diagnostics() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut modal = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Agy,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        assert_eq!(modal.editing_task_id, None);
+        modal.saving = true;
+
+        // Core saves to SQLite as `sched-locked-99`, but schtasks returns Access Denied with secret token
+        let mut failed_rec = sample_record(None, None);
+        failed_rec.id = "sched-locked-99".into();
+        failed_rec.os_sync_state = OsSyncState::Error;
+        failed_rec.os_sync_error = Some(
+            "schtasks /Create failed (0x80070005): Access is denied; Authorization: Bearer top_secret_xyz api_key=leak123".into(),
+        );
+
+        let outcome = modal.apply_upsert_receipt(&failed_rec, None, "巡检任务", "");
+        assert_eq!(outcome, ScheduledTaskUpsertOutcome::KeepOpenWithSyncError);
+        assert!(!modal.saving);
+        assert_eq!(modal.editing_task_id.as_deref(), Some("sched-locked-99"));
+        assert!(!modal.is_dirty("巡检任务", ""));
+        let summary = modal.sync_error_summary.as_deref().expect("sync error headline");
+        assert!(summary.contains("拒绝访问"));
+        let detail = modal.sync_error_detail.as_deref().expect("sync error detail");
+        assert!(detail.contains("sched-locked-99"));
+        assert!(!detail.contains("top_secret_xyz"));
+        assert!(!detail.contains("leak123"));
+        assert!(detail.contains("[REDACTED]"));
+
+        // Drift also keeps modal open
+        let mut drift_rec = failed_rec.clone();
+        drift_rec.os_sync_state = OsSyncState::Drift;
+        let outcome_drift = modal.apply_upsert_receipt(&drift_rec, None, "巡检任务", "");
+        assert_eq!(outcome_drift, ScheduledTaskUpsertOutcome::KeepOpenWithSyncError);
+
+        // Successful retry closes cleanly and clears error strip
+        let mut ok_rec = failed_rec;
+        ok_rec.os_sync_state = OsSyncState::Synced;
+        ok_rec.os_sync_error = None;
+        let outcome_ok = modal.apply_upsert_receipt(&ok_rec, None, "巡检任务", "");
+        assert_eq!(outcome_ok, ScheduledTaskUpsertOutcome::CloseCleanly);
+        assert_eq!(modal.sync_error_summary, None);
+        assert_eq!(modal.sync_error_detail, None);
+    }
+
+    #[test]
+    fn wo_224_equivalent_cli_command_and_workspace_pinning() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut store = WorkbenchStore::with_demo_data();
+        assert!(store.workspaces.len() >= 2);
+        let second_id = store.workspaces[1].id.clone();
+        store.active_workspace_id = second_id.clone();
+
+        // Active workspace is always pinned first
+        let sorted = sorted_workspaces_for_picker(&store, "");
+        assert_eq!(sorted[0].0.id, second_id);
+        assert!(sorted[0].1);
+
+        let mut modal = ScheduledTaskModalState::new_default(
+            second_id.clone(),
+            HarnessKind::Agy,
+            Some("gemini-4-neon".into()),
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        modal.switch_mode(ScheduledTaskModalMode::Workdays);
+        modal.fallback_enabled = true;
+        modal.fallback_models = vec![ScheduledTaskFallbackTarget {
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::High),
+        }];
+        let ps_cmd = modal.format_equivalent_cli_command(
+            "巡检构建",
+            "",
+            CliShellKind::PowerShell,
+            UTC8,
+        );
+        assert!(ps_cmd.starts_with("p4d-cli schedule create "));
+        assert!(ps_cmd.contains("--workdays 09:00"));
+        assert!(ps_cmd.contains("--harness agy"));
+        assert!(ps_cmd.contains("--model gemini-4-neon"));
+        assert!(ps_cmd.contains("--permission accept-edits"));
+        assert!(ps_cmd.contains("--fallback codex:gpt-5.3-codex:high"));
+
+        // Edit mode emits `update --task-id`
+        modal.editing_task_id = Some("sched-42".into());
+        let bash_cmd = modal.format_equivalent_cli_command(
+            "巡检构建",
+            "构建巡检",
+            CliShellKind::Bash,
+            UTC8,
+        );
+        assert!(bash_cmd.starts_with("p4d-cli schedule update --task-id sched-42 "));
+    }
+
+    #[test]
+    fn wo_224_source_enforces_min_font_size_dip_and_zero_white_glare() {
+        let src = include_str!("scheduled_tasks.rs");
+        let prod_src = src
+            .split("mod tests {")
+            .next()
+            .expect("production source before tests module");
+        // Strictly zero hardcoded pure white glare in production modal styling
+        assert!(!prod_src.contains("0xffffff"));
+        assert!(!prod_src.contains("0xFFFFFF"));
+        assert!(!prod_src.contains("#ffffff"));
+        assert!(!prod_src.contains("#FFFFFF"));
+        // Responsive clamping and MIN_FONT_SIZE_DIP floor live in module
+        assert!(prod_src.contains("MIN_FONT_SIZE_DIP"));
+        assert!(prod_src.contains("compute_scheduled_task_modal_layout"));
+        assert!(prod_src.contains("overflow_y_scroll"));
     }
 }

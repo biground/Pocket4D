@@ -1053,7 +1053,27 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
-                .scheduled_task_schedule_input
+                .scheduled_task_time_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_interval_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_date_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_cron_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .scheduled_task_ws_search_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1122,6 +1142,21 @@ impl WorkbenchShell {
             return;
         }
         let mods = &event.keystroke.modifiers;
+
+        // WO-224: Ctrl/Cmd+Enter submits the scheduled task modal when no confirm sheet is open.
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("enter")
+            && self
+                .scheduled_task_modal
+                .as_ref()
+                .is_some_and(|m| m.confirm_sheet.is_none() && !m.saving)
+        {
+            self.save_scheduled_task_modal(cx);
+            cx.stop_propagation();
+            return;
+        }
 
         // Ctrl+C / Cmd+C copies the window selection only when no text input has focus.
         if (mods.control || mods.platform)
@@ -3921,7 +3956,11 @@ impl Render for WorkbenchShell {
         let scheduled_tasks_section_collapsed = self.scheduled_tasks_section_collapsed;
         let scheduled_task_modal = self.scheduled_task_modal.as_ref();
         let scheduled_task_name_input = &self.scheduled_task_name_input;
-        let scheduled_task_schedule_input = &self.scheduled_task_schedule_input;
+        let scheduled_task_time_input = &self.scheduled_task_time_input;
+        let scheduled_task_interval_input = &self.scheduled_task_interval_input;
+        let scheduled_task_date_input = &self.scheduled_task_date_input;
+        let scheduled_task_cron_input = &self.scheduled_task_cron_input;
+        let scheduled_task_ws_search_input = &self.scheduled_task_ws_search_input;
         let scheduled_task_prompt_textarea = &self.scheduled_task_prompt_textarea;
         let right_files = &self.right_files;
         let core_error = self.last_core_error.as_deref();
@@ -4632,15 +4671,23 @@ impl Render for WorkbenchShell {
                     cx,
                 ))
             })
-            // Root-level system scheduled-task create/edit modal (`WO-159`)
+            // Root-level Codex-minimal adaptive scheduled-task create/edit modal (`WO-224`)
             .when_some(scheduled_task_modal, |root, modal_state| {
                 root.child(crate::sidebar::render_scheduled_task_modal(
                     &theme,
-                    store,
-                    modal_state,
-                    scheduled_task_name_input,
-                    scheduled_task_schedule_input,
-                    scheduled_task_prompt_textarea,
+                    crate::sidebar::ScheduledTaskModalProps {
+                        store,
+                        state: modal_state,
+                        prompt_textarea: scheduled_task_prompt_textarea,
+                        name_input: scheduled_task_name_input,
+                        time_input: scheduled_task_time_input,
+                        interval_input: scheduled_task_interval_input,
+                        date_input: scheduled_task_date_input,
+                        cron_input: scheduled_task_cron_input,
+                        ws_search_input: scheduled_task_ws_search_input,
+                        viewport_w: vw,
+                        viewport_h: vh,
+                    },
                     cx,
                 ))
             })

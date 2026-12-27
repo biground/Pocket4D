@@ -2864,9 +2864,12 @@ impl WorkbenchShell {
                         }
                     }
                 }
-                if operation == "UpsertScheduledTask" {
+                if matches!(
+                    operation.as_str(),
+                    "UpsertScheduledTask" | "UpsertScheduledTaskWithOptions"
+                ) {
                     if let Some(modal) = self.scheduled_task_modal.as_mut() {
-                        modal.feedback = Some((false, message.clone()));
+                        modal.apply_save_error(&message);
                     } else {
                         self.show_toast(
                             crate::theme::ToastTone::Error,
@@ -3179,9 +3182,61 @@ impl WorkbenchShell {
                     false
                 }
             }
+            CoreEvent::ScheduledTaskUpserted {
+                task,
+                triggered_run: _,
+                trigger_error,
+            } => {
+                if let Some(existing) = self
+                    .store
+                    .scheduled_tasks
+                    .iter_mut()
+                    .find(|t| t.id == task.id)
+                {
+                    *existing = task.clone();
+                } else {
+                    self.store.scheduled_tasks.push(task.clone());
+                }
+                let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+                let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
+                let is_relevant = self.scheduled_task_modal.as_ref().is_some_and(|m| {
+                    m.saving || m.editing_task_id.as_deref() == Some(task.id.as_str())
+                });
+                if is_relevant {
+                    let was_editing = self
+                        .scheduled_task_modal
+                        .as_ref()
+                        .is_some_and(|m| m.editing_task_id.is_some());
+                    let outcome = self
+                        .scheduled_task_modal
+                        .as_mut()
+                        .expect("checked relevant modal")
+                        .apply_upsert_receipt(
+                            &task,
+                            trigger_error.as_deref(),
+                            &prompt,
+                            &custom_name,
+                        );
+                    if outcome == crate::sidebar::ScheduledTaskUpsertOutcome::CloseCleanly {
+                        self.force_close_scheduled_task_modal(cx);
+                        let msg = if was_editing {
+                            if task.enabled {
+                                "已保存并同步系统调度"
+                            } else {
+                                "已保存更改（已暂停）"
+                            }
+                        } else if task.enabled {
+                            "定时任务已创建并启用"
+                        } else {
+                            "定时任务已保存为暂停"
+                        };
+                        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                    }
+                }
+                true
+            }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
-            | CoreEvent::ScheduledTaskUpserted { .. }
             | CoreEvent::ShutdownComplete => false,
         }
     }

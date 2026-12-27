@@ -8446,3 +8446,30 @@ fn wo_134_ctrl_enter_bypasses_running_queue_without_hint() {
     let composer_src = include_str!("../composer/mod.rs");
     assert!(composer_src.contains("this.enqueue_composer_draft(window, cx)"));
 }
+
+#[test]
+fn wo_224_scheduled_task_modal_wiring_and_receipt_contract() {
+    let layout_mod_src = include_str!("mod.rs");
+    let events_src = include_str!("events.rs");
+    let view_src = include_str!("view.rs");
+
+    // 1. Save submits UpsertScheduledTaskWithOptions and waits for authoritative receipt (no blind close)
+    assert!(layout_mod_src.contains("UiCommand::UpsertScheduledTaskWithOptions"));
+    assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::DiscardChanges"));
+    assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::FullAutoPermission"));
+    assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::RunOnce"));
+    assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::DeleteTask"));
+    assert!(layout_mod_src.contains("ta.focus(window, cx)"));
+
+    // 2. Events routes CoreEvent::ScheduledTaskUpserted and UpsertScheduledTaskWithOptions errors
+    assert!(events_src.contains("CoreEvent::ScheduledTaskUpserted"));
+    assert!(events_src.contains("apply_upsert_receipt"));
+    assert!(events_src.contains("UpsertScheduledTaskWithOptions"));
+    assert!(events_src.contains("apply_save_error"));
+
+    // 3. View passes live viewport dimensions for responsive sizing and handles Ctrl/Cmd+Enter
+    assert!(view_src.contains("ScheduledTaskModalProps"));
+    assert!(view_src.contains("viewport_w: vw"));
+    assert!(view_src.contains("viewport_h: vh"));
+    assert!(view_src.contains("self.save_scheduled_task_modal(cx)"));
+}

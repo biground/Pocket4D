@@ -33,8 +33,10 @@ pub use peer_panel::{
     remote_host_accent_color, render_peer_manager_modal, resolve_sidebar_host_filter,
 };
 pub use scheduled_tasks::{
-    ScheduledTaskModalMode, ScheduledTaskModalState, parse_scheduled_task_modal_spec,
-    render_scheduled_task_modal, render_scheduled_task_session_banner,
+    ScheduledIntervalUnit, ScheduledTaskConfirmKind, ScheduledTaskModalMode,
+    ScheduledTaskModalPicker, ScheduledTaskModalProps, ScheduledTaskModalState,
+    ScheduledTaskUpsertOutcome, default_cli_shell_kind, extract_auto_task_name,
+    parse_and_normalize_hh_mm, render_scheduled_task_modal, render_scheduled_task_session_banner,
     render_scheduled_tasks_section, should_mark_thread_unread_on_turn_finish,
 };
 #[cfg(test)]
