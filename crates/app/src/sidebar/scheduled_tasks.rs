@@ -10,6 +10,7 @@
 //! - Every text element in this module strictly enforces the global `>= 15px` floor.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -213,13 +214,52 @@ pub enum ScheduledTaskConfirmKind {
     DeleteTask,
 }
 
-/// Outcome returned when applying a [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-224`).
+/// Outcome returned when applying a [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-224`/`R-224`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduledTaskUpsertOutcome {
-    /// Task persisted and OS scheduler synced cleanly — close the modal.
+    /// Receipt belongs to an external or unrelated task — ignore in the modal.
+    IgnoredExternalReceipt,
+    /// Task persisted and OS scheduler synced cleanly with no newer local edits — close the modal.
     CloseCleanly,
+    /// Task persisted cleanly, but the user kept editing while save was in flight — stay open dirty.
+    KeepOpenWithNewEdits,
     /// Task persisted locally (ID now locked) but OS sync failed or drifted — stay open.
     KeepOpenWithSyncError,
+}
+
+/// Immutable snapshot of all user-editable modal fields used for dirty detection and
+/// save-in-flight submission isolation (`R-224` R224-02).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScheduledTaskModalDirtySnapshot {
+    pub fingerprint: String,
+}
+
+static MODAL_SCHEDULE_TASK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a deterministic-charset (`[a-z0-9-]`, <= 64 chars) task ID before dispatching a new
+/// task upsert so the modal can match its own [`CoreEvent::ScheduledTaskUpserted`] receipt (`R-224`).
+pub fn generate_modal_scheduled_task_id(now_ms: i64) -> String {
+    let seq = MODAL_SCHEDULE_TASK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts = now_ms.max(0) as u64;
+    format!("sched-{ts:x}-{pid:x}-{seq}")
+}
+
+/// Formats the honest post-upsert success toast distinguishing `OsSyncState::Pending` (`R-224` R224-09).
+pub fn format_upsert_success_toast(task: &ScheduledTaskRecord, was_editing: bool) -> &'static str {
+    if task.os_sync_state == OsSyncState::Pending {
+        "定时任务已保存（后台系统同步待确认）"
+    } else if was_editing {
+        if task.enabled {
+            "已保存并同步系统调度"
+        } else {
+            "已保存更改（已暂停）"
+        }
+    } else if task.enabled {
+        "定时任务已创建并启用"
+    } else {
+        "定时任务已保存为暂停"
+    }
 }
 
 /// Pure responsive layout geometry computed from `(viewport_w, viewport_h)` (`WO-224`).
@@ -336,12 +376,14 @@ pub struct ScheduledTaskModalState {
     pub active_picker: Option<ScheduledTaskModalPicker>,
     pub confirm_sheet: Option<ScheduledTaskConfirmKind>,
 
-    // Save / OS sync confirmation loop & dirty-form tracking
+    // Save / OS sync confirmation loop & dirty-form tracking (`R-224` R224-02)
     pub saving: bool,
+    pub pending_save_task_id: Option<String>,
+    pub pending_save_snapshot: Option<ScheduledTaskModalDirtySnapshot>,
     pub sync_error_summary: Option<String>,
     pub sync_error_detail: Option<String>,
     pub sync_detail_open: bool,
-    pub baseline_fingerprint: String,
+    pub baseline_snapshot: ScheduledTaskModalDirtySnapshot,
     pub feedback: Option<(bool, String)>,
 }
 
@@ -561,12 +603,21 @@ pub fn sanitize_sync_error_text(raw: &str) -> String {
     let mut redact_next = false;
     for token in collapsed.split_whitespace() {
         let lower = token.to_ascii_lowercase();
+        let stripped = lower.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | ':'));
         if redact_next {
-            sanitized.push("[REDACTED]".to_string());
+            let suffix = token
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, ')' | ']' | ',' | ';'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>();
+            sanitized.push(format!("[REDACTED]{suffix}"));
             redact_next = false;
             continue;
         }
-        if lower == "bearer" || lower == "--token" {
+        if stripped == "bearer" || stripped == "--token" {
             sanitized.push(token.to_string());
             redact_next = true;
             continue;
@@ -673,13 +724,15 @@ impl ScheduledTaskModalState {
             active_picker: None,
             confirm_sheet: None,
             saving: false,
+            pending_save_task_id: None,
+            pending_save_snapshot: None,
             sync_error_summary: None,
             sync_error_detail: None,
             sync_detail_open: false,
-            baseline_fingerprint: String::new(),
+            baseline_snapshot: ScheduledTaskModalDirtySnapshot::default(),
             feedback: None,
         };
-        state.baseline_fingerprint = state.fingerprint("", "");
+        state.baseline_snapshot = state.dirty_snapshot("", "");
         state
     }
 
@@ -783,18 +836,36 @@ impl ScheduledTaskModalState {
             active_picker: None,
             confirm_sheet: None,
             saving: false,
+            pending_save_task_id: None,
+            pending_save_snapshot: None,
             sync_error_summary,
             sync_error_detail,
             sync_detail_open: false,
-            baseline_fingerprint: String::new(),
+            baseline_snapshot: ScheduledTaskModalDirtySnapshot::default(),
             feedback: None,
         };
-        state.baseline_fingerprint = state.fingerprint(&task.prompt, &task.name);
+        state.baseline_snapshot = state.dirty_snapshot(&task.prompt, &task.name);
         state
     }
 
-    /// Computes the canonical form fingerprint used for dirty detection & Plan B `运行一次` gating.
-    pub fn fingerprint(&self, prompt: &str, custom_name: &str) -> String {
+    /// Returns `true` only when no save is in flight and no inline confirm sheet is blocking (`R-224` R224-01).
+    pub const fn can_initiate_save(&self) -> bool {
+        !self.saving && self.confirm_sheet.is_none()
+    }
+
+    /// Returns `true` strictly when the modal is awaiting a receipt for `task_id` (`R-224` R224-02).
+    pub fn matches_pending_save_receipt(&self, task_id: &str) -> bool {
+        self.saving && self.pending_save_task_id.as_deref() == Some(task_id)
+    }
+
+    /// Captures an immutable snapshot of all user-editable form fields (excluding identity metadata
+    /// `editing_task_id` so creating a task and receiving its assigned ID stays clean unless the
+    /// user actually modified form fields during save).
+    pub fn dirty_snapshot(
+        &self,
+        prompt: &str,
+        custom_name: &str,
+    ) -> ScheduledTaskModalDirtySnapshot {
         let wds: Vec<&str> = self.weekdays.iter().map(|d| d.code()).collect();
         let fbs: Vec<String> = self
             .fallback_models
@@ -802,36 +873,38 @@ impl ScheduledTaskModalState {
             .map(ScheduledTaskFallbackTarget::to_cli_spec)
             .collect();
         let trigs: Vec<&str> = self.fallback_triggers.iter().map(|t| t.code()).collect();
-        format!(
-            "{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.editing_task_id,
-            prompt,
-            custom_name,
-            self.workspace_id,
-            self.harness,
-            self.model_id,
-            self.thinking_level,
-            self.effective_permission_mode(),
-            self.fallback_enabled,
-            fbs.join(";"),
-            trigs.join(","),
-            self.schedule_mode.code(),
-            self.time_draft,
-            wds.join(","),
-            self.interval_value_draft,
-            self.interval_unit.code(),
-            self.once_date_draft,
-            self.cron_expr_draft,
-            self.enabled,
-        )
+        ScheduledTaskModalDirtySnapshot {
+            fingerprint: format!(
+                "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                prompt,
+                custom_name,
+                self.workspace_id,
+                self.harness,
+                self.model_id,
+                self.thinking_level,
+                self.effective_permission_mode(),
+                self.fallback_enabled,
+                fbs.join(";"),
+                trigs.join(","),
+                self.schedule_mode.code(),
+                self.time_draft,
+                wds.join(","),
+                self.interval_value_draft,
+                self.interval_unit.code(),
+                self.once_date_draft,
+                self.cron_expr_draft,
+                self.enabled,
+            ),
+        }
     }
 
     pub fn is_dirty(&self, prompt: &str, custom_name: &str) -> bool {
-        self.fingerprint(prompt, custom_name) != self.baseline_fingerprint
+        self.dirty_snapshot(prompt, custom_name) != self.baseline_snapshot
     }
 
+    #[cfg(test)]
     pub fn mark_clean(&mut self, prompt: &str, custom_name: &str) {
-        self.baseline_fingerprint = self.fingerprint(prompt, custom_name);
+        self.baseline_snapshot = self.dirty_snapshot(prompt, custom_name);
     }
 
     /// Resolves the persisted `permission_mode` value, preserving untouched raw strings on edit.
@@ -1080,11 +1153,9 @@ impl ScheduledTaskModalState {
         } else {
             Vec::new()
         };
-        let fallback_triggers = if self.fallback_enabled {
-            normalize_fallback_triggers(&self.fallback_triggers)
-        } else {
-            default_fallback_triggers()
-        };
+        // R224-05: Preserve persisted custom `fallback_triggers` even when `fallback_models` is empty
+        // (normalize_fallback_triggers only falls back to defaults when the list itself is empty).
+        let fallback_triggers = normalize_fallback_triggers(&self.fallback_triggers);
         let draft = ScheduledTaskDraft {
             id: self.editing_task_id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -1102,26 +1173,63 @@ impl ScheduledTaskModalState {
         draft.normalized()
     }
 
-    /// Generates an equivalent `p4d-cli schedule create/update ...` command for live preview/copy
-    /// even before the user finishes typing a prompt or fixing an intermediate field.
-    pub fn format_equivalent_cli_command(
+    /// Validates, assigns a stable `task_id` (reusing `editing_task_id` or pre-generating a valid
+    /// ID for creation), records `pending_save_task_id` + `pending_save_snapshot`, and enters the
+    /// in-flight `saving` state (`R-224` R224-01 / R224-02).
+    pub fn prepare_save_submission(
+        &mut self,
+        prompt: &str,
+        custom_name: &str,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<ScheduledTaskDraft, String> {
+        if !self.can_initiate_save() {
+            return Err("当前状态不可提交保存".into());
+        }
+        let mut draft = self.build_draft(prompt, custom_name, now_ms, tz_offset_minutes)?;
+        let target_id = self
+            .editing_task_id
+            .clone()
+            .unwrap_or_else(|| generate_modal_scheduled_task_id(now_ms));
+        draft.id = Some(target_id.clone());
+        let normalized = draft.normalized()?;
+        let snapshot = self.dirty_snapshot(prompt, custom_name);
+        self.saving = true;
+        self.pending_save_task_id = Some(target_id);
+        self.pending_save_snapshot = Some(snapshot);
+        self.feedback = None;
+        self.active_picker = None;
+        self.fallback_model_picker_slot = None;
+        Ok(normalized)
+    }
+
+    /// Rolls back `saving` immediately when command dispatch fails (`R-224` R224-03).
+    pub fn abort_save_dispatch_error(&mut self, raw_error: &str) {
+        self.saving = false;
+        self.pending_save_task_id = None;
+        self.pending_save_snapshot = None;
+        let sanitized = sanitize_sync_error_text(raw_error);
+        self.sync_error_summary = Some(format!(
+            "保存请求发送失败：{}",
+            compact_single_line(&sanitized, 52)
+        ));
+        self.sync_error_detail = Some(sanitized);
+        self.sync_detail_open = false;
+    }
+
+    /// Generates an equivalent `p4d-cli schedule create/update ...` command strictly from a valid
+    /// schedule specification (`R-224` R224-06: rejects invalid schedules instead of fabricating a
+    /// bogus `每天 09:00` command).
+    pub fn try_format_equivalent_cli_command(
         &self,
         prompt: &str,
         custom_name: &str,
         shell: CliShellKind,
+        now_ms: i64,
         tz_offset_minutes: i32,
-    ) -> String {
-        let spec = parse_modal_fields_to_spec(
-            self.schedule_mode,
-            &self.time_draft,
-            &self.weekdays,
-            &self.interval_value_draft,
-            self.interval_unit,
-            &self.once_date_draft,
-            &self.cron_expr_draft,
-            tz_offset_minutes,
-        )
-        .unwrap_or(ScheduleSpec::Daily { hour: 9, minute: 0 });
+    ) -> Result<String, String> {
+        let eval = self.evaluate_schedule(now_ms, tz_offset_minutes);
+        let spec = eval.spec?;
         let name = {
             let trimmed = custom_name.trim();
             if !trimmed.is_empty() {
@@ -1140,11 +1248,7 @@ impl ScheduledTaskModalState {
         } else {
             Vec::new()
         };
-        let fallback_triggers = if self.fallback_enabled {
-            normalize_fallback_triggers(&self.fallback_triggers)
-        } else {
-            Vec::new()
-        };
+        let fallback_triggers = normalize_fallback_triggers(&self.fallback_triggers);
         let draft = ScheduledTaskDraft {
             id: self.editing_task_id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -1159,12 +1263,12 @@ impl ScheduledTaskModalState {
             spec,
             enabled: self.enabled,
         };
-        format_scheduled_task_cli_command_with_tz(
+        Ok(format_scheduled_task_cli_command_with_tz(
             &draft,
             self.editing_task_id.as_deref(),
             shell,
             tz_offset_minutes,
-        )
+        ))
     }
 
     /// Formats the compact one-line collapsed summary shown on the right side of「高级 ∨」.
@@ -1187,11 +1291,12 @@ impl ScheduledTaskModalState {
         text
     }
 
-    /// Applies an authoritative [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-223`/`WO-224`).
+    /// Applies an authoritative [`CoreEvent::ScheduledTaskUpserted`] receipt (`WO-223`/`WO-224`/`R-224`).
     ///
-    /// On OS sync `Error` or `Drift` (or `trigger_error`), locks `editing_task_id = Some(task.id)`
-    /// so retries update the same task without creating duplicates, clears `saving`, updates the
-    /// baseline fingerprint (since SQLite persisted the record), and surfaces a single-line red bar.
+    /// Strictly requires `self.saving && self.pending_save_task_id == Some(task.id)` so unrelated
+    /// CLI/external task receipts never close the modal or hijack `editing_task_id`.
+    /// Updates `baseline_snapshot` to `pending_save_snapshot` (not the live inputs at arrival time)
+    /// so any edits typed by the user while saving was in flight remain dirty and keep the modal open.
     pub fn apply_upsert_receipt(
         &mut self,
         task: &ScheduledTaskRecord,
@@ -1199,9 +1304,17 @@ impl ScheduledTaskModalState {
         prompt: &str,
         custom_name: &str,
     ) -> ScheduledTaskUpsertOutcome {
+        if !self.matches_pending_save_receipt(&task.id) {
+            return ScheduledTaskUpsertOutcome::IgnoredExternalReceipt;
+        }
         self.saving = false;
+        self.pending_save_task_id = None;
+        let saved_snapshot = self
+            .pending_save_snapshot
+            .take()
+            .unwrap_or_else(|| self.dirty_snapshot(prompt, custom_name));
         self.editing_task_id = Some(task.id.clone());
-        self.mark_clean(prompt, custom_name);
+        self.baseline_snapshot = saved_snapshot;
 
         let has_sync_problem = matches!(task.os_sync_state, OsSyncState::Error | OsSyncState::Drift);
         let trigger_err = trigger_error
@@ -1235,13 +1348,19 @@ impl ScheduledTaskModalState {
             self.sync_error_summary = None;
             self.sync_error_detail = None;
             self.sync_detail_open = false;
-            ScheduledTaskUpsertOutcome::CloseCleanly
+            if self.is_dirty(prompt, custom_name) {
+                ScheduledTaskUpsertOutcome::KeepOpenWithNewEdits
+            } else {
+                ScheduledTaskUpsertOutcome::CloseCleanly
+            }
         }
     }
 
     /// Applies a core save error (`CoreEvent::Error`) while keeping the modal open with drafts intact.
     pub fn apply_save_error(&mut self, raw_message: &str) {
         self.saving = false;
+        self.pending_save_task_id = None;
+        self.pending_save_snapshot = None;
         let sanitized = sanitize_sync_error_text(raw_message);
         self.sync_error_summary = Some(format!(
             "保存失败：{}",
@@ -2717,6 +2836,7 @@ fn render_inline_picker_shell(
     let mut box_el = div()
         .id(id.into())
         .w_full()
+        .flex_shrink_0()
         .border_t_1()
         .border_color(theme.line_subtle)
         .bg(theme.inset.opacity(0.72))
@@ -3501,13 +3621,18 @@ pub fn render_scheduled_task_modal(
         }
     };
     let permission_display = state.permission_display_label();
-    let cli_preview_text = state.cli_preview_open.then(|| {
-        state.format_equivalent_cli_command(
-            &prompt_val,
-            &custom_name_val,
-            default_cli_shell_kind(),
-            tz,
-        )
+    let cli_cmd_result = state.try_format_equivalent_cli_command(
+        &prompt_val,
+        &custom_name_val,
+        default_cli_shell_kind(),
+        now_ms,
+        tz,
+    );
+    let cli_copy_enabled = cli_cmd_result.is_ok();
+    let cli_invalid_hint = cli_cmd_result.as_ref().err().cloned();
+    let cli_preview_text = state.cli_preview_open.then(|| match &cli_cmd_result {
+        Ok(cmd) => (true, cmd.clone()),
+        Err(err) => (false, format!("请先修正调度设置：{err}")),
     });
 
     let submit_label = if state.saving {
@@ -3548,11 +3673,12 @@ pub fn render_scheduled_task_modal(
     let allowed_thinking =
         store.available_thinking_levels_for_model(state.harness, state.model_id.as_deref());
 
-    // Build Core Schedule Grouped List Card
+    // Build Core Schedule Grouped List Card (`R224-04`: `flex_shrink_0` prevents vertical squishing in short viewports)
     let mut schedule_card = div()
         .id("sched-modal-schedule-card")
         .mt(px(14.))
         .w_full()
+        .flex_shrink_0()
         .rounded(theme.r_shell)
         .border_1()
         .border_color(theme.line)
@@ -3566,6 +3692,7 @@ pub fn render_scheduled_task_modal(
         div()
             .id("sched-modal-repeat-row")
             .w_full()
+            .flex_shrink_0()
             .min_h(px(46.))
             .px(px(16.))
             .cursor_pointer()
@@ -3648,6 +3775,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-weekly-row")
                 .w_full()
+                .flex_shrink_0()
                 .border_t_1()
                 .border_color(theme.line_subtle)
                 .px(px(14.))
@@ -3710,6 +3838,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-interval-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(46.))
                 .border_t_1()
                 .border_color(theme.line_subtle)
@@ -3833,6 +3962,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-once-date-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(46.))
                 .border_t_1()
                 .border_color(theme.line_subtle)
@@ -3960,6 +4090,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-cron-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(46.))
                 .border_t_1()
                 .border_color(theme.line_subtle)
@@ -4084,6 +4215,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-time-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(46.))
                 .border_t_1()
                 .border_color(theme.line_subtle)
@@ -4234,11 +4366,12 @@ pub fn render_scheduled_task_modal(
         }
     }
 
-    // Build Advanced Collapsible Panel
+    // Build Advanced Collapsible Panel (`R224-04`: `flex_shrink_0` on panel and every child card)
     let mut adv_panel = div()
         .id("sched-modal-adv-panel")
         .mt(px(8.))
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(6.));
@@ -4248,6 +4381,7 @@ pub fn render_scheduled_task_modal(
         let ws_open = state.active_picker == Some(ScheduledTaskModalPicker::Workspace);
         let mut ws_card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(theme.r_shell)
             .border_1()
             .border_color(theme.line)
@@ -4258,6 +4392,7 @@ pub fn render_scheduled_task_modal(
                 div()
                     .id("sched-modal-workspace-row")
                     .w_full()
+                    .flex_shrink_0()
                     .min_h(px(42.))
                     .px(px(16.))
                     .cursor_pointer()
@@ -4398,6 +4533,7 @@ pub fn render_scheduled_task_modal(
         let model_open = state.active_picker == Some(ScheduledTaskModalPicker::Model);
         let mut model_card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(theme.r_shell)
             .border_1()
             .border_color(theme.line)
@@ -4408,6 +4544,7 @@ pub fn render_scheduled_task_modal(
                 div()
                     .id("sched-modal-model-row")
                     .w_full()
+                    .flex_shrink_0()
                     .min_h(px(42.))
                     .px(px(16.))
                     .cursor_pointer()
@@ -4486,6 +4623,7 @@ pub fn render_scheduled_task_modal(
         let thinking_open = state.active_picker == Some(ScheduledTaskModalPicker::Thinking);
         let mut thinking_card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(theme.r_shell)
             .border_1()
             .border_color(theme.line)
@@ -4496,6 +4634,7 @@ pub fn render_scheduled_task_modal(
                 div()
                     .id("sched-modal-thinking-row")
                     .w_full()
+                    .flex_shrink_0()
                     .min_h(px(42.))
                     .px(px(16.))
                     .cursor_pointer()
@@ -4599,6 +4738,7 @@ pub fn render_scheduled_task_modal(
         let fallback_open = state.active_picker == Some(ScheduledTaskModalPicker::Fallback);
         let mut fallback_card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(theme.r_shell)
             .border_1()
             .border_color(theme.line)
@@ -4609,6 +4749,7 @@ pub fn render_scheduled_task_modal(
                 div()
                     .id("sched-modal-fallback-row")
                     .w_full()
+                    .flex_shrink_0()
                     .min_h(px(42.))
                     .px(px(16.))
                     .cursor_pointer()
@@ -4674,6 +4815,7 @@ pub fn render_scheduled_task_modal(
         let perm_open = state.active_picker == Some(ScheduledTaskModalPicker::Permission);
         let mut perm_card = div()
             .w_full()
+            .flex_shrink_0()
             .rounded(theme.r_shell)
             .border_1()
             .border_color(theme.line)
@@ -4684,6 +4826,7 @@ pub fn render_scheduled_task_modal(
                 div()
                     .id("sched-modal-permission-row")
                     .w_full()
+                    .flex_shrink_0()
                     .min_h(px(42.))
                     .px(px(16.))
                     .cursor_pointer()
@@ -4786,6 +4929,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-name-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(42.))
                 .px(px(16.))
                 .py(px(if layout.compact_narrow { 8. } else { 4. }))
@@ -4849,6 +4993,7 @@ pub fn render_scheduled_task_modal(
             div()
                 .id("sched-modal-enabled-row")
                 .w_full()
+                .flex_shrink_0()
                 .min_h(px(42.))
                 .px(px(16.))
                 .rounded(theme.r_shell)
@@ -4879,10 +5024,14 @@ pub fn render_scheduled_task_modal(
                 )),
         );
 
-        // 8. Low-key 1-line CLI Utility Bar + optional expandable preview
+        // 8. Low-key 1-line CLI Utility Bar + optional expandable preview (`R224-06`: disabled on invalid schedule)
+        let cli_copy_tip = cli_invalid_hint
+            .clone()
+            .map(|err| format!("请先修正调度设置后再复制：{err}"));
         adv_panel = adv_panel.child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .pt(px(2.))
                 .flex()
                 .flex_col()
@@ -4903,38 +5052,49 @@ pub fn render_scheduled_task_modal(
                                 .px(px(4.))
                                 .py(px(3.))
                                 .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
                                 .text_size(font_px)
-                                .text_color(if state.cli_copied {
+                                .text_color(if !cli_copy_enabled {
+                                    theme.text_ghost.opacity(0.65)
+                                } else if state.cli_copied {
                                     theme.good
                                 } else {
                                     theme.text_faint
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.copy_scheduled_task_modal_cli_command(cx);
-                                    cx.stop_propagation();
-                                }))
+                                .when_some(cli_copy_tip, |btn, tip| {
+                                    btn.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                })
+                                .when(cli_copy_enabled, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(theme.subtle_fill()).text_color(theme.text))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_scheduled_task_modal_cli_command(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                })
                                 .child(
                                     svg()
-                                        .path(if state.cli_copied {
+                                        .path(if state.cli_copied && cli_copy_enabled {
                                             IconName::Check.path()
                                         } else {
                                             IconName::Terminal.path()
                                         })
                                         .size(px(13.))
-                                        .text_color(if state.cli_copied {
+                                        .text_color(if !cli_copy_enabled {
+                                            theme.text_ghost.opacity(0.65)
+                                        } else if state.cli_copied {
                                             theme.good
                                         } else {
                                             theme.text_faint
                                         })
                                         .flex_shrink_0(),
                                 )
-                                .child(if state.cli_copied {
+                                .child(if !cli_copy_enabled {
+                                    "复制等效 CLI 命令（请先修正调度）"
+                                } else if state.cli_copied {
                                     "已复制"
                                 } else {
                                     "复制等效 CLI 命令"
@@ -4971,7 +5131,7 @@ pub fn render_scheduled_task_modal(
                                 ),
                         ),
                 )
-                .when_some(cli_preview_text, |col, cmd| {
+                .when_some(cli_preview_text, |col, (is_ok, cmd)| {
                     col.child(
                         div()
                             .id("sched-modal-cli-preview")
@@ -4979,14 +5139,26 @@ pub fn render_scheduled_task_modal(
                             .px(px(12.))
                             .py(px(8.))
                             .rounded(theme.r_control)
-                            .bg(theme.inset)
+                            .bg(if is_ok {
+                                theme.inset
+                            } else {
+                                theme.bad.opacity(0.08)
+                            })
                             .border_1()
-                            .border_color(theme.line)
+                            .border_color(if is_ok {
+                                theme.line
+                            } else {
+                                theme.bad.opacity(0.30)
+                            })
                             .overflow_x_scroll()
                             .whitespace_nowrap()
                             .font(theme.fonts.mono_font.clone())
                             .text_size(font_px)
-                            .text_color(theme.text_muted)
+                            .text_color(if is_ok {
+                                theme.text_muted
+                            } else {
+                                theme.bad_ink
+                            })
                             .child(cmd),
                     )
                 }),
@@ -5099,7 +5271,10 @@ pub fn render_scheduled_task_modal(
                 bar.when_some(detail, |bar, text| {
                     bar.child(
                         div()
+                            .id("sched-modal-sync-error-detail")
                             .w_full()
+                            .max_h(px(120.))
+                            .overflow_y_scroll()
                             .pt(px(5.))
                             .border_t_1()
                             .border_color(theme.bad.opacity(0.28))
@@ -5343,6 +5518,7 @@ pub fn render_scheduled_task_modal(
                             div()
                                 .id("sched-modal-prompt-wrap")
                                 .w_full()
+                                .flex_shrink_0()
                                 .min_h(px(layout.prompt_min_h))
                                 .max_h(px(layout.prompt_max_h))
                                 .overflow_y_scroll()
@@ -5364,6 +5540,7 @@ pub fn render_scheduled_task_modal(
                         // 3. Single-Line Quiet Status Readout (turns soft red on invalid input)
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .pt(px(8.))
                                 .px(px(4.))
                                 .w_full()
@@ -5430,6 +5607,7 @@ pub fn render_scheduled_task_modal(
                         .child(
                             div()
                                 .id("btn-sched-modal-adv-toggle")
+                                .flex_shrink_0()
                                 .mt(px(14.))
                                 .w_full()
                                 .px(px(2.))
@@ -5485,6 +5663,7 @@ pub fn render_scheduled_task_modal(
                         .when_some(state.feedback.clone(), |body, (ok, msg)| {
                             body.child(
                                 div()
+                                    .flex_shrink_0()
                                     .mt(px(8.))
                                     .px(px(10.))
                                     .py(px(6.))
@@ -6091,11 +6270,16 @@ mod tests {
             UTC8,
         );
         assert_eq!(modal.editing_task_id, None);
-        modal.saving = true;
+        let submitted = modal
+            .prepare_save_submission("巡检任务", "", now, UTC8)
+            .expect("prepare save");
+        let assigned_id = submitted.id.clone().expect("pre-assigned valid task_id");
+        assert!(workbench_core::schedule::is_valid_schedule_task_id(&assigned_id));
+        assert_eq!(modal.pending_save_task_id.as_deref(), Some(assigned_id.as_str()));
 
-        // Core saves to SQLite as `sched-locked-99`, but schtasks returns Access Denied with secret token
+        // Core saves to SQLite under assigned_id, but schtasks returns Access Denied with secret token
         let mut failed_rec = sample_record(None, None);
-        failed_rec.id = "sched-locked-99".into();
+        failed_rec.id = assigned_id.clone();
         failed_rec.os_sync_state = OsSyncState::Error;
         failed_rec.os_sync_error = Some(
             "schtasks /Create failed (0x80070005): Access is denied; Authorization: Bearer top_secret_xyz api_key=leak123".into(),
@@ -6104,15 +6288,22 @@ mod tests {
         let outcome = modal.apply_upsert_receipt(&failed_rec, None, "巡检任务", "");
         assert_eq!(outcome, ScheduledTaskUpsertOutcome::KeepOpenWithSyncError);
         assert!(!modal.saving);
-        assert_eq!(modal.editing_task_id.as_deref(), Some("sched-locked-99"));
+        assert_eq!(modal.pending_save_task_id, None);
+        assert_eq!(modal.editing_task_id.as_deref(), Some(assigned_id.as_str()));
         assert!(!modal.is_dirty("巡检任务", ""));
         let summary = modal.sync_error_summary.as_deref().expect("sync error headline");
         assert!(summary.contains("拒绝访问"));
         let detail = modal.sync_error_detail.as_deref().expect("sync error detail");
-        assert!(detail.contains("sched-locked-99"));
+        assert!(detail.contains(&assigned_id));
         assert!(!detail.contains("top_secret_xyz"));
         assert!(!detail.contains("leak123"));
         assert!(detail.contains("[REDACTED]"));
+
+        // Retry submission reuses the locked task ID (no duplicate creation)
+        let retry_draft = modal
+            .prepare_save_submission("巡检任务", "", now, UTC8)
+            .expect("retry prepare");
+        assert_eq!(retry_draft.id.as_deref(), Some(assigned_id.as_str()));
 
         // Drift also keeps modal open
         let mut drift_rec = failed_rec.clone();
@@ -6120,7 +6311,10 @@ mod tests {
         let outcome_drift = modal.apply_upsert_receipt(&drift_rec, None, "巡检任务", "");
         assert_eq!(outcome_drift, ScheduledTaskUpsertOutcome::KeepOpenWithSyncError);
 
-        // Successful retry closes cleanly and clears error strip
+        // Second retry succeeds and closes cleanly
+        let _ = modal
+            .prepare_save_submission("巡检任务", "", now, UTC8)
+            .expect("second retry prepare");
         let mut ok_rec = failed_rec;
         ok_rec.os_sync_state = OsSyncState::Synced;
         ok_rec.os_sync_error = None;
@@ -6158,12 +6352,15 @@ mod tests {
             model_id: Some("gpt-5.3-codex".into()),
             thinking_level: Some(ThinkingLevel::High),
         }];
-        let ps_cmd = modal.format_equivalent_cli_command(
-            "巡检构建",
-            "",
-            CliShellKind::PowerShell,
-            UTC8,
-        );
+        let ps_cmd = modal
+            .try_format_equivalent_cli_command(
+                "巡检构建",
+                "",
+                CliShellKind::PowerShell,
+                now,
+                UTC8,
+            )
+            .expect("valid schedule produces CLI");
         assert!(ps_cmd.starts_with("p4d-cli schedule create "));
         assert!(ps_cmd.contains("--workdays 09:00"));
         assert!(ps_cmd.contains("--harness agy"));
@@ -6173,13 +6370,301 @@ mod tests {
 
         // Edit mode emits `update --task-id`
         modal.editing_task_id = Some("sched-42".into());
-        let bash_cmd = modal.format_equivalent_cli_command(
-            "巡检构建",
-            "构建巡检",
-            CliShellKind::Bash,
+        let bash_cmd = modal
+            .try_format_equivalent_cli_command(
+                "巡检构建",
+                "构建巡检",
+                CliShellKind::Bash,
+                now,
+                UTC8,
+            )
+            .expect("valid edit schedule produces CLI");
+        assert!(bash_cmd.starts_with("p4d-cli schedule update --task-id sched-42 "));
+    }
+
+    #[test]
+    fn wo_224_r224_01_confirm_sheet_blocks_save_initiation() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut modal = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Codex,
+            None,
+            Some(ThinkingLevel::High),
+            now,
             UTC8,
         );
-        assert!(bash_cmd.starts_with("p4d-cli schedule update --task-id sched-42 "));
+        assert!(modal.can_initiate_save());
+
+        for kind in [
+            ScheduledTaskConfirmKind::DiscardChanges,
+            ScheduledTaskConfirmKind::FullAutoPermission,
+            ScheduledTaskConfirmKind::RunOnce,
+            ScheduledTaskConfirmKind::DeleteTask,
+        ] {
+            modal.confirm_sheet = Some(kind);
+            assert!(!modal.can_initiate_save(), "confirm {kind:?} must block save");
+            assert!(
+                modal
+                    .prepare_save_submission("有效提示词", "", now, UTC8)
+                    .is_err()
+            );
+            assert!(!modal.saving);
+            assert_eq!(modal.pending_save_task_id, None);
+        }
+
+        modal.confirm_sheet = None;
+        assert!(modal.can_initiate_save());
+        assert!(
+            modal
+                .prepare_save_submission("有效提示词", "", now, UTC8)
+                .is_ok()
+        );
+        // Once saving, duplicate save is also blocked
+        assert!(!modal.can_initiate_save());
+        assert!(
+            modal
+                .prepare_save_submission("有效提示词", "", now, UTC8)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn wo_224_r224_02_receipt_attribution_ignores_external_and_preserves_in_flight_edits() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+
+        // Case A: Idle edit modal ignores external CLI receipt for the SAME task_id without closing or wiping dirty edits
+        let rec = sample_record(Some(ScheduledRunStatus::Succeeded), None);
+        let mut idle_edit = ScheduledTaskModalState::from_record(&rec, now, UTC8);
+        assert!(!idle_edit.matches_pending_save_receipt(&rec.id));
+        let ext_outcome =
+            idle_edit.apply_upsert_receipt(&rec, None, "用户正在编辑的新提示词", &rec.name);
+        assert_eq!(
+            ext_outcome,
+            ScheduledTaskUpsertOutcome::IgnoredExternalReceipt
+        );
+        assert!(idle_edit.is_dirty("用户正在编辑的新提示词", &rec.name));
+
+        // Case B: Saving new task ignores a receipt from an UNRELATED task_id (never locks wrong ID or clears saving)
+        let mut creating = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Agy,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        let draft = creating
+            .prepare_save_submission("初版任务说明", "", now, UTC8)
+            .expect("prepare new task");
+        let my_id = draft.id.clone().expect("assigned id");
+        let mut other_rec = sample_record(None, None);
+        other_rec.id = "sched-other-external-999".into();
+        other_rec.os_sync_state = OsSyncState::Synced;
+        assert!(!creating.matches_pending_save_receipt(&other_rec.id));
+        let other_outcome =
+            creating.apply_upsert_receipt(&other_rec, None, "初版任务说明", "");
+        assert_eq!(
+            other_outcome,
+            ScheduledTaskUpsertOutcome::IgnoredExternalReceipt
+        );
+        assert!(creating.saving);
+        assert_eq!(creating.editing_task_id, None);
+        assert_eq!(creating.pending_save_task_id.as_deref(), Some(my_id.as_str()));
+
+        // Case C: User continues typing while save is in flight -> matching Synced receipt updates
+        // baseline to submitted snapshot, keeps modal OPEN and DIRTY with the new edits intact!
+        let mut my_rec = sample_record(None, None);
+        my_rec.id = my_id.clone();
+        my_rec.os_sync_state = OsSyncState::Synced;
+        let in_flight_outcome = creating.apply_upsert_receipt(
+            &my_rec,
+            None,
+            "初版任务说明 + 保存等待期间追加的改动",
+            "",
+        );
+        assert_eq!(
+            in_flight_outcome,
+            ScheduledTaskUpsertOutcome::KeepOpenWithNewEdits
+        );
+        assert!(!creating.saving);
+        assert_eq!(creating.editing_task_id.as_deref(), Some(my_id.as_str()));
+        // Baseline matches submitted "初版任务说明", NOT the newer unsaved text
+        assert!(!creating.is_dirty("初版任务说明", ""));
+        assert!(creating.is_dirty("初版任务说明 + 保存等待期间追加的改动", ""));
+    }
+
+    #[test]
+    fn wo_224_r224_03_dispatch_failure_rolls_back_saving_cleanly() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut modal = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Codex,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+        let _ = modal
+            .prepare_save_submission("巡检任务", "", now, UTC8)
+            .expect("prepare");
+        assert!(modal.saving);
+        assert!(modal.pending_save_task_id.is_some());
+        assert!(modal.pending_save_snapshot.is_some());
+
+        modal.abort_save_dispatch_error("core channel closed (Bearer secret_abc_999)");
+        assert!(!modal.saving);
+        assert_eq!(modal.pending_save_task_id, None);
+        assert_eq!(modal.pending_save_snapshot, None);
+        assert!(modal.can_initiate_save());
+        let summary = modal.sync_error_summary.as_deref().expect("error summary");
+        assert!(summary.contains("发送失败"));
+        let detail = modal.sync_error_detail.as_deref().expect("error detail");
+        assert!(!detail.contains("secret_abc_999"));
+        assert!(detail.contains("[REDACTED]"));
+
+        // Can immediately retry after dispatch failure recovery
+        assert!(
+            modal
+                .prepare_save_submission("巡检任务", "", now, UTC8)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn wo_224_r224_04_small_viewport_flex_shrink_0_and_bounded_sync_error_detail() {
+        // 640x480 small window geometry remains valid & short-mode aware
+        let l = compute_scheduled_task_modal_layout(640.0, 480.0, 15.0);
+        assert_eq!(l.modal_w, 504.0);
+        assert_eq!(l.modal_max_h, 432.0);
+        assert!(l.compact_short);
+        assert!((140.0..=250.0).contains(&l.picker_max_h));
+
+        let src = include_str!("scheduled_tasks.rs");
+        let prod_src = src
+            .split("mod tests {")
+            .next()
+            .expect("production source before tests module");
+
+        // Every scrollable card/row container and inline picker shell explicitly prevents flex_shrink squishing
+        for required_block in [
+            "fn render_inline_picker_shell(",
+            "sched-modal-schedule-card",
+            "sched-modal-repeat-row",
+            "sched-modal-adv-panel",
+            "sched-modal-prompt-wrap",
+            "btn-sched-modal-adv-toggle",
+            "sched-modal-name-row",
+            "sched-modal-enabled-row",
+        ] {
+            let chunk = prod_src
+                .split(required_block)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing block {required_block}"));
+            let head: String = chunk.chars().take(320).collect();
+            assert!(
+                head.contains(".flex_shrink_0()"),
+                "{required_block} must declare .flex_shrink_0() to prevent vertical squishing on small viewports"
+            );
+        }
+
+        // Fixed sync error detail area is strictly capped at 120px with vertical scroll
+        let detail_chunk = prod_src
+            .split("sched-modal-sync-error-detail")
+            .nth(1)
+            .expect("sync error detail element");
+        let detail_head: String = detail_chunk.chars().take(260).collect();
+        assert!(detail_head.contains(".max_h(px(120.))"));
+        assert!(detail_head.contains(".overflow_y_scroll()"));
+    }
+
+    #[test]
+    fn wo_224_r224_05_empty_fallback_models_preserves_custom_fallback_triggers_on_edit() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut rec = sample_record(Some(ScheduledRunStatus::Succeeded), None);
+        rec.fallback_models = Vec::new();
+        rec.fallback_triggers = vec![ScheduledTaskFallbackTrigger::RateLimit];
+
+        let modal = ScheduledTaskModalState::from_record(&rec, now, UTC8);
+        assert!(!modal.fallback_enabled);
+        assert!(modal.fallback_models.is_empty());
+        assert_eq!(
+            modal.fallback_triggers,
+            vec![ScheduledTaskFallbackTrigger::RateLimit]
+        );
+
+        // Editing ONLY the task name preserves custom fallback_triggers losslessly
+        let draft = modal
+            .build_draft(&rec.prompt, "仅修改任务名称", now, UTC8)
+            .expect("rename draft");
+        assert!(draft.fallback_models.is_empty());
+        assert_eq!(
+            draft.fallback_triggers,
+            vec![ScheduledTaskFallbackTrigger::RateLimit]
+        );
+    }
+
+    #[test]
+    fn wo_224_r224_06_invalid_schedule_rejects_cli_command_instead_of_fabricating_daily() {
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+        let mut modal = ScheduledTaskModalState::new_default(
+            "ws-1".into(),
+            HarnessKind::Agy,
+            None,
+            Some(ThinkingLevel::High),
+            now,
+            UTC8,
+        );
+
+        // Invalid Once date 2027-02-29
+        modal.switch_mode(ScheduledTaskModalMode::Once);
+        modal.once_date_draft = "2027-02-29".into();
+        assert!(
+            modal
+                .try_format_equivalent_cli_command("测试", "", CliShellKind::PowerShell, now, UTC8)
+                .is_err()
+        );
+
+        // Unsolvable Cron
+        modal.switch_mode(ScheduledTaskModalMode::Cron);
+        modal.cron_expr_draft = "0 9 31 2 *".into();
+        assert!(
+            modal
+                .try_format_equivalent_cli_command("测试", "", CliShellKind::Bash, now, UTC8)
+                .is_err()
+        );
+
+        // Empty Weekly
+        modal.switch_mode(ScheduledTaskModalMode::Weekly);
+        modal.weekdays.clear();
+        assert!(
+            modal
+                .try_format_equivalent_cli_command("测试", "", CliShellKind::PowerShell, now, UTC8)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn wo_224_r224_09_pending_os_sync_toast_distinguishes_unconfirmed_sync() {
+        let mut rec = sample_record(None, None);
+        rec.os_sync_state = OsSyncState::Pending;
+        rec.enabled = true;
+        assert_eq!(
+            format_upsert_success_toast(&rec, false),
+            "定时任务已保存（后台系统同步待确认）"
+        );
+        assert_eq!(
+            format_upsert_success_toast(&rec, true),
+            "定时任务已保存（后台系统同步待确认）"
+        );
+
+        rec.os_sync_state = OsSyncState::Synced;
+        assert_eq!(format_upsert_success_toast(&rec, true), "已保存并同步系统调度");
+        assert_eq!(format_upsert_success_toast(&rec, false), "定时任务已创建并启用");
+
+        rec.os_sync_state = OsSyncState::Disabled;
+        rec.enabled = false;
+        assert_eq!(format_upsert_success_toast(&rec, true), "已保存更改（已暂停）");
+        assert_eq!(format_upsert_success_toast(&rec, false), "定时任务已保存为暂停");
     }
 
     #[test]

@@ -2042,7 +2042,7 @@ impl WorkbenchShell {
                             && this
                                 .scheduled_task_modal
                                 .as_ref()
-                                .is_some_and(|m| m.confirm_sheet.is_none() && !m.saving) =>
+                                .is_some_and(|m| m.can_initiate_save()) =>
                     {
                         this.save_scheduled_task_modal(cx);
                     }
@@ -2060,7 +2060,13 @@ impl WorkbenchShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary, shift }
-                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                        if *secondary
+                            && !*shift
+                            && !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.can_initiate_save()) =>
                     {
                         this.save_scheduled_task_modal(cx);
                     }
@@ -2083,11 +2089,21 @@ impl WorkbenchShell {
                         this.normalize_scheduled_task_modal_time_input(window, cx);
                     }
                     InputEvent::PressEnter { secondary, shift }
-                        if !state.read(cx).is_composing() =>
+                        if !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.confirm_sheet.is_none()) =>
                     {
                         let ok = this.normalize_scheduled_task_modal_time_input(window, cx);
                         if *secondary && !*shift {
-                            this.save_scheduled_task_modal(cx);
+                            if this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.can_initiate_save())
+                            {
+                                this.save_scheduled_task_modal(cx);
+                            }
                         } else if ok {
                             if let Some(modal) = this.scheduled_task_modal.as_mut()
                                 && modal.active_picker
@@ -2114,7 +2130,13 @@ impl WorkbenchShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary, shift }
-                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                        if *secondary
+                            && !*shift
+                            && !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.can_initiate_save()) =>
                     {
                         this.save_scheduled_task_modal(cx);
                     }
@@ -2134,7 +2156,13 @@ impl WorkbenchShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary, shift }
-                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                        if *secondary
+                            && !*shift
+                            && !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.can_initiate_save()) =>
                     {
                         this.save_scheduled_task_modal(cx);
                     }
@@ -2154,7 +2182,13 @@ impl WorkbenchShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary, shift }
-                        if *secondary && !*shift && !state.read(cx).is_composing() =>
+                        if *secondary
+                            && !*shift
+                            && !state.read(cx).is_composing()
+                            && this
+                                .scheduled_task_modal
+                                .as_ref()
+                                .is_some_and(|m| m.can_initiate_save()) =>
                     {
                         this.save_scheduled_task_modal(cx);
                     }
@@ -3557,19 +3591,27 @@ impl WorkbenchShell {
     }
 
     pub fn copy_scheduled_task_modal_cli_command(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.scheduled_task_modal.as_mut() else {
-            return;
-        };
         let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
         let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
         let now_ms = workbench_core::store::unix_epoch_ms();
         let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
-        let cmd = modal.format_equivalent_cli_command(
+        let Some(modal) = self.scheduled_task_modal.as_mut() else {
+            return;
+        };
+        let cmd = match modal.try_format_equivalent_cli_command(
             &prompt,
             &custom_name,
             crate::sidebar::default_cli_shell_kind(),
+            now_ms,
             tz,
-        );
+        ) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                modal.feedback = Some((false, format!("请先修正调度设置：{err}")));
+                cx.notify();
+                return;
+            }
+        };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd));
         modal.cli_copied = true;
         self.scheduled_task_cli_copied_task = Some(cx.spawn(async move |weak, cx| {
@@ -3671,7 +3713,12 @@ impl WorkbenchShell {
     }
 
     pub fn save_scheduled_task_modal(&mut self, cx: &mut Context<Self>) {
-        if self.scheduled_task_modal.as_ref().is_none_or(|m| m.saving) {
+        // R224-01: Block save whenever already saving OR an inline confirm sheet is open.
+        if self
+            .scheduled_task_modal
+            .as_ref()
+            .is_none_or(|m| !m.can_initiate_save())
+        {
             return;
         }
         let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
@@ -3690,11 +3737,30 @@ impl WorkbenchShell {
 
         let now_ms = workbench_core::store::unix_epoch_ms();
         let tz = workbench_core::schedule::local_tz_offset_minutes_at(now_ms);
+        if self.core_handle.is_none() {
+            if let Err(err) = self
+                .scheduled_task_modal
+                .as_ref()
+                .expect("modal checked above")
+                .build_draft(&prompt, &custom_name, now_ms, tz)
+            {
+                if let Some(m) = self.scheduled_task_modal.as_mut() {
+                    m.feedback = Some((false, err));
+                }
+                cx.notify();
+                return;
+            }
+            self.force_close_scheduled_task_modal(cx);
+            return;
+        }
+
+        // R224-02: Pre-assign a stable task_id and snapshot before dispatch so only the matching
+        // CoreEvent::ScheduledTaskUpserted receipt can settle this in-flight save.
         let normalized = match self
             .scheduled_task_modal
-            .as_ref()
+            .as_mut()
             .expect("modal checked above")
-            .build_draft(&prompt, &custom_name, now_ms, tz)
+            .prepare_save_submission(&prompt, &custom_name, now_ms, tz)
         {
             Ok(draft) => draft,
             Err(err) => {
@@ -3706,22 +3772,15 @@ impl WorkbenchShell {
             }
         };
 
-        if self.core_handle.is_some() {
-            if let Some(m) = self.scheduled_task_modal.as_mut() {
-                m.saving = true;
-                m.feedback = None;
-                m.active_picker = None;
-                m.confirm_sheet = None;
-                m.fallback_model_picker_slot = None;
-            }
-            self.dispatch_core_command(UiCommand::UpsertScheduledTaskWithOptions {
-                draft: normalized,
-                run_immediately: false,
-            });
-            cx.notify();
-        } else {
-            self.force_close_scheduled_task_modal(cx);
+        // R224-03: Use fallible try_dispatch_core_command and immediately roll back `saving` on Err.
+        if let Err(err) = self.try_dispatch_core_command(UiCommand::UpsertScheduledTaskWithOptions {
+            draft: normalized,
+            run_immediately: false,
+        }) && let Some(m) = self.scheduled_task_modal.as_mut()
+        {
+            m.abort_save_dispatch_error(&err);
         }
+        cx.notify();
     }
 
     pub fn select_scheduled_task_run_thread(

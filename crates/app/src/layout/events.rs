@@ -2868,7 +2868,11 @@ impl WorkbenchShell {
                     operation.as_str(),
                     "UpsertScheduledTask" | "UpsertScheduledTaskWithOptions"
                 ) {
-                    if let Some(modal) = self.scheduled_task_modal.as_mut() {
+                    if let Some(modal) = self
+                        .scheduled_task_modal
+                        .as_mut()
+                        .filter(|m| m.saving)
+                    {
                         modal.apply_save_error(&message);
                     } else {
                         self.show_toast(
@@ -3197,12 +3201,14 @@ impl WorkbenchShell {
                 } else {
                     self.store.scheduled_tasks.push(task.clone());
                 }
-                let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
-                let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
-                let is_relevant = self.scheduled_task_modal.as_ref().is_some_and(|m| {
-                    m.saving || m.editing_task_id.as_deref() == Some(task.id.as_str())
-                });
-                if is_relevant {
+                // R224-02: Only consume a receipt that matches the modal's own in-flight save ID.
+                let matches_pending = self
+                    .scheduled_task_modal
+                    .as_ref()
+                    .is_some_and(|m| m.matches_pending_save_receipt(&task.id));
+                if matches_pending {
+                    let prompt = self.scheduled_task_prompt_textarea.read(cx).value().to_string();
+                    let custom_name = self.scheduled_task_name_input.read(cx).value().to_string();
                     let was_editing = self
                         .scheduled_task_modal
                         .as_ref()
@@ -3210,27 +3216,29 @@ impl WorkbenchShell {
                     let outcome = self
                         .scheduled_task_modal
                         .as_mut()
-                        .expect("checked relevant modal")
+                        .expect("checked matching pending save")
                         .apply_upsert_receipt(
                             &task,
                             trigger_error.as_deref(),
                             &prompt,
                             &custom_name,
                         );
-                    if outcome == crate::sidebar::ScheduledTaskUpsertOutcome::CloseCleanly {
-                        self.force_close_scheduled_task_modal(cx);
-                        let msg = if was_editing {
-                            if task.enabled {
-                                "已保存并同步系统调度"
-                            } else {
-                                "已保存更改（已暂停）"
-                            }
-                        } else if task.enabled {
-                            "定时任务已创建并启用"
-                        } else {
-                            "定时任务已保存为暂停"
-                        };
-                        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                    match outcome {
+                        crate::sidebar::ScheduledTaskUpsertOutcome::CloseCleanly => {
+                            self.force_close_scheduled_task_modal(cx);
+                            let msg =
+                                crate::sidebar::format_upsert_success_toast(&task, was_editing);
+                            self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                        }
+                        crate::sidebar::ScheduledTaskUpsertOutcome::KeepOpenWithNewEdits => {
+                            self.show_toast(
+                                crate::theme::ToastTone::Info,
+                                "已保存上一版更改，请继续保存最新编辑",
+                                cx,
+                            );
+                        }
+                        crate::sidebar::ScheduledTaskUpsertOutcome::KeepOpenWithSyncError
+                        | crate::sidebar::ScheduledTaskUpsertOutcome::IgnoredExternalReceipt => {}
                     }
                 }
                 true

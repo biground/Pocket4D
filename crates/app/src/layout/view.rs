@@ -1143,7 +1143,7 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
-        // WO-224: Ctrl/Cmd+Enter submits the scheduled task modal when no confirm sheet is open.
+        // WO-224 / R224-01: Ctrl/Cmd+Enter submits the scheduled task modal only when eligible.
         if (mods.control || mods.platform)
             && !mods.alt
             && !mods.shift
@@ -1151,7 +1151,7 @@ impl WorkbenchShell {
             && self
                 .scheduled_task_modal
                 .as_ref()
-                .is_some_and(|m| m.confirm_sheet.is_none() && !m.saving)
+                .is_some_and(|m| m.can_initiate_save())
         {
             self.save_scheduled_task_modal(cx);
             cx.stop_propagation();

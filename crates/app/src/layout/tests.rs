@@ -8453,23 +8453,61 @@ fn wo_224_scheduled_task_modal_wiring_and_receipt_contract() {
     let events_src = include_str!("events.rs");
     let view_src = include_str!("view.rs");
 
-    // 1. Save submits UpsertScheduledTaskWithOptions and waits for authoritative receipt (no blind close)
+    // 1. Save submits UpsertScheduledTaskWithOptions via fallible try_dispatch_core_command,
+    //    guards confirm_sheet via can_initiate_save, pre-assigns task_id/snapshot, and rolls back on Err.
     assert!(layout_mod_src.contains("UiCommand::UpsertScheduledTaskWithOptions"));
+    assert!(layout_mod_src.contains("prepare_save_submission"));
+    assert!(layout_mod_src.contains("try_dispatch_core_command(UiCommand::UpsertScheduledTaskWithOptions"));
+    assert!(layout_mod_src.contains("abort_save_dispatch_error"));
     assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::DiscardChanges"));
     assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::FullAutoPermission"));
     assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::RunOnce"));
     assert!(layout_mod_src.contains("ScheduledTaskConfirmKind::DeleteTask"));
     assert!(layout_mod_src.contains("ta.focus(window, cx)"));
 
-    // 2. Events routes CoreEvent::ScheduledTaskUpserted and UpsertScheduledTaskWithOptions errors
+    // R224-01: Every single scheduled-task input PressEnter subscription + save_scheduled_task_modal
+    // enforces `can_initiate_save()` so an open confirm sheet can NEVER be bypassed.
+    let save_fn = layout_mod_src
+        .split("pub fn save_scheduled_task_modal(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn select_scheduled_task_run_thread(").next())
+        .expect("save_scheduled_task_modal body");
+    assert!(save_fn.contains("can_initiate_save()"));
+    assert!(save_fn.contains("try_dispatch_core_command"));
+    assert!(save_fn.contains("abort_save_dispatch_error"));
+    for input_sub in [
+        "&scheduled_task_prompt_textarea",
+        "&scheduled_task_name_input",
+        "&scheduled_task_time_input",
+        "&scheduled_task_interval_input",
+        "&scheduled_task_date_input",
+        "&scheduled_task_cron_input",
+    ] {
+        let sub_chunk = layout_mod_src
+            .split(input_sub)
+            .nth(1)
+            .and_then(|s| s.split("cx.subscribe_in(").next())
+            .unwrap_or_else(|| panic!("missing subscription for {input_sub}"));
+        assert!(
+            sub_chunk.contains("can_initiate_save()"),
+            "{input_sub} PressEnter subscription must guard with can_initiate_save()"
+        );
+    }
+
+    // 2. Events routes CoreEvent::ScheduledTaskUpserted strictly via matches_pending_save_receipt,
+    //    preserves in-flight edits (KeepOpenWithNewEdits), and distinguishes Pending sync toast.
     assert!(events_src.contains("CoreEvent::ScheduledTaskUpserted"));
+    assert!(events_src.contains("matches_pending_save_receipt"));
     assert!(events_src.contains("apply_upsert_receipt"));
+    assert!(events_src.contains("KeepOpenWithNewEdits"));
+    assert!(events_src.contains("format_upsert_success_toast"));
     assert!(events_src.contains("UpsertScheduledTaskWithOptions"));
     assert!(events_src.contains("apply_save_error"));
 
-    // 3. View passes live viewport dimensions for responsive sizing and handles Ctrl/Cmd+Enter
+    // 3. View passes live viewport dimensions for responsive sizing and handles Ctrl/Cmd+Enter with can_initiate_save
     assert!(view_src.contains("ScheduledTaskModalProps"));
     assert!(view_src.contains("viewport_w: vw"));
     assert!(view_src.contains("viewport_h: vh"));
+    assert!(view_src.contains("m.can_initiate_save()"));
     assert!(view_src.contains("self.save_scheduled_task_modal(cx)"));
 }

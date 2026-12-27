@@ -36,8 +36,9 @@ pub use scheduled_tasks::{
     ScheduledIntervalUnit, ScheduledTaskConfirmKind, ScheduledTaskModalMode,
     ScheduledTaskModalPicker, ScheduledTaskModalProps, ScheduledTaskModalState,
     ScheduledTaskUpsertOutcome, default_cli_shell_kind, extract_auto_task_name,
-    parse_and_normalize_hh_mm, render_scheduled_task_modal, render_scheduled_task_session_banner,
-    render_scheduled_tasks_section, should_mark_thread_unread_on_turn_finish,
+    format_upsert_success_toast, parse_and_normalize_hh_mm, render_scheduled_task_modal,
+    render_scheduled_task_session_banner, render_scheduled_tasks_section,
+    should_mark_thread_unread_on_turn_finish,
 };
 #[cfg(test)]
 pub use peer_panel::{
