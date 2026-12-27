@@ -7088,6 +7088,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         db_file_path: None,
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
+        active_scheduled_runs_by_thread: HashMap::new(),
     };
 
     // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
@@ -7407,6 +7408,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         db_file_path: None,
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
+        active_scheduled_runs_by_thread: HashMap::new(),
     };
 
     // Simulate an older background native job already in flight (gen=1).
@@ -11272,6 +11274,7 @@ fn wo152_codex_tps_excludes_tool_and_approval_wait_and_persists_across_reclaim_a
             db_file_path: None,
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
+            active_scheduled_runs_by_thread: HashMap::new(),
         };
 
         // Record Codex rate limits so live turns accumulate into `codex:primary` backcalc window.
@@ -11714,6 +11717,7 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
             db_file_path: None,
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
+            active_scheduled_runs_by_thread: HashMap::new(),
         };
 
         // 1. Pi turn with 2,000ms active streaming (excluding 6s tool pause) + 500 output tokens -> 250.0 tok/s (2_500).
@@ -12110,6 +12114,7 @@ fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollove
             db_file_path: None,
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
+            active_scheduled_runs_by_thread: HashMap::new(),
         };
 
         // 1. P1-3 + P2-1 + P2-2: Pi Turn 1 has 5s reasoning + TurnEnd with usage=None;

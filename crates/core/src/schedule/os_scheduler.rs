@@ -1867,6 +1867,8 @@ mod tests {
             model_id: None,
             thinking_level: None,
             permission_mode: None,
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
             spec,
             enabled: true,
             next_run_at_ms: None,
@@ -2198,6 +2200,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Cron {
                     expr: "*/5 9-17 * * 1-5".into(),
                 },
@@ -2217,6 +2221,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Once {
                     run_at_ms: t0 + 60_000,
                 },

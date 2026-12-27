@@ -3026,6 +3026,8 @@ impl WorkbenchShell {
             model_id: None,
             thinking_level: None,
             permission_mode: None,
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
             spec,
             enabled: modal.enabled,
         };

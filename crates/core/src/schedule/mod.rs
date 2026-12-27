@@ -34,6 +34,8 @@ pub use os_scheduler::{
 pub const MIN_INTERVAL_MINUTES: u32 = 1;
 /// Maximum allowed interval in minutes for [`ScheduleSpec::Interval`] (7 days).
 pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
+/// Maximum number of ordered fallback targets retained per scheduled task (`WO-223`).
+pub const MAX_SCHEDULE_FALLBACK_TARGETS: usize = 2;
 /// Runtime endpoint filename written beside `workbench.db` when `CoreRuntime` is live.
 pub const SCHEDULE_ENDPOINT_FILENAME: &str = "schedule-endpoint.json";
 /// Fixed bearer principal identifying the local system scheduler endpoint credential.
@@ -582,6 +584,223 @@ impl OsSyncState {
     }
 }
 
+/// One ordered backup execution target used when a scheduled task's primary model fails with a
+/// configured fallback trigger (`WO-223`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskFallbackTarget {
+    pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+impl ScheduledTaskFallbackTarget {
+    pub fn normalized(&self) -> Self {
+        Self {
+            harness: self.harness,
+            model_id: self
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            thinking_level: self.thinking_level,
+        }
+    }
+
+    /// Formats a compact human/log reference such as `agy/gemini-4-neon` or `pi/default (high)`.
+    pub fn compact_ref(&self) -> String {
+        let model = self
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        match self.thinking_level {
+            Some(lvl) => format!("{}/{model} ({})", self.harness.code(), lvl.code()),
+            None => format!("{}/{model}", self.harness.code()),
+        }
+    }
+
+    /// Formats the canonical `p4d-cli schedule --fallback` specifier (`harness[:model[:thinking]]`).
+    pub fn to_cli_spec(&self) -> String {
+        let norm = self.normalized();
+        match (norm.model_id.as_deref(), norm.thinking_level) {
+            (None, None) => norm.harness.code().to_string(),
+            (Some(model), None) => format!("{}:{model}", norm.harness.code()),
+            (None, Some(thinking)) => format!("{}::{}", norm.harness.code(), thinking.code()),
+            (Some(model), Some(thinking)) => {
+                format!("{}:{model}:{}", norm.harness.code(), thinking.code())
+            }
+        }
+    }
+}
+
+/// Failure category eligible to trigger automatic model fallback for a scheduled task (`WO-223`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledTaskFallbackTrigger {
+    RateLimit,
+    QuotaExhausted,
+    Unavailable,
+    StartupTimeout,
+}
+
+impl ScheduledTaskFallbackTrigger {
+    pub const ALL: [Self; 4] = [
+        Self::RateLimit,
+        Self::QuotaExhausted,
+        Self::Unavailable,
+        Self::StartupTimeout,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::Unavailable => "unavailable",
+            Self::StartupTimeout => "startup_timeout",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rate_limit" | "rate-limit" | "ratelimit" | "429" => Some(Self::RateLimit),
+            "quota_exhausted" | "quota-exhausted" | "quota" => Some(Self::QuotaExhausted),
+            "unavailable" | "service_unavailable" | "binary_missing" => Some(Self::Unavailable),
+            "startup_timeout" | "startup-timeout" | "timeout" => Some(Self::StartupTimeout),
+            _ => None,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::RateLimit => "限流 (429)",
+            Self::QuotaExhausted => "配额耗尽",
+            Self::Unavailable => "服务/引擎不可用",
+            Self::StartupTimeout => "启动超时",
+        }
+    }
+}
+
+/// Returns the default 4-item scheduled task fallback trigger list (`WO-223`).
+pub fn default_fallback_triggers() -> Vec<ScheduledTaskFallbackTrigger> {
+    ScheduledTaskFallbackTrigger::ALL.to_vec()
+}
+
+/// Normalizes, deduplicates, strips entries matching `primary`, and truncates fallback targets
+/// to at most [`MAX_SCHEDULE_FALLBACK_TARGETS`] (2) levels.
+pub fn normalize_fallback_targets(
+    primary: &ScheduledTaskFallbackTarget,
+    raw: &[ScheduledTaskFallbackTarget],
+) -> Vec<ScheduledTaskFallbackTarget> {
+    let clean_primary = primary.normalized();
+    let mut out = Vec::with_capacity(MAX_SCHEDULE_FALLBACK_TARGETS);
+    for candidate in raw {
+        let clean = candidate.normalized();
+        if clean == clean_primary || out.contains(&clean) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() >= MAX_SCHEDULE_FALLBACK_TARGETS {
+            break;
+        }
+    }
+    out
+}
+
+/// Deduplicates fallback triggers preserving order; empty input falls back to all 4 defaults.
+pub fn normalize_fallback_triggers(
+    raw: &[ScheduledTaskFallbackTrigger],
+) -> Vec<ScheduledTaskFallbackTrigger> {
+    let mut out = Vec::new();
+    for &trigger in raw {
+        if !out.contains(&trigger) {
+            out.push(trigger);
+        }
+    }
+    if out.is_empty() {
+        default_fallback_triggers()
+    } else {
+        out
+    }
+}
+
+/// Parses a `p4d-cli schedule --fallback <harness[:model[:thinking]]>` specifier.
+pub fn parse_fallback_target_cli_spec(raw: &str) -> Result<ScheduledTaskFallbackTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("回退目标不能为空（格式：harness[:model[:thinking]]）".into());
+    }
+    let (harness_raw, rest) = match trimmed.split_once(':') {
+        Some((h, r)) => (h.trim(), Some(r)),
+        None => (trimmed, None),
+    };
+    let harness = HarnessKind::from_code(harness_raw).ok_or_else(|| {
+        format!("回退目标中的引擎无效：'{harness_raw}'（可选 codex / pi / agy）")
+    })?;
+    let Some(rest) = rest else {
+        return Ok(ScheduledTaskFallbackTarget {
+            harness,
+            model_id: None,
+            thinking_level: None,
+        });
+    };
+    let (model_id, thinking_level) = if let Some((model_part, thinking_part)) = rest.rsplit_once(':')
+    {
+        let model = model_part.trim();
+        let thinking = thinking_part.trim();
+        let parsed_thinking = if thinking.is_empty() {
+            None
+        } else {
+            Some(ThinkingLevel::from_code(thinking).ok_or_else(|| {
+                format!(
+                    "回退目标中的思考强度无效：'{thinking}'（可选 off/minimal/low/medium/high/xhigh/max/ultra）"
+                )
+            })?)
+        };
+        (
+            (!model.is_empty()).then(|| model.to_string()),
+            parsed_thinking,
+        )
+    } else {
+        let model = rest.trim();
+        ((!model.is_empty()).then(|| model.to_string()), None)
+    };
+    Ok(ScheduledTaskFallbackTarget {
+        harness,
+        model_id,
+        thinking_level,
+    })
+}
+
+/// Parses a comma-separated `--fallback-on` trigger list.
+pub fn parse_fallback_triggers_csv(raw: &str) -> Result<Vec<ScheduledTaskFallbackTrigger>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let trigger = ScheduledTaskFallbackTrigger::from_code(token).ok_or_else(|| {
+            format!(
+                "无效的回退触发条件：'{token}'（可选 rate_limit,quota_exhausted,unavailable,startup_timeout）"
+            )
+        })?;
+        if !out.contains(&trigger) {
+            out.push(trigger);
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "--fallback-on 至少需要指定一个触发条件（rate_limit,quota_exhausted,unavailable,startup_timeout）"
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
 /// Input payload used to create or update a persisted scheduled task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTaskDraft {
@@ -597,6 +816,10 @@ pub struct ScheduledTaskDraft {
     pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub fallback_models: Vec<ScheduledTaskFallbackTarget>,
+    #[serde(default = "default_fallback_triggers")]
+    pub fallback_triggers: Vec<ScheduledTaskFallbackTrigger>,
     pub spec: ScheduleSpec,
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
@@ -659,6 +882,13 @@ impl ScheduledTaskDraft {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let primary = ScheduledTaskFallbackTarget {
+            harness: self.harness,
+            model_id: model_id.clone(),
+            thinking_level: self.thinking_level,
+        };
+        let fallback_models = normalize_fallback_targets(&primary, &self.fallback_models);
+        let fallback_triggers = normalize_fallback_triggers(&self.fallback_triggers);
         Ok(Self {
             id,
             workspace_id,
@@ -668,6 +898,8 @@ impl ScheduledTaskDraft {
             model_id,
             thinking_level: self.thinking_level,
             permission_mode,
+            fallback_models,
+            fallback_triggers,
             spec,
             enabled: self.enabled,
         })
@@ -688,6 +920,10 @@ pub struct ScheduledTaskRecord {
     pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub fallback_models: Vec<ScheduledTaskFallbackTarget>,
+    #[serde(default = "default_fallback_triggers")]
+    pub fallback_triggers: Vec<ScheduledTaskFallbackTrigger>,
     pub spec: ScheduleSpec,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,6 +983,25 @@ impl ScheduledTaskRecord {
         } else {
             None
         }
+    }
+
+    /// Returns the ordered execution attempt queue: `[primary] + normalized fallback_models`.
+    pub fn execution_candidates(&self) -> Vec<ScheduledTaskFallbackTarget> {
+        let primary = ScheduledTaskFallbackTarget {
+            harness: self.harness,
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level,
+        }
+        .normalized();
+        let mut queue = Vec::with_capacity(1 + MAX_SCHEDULE_FALLBACK_TARGETS);
+        queue.push(primary.clone());
+        queue.extend(normalize_fallback_targets(&primary, &self.fallback_models));
+        queue
+    }
+
+    /// Returns the normalized non-empty set of triggers enabled for model fallback.
+    pub fn effective_fallback_triggers(&self) -> Vec<ScheduledTaskFallbackTrigger> {
+        normalize_fallback_triggers(&self.fallback_triggers)
     }
 }
 
@@ -1174,11 +1429,473 @@ pub fn format_next_run_compact(
     }
 }
 
+/// Computes up to `limit` upcoming scheduled execution timestamps (UTC epoch ms) strictly after
+/// `now_ms`. `Once` yields at most 1 future timestamp; repeating specs advance step-by-step.
+pub fn compute_upcoming_runs_at_ms(
+    spec: &ScheduleSpec,
+    now_ms: i64,
+    last_run_at_ms: Option<i64>,
+    tz_offset_minutes: i32,
+    limit: usize,
+) -> Vec<i64> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(normalized) = spec.normalized() else {
+        return Vec::new();
+    };
+    if normalized.is_one_shot() {
+        return compute_next_run_at_ms(&normalized, now_ms, last_run_at_ms, tz_offset_minutes)
+            .into_iter()
+            .collect();
+    }
+    let mut out = Vec::with_capacity(limit.min(32));
+    let mut cursor = now_ms;
+    let mut prev_last = last_run_at_ms;
+    for _ in 0..limit {
+        let Some(next) = compute_next_run_at_ms(&normalized, cursor, prev_last, tz_offset_minutes)
+        else {
+            break;
+        };
+        if next <= cursor {
+            break;
+        }
+        out.push(next);
+        cursor = next;
+        prev_last = Some(next);
+    }
+    out
+}
+
+/// Validates a [`ScheduleSpec`] strictly for save/create operations, rejecting past `Once`
+/// timestamps, out-of-range `Interval`, empty `Weekly`, invalid time components, and unsolvable
+/// `Cron` expressions (such as `0 9 31 2 *`).
+pub fn validate_schedule_spec_for_save(
+    spec: &ScheduleSpec,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+) -> Result<ScheduleSpec, String> {
+    let clean = spec.normalized()?;
+    if let ScheduleSpec::Once { run_at_ms } = clean
+        && run_at_ms <= now_ms
+    {
+        return Err("单次任务的执行时间必须晚于当前时间".into());
+    }
+    if compute_next_run_at_ms(&clean, now_ms, None, tz_offset_minutes).is_none() {
+        return match clean {
+            ScheduleSpec::Cron { ref expr } => Err(format!(
+                "Cron 表达式「{expr}」在未来 4 年内无有效触发时间（请检查日期/月份组合）"
+            )),
+            ScheduleSpec::Once { .. } => Err("单次任务的执行时间必须晚于当前时间".into()),
+            _ => Err("无法计算该调度规则的下次执行时间".into()),
+        };
+    }
+    Ok(clean)
+}
+
+/// Validates a real Gregorian calendar date (rejecting impossible dates such as `2027-02-29`).
+pub fn validate_civil_date(year: i32, month: u32, day: u32) -> Result<(), String> {
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("日期无效：{year:04}-{month:02}-{day:02}"));
+    }
+    let days = days_from_civil(year, month, day);
+    let (cy, cm, cd) = civil_from_days(days);
+    if (cy, cm, cd) != (year, month, day) {
+        return Err(format!("日期不存在：{year:04}-{month:02}-{day:02}"));
+    }
+    Ok(())
+}
+
+/// Parses `HH:MM` (24-hour clock) into `(hour, minute)`.
+pub fn parse_hh_mm(raw: &str) -> Result<(u8, u8), String> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed
+        .split_once(':')
+        .ok_or_else(|| format!("时间格式须为 HH:MM，当前收到 '{raw}'"))?;
+    let hour = h_str
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| format!("时间小时数无效：'{raw}'"))?;
+    let minute = m_str
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| format!("时间分钟数无效：'{raw}'"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("时间超出范围（00:00-23:59）：'{raw}'"));
+    }
+    Ok((hour, minute))
+}
+
+/// Parses a local date-time string (`YYYY-MM-DD HH:MM` or `YYYY-MM-DDTHH:MM[:SS]`) under
+/// `tz_offset_minutes` into UTC epoch milliseconds, strictly rejecting impossible calendar dates.
+pub fn parse_local_datetime_to_epoch_ms(
+    raw: &str,
+    tz_offset_minutes: i32,
+) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    let (date_part, time_part) = trimmed
+        .split_once(' ')
+        .or_else(|| trimmed.split_once('T'))
+        .or_else(|| trimmed.split_once('t'))
+        .or_else(|| trimmed.split_once('_'))
+        .ok_or_else(|| format!("单次时间格式须为 YYYY-MM-DD HH:MM，当前收到 '{raw}'"))?;
+    let date_parts: Vec<&str> = date_part.trim().split('-').collect();
+    if date_parts.len() != 3 {
+        return Err(format!("日期格式须为 YYYY-MM-DD，当前收到 '{date_part}'"));
+    }
+    let year = date_parts[0]
+        .parse::<i32>()
+        .map_err(|_| format!("年份无效：'{date_part}'"))?;
+    let month = date_parts[1]
+        .parse::<u32>()
+        .map_err(|_| format!("月份无效：'{date_part}'"))?;
+    let day = date_parts[2]
+        .parse::<u32>()
+        .map_err(|_| format!("日期无效：'{date_part}'"))?;
+    validate_civil_date(year, month, day)?;
+
+    let time_trimmed = time_part.trim();
+    let time_parts: Vec<&str> = time_trimmed.split(':').collect();
+    if time_parts.len() != 2 && time_parts.len() != 3 {
+        return Err(format!("时间格式须为 HH:MM，当前收到 '{time_trimmed}'"));
+    }
+    let hour = time_parts[0]
+        .parse::<u32>()
+        .map_err(|_| format!("小时无效：'{time_trimmed}'"))?;
+    let minute = time_parts[1]
+        .parse::<u32>()
+        .map_err(|_| format!("分钟无效：'{time_trimmed}'"))?;
+    let second = if time_parts.len() == 3 {
+        time_parts[2]
+            .parse::<u32>()
+            .map_err(|_| format!("秒数无效：'{time_trimmed}'"))?
+    } else {
+        0
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(format!("时间超出范围：'{time_trimmed}'"));
+    }
+    Ok(local_civil_to_epoch_ms(year, month, day, hour, minute, tz_offset_minutes)
+        + i64::from(second) * 1000)
+}
+
+/// Parses an interval specifier such as `15m`, `2h`, `1d` (or plain minutes) into minutes
+/// bounded by `[MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES]`.
+pub fn parse_every_duration_minutes(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("间隔不能为空（示例：15m / 2h / 1d）".into());
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..split_idx];
+    let unit = trimmed[split_idx..].trim();
+    let value = num_str
+        .parse::<u32>()
+        .map_err(|_| format!("无效的间隔数值：'{raw}'（示例：15m / 2h / 1d）"))?;
+    let mult: u32 = match unit {
+        "" | "m" | "min" | "mins" | "minute" | "minutes" => 1,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60,
+        "d" | "day" | "days" => 1440,
+        other => {
+            return Err(format!(
+                "无效的间隔单位：'{other}'（仅支持 m / h / d，示例：15m / 2h / 1d）"
+            ));
+        }
+    };
+    let minutes = value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("间隔数值过大：'{raw}'"))?;
+    if !(MIN_INTERVAL_MINUTES..=MAX_INTERVAL_MINUTES).contains(&minutes) {
+        return Err(format!(
+            "间隔分钟数须在 {MIN_INTERVAL_MINUTES} 到 {MAX_INTERVAL_MINUTES} 之间（当前 {minutes} 分钟）"
+        ));
+    }
+    Ok(minutes)
+}
+
+/// Parses a comma-separated weekday list (e.g. `mon,wed,fri`) into sorted unique weekdays.
+pub fn parse_weekdays_csv(raw: &str) -> Result<Vec<ScheduleWeekday>, String> {
+    let mut set = BTreeSet::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let wd = ScheduleWeekday::from_code(token).ok_or_else(|| {
+            format!("无法识别星期 '{token}'（可选 mon,tue,wed,thu,fri,sat,sun）")
+        })?;
+        set.insert(wd);
+    }
+    if set.is_empty() {
+        return Err("每周任务至少需要选择一个星期".into());
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Derives a concise task name (collapsed whitespace, <=24 scalar characters) from the first
+/// non-empty line of `prompt`.
+pub fn derive_scheduled_task_name_from_prompt(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("定时任务");
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return "定时任务".to_string();
+    }
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= 24 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Target shell syntax for [`format_scheduled_task_cli_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliShellKind {
+    PowerShell,
+    Bash,
+}
+
+fn quote_cli_arg(value: &str, shell: CliShellKind) -> String {
+    let is_simple = !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':')
+        });
+    if is_simple {
+        return value.to_string();
+    }
+    match shell {
+        CliShellKind::PowerShell => {
+            if value.contains('\n') || value.contains('\r') || value.contains('\t') {
+                let mut out = String::with_capacity(value.len() + 8);
+                out.push('"');
+                for ch in value.chars() {
+                    match ch {
+                        '`' => out.push_str("``"),
+                        '"' => out.push_str("`\""),
+                        '$' => out.push_str("`$"),
+                        '\r' => out.push_str("`r"),
+                        '\n' => out.push_str("`n"),
+                        '\t' => out.push_str("`t"),
+                        other => out.push(other),
+                    }
+                }
+                out.push('"');
+                out
+            } else {
+                format!("'{}'", value.replace('\'', "''"))
+            }
+        }
+        CliShellKind::Bash => {
+            if value.contains('\n') || value.contains('\r') || value.contains('\t') {
+                let mut out = String::with_capacity(value.len() + 8);
+                out.push_str("$'");
+                for ch in value.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '\'' => out.push_str("\\'"),
+                        '\r' => out.push_str("\\r"),
+                        '\n' => out.push_str("\\n"),
+                        '\t' => out.push_str("\\t"),
+                        other => out.push(other),
+                    }
+                }
+                out.push('\'');
+                out
+            } else {
+                format!("'{}'", value.replace('\'', "'\\''"))
+            }
+        }
+    }
+}
+
+/// Formats an executable `p4d-cli schedule create` / `update` command equivalent to `draft`,
+/// using the local host timezone for `Once` schedules.
+pub fn format_scheduled_task_cli_command(
+    draft: &ScheduledTaskDraft,
+    editing_task_id: Option<&str>,
+    shell: CliShellKind,
+) -> String {
+    let tz = match draft.spec {
+        ScheduleSpec::Once { run_at_ms } => local_tz_offset_minutes_at(run_at_ms),
+        _ => 0,
+    };
+    format_scheduled_task_cli_command_with_tz(draft, editing_task_id, shell, tz)
+}
+
+/// Deterministic timezone variant of [`format_scheduled_task_cli_command`] for unit tests.
+pub fn format_scheduled_task_cli_command_with_tz(
+    draft: &ScheduledTaskDraft,
+    editing_task_id: Option<&str>,
+    shell: CliShellKind,
+    tz_offset_minutes: i32,
+) -> String {
+    let mut parts: Vec<String> = vec!["p4d-cli".into(), "schedule".into()];
+    let edit_id = editing_task_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(task_id) = edit_id {
+        parts.push("update".into());
+        parts.push("--task-id".into());
+        parts.push(quote_cli_arg(task_id, shell));
+    } else {
+        parts.push("create".into());
+    }
+
+    let ws = draft.workspace_id.trim();
+    if !ws.is_empty() {
+        parts.push("--workspace".into());
+        parts.push(quote_cli_arg(ws, shell));
+    }
+    let name = draft.name.replace(['\r', '\n'], " ");
+    let name = name.trim();
+    if !name.is_empty() {
+        parts.push("--name".into());
+        parts.push(quote_cli_arg(name, shell));
+    }
+    let prompt = draft.prompt.trim();
+    if !prompt.is_empty() {
+        parts.push("--prompt".into());
+        parts.push(quote_cli_arg(prompt, shell));
+    }
+
+    match &draft.spec {
+        ScheduleSpec::Daily { hour, minute } => {
+            parts.push("--daily".into());
+            parts.push(format!("{hour:02}:{minute:02}"));
+        }
+        ScheduleSpec::Weekly {
+            weekdays,
+            hour,
+            minute,
+        } => {
+            let unique: BTreeSet<ScheduleWeekday> = weekdays.iter().copied().collect();
+            let workdays: BTreeSet<ScheduleWeekday> = [
+                ScheduleWeekday::Mon,
+                ScheduleWeekday::Tue,
+                ScheduleWeekday::Wed,
+                ScheduleWeekday::Thu,
+                ScheduleWeekday::Fri,
+            ]
+            .into_iter()
+            .collect();
+            if unique.len() == 7 {
+                parts.push("--daily".into());
+                parts.push(format!("{hour:02}:{minute:02}"));
+            } else if unique == workdays {
+                parts.push("--workdays".into());
+                parts.push(format!("{hour:02}:{minute:02}"));
+            } else {
+                let csv = unique
+                    .iter()
+                    .map(|d| d.code())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                parts.push("--weekly".into());
+                parts.push(quote_cli_arg(&csv, shell));
+                parts.push("--at".into());
+                parts.push(format!("{hour:02}:{minute:02}"));
+            }
+        }
+        ScheduleSpec::Interval { every_minutes } => {
+            let dur = if *every_minutes >= 1440 && *every_minutes % 1440 == 0 {
+                format!("{}d", every_minutes / 1440)
+            } else if *every_minutes >= 60 && *every_minutes % 60 == 0 {
+                format!("{}h", every_minutes / 60)
+            } else {
+                format!("{every_minutes}m")
+            };
+            parts.push("--every".into());
+            parts.push(dur);
+        }
+        ScheduleSpec::Once { run_at_ms } => {
+            let (y, m, d, hh, mm, _, _) =
+                epoch_ms_to_local_parts(*run_at_ms, tz_offset_minutes);
+            parts.push("--once".into());
+            parts.push(quote_cli_arg(&format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}"), shell));
+        }
+        ScheduleSpec::Cron { expr } => {
+            let canonical = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            parts.push("--cron".into());
+            parts.push(quote_cli_arg(&canonical, shell));
+        }
+    }
+
+    parts.push("--harness".into());
+    parts.push(draft.harness.code().to_string());
+    if let Some(model) = draft
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push("--model".into());
+        parts.push(quote_cli_arg(model, shell));
+    }
+    if let Some(thinking) = draft.thinking_level {
+        parts.push("--thinking".into());
+        parts.push(thinking.code().to_string());
+    }
+    if let Some(perm) = draft
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push("--permission".into());
+        parts.push(quote_cli_arg(perm, shell));
+    }
+
+    let primary = ScheduledTaskFallbackTarget {
+        harness: draft.harness,
+        model_id: draft.model_id.clone(),
+        thinking_level: draft.thinking_level,
+    };
+    let clean_fallbacks = normalize_fallback_targets(&primary, &draft.fallback_models);
+    if clean_fallbacks.is_empty() {
+        if edit_id.is_some() {
+            parts.push("--clear-fallbacks".into());
+        }
+    } else {
+        for fb in &clean_fallbacks {
+            parts.push("--fallback".into());
+            parts.push(quote_cli_arg(&fb.to_cli_spec(), shell));
+        }
+        let clean_triggers = normalize_fallback_triggers(&draft.fallback_triggers);
+        if clean_triggers != default_fallback_triggers() {
+            let csv = clean_triggers
+                .iter()
+                .map(|t| t.code())
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push("--fallback-on".into());
+            parts.push(quote_cli_arg(&csv, shell));
+        }
+    }
+
+    if !draft.enabled {
+        parts.push("--disabled".into());
+    }
+
+    parts.join(" ")
+}
+
 /// Formats a human-readable Chinese summary of a [`ScheduleSpec`].
 pub fn format_schedule_spec_summary(spec: &ScheduleSpec, tz_offset_minutes: i32) -> String {
     match spec {
         ScheduleSpec::Interval { every_minutes } => {
-            if *every_minutes >= 60 && *every_minutes % 60 == 0 {
+            if *every_minutes >= 1440 && *every_minutes % 1440 == 0 {
+                format!("每 {} 天", every_minutes / 1440)
+            } else if *every_minutes >= 60 && *every_minutes % 60 == 0 {
                 format!("每 {} 小时", every_minutes / 60)
             } else {
                 format!("每 {every_minutes} 分钟")
@@ -1190,26 +1907,46 @@ pub fn format_schedule_spec_summary(spec: &ScheduleSpec, tz_offset_minutes: i32)
             hour,
             minute,
         } => {
-            let mut sorted: Vec<ScheduleWeekday> = weekdays
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            sorted.sort();
-            let days = sorted
-                .iter()
-                .map(|d| d.zh_char())
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("每周{days} {hour:02}:{minute:02}")
+            let unique: BTreeSet<ScheduleWeekday> = weekdays.iter().copied().collect();
+            let workdays: BTreeSet<ScheduleWeekday> = [
+                ScheduleWeekday::Mon,
+                ScheduleWeekday::Tue,
+                ScheduleWeekday::Wed,
+                ScheduleWeekday::Thu,
+                ScheduleWeekday::Fri,
+            ]
+            .into_iter()
+            .collect();
+            let weekend: BTreeSet<ScheduleWeekday> =
+                [ScheduleWeekday::Sat, ScheduleWeekday::Sun]
+                    .into_iter()
+                    .collect();
+            if unique.len() == 7 {
+                format!("每天 {hour:02}:{minute:02}")
+            } else if unique == workdays {
+                format!("每个工作日 {hour:02}:{minute:02}")
+            } else if unique == weekend {
+                format!("每个周末 {hour:02}:{minute:02}")
+            } else {
+                let days = unique
+                    .iter()
+                    .map(|d| d.zh_char())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!("每周{days} {hour:02}:{minute:02}")
+            }
         }
         ScheduleSpec::Once { run_at_ms } => {
             let (y, m, d, hh, mm, _, _) =
                 epoch_ms_to_local_parts(*run_at_ms, tz_offset_minutes);
             format!("单次 {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
         }
-        ScheduleSpec::Cron { expr } => format!("Cron {expr}"),
+        ScheduleSpec::Cron { expr } => match ParsedCron::parse(expr) {
+            Ok(parsed) if !parsed.dom_wildcard && !parsed.dow_wildcard => {
+                format!("Cron {expr}（日期或星期满足任一即触发）")
+            }
+            _ => format!("Cron {expr}"),
+        },
     }
 }
 
@@ -1337,5 +2074,187 @@ mod tests {
         // Disabled / finished
         assert_eq!(format_next_run_compact(Some(same_day_0900), false, now, UTC8), "已暂停");
         assert_eq!(format_next_run_compact(None, true, now, UTC8), "已结束");
+    }
+
+    #[test]
+    fn wo_223_upcoming_runs_validation_summary_and_cli_generation() {
+        // 2026-12-25 is Friday 08:30+08:00
+        let now = local_civil_to_epoch_ms(2026, 12, 25, 8, 30, UTC8);
+
+        // 1. compute_upcoming_runs_at_ms across Once, Daily, Workdays, Interval, Cron
+        let once_future = ScheduleSpec::Once {
+            run_at_ms: now + 3_600_000,
+        };
+        assert_eq!(
+            compute_upcoming_runs_at_ms(&once_future, now, None, UTC8, 5),
+            vec![now + 3_600_000]
+        );
+        let once_past = ScheduleSpec::Once {
+            run_at_ms: now - 1_000,
+        };
+        assert!(compute_upcoming_runs_at_ms(&once_past, now, None, UTC8, 3).is_empty());
+
+        let workdays = ScheduleSpec::Weekly {
+            weekdays: vec![
+                ScheduleWeekday::Mon,
+                ScheduleWeekday::Tue,
+                ScheduleWeekday::Wed,
+                ScheduleWeekday::Thu,
+                ScheduleWeekday::Fri,
+            ],
+            hour: 9,
+            minute: 0,
+        };
+        let upcoming_wd = compute_upcoming_runs_at_ms(&workdays, now, None, UTC8, 3);
+        assert_eq!(
+            upcoming_wd,
+            vec![
+                local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8), // Fri
+                local_civil_to_epoch_ms(2026, 12, 28, 9, 0, UTC8), // Mon (skips Sat/Sun)
+                local_civil_to_epoch_ms(2026, 12, 29, 9, 0, UTC8), // Tue
+            ]
+        );
+
+        let interval = ScheduleSpec::Interval { every_minutes: 45 };
+        assert_eq!(
+            compute_upcoming_runs_at_ms(&interval, now, None, UTC8, 3),
+            vec![now + 45 * 60_000, now + 90 * 60_000, now + 135 * 60_000]
+        );
+
+        // 2. validate_schedule_spec_for_save rejects invalid specs
+        assert!(validate_schedule_spec_for_save(&once_past, now, UTC8).is_err());
+        assert!(validate_schedule_spec_for_save(&once_future, now, UTC8).is_ok());
+        assert!(
+            validate_schedule_spec_for_save(&ScheduleSpec::Interval { every_minutes: 0 }, now, UTC8)
+                .is_err()
+        );
+        assert!(
+            validate_schedule_spec_for_save(
+                &ScheduleSpec::Interval {
+                    every_minutes: MAX_INTERVAL_MINUTES + 1,
+                },
+                now,
+                UTC8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_schedule_spec_for_save(
+                &ScheduleSpec::Weekly {
+                    weekdays: vec![],
+                    hour: 9,
+                    minute: 0,
+                },
+                now,
+                UTC8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_schedule_spec_for_save(
+                &ScheduleSpec::Cron {
+                    expr: "0 9 31 2 *".into(),
+                },
+                now,
+                UTC8,
+            )
+            .is_err()
+        );
+        assert!(parse_local_datetime_to_epoch_ms("2027-02-29 09:00", UTC8).is_err());
+        assert!(parse_local_datetime_to_epoch_ms("2028-02-29 09:00", UTC8).is_ok());
+
+        // 3. format_schedule_spec_summary recognizes workdays, weekend, daily, and cron OR
+        assert_eq!(format_schedule_spec_summary(&workdays, UTC8), "每个工作日 09:00");
+        assert_eq!(
+            format_schedule_spec_summary(
+                &ScheduleSpec::Weekly {
+                    weekdays: vec![ScheduleWeekday::Sun, ScheduleWeekday::Sat],
+                    hour: 10,
+                    minute: 30,
+                },
+                UTC8,
+            ),
+            "每个周末 10:30"
+        );
+        assert_eq!(
+            format_schedule_spec_summary(
+                &ScheduleSpec::Weekly {
+                    weekdays: ScheduleWeekday::ALL.to_vec(),
+                    hour: 8,
+                    minute: 15,
+                },
+                UTC8,
+            ),
+            "每天 08:15"
+        );
+        let cron_or = format_schedule_spec_summary(
+            &ScheduleSpec::Cron {
+                expr: "0 9 1 * 1".into(),
+            },
+            UTC8,
+        );
+        assert!(cron_or.contains("0 9 1 * 1") && cron_or.contains('或'));
+
+        // 4. Fallback spec parsing & round-trip + serde backwards compatibility
+        for spec_str in [
+            "codex",
+            "codex:gpt-5.3-codex",
+            "pi:office/cpa/gpt-6.3-astra:max",
+            "agy::high",
+        ] {
+            let parsed = parse_fallback_target_cli_spec(spec_str).expect("valid fallback spec");
+            assert_eq!(parsed.to_cli_spec(), spec_str);
+        }
+        assert!(parse_fallback_target_cli_spec("unknown:model").is_err());
+        assert!(parse_fallback_target_cli_spec("codex:gpt-5.3:turbo").is_err());
+
+        // Legacy JSON missing fallback_models / fallback_triggers must deserialize cleanly.
+        let legacy_json = r#"{
+            "workspace_id": "ws-1",
+            "name": "旧草稿",
+            "prompt": "测试",
+            "harness": "Codex",
+            "spec": {"kind": "daily", "hour": 9, "minute": 0},
+            "enabled": true
+        }"#;
+        let legacy_draft: ScheduledTaskDraft =
+            serde_json::from_str(legacy_json).expect("legacy draft serde compat");
+        assert!(legacy_draft.fallback_models.is_empty());
+        assert_eq!(legacy_draft.fallback_triggers, default_fallback_triggers());
+
+        // 5. Equivalent CLI command generation (PowerShell & Bash, create & update)
+        let draft = ScheduledTaskDraft {
+            id: None,
+            workspace_id: "ws-main".into(),
+            name: "晨报 'Daily'".into(),
+            prompt: "第一行 $HOME\n第二行 \"检查\" & '汇总'".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+            fallback_models: vec![ScheduledTaskFallbackTarget {
+                harness: HarnessKind::Pi,
+                model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            }],
+            fallback_triggers: vec![
+                ScheduledTaskFallbackTrigger::RateLimit,
+                ScheduledTaskFallbackTrigger::QuotaExhausted,
+            ],
+            spec: workdays,
+            enabled: false,
+        };
+        let ps = format_scheduled_task_cli_command_with_tz(&draft, None, CliShellKind::PowerShell, UTC8);
+        assert!(ps.starts_with("p4d-cli schedule create "));
+        assert!(ps.contains("--workdays 09:00"));
+        assert!(ps.contains("--fallback pi:office/cpa/gpt-6.3-astra:max"));
+        assert!(ps.contains("--fallback-on 'rate_limit,quota_exhausted'"));
+        assert!(ps.contains("--disabled"));
+        assert!(ps.contains("`$HOME`n"));
+
+        let sh = format_scheduled_task_cli_command_with_tz(&draft, Some("sched-42"), CliShellKind::Bash, UTC8);
+        assert!(sh.starts_with("p4d-cli schedule update --task-id sched-42 "));
+        assert!(sh.contains("$'第一行 $HOME\\n第二行 \"检查\" & \\'汇总\\''"));
+        assert!(sh.contains("--name '晨报 '\\''Daily'\\'''"));
     }
 }

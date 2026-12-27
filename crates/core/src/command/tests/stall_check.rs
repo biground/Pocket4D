@@ -1989,6 +1989,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         db_file_path: None,
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
+        active_scheduled_runs_by_thread: HashMap::new(),
     };
 
     (worker, child.id, grandchild.id, del.id)

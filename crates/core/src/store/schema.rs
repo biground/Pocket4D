@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 21;
+pub const CURRENT_SCHEMA_VERSION: i64 = 22;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -705,6 +705,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         tx.commit()?;
     }
 
+    if current < 22 {
+        let tx = conn.transaction()?;
+        apply_migration_022_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![22_i64, "022_scheduled_tasks_fallback_chain", now_ms],
+        )?;
+        tx.commit()?;
+        current = 22;
+    }
+
     Ok(current)
 }
 
@@ -760,6 +771,32 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_task_started
 CREATE INDEX IF NOT EXISTS idx_scheduled_task_runs_thread
     ON scheduled_task_runs (thread_id);
 "#;
+
+pub const MIGRATION_022_SQL: &str = r#"
+ALTER TABLE scheduled_tasks ADD COLUMN fallback_models_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE scheduled_tasks ADD COLUMN fallback_triggers_json TEXT NOT NULL DEFAULT '["rate_limit","quota_exhausted","unavailable","startup_timeout"]';
+"#;
+
+/// Applies Schema v22 fallback chain columns onto `scheduled_tasks` idempotently (`WO-223`).
+pub fn apply_migration_022_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let has_models = table_has_column(tx, "scheduled_tasks", "fallback_models_json")?;
+    let has_triggers = table_has_column(tx, "scheduled_tasks", "fallback_triggers_json")?;
+    if !has_models && !has_triggers {
+        tx.execute_batch(MIGRATION_022_SQL)?;
+    } else {
+        if !has_models {
+            tx.execute_batch(
+                "ALTER TABLE scheduled_tasks ADD COLUMN fallback_models_json TEXT NOT NULL DEFAULT '[]';",
+            )?;
+        }
+        if !has_triggers {
+            tx.execute_batch(
+                "ALTER TABLE scheduled_tasks ADD COLUMN fallback_triggers_json TEXT NOT NULL DEFAULT '[\"rate_limit\",\"quota_exhausted\",\"unavailable\",\"startup_timeout\"]';",
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {
     let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;

@@ -3181,6 +3181,7 @@ impl WorkbenchShell {
             }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
+            | CoreEvent::ScheduledTaskUpserted { .. }
             | CoreEvent::ShutdownComplete => false,
         }
     }

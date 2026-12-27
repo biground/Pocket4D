@@ -1,4 +1,4 @@
-//! SQLite persistence for system-level scheduled tasks and execution history (`Schema v21`, `WO-159`).
+//! SQLite persistence for system-level scheduled tasks and execution history (`Schema v22`, `WO-159`/`WO-223`).
 
 use std::collections::BTreeMap;
 
@@ -7,8 +7,9 @@ use rusqlite::{OptionalExtension, params};
 use crate::model::{HarnessKind, ThinkingLevel};
 use crate::schedule::{
     OsSchedulerKind, OsSyncState, ScheduleSpec, ScheduledRunStatus, ScheduledTaskDraft,
-    ScheduledTaskRecord, ScheduledTaskRunRecord, compute_next_run_at_ms,
-    local_tz_offset_minutes_at,
+    ScheduledTaskFallbackTarget, ScheduledTaskFallbackTrigger, ScheduledTaskRecord,
+    ScheduledTaskRunRecord, compute_next_run_at_ms, local_tz_offset_minutes_at,
+    normalize_fallback_targets, normalize_fallback_triggers,
 };
 
 use super::{StoreError, WorkbenchDb, next_unique_id};
@@ -25,16 +26,46 @@ fn parse_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedul
     let last_status_raw: Option<String> = row.get(14)?;
     let backend_raw: String = row.get(20)?;
     let sync_state_raw: String = row.get(22)?;
+    let fallback_models_raw: String = row.get(27)?;
+    let fallback_triggers_raw: String = row.get(28)?;
+
+    let harness = HarnessKind::from_code(&harness_code).unwrap_or_default();
+    let model_id: Option<String> = row.get(5)?;
+    let thinking_level = thinking_code.as_deref().and_then(ThinkingLevel::from_code);
+
+    let parsed_fallbacks: Vec<ScheduledTaskFallbackTarget> =
+        serde_json::from_str(&fallback_models_raw).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                27,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
+    let parsed_triggers: Vec<ScheduledTaskFallbackTrigger> =
+        serde_json::from_str(&fallback_triggers_raw).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                28,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
+    let primary = ScheduledTaskFallbackTarget {
+        harness,
+        model_id: model_id.clone(),
+        thinking_level,
+    };
 
     Ok(ScheduledTaskRecord {
         id: row.get(0)?,
         workspace_id: row.get(1)?,
         name: row.get(2)?,
         prompt: row.get(3)?,
-        harness: HarnessKind::from_code(&harness_code).unwrap_or_default(),
-        model_id: row.get(5)?,
-        thinking_level: thinking_code.as_deref().and_then(ThinkingLevel::from_code),
+        harness,
+        model_id,
+        thinking_level,
         permission_mode: row.get(7)?,
+        fallback_models: normalize_fallback_targets(&primary, &parsed_fallbacks),
+        fallback_triggers: normalize_fallback_triggers(&parsed_triggers),
         spec,
         enabled: row.get::<_, i64>(10)? != 0,
         next_run_at_ms: row.get(11)?,
@@ -83,10 +114,56 @@ const SELECT_SCHEDULED_TASK_COLUMNS: &str = "
     last_run_id, last_thread_id, last_run_status, last_run_at_ms, last_finished_at_ms,
     last_error, last_result_summary, consecutive_failures,
     os_scheduler_backend, os_scheduler_task_id, os_sync_state, os_sync_error, os_synced_at_ms,
-    created_at_ms, updated_at_ms
+    created_at_ms, updated_at_ms,
+    fallback_models_json, fallback_triggers_json
 ";
 
 impl WorkbenchDb {
+    /// Resolves a CLI or control-plane `--workspace <ID_OR_PATH>` argument to a local
+    /// [`crate::model::WorkspaceProject`], returning `(project, created_new_project)`.
+    pub fn resolve_or_open_schedule_workspace(
+        &mut self,
+        raw: &str,
+        now_ms: i64,
+    ) -> Result<(crate::model::WorkspaceProject, bool), StoreError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput("定时任务工作区不能为空".into()));
+        }
+        if let Some(proj) = self.get_project(trimmed, now_ms)? {
+            return Ok((proj, false));
+        }
+        if trimmed.eq_ignore_ascii_case("uncategorized")
+            || trimmed == "未分类"
+            || trimmed == crate::model::UNCATEGORIZED_WORKSPACE_ID
+        {
+            let proj = self.open_or_create_uncategorized_project(now_ms)?;
+            return Ok((proj, false));
+        }
+        let normalize_path_key = |p: &str| {
+            let unified = p.trim().replace('\\', "/");
+            let stripped = unified.trim_end_matches('/');
+            if cfg!(windows) {
+                stripped.to_ascii_lowercase()
+            } else {
+                stripped.to_string()
+            }
+        };
+        let target_key = normalize_path_key(trimmed);
+        for proj in self.list_projects(now_ms)? {
+            if normalize_path_key(&proj.path) == target_key {
+                return Ok((proj, false));
+            }
+        }
+        if std::path::Path::new(trimmed).is_dir() {
+            let proj = self.open_or_create_project(trimmed, now_ms)?;
+            return Ok((proj, true));
+        }
+        Err(StoreError::NotFound(format!(
+            "未找到工作区 '{trimmed}'（请传入已打开的工作区 ID 或有效的本地目录路径）"
+        )))
+    }
+
     /// Creates or updates a scheduled task in SQLite, computing its initial `next_run_at_ms`.
     pub fn upsert_scheduled_task(
         &mut self,
@@ -118,6 +195,8 @@ impl WorkbenchDb {
         }
 
         let spec_json = serde_json::to_string(&clean.spec)?;
+        let fallback_models_json = serde_json::to_string(&clean.fallback_models)?;
+        let fallback_triggers_json = serde_json::to_string(&clean.fallback_triggers)?;
         let schedule_kind = clean.spec.kind_code();
         let enabled_int = if clean.enabled { 1_i64 } else { 0_i64 };
         let initial_sync_state = if clean.enabled {
@@ -153,8 +232,10 @@ impl WorkbenchDb {
                      enabled = ?10,
                      next_run_at_ms = ?11,
                      os_sync_state = ?12,
-                     updated_at_ms = ?13
-                 WHERE id = ?14",
+                     updated_at_ms = ?13,
+                     fallback_models_json = ?14,
+                     fallback_triggers_json = ?15
+                 WHERE id = ?16",
                 params![
                     clean.workspace_id,
                     clean.name,
@@ -169,6 +250,8 @@ impl WorkbenchDb {
                     next_run_at_ms,
                     initial_sync_state.code(),
                     now_ms,
+                    fallback_models_json,
+                    fallback_triggers_json,
                     existing_id,
                 ],
             )?;
@@ -189,11 +272,13 @@ impl WorkbenchDb {
             "INSERT INTO scheduled_tasks (
                 id, workspace_id, name, prompt, harness, model_id, thinking_level, permission_mode,
                 schedule_kind, schedule_spec_json, enabled, next_run_at_ms,
-                os_scheduler_backend, os_sync_state, created_at_ms, updated_at_ms
+                os_scheduler_backend, os_sync_state, created_at_ms, updated_at_ms,
+                fallback_models_json, fallback_triggers_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12,
-                'none', ?13, ?14, ?14
+                'none', ?13, ?14, ?14,
+                ?15, ?16
              )",
             params![
                 task_id,
@@ -210,6 +295,8 @@ impl WorkbenchDb {
                 next_run_at_ms,
                 initial_sync_state.code(),
                 now_ms,
+                fallback_models_json,
+                fallback_triggers_json,
             ],
         )?;
         self.get_scheduled_task(&task_id)?
@@ -520,6 +607,53 @@ impl WorkbenchDb {
         Ok(task.map(|t| (t, run)))
     }
 
+    /// Updates the active execution thread linked to an in-flight `run_id` when a scheduled task
+    /// switches to a fallback model/engine attempt (`WO-223`).
+    pub fn update_scheduled_task_run_thread(
+        &mut self,
+        run_id: &str,
+        task_id: &str,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE scheduled_task_runs
+             SET thread_id = ?1
+             WHERE run_id = ?2 AND status = 'running'",
+            params![thread_id, run_id],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE scheduled_tasks
+                 SET last_thread_id = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3 AND last_run_id = ?4",
+                params![thread_id, now_ms, task_id, run_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Fetches a single persisted scheduled task run by `run_id`.
+    pub fn get_scheduled_task_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<ScheduledTaskRunRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT run_id, task_id, thread_id, trigger_source, status, started_at_ms,
+                        finished_at_ms, error_summary, result_summary, owner_pid
+                 FROM scheduled_task_runs
+                 WHERE run_id = ?1",
+                params![run_id],
+                parse_scheduled_task_run_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Finds the active (`status = 'running'`) scheduled task run linked to `thread_id`, if any.
     pub fn find_running_scheduled_run_by_thread(
         &self,
@@ -795,6 +929,8 @@ mod tests {
             model_id: Some("gpt-5.3-codex".into()),
             thinking_level: Some(ThinkingLevel::Medium),
             permission_mode: Some("codex-full-access".into()),
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
             spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
             enabled: true,
         };
@@ -919,6 +1055,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Weekly {
                     weekdays: vec![ScheduleWeekday::Mon],
                     hour: 9,
@@ -941,6 +1079,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Interval { every_minutes: 60 },
                 enabled: false,
             },
@@ -1015,6 +1155,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Cron {
                     expr: "*/5 9-17 * * *".into(),
                 },
@@ -1034,6 +1176,8 @@ mod tests {
                 model_id: None,
                 thinking_level: None,
                 permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
                 spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
                 enabled: true,
             },
@@ -1113,5 +1257,233 @@ mod tests {
             !rearm_triggered_task_with_driver(&mut db, &driver, &ctx, "task-dead", t0 + 20_000)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn wo_223_schema_v21_to_v22_lossless_migration_and_fallback_chain_persistence() {
+        use crate::schedule::default_fallback_triggers;
+        use crate::store::schema::{CURRENT_SCHEMA_VERSION, apply_migration_022_in_tx};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("v21-schedule.db");
+        let t0 = local_civil_to_epoch_ms(2026, 12, 28, 8, 30, UTC8);
+
+        // 1. Seed a genuine Schema v21 file-backed database (no v22 fallback columns yet).
+        let ws_id = {
+            let mut db = WorkbenchDb::open(&db_path).expect("seed base db");
+            let ws = db
+                .open_or_create_project(r"D:\workspace\sched-v21", t0)
+                .expect("create ws");
+            ws.id
+        };
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite open");
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP TABLE IF EXISTS scheduled_task_runs;
+                 DROP TABLE IF EXISTS scheduled_tasks;
+                 CREATE TABLE scheduled_tasks (
+                     id TEXT PRIMARY KEY,
+                     workspace_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     prompt TEXT NOT NULL,
+                     harness TEXT NOT NULL,
+                     model_id TEXT,
+                     thinking_level TEXT,
+                     permission_mode TEXT,
+                     schedule_kind TEXT NOT NULL,
+                     schedule_spec_json TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     next_run_at_ms INTEGER,
+                     last_run_id TEXT,
+                     last_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     last_run_status TEXT,
+                     last_run_at_ms INTEGER,
+                     last_finished_at_ms INTEGER,
+                     last_error TEXT,
+                     last_result_summary TEXT,
+                     consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                     os_scheduler_backend TEXT NOT NULL DEFAULT 'none',
+                     os_scheduler_task_id TEXT,
+                     os_sync_state TEXT NOT NULL DEFAULT 'pending',
+                     os_sync_error TEXT,
+                     os_synced_at_ms INTEGER,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE scheduled_task_runs (
+                     run_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+                     thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     trigger_source TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     started_at_ms INTEGER NOT NULL,
+                     finished_at_ms INTEGER,
+                     error_summary TEXT,
+                     result_summary TEXT,
+                     owner_pid INTEGER
+                 );
+                 DELETE FROM schema_migrations WHERE version >= 22;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .expect("downgrade scheduled_tasks to exact v21 schema");
+
+            conn.execute(
+                "INSERT INTO scheduled_tasks (
+                    id, workspace_id, name, prompt, harness, model_id, thinking_level,
+                    permission_mode, schedule_kind, schedule_spec_json, enabled, next_run_at_ms,
+                    last_run_id, last_run_status, last_result_summary,
+                    os_scheduler_backend, os_sync_state, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    'legacy-v21-task', ?1, '历史巡检', '检查每日构建日志', 'codex',
+                    'gpt-5.3-codex', 'high', 'codex-auto', 'daily',
+                    '{\"kind\":\"daily\",\"hour\":9,\"minute\":0}', 1, ?2,
+                    'legacy-run-1', 'succeeded', '昨日全部通过',
+                    'windows_schtasks', 'synced', ?3, ?3
+                 )",
+                params![ws_id, t0 + 1_800_000, t0],
+            )
+            .expect("seed v21 scheduled task");
+            conn.execute(
+                "INSERT INTO scheduled_task_runs (
+                    run_id, task_id, thread_id, trigger_source, status, started_at_ms,
+                    finished_at_ms, result_summary, owner_pid
+                 ) VALUES (
+                    'legacy-run-1', 'legacy-v21-task', NULL, 'os_scheduler', 'succeeded',
+                    ?1, ?2, '昨日全部通过', 1001
+                 )",
+                params![t0 - 60_000, t0 - 30_000],
+            )
+            .expect("seed v21 run");
+        }
+
+        // 2. Reopen via WorkbenchDb::open -> triggers v21 -> v22 migration automatically.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("migrate v21 -> v22");
+            assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
+            assert_eq!(CURRENT_SCHEMA_VERSION, 22);
+
+            // Legacy v21 row & run must be 100% preserved with default v22 fallback fields.
+            let legacy = db
+                .get_scheduled_task("legacy-v21-task")
+                .expect("read legacy task")
+                .expect("legacy task exists");
+            assert_eq!(legacy.name, "历史巡检");
+            assert_eq!(legacy.prompt, "检查每日构建日志");
+            assert_eq!(legacy.harness, HarnessKind::Codex);
+            assert_eq!(legacy.model_id.as_deref(), Some("gpt-5.3-codex"));
+            assert_eq!(legacy.thinking_level, Some(ThinkingLevel::High));
+            assert_eq!(legacy.permission_mode.as_deref(), Some("codex-auto"));
+            assert_eq!(legacy.last_run_status, Some(ScheduledRunStatus::Succeeded));
+            assert!(legacy.fallback_models.is_empty());
+            assert_eq!(legacy.fallback_triggers, default_fallback_triggers());
+
+            let legacy_runs = db
+                .list_scheduled_task_runs("legacy-v21-task", 10)
+                .expect("read legacy runs");
+            assert_eq!(legacy_runs.len(), 1);
+            assert_eq!(legacy_runs[0].run_id, "legacy-run-1");
+
+            // 3. Upsert a task with duplicate primary + 3 fallbacks -> deduplicated & capped at 2.
+            let saved = db
+                .upsert_scheduled_task_with_tz(
+                    &ScheduledTaskDraft {
+                        id: Some("sched-with-fb".into()),
+                        workspace_id: ws_id.clone(),
+                        name: "带回退链巡检".into(),
+                        prompt: "汇总 PR 变更".into(),
+                        harness: HarnessKind::Agy,
+                        model_id: Some("gemini-4-neon".into()),
+                        thinking_level: Some(ThinkingLevel::High),
+                        permission_mode: Some("accept-edits".into()),
+                        fallback_models: vec![
+                            // Duplicate of primary -> stripped
+                            ScheduledTaskFallbackTarget {
+                                harness: HarnessKind::Agy,
+                                model_id: Some("gemini-4-neon".into()),
+                                thinking_level: Some(ThinkingLevel::High),
+                            },
+                            ScheduledTaskFallbackTarget {
+                                harness: HarnessKind::Pi,
+                                model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                                thinking_level: Some(ThinkingLevel::Max),
+                            },
+                            // Duplicate of fallback 1 -> stripped
+                            ScheduledTaskFallbackTarget {
+                                harness: HarnessKind::Pi,
+                                model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                                thinking_level: Some(ThinkingLevel::Max),
+                            },
+                            ScheduledTaskFallbackTarget {
+                                harness: HarnessKind::Codex,
+                                model_id: Some("gpt-5.3-codex".into()),
+                                thinking_level: Some(ThinkingLevel::Medium),
+                            },
+                            // 3rd unique fallback -> truncated at cap 2
+                            ScheduledTaskFallbackTarget {
+                                harness: HarnessKind::Codex,
+                                model_id: Some("gpt-5.4-mini".into()),
+                                thinking_level: None,
+                            },
+                        ],
+                        fallback_triggers: vec![
+                            ScheduledTaskFallbackTrigger::RateLimit,
+                            ScheduledTaskFallbackTrigger::Unavailable,
+                            ScheduledTaskFallbackTrigger::RateLimit,
+                        ],
+                        spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+                        enabled: true,
+                    },
+                    t0,
+                    UTC8,
+                )
+                .expect("upsert task with fallbacks");
+            assert_eq!(saved.fallback_models.len(), 2);
+            assert_eq!(saved.fallback_models[0].harness, HarnessKind::Pi);
+            assert_eq!(
+                saved.fallback_models[0].model_id.as_deref(),
+                Some("office/cpa/gpt-6.3-astra")
+            );
+            assert_eq!(saved.fallback_models[1].harness, HarnessKind::Codex);
+            assert_eq!(
+                saved.fallback_triggers,
+                vec![
+                    ScheduledTaskFallbackTrigger::RateLimit,
+                    ScheduledTaskFallbackTrigger::Unavailable,
+                ]
+            );
+        }
+
+        // 4. Re-open from disk (restart simulation) & verify idempotency of apply_migration_022_in_tx.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen after restart");
+            let reloaded = db
+                .get_scheduled_task("sched-with-fb")
+                .expect("read after restart")
+                .expect("task persisted");
+            assert_eq!(reloaded.fallback_models.len(), 2);
+            assert_eq!(
+                reloaded.fallback_models[0].model_id.as_deref(),
+                Some("office/cpa/gpt-6.3-astra")
+            );
+            assert_eq!(reloaded.fallback_models[0].thinking_level, Some(ThinkingLevel::Max));
+            assert_eq!(
+                reloaded.fallback_models[1].model_id.as_deref(),
+                Some("gpt-5.3-codex")
+            );
+            assert_eq!(
+                reloaded.fallback_triggers,
+                vec![
+                    ScheduledTaskFallbackTrigger::RateLimit,
+                    ScheduledTaskFallbackTrigger::Unavailable,
+                ]
+            );
+        }
+        {
+            let mut conn = rusqlite::Connection::open(&db_path).expect("open raw for idempotency");
+            let tx = conn.transaction().expect("tx");
+            apply_migration_022_in_tx(&tx).expect("idempotent re-run must succeed");
+            tx.commit().expect("commit");
+        }
     }
 }

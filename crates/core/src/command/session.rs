@@ -1107,10 +1107,24 @@ impl CoreWorker {
         if matches!(
             command,
             SessionControlCommand::ScheduleTrigger
+                | SessionControlCommand::ScheduleCreate
+                | SessionControlCommand::ScheduleUpdate
+                | SessionControlCommand::ScheduleEnable
+                | SessionControlCommand::ScheduleDisable
+                | SessionControlCommand::ScheduleDelete
+                | SessionControlCommand::ScheduleRun
                 | SessionControlCommand::ScheduleList
                 | SessionControlCommand::ScheduleStatus
+                | SessionControlCommand::ScheduleSync
         ) {
-            return self.handle_schedule_control_tool(caller_principal, command, arguments, now);
+            return self.handle_schedule_control_tool(
+                caller_thread_id,
+                harness,
+                caller_principal,
+                command,
+                arguments,
+                now,
+            );
         }
         let Some(caller_meta) = self
             .db
@@ -1683,10 +1697,22 @@ impl CoreWorker {
                 }
             }
             SessionControlCommand::ScheduleTrigger
+            | SessionControlCommand::ScheduleCreate
+            | SessionControlCommand::ScheduleUpdate
+            | SessionControlCommand::ScheduleEnable
+            | SessionControlCommand::ScheduleDisable
+            | SessionControlCommand::ScheduleDelete
+            | SessionControlCommand::ScheduleRun
             | SessionControlCommand::ScheduleList
-            | SessionControlCommand::ScheduleStatus => {
-                self.handle_schedule_control_tool(caller_principal, command, arguments, now)
-            }
+            | SessionControlCommand::ScheduleStatus
+            | SessionControlCommand::ScheduleSync => self.handle_schedule_control_tool(
+                caller_thread_id,
+                harness,
+                caller_principal,
+                command,
+                arguments,
+                now,
+            ),
         };
 
         let _ = self.db.append_journal_event(

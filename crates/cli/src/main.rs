@@ -46,6 +46,64 @@ enum OutputFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScheduleCliAction {
+    Create {
+        prompt: String,
+        workspace: String,
+        name: Option<String>,
+        task_id: Option<String>,
+        spec: workbench_core::schedule::ScheduleSpec,
+        harness: workbench_core::model::HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<workbench_core::model::ThinkingLevel>,
+        permission_mode: Option<String>,
+        fallback_models: Vec<workbench_core::schedule::ScheduledTaskFallbackTarget>,
+        fallback_triggers: Vec<workbench_core::schedule::ScheduledTaskFallbackTrigger>,
+        enabled: bool,
+        db_path: Option<PathBuf>,
+        no_os_sync: bool,
+    },
+    Update {
+        task_id: String,
+        prompt: Option<String>,
+        workspace: Option<String>,
+        name: Option<String>,
+        spec: Option<workbench_core::schedule::ScheduleSpec>,
+        harness: Option<workbench_core::model::HarnessKind>,
+        model_id: Option<String>,
+        clear_model: bool,
+        thinking_level: Option<workbench_core::model::ThinkingLevel>,
+        clear_thinking: bool,
+        permission_mode: Option<String>,
+        clear_permission: bool,
+        fallback_models: Option<Vec<workbench_core::schedule::ScheduledTaskFallbackTarget>>,
+        clear_fallbacks: bool,
+        fallback_triggers: Option<Vec<workbench_core::schedule::ScheduledTaskFallbackTrigger>>,
+        enabled: Option<bool>,
+        db_path: Option<PathBuf>,
+        no_os_sync: bool,
+    },
+    Enable {
+        task_id: String,
+        db_path: Option<PathBuf>,
+        no_os_sync: bool,
+    },
+    Disable {
+        task_id: String,
+        db_path: Option<PathBuf>,
+        no_os_sync: bool,
+    },
+    Delete {
+        task_id: String,
+        db_path: Option<PathBuf>,
+        no_os_sync: bool,
+    },
+    Run {
+        task_id: String,
+        db_path: Option<PathBuf>,
+        run_id: Option<String>,
+        headless_only: bool,
+        wait_timeout_secs: u64,
+    },
     Trigger {
         task_id: String,
         db_path: Option<PathBuf>,
@@ -68,6 +126,7 @@ enum ScheduleCliAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum CliAction {
     Help,
     Version,
@@ -265,12 +324,268 @@ fn emit_json_value(payload: &Value, format: OutputFormat) -> Result<(), CliError
     Ok(())
 }
 
-fn run_schedule_action(
-    action: ScheduleCliAction,
-    pipe_override: Option<String>,
-    token_override: Option<String>,
+fn resolve_online_schedule_endpoint(
+    pipe_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Option<(String, String)> {
+    let pipe = pipe_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            non_empty_env_with_fallbacks(
+                ENV_CONTROL_PIPE,
+                LEGACY_SB_ENV_CONTROL_PIPE,
+                LEGACY_ENV_CONTROL_PIPE,
+            )
+        });
+    let token = token_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            non_empty_env_with_fallbacks(
+                ENV_SESSION_TOKEN,
+                LEGACY_SB_ENV_SESSION_TOKEN,
+                LEGACY_ENV_SESSION_TOKEN,
+            )
+        });
+    if let (Some(p), Some(t)) = (pipe, token) {
+        return Some((p, t));
+    }
+    let default_db = workbench_core::store::default_workbench_db_path();
+    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&default_db);
+    workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path)
+        .map(|ep| (ep.pipe_name, ep.token))
+}
+
+fn try_send_online_schedule_command(
+    pipe_override: Option<&str>,
+    token_override: Option<&str>,
+    command: &'static str,
+    args: Value,
     format: OutputFormat,
     connect_timeout_ms: u64,
+) -> Result<Option<u8>, CliError> {
+    let Some((pipe_name, token)) = resolve_online_schedule_endpoint(pipe_override, token_override)
+    else {
+        return Ok(None);
+    };
+    let req = PipeRequestFrame {
+        token,
+        command,
+        request_id: None,
+        args,
+    };
+    let Ok(encoded) = serde_json::to_string(&req) else {
+        return Ok(None);
+    };
+    let Ok(raw_reply) = send_pipe_line(
+        &pipe_name,
+        &encoded,
+        Duration::from_millis(connect_timeout_ms.min(5_000)),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(resp) = serde_json::from_str::<PipeResponseFrame>(raw_reply.trim()) else {
+        return Ok(None);
+    };
+    emit_response(&resp, format)?;
+    Ok(Some(if resp.ok {
+        EXIT_OK
+    } else {
+        exit_code_for_status(resp.status_code)
+    }))
+}
+
+fn should_skip_offline_os_sync(no_os_sync: bool) -> bool {
+    no_os_sync
+        || std::env::var("P4D_DISABLE_OS_SCHEDULER_SYNC")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            })
+}
+
+fn sync_single_task_offline(
+    db: &mut workbench_core::store::WorkbenchDb,
+    db_path: &std::path::Path,
+    task_id: &str,
+    no_os_sync: bool,
+    now: i64,
+) {
+    use workbench_core::control::discover_workbench_cli_binary;
+    use workbench_core::schedule::{
+        NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver, OsSyncState,
+        SystemOsSchedulerDriver,
+    };
+
+    let Ok(Some(task)) = db.get_scheduled_task(task_id) else {
+        return;
+    };
+    let driver: Box<dyn OsSchedulerDriver> = if should_skip_offline_os_sync(no_os_sync) {
+        Box::new(NoopOsSchedulerDriver)
+    } else {
+        Box::new(SystemOsSchedulerDriver)
+    };
+    let backend = driver.kind();
+    let cli_path = std::env::current_exe()
+        .ok()
+        .or_else(discover_workbench_cli_binary)
+        .unwrap_or_else(|| PathBuf::from("p4d-cli"));
+    let ctx = OsSchedulerContext::for_db(cli_path, db_path.to_path_buf(), now);
+
+    if !task.enabled {
+        match driver.remove(&task.id, task.os_scheduler_task_id.as_deref(), &ctx) {
+            Ok(()) => {
+                let _ = db.update_scheduled_task_os_sync(
+                    &task.id,
+                    backend,
+                    None,
+                    OsSyncState::Disabled,
+                    None,
+                    now,
+                );
+            }
+            Err(err) => {
+                let _ = db.update_scheduled_task_os_sync(
+                    &task.id,
+                    backend,
+                    task.os_scheduler_task_id.as_deref(),
+                    OsSyncState::Error,
+                    Some(&err),
+                    now,
+                );
+            }
+        }
+        return;
+    }
+
+    match driver.register_or_update(&task, &ctx) {
+        Ok(os_task_id) => {
+            let _ = db.update_scheduled_task_os_sync(
+                &task.id,
+                backend,
+                Some(&os_task_id),
+                OsSyncState::Synced,
+                None,
+                now,
+            );
+        }
+        Err(err) => {
+            let _ = db.update_scheduled_task_os_sync(
+                &task.id,
+                backend,
+                task.os_scheduler_task_id.as_deref(),
+                OsSyncState::Error,
+                Some(&err),
+                now,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_schedule_enabled_action(
+    task_id: String,
+    enable: bool,
+    db_path: Option<PathBuf>,
+    no_os_sync: bool,
+    pipe_override: Option<&str>,
+    token_override: Option<&str>,
+    format: OutputFormat,
+    connect_timeout_ms: u64,
+) -> Result<u8, CliError> {
+    use workbench_core::schedule::{
+        compute_next_run_at_ms, local_tz_offset_minutes_at, validate_schedule_spec_for_save,
+    };
+    use workbench_core::store::{WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
+
+    if db_path.is_none()
+        && let Some(code) = try_send_online_schedule_command(
+            pipe_override,
+            token_override,
+            if enable {
+                "schedule_enable"
+            } else {
+                "schedule_disable"
+            },
+            json!({ "task_id": task_id }),
+            format,
+            connect_timeout_ms,
+        )?
+    {
+        return Ok(code);
+    }
+
+    let db_path = db_path.unwrap_or_else(default_workbench_db_path);
+    let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
+        CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
+    })?;
+    let now = unix_epoch_ms();
+    let tz = local_tz_offset_minutes_at(now);
+    let Some(existing) = db
+        .get_scheduled_task(&task_id)
+        .map_err(|err| CliError::runtime(EXIT_ERROR, format!("get scheduled task: {err}")))?
+    else {
+        emit_json_value(
+            &json!({
+                "ok": false,
+                "mode": "offline",
+                "status_code": 404,
+                "error": "not_found",
+                "message": format!("scheduled task '{task_id}' not found"),
+            }),
+            format,
+        )?;
+        return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+    };
+    if enable
+        && let Err(msg) = validate_schedule_spec_for_save(&existing.spec, now, tz)
+    {
+        emit_json_value(
+            &json!({
+                "ok": false,
+                "mode": "offline",
+                "status_code": 400,
+                "error": "invalid_schedule_spec",
+                "message": msg,
+            }),
+            format,
+        )?;
+        return Ok(EXIT_USAGE);
+    }
+    let next_run = if enable {
+        compute_next_run_at_ms(&existing.spec, now, existing.last_run_at_ms, tz)
+    } else {
+        None
+    };
+    db.set_scheduled_task_enabled(&task_id, enable, next_run, now)
+        .map_err(|err| {
+            CliError::runtime(EXIT_ERROR, format!("set scheduled task enabled: {err}"))
+        })?;
+    sync_single_task_offline(&mut db, &db_path, &task_id, no_os_sync, now);
+    let latest = db.get_scheduled_task(&task_id).ok().flatten();
+    emit_json_value(
+        &json!({ "ok": true, "mode": "offline", "db_path": db_path, "task": latest }),
+        format,
+    )?;
+    Ok(EXIT_OK)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_headless_schedule_trigger(
+    task_id: String,
+    db_path: PathBuf,
+    run_id: Option<String>,
+    trigger_source: &str,
+    force: bool,
+    headless_only: bool,
+    wait_timeout_secs: u64,
+    format: OutputFormat,
 ) -> Result<u8, CliError> {
     use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
     use workbench_core::control::{
@@ -279,16 +594,735 @@ fn run_schedule_action(
     };
     use workbench_core::model::HarnessKind;
     use workbench_core::schedule::{
-        NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver,
-        SYSTEM_SCHEDULER_PRINCIPAL, SYSTEM_SCHEDULER_THREAD_ID, ScheduledRunStatus,
-        SystemOsSchedulerDriver, compute_next_run_at_ms, local_tz_offset_minutes_at,
-        read_live_schedule_endpoint_file, rearm_triggered_task_with_driver,
-        reconcile_os_scheduler_bidirectional, schedule_endpoint_path_for_db,
+        OsSchedulerContext, SYSTEM_SCHEDULER_PRINCIPAL, SYSTEM_SCHEDULER_THREAD_ID,
+        ScheduledRunStatus, SystemOsSchedulerDriver, compute_next_run_at_ms,
+        local_tz_offset_minutes_at, rearm_triggered_task_with_driver,
     };
-    use workbench_core::store::{WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
+    use workbench_core::store::{WorkbenchDb, unix_epoch_ms};
+
+    {
+        let db = WorkbenchDb::open(&db_path).map_err(|err| {
+            CliError::runtime(
+                EXIT_ERROR,
+                format!("open db '{}' for headless schedule trigger: {err}", db_path.display()),
+            )
+        })?;
+        let Some(task) = db.get_scheduled_task(&task_id).map_err(|err| {
+            CliError::runtime(EXIT_ERROR, format!("read scheduled task: {err}"))
+        })? else {
+            emit_json_value(
+                &json!({
+                    "ok": false,
+                    "mode": "headless",
+                    "error": "not_found",
+                    "message": format!("scheduled task '{task_id}' not found"),
+                }),
+                format,
+            )?;
+            return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+        };
+        if !task.enabled && !force {
+            emit_json_value(
+                &json!({
+                    "ok": true,
+                    "mode": "headless",
+                    "skipped": true,
+                    "message": format!("scheduled task '{}' is disabled", task.name),
+                }),
+                format,
+            )?;
+            return Ok(EXIT_OK);
+        }
+    }
+
+    let trigger_args = json!({
+        "task_id": task_id,
+        "run_id": run_id,
+        "trigger_source": trigger_source,
+        "force": force,
+    });
+
+    let runtime_cfg = CoreRuntimeConfig::default()
+        .with_codex_auto(None)
+        .with_pi_auto(None)
+        .with_agy_auto(None)
+        .with_control_pipe(true)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false);
+    let runtime = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
+    let reply = runtime
+        .control()
+        .call(
+            ControlRequest::ExecuteSessionTool {
+                caller_thread_id: SYSTEM_SCHEDULER_THREAD_ID.to_string(),
+                harness: HarnessKind::Codex,
+                caller_principal: SYSTEM_SCHEDULER_PRINCIPAL.to_string(),
+                command: SessionControlCommand::ScheduleTrigger,
+                arguments: trigger_args,
+            },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )
+        .map_err(|err| {
+            runtime.shutdown_sync();
+            CliError::runtime(EXIT_ERROR, format!("headless trigger failed: {err}"))
+        })?;
+
+    let ControlResponse::SessionToolResult(tool_reply) = reply else {
+        runtime.shutdown_sync();
+        return Err(CliError::runtime(
+            EXIT_ERROR,
+            "unexpected control response from headless CoreRuntime",
+        ));
+    };
+    if !tool_reply.ok {
+        runtime.shutdown_sync();
+        emit_json_value(&tool_reply.body, format)?;
+        return Ok(exit_code_for_status(tool_reply.status_code));
+    }
+
+    let rearm_os_if_applicable = |db_path: &PathBuf, task_id: &str| {
+        if headless_only || should_skip_offline_os_sync(false) {
+            return;
+        }
+        if let Ok(mut db) = WorkbenchDb::open(db_path) {
+            let now = unix_epoch_ms();
+            let cli_path = std::env::current_exe()
+                .ok()
+                .or_else(discover_workbench_cli_binary)
+                .unwrap_or_else(|| PathBuf::from("p4d-cli"));
+            let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
+            let _ = rearm_triggered_task_with_driver(
+                &mut db,
+                &SystemOsSchedulerDriver,
+                &ctx,
+                task_id,
+                now,
+            );
+        }
+    };
+
+    rearm_os_if_applicable(&db_path, &task_id);
+
+    // If all fallback candidates already settled synchronously inside trigger_scheduled_task,
+    // capture the terminal run directly so we don't spin waiting for a duplicate event.
+    let initial_run: Option<workbench_core::schedule::ScheduledTaskRunRecord> = tool_reply
+        .body
+        .get("run")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let launched_run_id = initial_run
+        .as_ref()
+        .map(|r| r.run_id.clone())
+        .unwrap_or_default();
+    let mut final_run: Option<workbench_core::schedule::ScheduledTaskRunRecord> =
+        initial_run.filter(|r| r.status.is_terminal());
+
+    if final_run.is_none() {
+        let deadline = Instant::now() + Duration::from_secs(wait_timeout_secs.clamp(5, 7_200));
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(Duration::from_millis(250));
+            if let Some(seq_ev) = runtime.receiver().recv_timeout(wait) {
+                if let CoreEvent::ScheduledTaskRunsUpdated {
+                    task_id: ev_tid,
+                    runs,
+                } = seq_ev.event
+                    && ev_tid == task_id
+                    && let Some(matched) = runs
+                        .into_iter()
+                        .find(|r| r.run_id == launched_run_id && r.status.is_terminal())
+                {
+                    final_run = Some(matched);
+                    break;
+                }
+            } else if !runtime.is_running() {
+                break;
+            }
+        }
+    }
+
+    runtime.shutdown_sync();
+
+    match final_run {
+        Some(run) => {
+            rearm_os_if_applicable(&db_path, &task_id);
+            let ok = run.status == ScheduledRunStatus::Succeeded;
+            emit_json_value(
+                &json!({
+                    "ok": ok,
+                    "mode": "headless",
+                    "run": run,
+                }),
+                format,
+            )?;
+            Ok(if ok { EXIT_OK } else { EXIT_ERROR })
+        }
+        None => {
+            let timeout_msg = format!(
+                "定时任务后台执行超时（已超过 {} 秒等待上限），已中止",
+                wait_timeout_secs
+            );
+            if !launched_run_id.is_empty()
+                && let Ok(mut db) = WorkbenchDb::open(&db_path)
+            {
+                let now = unix_epoch_ms();
+                let tz = local_tz_offset_minutes_at(now);
+                let next_run = db
+                    .get_scheduled_task(&task_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|task| {
+                        (task.enabled && !task.spec.is_one_shot())
+                            .then(|| {
+                                compute_next_run_at_ms(&task.spec, now, task.last_run_at_ms, tz)
+                            })
+                            .flatten()
+                    });
+                let _ = db.finish_scheduled_task_run(
+                    &launched_run_id,
+                    ScheduledRunStatus::Failed,
+                    Some(&timeout_msg),
+                    None,
+                    next_run,
+                    now,
+                );
+            }
+            rearm_os_if_applicable(&db_path, &task_id);
+            emit_json_value(
+                &json!({
+                    "ok": false,
+                    "mode": "headless",
+                    "error": "timeout",
+                    "run_id": launched_run_id,
+                    "message": format!("headless scheduled run exceeded {}s wait limit", wait_timeout_secs),
+                }),
+                format,
+            )?;
+            Ok(EXIT_ERROR)
+        }
+    }
+}
+
+fn run_schedule_action(
+    action: ScheduleCliAction,
+    pipe_override: Option<String>,
+    token_override: Option<String>,
+    format: OutputFormat,
+    connect_timeout_ms: u64,
+) -> Result<u8, CliError> {
+    use workbench_core::control::discover_workbench_cli_binary;
+    use workbench_core::schedule::{
+        NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver, ScheduleSpec,
+        ScheduledTaskDraft, SystemOsSchedulerDriver, derive_scheduled_task_name_from_prompt,
+        local_tz_offset_minutes_at, read_live_schedule_endpoint_file,
+        reconcile_os_scheduler_bidirectional, schedule_endpoint_path_for_db,
+        validate_schedule_spec_for_save,
+    };
+    use workbench_core::store::{StoreError, WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
 
     match action {
+        ScheduleCliAction::Create {
+            prompt,
+            workspace,
+            name,
+            task_id,
+            spec,
+            harness,
+            model_id,
+            thinking_level,
+            permission_mode,
+            fallback_models,
+            fallback_triggers,
+            enabled,
+            db_path,
+            no_os_sync,
+        } => {
+            if db_path.is_none() {
+                let mut payload = Map::new();
+                payload.insert("prompt".into(), Value::String(prompt.clone()));
+                payload.insert("workspace".into(), Value::String(workspace.clone()));
+                if let Some(ref n) = name {
+                    payload.insert("name".into(), Value::String(n.clone()));
+                }
+                if let Some(ref id) = task_id {
+                    payload.insert("task_id".into(), Value::String(id.clone()));
+                }
+                payload.insert(
+                    "spec".into(),
+                    serde_json::to_value(&spec).map_err(|err| {
+                        CliError::runtime(EXIT_ERROR, format!("serialize schedule spec: {err}"))
+                    })?,
+                );
+                payload.insert("harness".into(), Value::String(harness.code().to_string()));
+                if let Some(ref m) = model_id {
+                    payload.insert("model_id".into(), Value::String(m.clone()));
+                }
+                if let Some(t) = thinking_level {
+                    payload.insert("thinking_level".into(), Value::String(t.code().to_string()));
+                }
+                if let Some(ref p) = permission_mode {
+                    payload.insert("permission_mode".into(), Value::String(p.clone()));
+                }
+                if !fallback_models.is_empty() {
+                    payload.insert(
+                        "fallback_models".into(),
+                        serde_json::to_value(&fallback_models).map_err(|err| {
+                            CliError::runtime(EXIT_ERROR, format!("serialize fallback_models: {err}"))
+                        })?,
+                    );
+                }
+                if !fallback_triggers.is_empty() {
+                    payload.insert(
+                        "fallback_triggers".into(),
+                        serde_json::to_value(&fallback_triggers).map_err(|err| {
+                            CliError::runtime(
+                                EXIT_ERROR,
+                                format!("serialize fallback_triggers: {err}"),
+                            )
+                        })?,
+                    );
+                }
+                payload.insert("enabled".into(), Value::Bool(enabled));
+
+                if let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_create",
+                    Value::Object(payload),
+                    format,
+                    connect_timeout_ms,
+                )? {
+                    return Ok(code);
+                }
+            }
+
+            let db_path = db_path.unwrap_or_else(default_workbench_db_path);
+            let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
+                CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
+            })?;
+            let now = unix_epoch_ms();
+            let tz = local_tz_offset_minutes_at(now);
+            let (project, _) = match db.resolve_or_open_schedule_workspace(&workspace, now) {
+                Ok(pair) => pair,
+                Err(StoreError::NotFound(msg)) => {
+                    emit_json_value(
+                        &json!({
+                            "ok": false,
+                            "mode": "offline",
+                            "status_code": 404,
+                            "error": "workspace_not_found",
+                            "message": msg,
+                        }),
+                        format,
+                    )?;
+                    return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+                }
+                Err(err) => {
+                    return Err(CliError::runtime(EXIT_ERROR, err.to_string()));
+                }
+            };
+            if (enabled || matches!(spec, ScheduleSpec::Cron { .. }))
+                && let Err(msg) = validate_schedule_spec_for_save(&spec, now, tz)
+            {
+                emit_json_value(
+                    &json!({
+                        "ok": false,
+                        "mode": "offline",
+                        "status_code": 400,
+                        "error": "invalid_schedule_spec",
+                        "message": msg,
+                    }),
+                    format,
+                )?;
+                return Ok(EXIT_USAGE);
+            }
+            let effective_name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_scheduled_task_name_from_prompt(&prompt));
+            let draft = ScheduledTaskDraft {
+                id: task_id,
+                workspace_id: project.id,
+                name: effective_name,
+                prompt,
+                harness,
+                model_id,
+                thinking_level,
+                permission_mode,
+                fallback_models,
+                fallback_triggers,
+                spec,
+                enabled,
+            };
+            let task = match db.upsert_scheduled_task(&draft, now) {
+                Ok(t) => t,
+                Err(StoreError::InvalidInput(msg)) => {
+                    emit_json_value(
+                        &json!({
+                            "ok": false,
+                            "mode": "offline",
+                            "status_code": 400,
+                            "error": "invalid_arguments",
+                            "message": msg,
+                        }),
+                        format,
+                    )?;
+                    return Ok(EXIT_USAGE);
+                }
+                Err(err) => {
+                    return Err(CliError::runtime(EXIT_ERROR, format!("create scheduled task: {err}")));
+                }
+            };
+            sync_single_task_offline(&mut db, &db_path, &task.id, no_os_sync, now);
+            let latest = db.get_scheduled_task(&task.id).ok().flatten().unwrap_or(task);
+            emit_json_value(
+                &json!({ "ok": true, "mode": "offline", "db_path": db_path, "task": latest }),
+                format,
+            )?;
+            Ok(EXIT_OK)
+        }
+        ScheduleCliAction::Update {
+            task_id,
+            prompt,
+            workspace,
+            name,
+            spec,
+            harness,
+            model_id,
+            clear_model,
+            thinking_level,
+            clear_thinking,
+            permission_mode,
+            clear_permission,
+            fallback_models,
+            clear_fallbacks,
+            fallback_triggers,
+            enabled,
+            db_path,
+            no_os_sync,
+        } => {
+            if db_path.is_none() {
+                let mut payload = Map::new();
+                payload.insert("task_id".into(), Value::String(task_id.clone()));
+                if let Some(ref p) = prompt {
+                    payload.insert("prompt".into(), Value::String(p.clone()));
+                }
+                if let Some(ref w) = workspace {
+                    payload.insert("workspace".into(), Value::String(w.clone()));
+                }
+                if let Some(ref n) = name {
+                    payload.insert("name".into(), Value::String(n.clone()));
+                }
+                if let Some(ref s) = spec {
+                    payload.insert(
+                        "spec".into(),
+                        serde_json::to_value(s).map_err(|err| {
+                            CliError::runtime(EXIT_ERROR, format!("serialize schedule spec: {err}"))
+                        })?,
+                    );
+                }
+                if let Some(h) = harness {
+                    payload.insert("harness".into(), Value::String(h.code().to_string()));
+                }
+                if clear_model {
+                    payload.insert("clear_model".into(), Value::Bool(true));
+                } else if let Some(ref m) = model_id {
+                    payload.insert("model_id".into(), Value::String(m.clone()));
+                }
+                if clear_thinking {
+                    payload.insert("clear_thinking".into(), Value::Bool(true));
+                } else if let Some(t) = thinking_level {
+                    payload.insert("thinking_level".into(), Value::String(t.code().to_string()));
+                }
+                if clear_permission {
+                    payload.insert("clear_permission".into(), Value::Bool(true));
+                } else if let Some(ref p) = permission_mode {
+                    payload.insert("permission_mode".into(), Value::String(p.clone()));
+                }
+                if clear_fallbacks {
+                    payload.insert("clear_fallbacks".into(), Value::Bool(true));
+                } else if let Some(ref fb) = fallback_models {
+                    payload.insert(
+                        "fallback_models".into(),
+                        serde_json::to_value(fb).map_err(|err| {
+                            CliError::runtime(EXIT_ERROR, format!("serialize fallback_models: {err}"))
+                        })?,
+                    );
+                }
+                if let Some(ref tr) = fallback_triggers {
+                    payload.insert(
+                        "fallback_triggers".into(),
+                        serde_json::to_value(tr).map_err(|err| {
+                            CliError::runtime(
+                                EXIT_ERROR,
+                                format!("serialize fallback_triggers: {err}"),
+                            )
+                        })?,
+                    );
+                }
+                if let Some(en) = enabled {
+                    payload.insert("enabled".into(), Value::Bool(en));
+                }
+
+                if let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_update",
+                    Value::Object(payload),
+                    format,
+                    connect_timeout_ms,
+                )? {
+                    return Ok(code);
+                }
+            }
+
+            let db_path = db_path.unwrap_or_else(default_workbench_db_path);
+            let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
+                CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
+            })?;
+            let now = unix_epoch_ms();
+            let tz = local_tz_offset_minutes_at(now);
+            let Some(existing) = db
+                .get_scheduled_task(&task_id)
+                .map_err(|err| CliError::runtime(EXIT_ERROR, format!("get scheduled task: {err}")))?
+            else {
+                emit_json_value(
+                    &json!({
+                        "ok": false,
+                        "mode": "offline",
+                        "status_code": 404,
+                        "error": "not_found",
+                        "message": format!("scheduled task '{task_id}' not found"),
+                    }),
+                    format,
+                )?;
+                return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+            };
+            let resolved_ws_id = match workspace {
+                Some(ref raw_ws) => match db.resolve_or_open_schedule_workspace(raw_ws, now) {
+                    Ok((proj, _)) => proj.id,
+                    Err(StoreError::NotFound(msg)) => {
+                        emit_json_value(
+                            &json!({
+                                "ok": false,
+                                "mode": "offline",
+                                "status_code": 404,
+                                "error": "workspace_not_found",
+                                "message": msg,
+                            }),
+                            format,
+                        )?;
+                        return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+                    }
+                    Err(err) => return Err(CliError::runtime(EXIT_ERROR, err.to_string())),
+                },
+                None => existing.workspace_id,
+            };
+            let next_spec = spec.unwrap_or(existing.spec);
+            let next_enabled = enabled.unwrap_or(existing.enabled);
+            if (next_enabled || matches!(next_spec, ScheduleSpec::Cron { .. }))
+                && let Err(msg) = validate_schedule_spec_for_save(&next_spec, now, tz)
+            {
+                emit_json_value(
+                    &json!({
+                        "ok": false,
+                        "mode": "offline",
+                        "status_code": 400,
+                        "error": "invalid_schedule_spec",
+                        "message": msg,
+                    }),
+                    format,
+                )?;
+                return Ok(EXIT_USAGE);
+            }
+            let draft = ScheduledTaskDraft {
+                id: Some(task_id.clone()),
+                workspace_id: resolved_ws_id,
+                name: name.unwrap_or(existing.name),
+                prompt: prompt.unwrap_or(existing.prompt),
+                harness: harness.unwrap_or(existing.harness),
+                model_id: if clear_model {
+                    None
+                } else {
+                    model_id.or(existing.model_id)
+                },
+                thinking_level: if clear_thinking {
+                    None
+                } else {
+                    thinking_level.or(existing.thinking_level)
+                },
+                permission_mode: if clear_permission {
+                    None
+                } else {
+                    permission_mode.or(existing.permission_mode)
+                },
+                fallback_models: if clear_fallbacks {
+                    Vec::new()
+                } else {
+                    fallback_models.unwrap_or(existing.fallback_models)
+                },
+                fallback_triggers: fallback_triggers.unwrap_or(existing.fallback_triggers),
+                spec: next_spec,
+                enabled: next_enabled,
+            };
+            let task = match db.upsert_scheduled_task(&draft, now) {
+                Ok(t) => t,
+                Err(StoreError::InvalidInput(msg)) => {
+                    emit_json_value(
+                        &json!({
+                            "ok": false,
+                            "mode": "offline",
+                            "status_code": 400,
+                            "error": "invalid_arguments",
+                            "message": msg,
+                        }),
+                        format,
+                    )?;
+                    return Ok(EXIT_USAGE);
+                }
+                Err(err) => {
+                    return Err(CliError::runtime(EXIT_ERROR, format!("update scheduled task: {err}")));
+                }
+            };
+            sync_single_task_offline(&mut db, &db_path, &task.id, no_os_sync, now);
+            let latest = db.get_scheduled_task(&task.id).ok().flatten().unwrap_or(task);
+            emit_json_value(
+                &json!({ "ok": true, "mode": "offline", "db_path": db_path, "task": latest }),
+                format,
+            )?;
+            Ok(EXIT_OK)
+        }
+        ScheduleCliAction::Enable {
+            task_id,
+            db_path,
+            no_os_sync,
+        } => set_schedule_enabled_action(
+            task_id,
+            true,
+            db_path,
+            no_os_sync,
+            pipe_override.as_deref(),
+            token_override.as_deref(),
+            format,
+            connect_timeout_ms,
+        ),
+        ScheduleCliAction::Disable {
+            task_id,
+            db_path,
+            no_os_sync,
+        } => set_schedule_enabled_action(
+            task_id,
+            false,
+            db_path,
+            no_os_sync,
+            pipe_override.as_deref(),
+            token_override.as_deref(),
+            format,
+            connect_timeout_ms,
+        ),
+        ScheduleCliAction::Delete {
+            task_id,
+            db_path,
+            no_os_sync,
+        } => {
+            if db_path.is_none()
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_delete",
+                    json!({ "task_id": task_id }),
+                    format,
+                    connect_timeout_ms,
+                )?
+            {
+                return Ok(code);
+            }
+
+            let db_path = db_path.unwrap_or_else(default_workbench_db_path);
+            let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
+                CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
+            })?;
+            let now = unix_epoch_ms();
+            let Some(deleted) = db
+                .delete_scheduled_task(&task_id)
+                .map_err(|err| CliError::runtime(EXIT_ERROR, format!("delete scheduled task: {err}")))?
+            else {
+                emit_json_value(
+                    &json!({
+                        "ok": false,
+                        "mode": "offline",
+                        "status_code": 404,
+                        "error": "not_found",
+                        "message": format!("scheduled task '{task_id}' not found"),
+                    }),
+                    format,
+                )?;
+                return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+            };
+            if !should_skip_offline_os_sync(no_os_sync) {
+                let cli_path = std::env::current_exe()
+                    .ok()
+                    .or_else(discover_workbench_cli_binary)
+                    .unwrap_or_else(|| PathBuf::from("p4d-cli"));
+                let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
+                let _ = SystemOsSchedulerDriver.remove(
+                    &deleted.id,
+                    deleted.os_scheduler_task_id.as_deref(),
+                    &ctx,
+                );
+            }
+            emit_json_value(
+                &json!({ "ok": true, "mode": "offline", "db_path": db_path, "deleted": deleted }),
+                format,
+            )?;
+            Ok(EXIT_OK)
+        }
+        ScheduleCliAction::Run {
+            task_id,
+            db_path,
+            run_id,
+            headless_only,
+            wait_timeout_secs,
+        } => {
+            if !headless_only
+                && db_path.is_none()
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_run",
+                    json!({ "task_id": task_id, "run_id": run_id }),
+                    format,
+                    connect_timeout_ms,
+                )?
+            {
+                return Ok(code);
+            }
+            let db_path = db_path.unwrap_or_else(default_workbench_db_path);
+            run_headless_schedule_trigger(
+                task_id,
+                db_path,
+                run_id,
+                "cli_manual",
+                true,
+                headless_only,
+                wait_timeout_secs,
+                format,
+            )
+        }
         ScheduleCliAction::List { db_path } => {
+            if db_path.is_none()
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_list",
+                    json!({}),
+                    format,
+                    connect_timeout_ms,
+                )?
+            {
+                return Ok(code);
+            }
             let db_path = db_path.unwrap_or_else(default_workbench_db_path);
             let db = WorkbenchDb::open(&db_path).map_err(|err| {
                 CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
@@ -296,10 +1330,25 @@ fn run_schedule_action(
             let tasks = db
                 .list_scheduled_tasks()
                 .map_err(|err| CliError::runtime(EXIT_ERROR, format!("list scheduled tasks: {err}")))?;
-            emit_json_value(&json!({ "ok": true, "db_path": db_path, "tasks": tasks }), format)?;
+            emit_json_value(
+                &json!({ "ok": true, "mode": "offline", "db_path": db_path, "tasks": tasks }),
+                format,
+            )?;
             Ok(EXIT_OK)
         }
         ScheduleCliAction::Status { task_id, db_path } => {
+            if db_path.is_none()
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_status",
+                    json!({ "task_id": task_id }),
+                    format,
+                    connect_timeout_ms,
+                )?
+            {
+                return Ok(code);
+            }
             let db_path = db_path.unwrap_or_else(default_workbench_db_path);
             let db = WorkbenchDb::open(&db_path).map_err(|err| {
                 CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
@@ -311,6 +1360,7 @@ fn run_schedule_action(
                 emit_json_value(
                     &json!({
                         "ok": false,
+                        "mode": "offline",
                         "status_code": 404,
                         "error": "not_found",
                         "message": format!("scheduled task '{task_id}' not found"),
@@ -323,12 +1373,25 @@ fn run_schedule_action(
                 .list_scheduled_task_runs(&task_id, 20)
                 .unwrap_or_default();
             emit_json_value(
-                &json!({ "ok": true, "task": task, "runs": runs }),
+                &json!({ "ok": true, "mode": "offline", "task": task, "runs": runs }),
                 format,
             )?;
             Ok(EXIT_OK)
         }
         ScheduleCliAction::Sync { db_path, dry_run } => {
+            if !dry_run
+                && db_path.is_none()
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    "schedule_sync",
+                    json!({}),
+                    format,
+                    connect_timeout_ms,
+                )?
+            {
+                return Ok(code);
+            }
             let db_path = db_path.unwrap_or_else(default_workbench_db_path);
             let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
                 CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
@@ -339,7 +1402,8 @@ fn run_schedule_action(
                 .or_else(discover_workbench_cli_binary)
                 .unwrap_or_else(|| PathBuf::from("p4d-cli"));
             let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
-            let driver: Box<dyn OsSchedulerDriver> = if dry_run {
+            let driver: Box<dyn OsSchedulerDriver> = if dry_run || should_skip_offline_os_sync(false)
+            {
                 Box::new(NoopOsSchedulerDriver)
             } else {
                 Box::new(SystemOsSchedulerDriver)
@@ -347,7 +1411,7 @@ fn run_schedule_action(
             let report = reconcile_os_scheduler_bidirectional(&mut db, driver.as_ref(), &ctx, now);
             let ok = report.errors.is_empty();
             emit_json_value(
-                &json!({ "ok": ok, "dry_run": dry_run, "report": report }),
+                &json!({ "ok": ok, "mode": "offline", "dry_run": dry_run, "report": report }),
                 format,
             )?;
             Ok(if ok { EXIT_OK } else { EXIT_ERROR })
@@ -384,7 +1448,7 @@ fn run_schedule_action(
                         token,
                         command: "schedule_trigger",
                         request_id: None,
-                        args: trigger_args.clone(),
+                        args: trigger_args,
                     };
                     if let Ok(encoded) = serde_json::to_string(&req)
                         && let Ok(raw_reply) = send_pipe_line(
@@ -405,205 +1469,17 @@ fn run_schedule_action(
             }
 
             // Tier 2: Desktop app is closed or unreachable — run standalone headless CoreRuntime
-            // directly against SQLite so OS-scheduled tasks NEVER depend on the GUI staying open.
-            {
-                let db = WorkbenchDb::open(&db_path).map_err(|err| {
-                    CliError::runtime(
-                        EXIT_ERROR,
-                        format!("open db '{}' for headless schedule trigger: {err}", db_path.display()),
-                    )
-                })?;
-                let Some(task) = db.get_scheduled_task(&task_id).map_err(|err| {
-                    CliError::runtime(EXIT_ERROR, format!("read scheduled task: {err}"))
-                })? else {
-                    emit_json_value(
-                        &json!({
-                            "ok": false,
-                            "mode": "headless",
-                            "error": "not_found",
-                            "message": format!("scheduled task '{task_id}' not found"),
-                        }),
-                        format,
-                    )?;
-                    return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
-                };
-                if !task.enabled && !force {
-                    emit_json_value(
-                        &json!({
-                            "ok": true,
-                            "mode": "headless",
-                            "skipped": true,
-                            "message": format!("scheduled task '{}' is disabled", task.name),
-                        }),
-                        format,
-                    )?;
-                    return Ok(EXIT_OK);
-                }
-            }
-
-            let runtime_cfg = CoreRuntimeConfig::default()
-                .with_codex_auto(None)
-                .with_pi_auto(None)
-                .with_agy_auto(None)
-                .with_control_pipe(true)
-                .with_os_scheduler_sync(false)
-                .with_publish_schedule_endpoint(false);
-            let runtime = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
-            let reply = runtime
-                .control()
-                .call(
-                    ControlRequest::ExecuteSessionTool {
-                        caller_thread_id: SYSTEM_SCHEDULER_THREAD_ID.to_string(),
-                        harness: HarnessKind::Codex,
-                        caller_principal: SYSTEM_SCHEDULER_PRINCIPAL.to_string(),
-                        command: SessionControlCommand::ScheduleTrigger,
-                        arguments: trigger_args,
-                    },
-                    DEFAULT_CONTROL_CALL_TIMEOUT,
-                )
-                .map_err(|err| {
-                    runtime.shutdown_sync();
-                    CliError::runtime(EXIT_ERROR, format!("headless trigger failed: {err}"))
-                })?;
-
-            let ControlResponse::SessionToolResult(tool_reply) = reply else {
-                runtime.shutdown_sync();
-                return Err(CliError::runtime(
-                    EXIT_ERROR,
-                    "unexpected control response from headless CoreRuntime",
-                ));
-            };
-            if !tool_reply.ok {
-                runtime.shutdown_sync();
-                emit_json_value(&tool_reply.body, format)?;
-                return Ok(exit_code_for_status(tool_reply.status_code));
-            }
-
-            let rearm_os_if_applicable = |db_path: &PathBuf, task_id: &str| {
-                if headless_only {
-                    return;
-                }
-                if let Ok(mut db) = WorkbenchDb::open(db_path) {
-                    let now = unix_epoch_ms();
-                    let cli_path = std::env::current_exe()
-                        .ok()
-                        .or_else(discover_workbench_cli_binary)
-                        .unwrap_or_else(|| PathBuf::from("p4d-cli"));
-                    let ctx = OsSchedulerContext::for_db(cli_path, db_path.clone(), now);
-                    let _ = rearm_triggered_task_with_driver(
-                        &mut db,
-                        &SystemOsSchedulerDriver,
-                        &ctx,
-                        task_id,
-                        now,
-                    );
-                }
-            };
-
-            // P1-1: Immediately re-arm next occurrence for specs using single-shot OS triggers
-            // (e.g. dense Windows Cron or non-dividing Linux crontab intervals) before waiting.
-            rearm_os_if_applicable(&db_path, &task_id);
-
-            let launched_run_id = tool_reply
-                .body
-                .get("run")
-                .and_then(|r| r.get("run_id"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let deadline = Instant::now() + Duration::from_secs(wait_timeout_secs.clamp(5, 7_200));
-            let mut final_run: Option<workbench_core::schedule::ScheduledTaskRunRecord> = None;
-
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let wait = remaining.min(Duration::from_millis(250));
-                if let Some(seq_ev) = runtime.receiver().recv_timeout(wait) {
-                    if let CoreEvent::ScheduledTaskRunsUpdated {
-                        task_id: ev_tid,
-                        runs,
-                    } = seq_ev.event
-                        && ev_tid == task_id
-                        && let Some(matched) = runs
-                            .into_iter()
-                            .find(|r| r.run_id == launched_run_id && r.status.is_terminal())
-                    {
-                        final_run = Some(matched);
-                        break;
-                    }
-                } else if !runtime.is_running() {
-                    break;
-                }
-            }
-
-            runtime.shutdown_sync();
-
-            match final_run {
-                Some(run) => {
-                    // Re-sync OS scheduler on completion (e.g. remove disabled one-shot tasks or
-                    // refresh next boundary for re-armable specs).
-                    rearm_os_if_applicable(&db_path, &task_id);
-                    let ok = run.status == ScheduledRunStatus::Succeeded;
-                    emit_json_value(
-                        &json!({
-                            "ok": ok,
-                            "mode": "headless",
-                            "run": run,
-                        }),
-                        format,
-                    )?;
-                    Ok(if ok { EXIT_OK } else { EXIT_ERROR })
-                }
-                None => {
-                    // P2-4: Explicitly settle timed-out run as Failed in SQLite so it never stays
-                    // orphaned in `running` and immediately surfaces in the UI failure banner.
-                    let timeout_msg = format!(
-                        "定时任务后台执行超时（已超过 {} 秒等待上限），已中止",
-                        wait_timeout_secs
-                    );
-                    if !launched_run_id.is_empty()
-                        && let Ok(mut db) = WorkbenchDb::open(&db_path)
-                    {
-                        let now = unix_epoch_ms();
-                        let tz = local_tz_offset_minutes_at(now);
-                        let next_run = db
-                            .get_scheduled_task(&task_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|task| {
-                                (task.enabled && !task.spec.is_one_shot())
-                                    .then(|| {
-                                        compute_next_run_at_ms(
-                                            &task.spec,
-                                            now,
-                                            task.last_run_at_ms,
-                                            tz,
-                                        )
-                                    })
-                                    .flatten()
-                            });
-                        let _ = db.finish_scheduled_task_run(
-                            &launched_run_id,
-                            ScheduledRunStatus::Failed,
-                            Some(&timeout_msg),
-                            None,
-                            next_run,
-                            now,
-                        );
-                    }
-                    rearm_os_if_applicable(&db_path, &task_id);
-                    emit_json_value(
-                        &json!({
-                            "ok": false,
-                            "mode": "headless",
-                            "error": "timeout",
-                            "run_id": launched_run_id,
-                            "message": format!("headless scheduled run exceeded {}s wait limit", wait_timeout_secs),
-                        }),
-                        format,
-                    )?;
-                    Ok(EXIT_ERROR)
-                }
-            }
+            // directly against SQLite (with full model fallback chain support).
+            run_headless_schedule_trigger(
+                task_id,
+                db_path,
+                run_id,
+                "os_scheduler",
+                force,
+                headless_only,
+                wait_timeout_secs,
+                format,
+            )
         }
     }
 }
@@ -754,7 +1630,18 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 })?;
                 timeout_ms = ms.clamp(100, 120_000);
             }
-            "--watch" | "--include-terminal" | "--force" | "--headless-only" | "--dry-run" => {
+            "--watch"
+            | "--include-terminal"
+            | "--force"
+            | "--headless-only"
+            | "--dry-run"
+            | "--disabled"
+            | "--enabled"
+            | "--clear-fallbacks"
+            | "--clear-model"
+            | "--clear-thinking"
+            | "--clear-permission"
+            | "--no-os-sync" => {
                 if let Some(next) = raw_args.get(i + 1)
                     && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
                 {
@@ -779,7 +1666,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
 
     if positional.len() < 2 {
         return Err(CliError::usage(
-            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule trigger | schedule list | schedule status | schedule sync",
+            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
         ));
     }
 
@@ -1213,6 +2100,481 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 },
             })
         }
+        ("schedule", "create") => {
+            let mut prompt: Option<String> = None;
+            let mut workspace: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut task_id: Option<String> = None;
+            let mut daily: Option<String> = None;
+            let mut workdays: Option<String> = None;
+            let mut weekly: Option<String> = None;
+            let mut at_time: Option<String> = None;
+            let mut every: Option<String> = None;
+            let mut once: Option<String> = None;
+            let mut cron: Option<String> = None;
+            let mut harness = workbench_core::model::HarnessKind::Codex;
+            let mut model_id: Option<String> = None;
+            let mut thinking_level: Option<workbench_core::model::ThinkingLevel> = None;
+            let mut permission_mode: Option<String> = None;
+            let mut fallback_models = Vec::new();
+            let mut fallback_triggers = Vec::new();
+            let mut disabled = false;
+            let mut db_path: Option<PathBuf> = None;
+            let mut no_os_sync = false;
+
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--prompt" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--prompt' requires non-empty text"));
+                        }
+                        prompt = Some(trimmed.to_string());
+                    }
+                    "--workspace" | "--workspace-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a workspace ID or path"
+                            )));
+                        }
+                        workspace = Some(trimmed.to_string());
+                    }
+                    "--name" => {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            name = Some(trimmed.to_string());
+                        }
+                    }
+                    "--task-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if !workbench_core::schedule::is_valid_schedule_task_id(trimmed) {
+                            return Err(CliError::usage(format!(
+                                "invalid --task-id '{trimmed}' (expected 1-64 ASCII alphanumeric, '_' or '-')"
+                            )));
+                        }
+                        task_id = Some(trimmed.to_string());
+                    }
+                    "--daily" => daily = Some(val),
+                    "--workdays" => workdays = Some(val),
+                    "--weekly" => weekly = Some(val),
+                    "--at" => at_time = Some(val),
+                    "--every" => every = Some(val),
+                    "--once" => once = Some(val),
+                    "--cron" => cron = Some(val),
+                    "--harness" => {
+                        harness = workbench_core::model::HarnessKind::from_code(&val).ok_or_else(
+                            || {
+                                CliError::usage(format!(
+                                    "unsupported --harness '{val}' (expected codex, pi, or agy)"
+                                ))
+                            },
+                        )?;
+                    }
+                    "--model" | "--model-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty model ID"
+                            )));
+                        }
+                        model_id = Some(trimmed.to_string());
+                    }
+                    "--thinking" | "--thinking-level" => {
+                        let code = normalize_thinking_level_flag(&val, &k)?;
+                        thinking_level = workbench_core::model::ThinkingLevel::from_code(code);
+                    }
+                    "--permission" | "--permission-mode" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty permission mode"
+                            )));
+                        }
+                        permission_mode = Some(trimmed.to_string());
+                    }
+                    "--fallback" => {
+                        let target = workbench_core::schedule::parse_fallback_target_cli_spec(&val)
+                            .map_err(CliError::usage)?;
+                        fallback_models.push(target);
+                    }
+                    "--fallback-on" => {
+                        let parsed = workbench_core::schedule::parse_fallback_triggers_csv(&val)
+                            .map_err(CliError::usage)?;
+                        fallback_triggers = parsed;
+                    }
+                    "--disabled" => {
+                        disabled = parse_bool_flag(&val, "--disabled")?;
+                    }
+                    "--enabled" => {
+                        disabled = !parse_bool_flag(&val, "--enabled")?;
+                    }
+                    "--db-path" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--db-path' requires a non-empty path"));
+                        }
+                        db_path = Some(PathBuf::from(trimmed));
+                    }
+                    "--no-os-sync" => {
+                        no_os_sync = parse_bool_flag(&val, "--no-os-sync")?;
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule create'"
+                        )));
+                    }
+                }
+            }
+
+            let prompt = prompt.ok_or_else(|| {
+                CliError::usage("'schedule create' requires --prompt <text>")
+            })?;
+            let workspace = workspace.ok_or_else(|| {
+                CliError::usage("'schedule create' requires --workspace <id_or_path>")
+            })?;
+            let spec = parse_cli_schedule_spec_flags(
+                daily, workdays, weekly, at_time, every, once, cron, true,
+            )?
+            .ok_or_else(|| {
+                CliError::usage(
+                    "'schedule create' requires one schedule flag (--daily / --workdays / --weekly ... --at / --every / --once / --cron)",
+                )
+            })?;
+
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Schedule(ScheduleCliAction::Create {
+                    prompt,
+                    workspace,
+                    name,
+                    task_id,
+                    spec,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    permission_mode,
+                    fallback_models,
+                    fallback_triggers,
+                    enabled: !disabled,
+                    db_path,
+                    no_os_sync,
+                }),
+            })
+        }
+        ("schedule", "update") => {
+            let mut task_id: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut workspace: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut daily: Option<String> = None;
+            let mut workdays: Option<String> = None;
+            let mut weekly: Option<String> = None;
+            let mut at_time: Option<String> = None;
+            let mut every: Option<String> = None;
+            let mut once: Option<String> = None;
+            let mut cron: Option<String> = None;
+            let mut harness: Option<workbench_core::model::HarnessKind> = None;
+            let mut model_id: Option<String> = None;
+            let mut clear_model = false;
+            let mut thinking_level: Option<workbench_core::model::ThinkingLevel> = None;
+            let mut clear_thinking = false;
+            let mut permission_mode: Option<String> = None;
+            let mut clear_permission = false;
+            let mut fallback_models: Option<Vec<workbench_core::schedule::ScheduledTaskFallbackTarget>> = None;
+            let mut clear_fallbacks = false;
+            let mut fallback_triggers: Option<Vec<workbench_core::schedule::ScheduledTaskFallbackTrigger>> = None;
+            let mut enabled: Option<bool> = None;
+            let mut db_path: Option<PathBuf> = None;
+            let mut no_os_sync = false;
+
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--task-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--task-id' requires a non-empty value"));
+                        }
+                        task_id = Some(trimmed.to_string());
+                    }
+                    "--prompt" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--prompt' requires non-empty text"));
+                        }
+                        prompt = Some(trimmed.to_string());
+                    }
+                    "--workspace" | "--workspace-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a workspace ID or path"
+                            )));
+                        }
+                        workspace = Some(trimmed.to_string());
+                    }
+                    "--name" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--name' requires non-empty text"));
+                        }
+                        name = Some(trimmed.to_string());
+                    }
+                    "--daily" => daily = Some(val),
+                    "--workdays" => workdays = Some(val),
+                    "--weekly" => weekly = Some(val),
+                    "--at" => at_time = Some(val),
+                    "--every" => every = Some(val),
+                    "--once" => once = Some(val),
+                    "--cron" => cron = Some(val),
+                    "--harness" => {
+                        harness = Some(
+                            workbench_core::model::HarnessKind::from_code(&val).ok_or_else(|| {
+                                CliError::usage(format!(
+                                    "unsupported --harness '{val}' (expected codex, pi, or agy)"
+                                ))
+                            })?,
+                        );
+                    }
+                    "--model" | "--model-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty model ID"
+                            )));
+                        }
+                        model_id = Some(trimmed.to_string());
+                    }
+                    "--clear-model" => {
+                        clear_model = parse_bool_flag(&val, "--clear-model")?;
+                    }
+                    "--thinking" | "--thinking-level" => {
+                        let code = normalize_thinking_level_flag(&val, &k)?;
+                        thinking_level = workbench_core::model::ThinkingLevel::from_code(code);
+                    }
+                    "--clear-thinking" => {
+                        clear_thinking = parse_bool_flag(&val, "--clear-thinking")?;
+                    }
+                    "--permission" | "--permission-mode" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty permission mode"
+                            )));
+                        }
+                        permission_mode = Some(trimmed.to_string());
+                    }
+                    "--clear-permission" => {
+                        clear_permission = parse_bool_flag(&val, "--clear-permission")?;
+                    }
+                    "--fallback" => {
+                        let target = workbench_core::schedule::parse_fallback_target_cli_spec(&val)
+                            .map_err(CliError::usage)?;
+                        fallback_models.get_or_insert_with(Vec::new).push(target);
+                    }
+                    "--clear-fallbacks" => {
+                        clear_fallbacks = parse_bool_flag(&val, "--clear-fallbacks")?;
+                    }
+                    "--fallback-on" => {
+                        let parsed = workbench_core::schedule::parse_fallback_triggers_csv(&val)
+                            .map_err(CliError::usage)?;
+                        fallback_triggers = Some(parsed);
+                    }
+                    "--disabled" => {
+                        enabled = Some(!parse_bool_flag(&val, "--disabled")?);
+                    }
+                    "--enabled" => {
+                        enabled = Some(parse_bool_flag(&val, "--enabled")?);
+                    }
+                    "--db-path" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--db-path' requires a non-empty path"));
+                        }
+                        db_path = Some(PathBuf::from(trimmed));
+                    }
+                    "--no-os-sync" => {
+                        no_os_sync = parse_bool_flag(&val, "--no-os-sync")?;
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule update'"
+                        )));
+                    }
+                }
+            }
+            let task_id = task_id.ok_or_else(|| {
+                CliError::usage("'schedule update' requires --task-id <id>")
+            })?;
+            if clear_fallbacks && fallback_models.is_some() {
+                return Err(CliError::usage(
+                    "cannot combine '--clear-fallbacks' with '--fallback'",
+                ));
+            }
+            let spec = parse_cli_schedule_spec_flags(
+                daily, workdays, weekly, at_time, every, once, cron, false,
+            )?;
+
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Schedule(ScheduleCliAction::Update {
+                    task_id,
+                    prompt,
+                    workspace,
+                    name,
+                    spec,
+                    harness,
+                    model_id,
+                    clear_model,
+                    thinking_level,
+                    clear_thinking,
+                    permission_mode,
+                    clear_permission,
+                    fallback_models,
+                    clear_fallbacks,
+                    fallback_triggers,
+                    enabled,
+                    db_path,
+                    no_os_sync,
+                }),
+            })
+        }
+        ("schedule", "enable") | ("schedule", "disable") | ("schedule", "delete") => {
+            let mut task_id: Option<String> = None;
+            let mut db_path: Option<PathBuf> = None;
+            let mut no_os_sync = false;
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--task-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--task-id' requires a non-empty value"));
+                        }
+                        task_id = Some(trimmed.to_string());
+                    }
+                    "--db-path" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--db-path' requires a non-empty path"));
+                        }
+                        db_path = Some(PathBuf::from(trimmed));
+                    }
+                    "--no-os-sync" => {
+                        no_os_sync = parse_bool_flag(&val, "--no-os-sync")?;
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule {verb}'"
+                        )));
+                    }
+                }
+            }
+            let task_id = task_id.ok_or_else(|| {
+                CliError::usage(format!("'schedule {verb}' requires --task-id <id>"))
+            })?;
+            let sched_action = match verb {
+                "enable" => ScheduleCliAction::Enable {
+                    task_id,
+                    db_path,
+                    no_os_sync,
+                },
+                "disable" => ScheduleCliAction::Disable {
+                    task_id,
+                    db_path,
+                    no_os_sync,
+                },
+                _ => ScheduleCliAction::Delete {
+                    task_id,
+                    db_path,
+                    no_os_sync,
+                },
+            };
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Schedule(sched_action),
+            })
+        }
+        ("schedule", "run") => {
+            let mut task_id: Option<String> = None;
+            let mut db_path: Option<PathBuf> = None;
+            let mut run_id: Option<String> = None;
+            let mut headless_only = false;
+            let mut wait_timeout_secs: u64 = 1_800;
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--task-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--task-id' requires a non-empty value"));
+                        }
+                        task_id = Some(trimmed.to_string());
+                    }
+                    "--db-path" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage("flag '--db-path' requires a non-empty path"));
+                        }
+                        db_path = Some(PathBuf::from(trimmed));
+                    }
+                    "--run-id" => {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            run_id = Some(trimmed.to_string());
+                        }
+                    }
+                    "--headless-only" => {
+                        headless_only = parse_bool_flag(&val, "--headless-only")?;
+                    }
+                    "--wait-timeout-secs" => {
+                        wait_timeout_secs = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --wait-timeout-secs '{val}': {err}"))
+                        })?;
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule run'"
+                        )));
+                    }
+                }
+            }
+            let task_id = task_id.ok_or_else(|| {
+                CliError::usage("'schedule run' requires --task-id <id>")
+            })?;
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Schedule(ScheduleCliAction::Run {
+                    task_id,
+                    db_path,
+                    run_id,
+                    headless_only,
+                    wait_timeout_secs,
+                }),
+            })
+        }
         ("schedule", "trigger") => {
             let mut task_id: Option<String> = None;
             let mut db_path: Option<PathBuf> = None;
@@ -1384,9 +2746,102 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             })
         }
         (g, v) => Err(CliError::usage(format!(
-            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule trigger | schedule list | schedule status | schedule sync)"
+            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
         ))),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cli_schedule_spec_flags(
+    daily: Option<String>,
+    workdays: Option<String>,
+    weekly: Option<String>,
+    at_time: Option<String>,
+    every: Option<String>,
+    once: Option<String>,
+    cron: Option<String>,
+    required: bool,
+) -> Result<Option<workbench_core::schedule::ScheduleSpec>, CliError> {
+    use workbench_core::schedule::{
+        ScheduleSpec, ScheduleWeekday, local_tz_offset_minutes_at, parse_every_duration_minutes,
+        parse_hh_mm, parse_local_datetime_to_epoch_ms, parse_weekdays_csv,
+    };
+
+    let selector_count = [
+        daily.is_some(),
+        workdays.is_some(),
+        weekly.is_some(),
+        every.is_some(),
+        once.is_some(),
+        cron.is_some(),
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+
+    if selector_count > 1 {
+        return Err(CliError::usage(
+            "only one schedule selector (--daily / --workdays / --weekly / --every / --once / --cron) may be specified",
+        ));
+    }
+    if at_time.is_some() && weekly.is_none() {
+        return Err(CliError::usage(
+            "'--at HH:MM' can only be used together with '--weekly <days>'",
+        ));
+    }
+    if selector_count == 0 {
+        if required {
+            return Err(CliError::usage(
+                "missing schedule selector (--daily / --workdays / --weekly ... --at / --every / --once / --cron)",
+            ));
+        }
+        return Ok(None);
+    }
+
+    let spec = if let Some(raw) = daily {
+        let (hour, minute) = parse_hh_mm(&raw).map_err(CliError::usage)?;
+        ScheduleSpec::Daily { hour, minute }
+    } else if let Some(raw) = workdays {
+        let (hour, minute) = parse_hh_mm(&raw).map_err(CliError::usage)?;
+        ScheduleSpec::Weekly {
+            weekdays: vec![
+                ScheduleWeekday::Mon,
+                ScheduleWeekday::Tue,
+                ScheduleWeekday::Wed,
+                ScheduleWeekday::Thu,
+                ScheduleWeekday::Fri,
+            ],
+            hour,
+            minute,
+        }
+    } else if let Some(raw_days) = weekly {
+        let raw_at = at_time.ok_or_else(|| {
+            CliError::usage("'--weekly <days>' requires '--at HH:MM'")
+        })?;
+        let weekdays = parse_weekdays_csv(&raw_days).map_err(CliError::usage)?;
+        let (hour, minute) = parse_hh_mm(&raw_at).map_err(CliError::usage)?;
+        ScheduleSpec::Weekly {
+            weekdays,
+            hour,
+            minute,
+        }
+    } else if let Some(raw) = every {
+        let every_minutes = parse_every_duration_minutes(&raw).map_err(CliError::usage)?;
+        ScheduleSpec::Interval { every_minutes }
+    } else if let Some(raw) = once {
+        let now_ms = workbench_core::store::unix_epoch_ms();
+        let tz = local_tz_offset_minutes_at(now_ms);
+        let run_at_ms = parse_local_datetime_to_epoch_ms(&raw, tz).map_err(CliError::usage)?;
+        ScheduleSpec::Once { run_at_ms }
+    } else if let Some(raw) = cron {
+        ScheduleSpec::Cron { expr: raw }
+            .normalized()
+            .map_err(CliError::usage)?
+    } else {
+        unreachable!("selector_count == 1 checked above")
+    };
+
+    spec.normalized().map(Some).map_err(CliError::usage)
 }
 
 fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, CliError> {
@@ -1481,6 +2936,12 @@ fn usage_text() -> &'static str {
         "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
         "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]\n",
         "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n",
+        "  schedule create  --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]\n",
+        "  schedule update  --task-id <id> [--prompt <text>] [--workspace <id_or_path>] [--name <text>] [--daily|--workdays|--weekly --at|--every|--once|--cron ...] [--harness ...] [--model <id>|--clear-model] [--thinking <level>|--clear-thinking] [--permission <mode>|--clear-permission] [--fallback ...|--clear-fallbacks] [--fallback-on <csv>] [--enabled|--disabled] [--db-path <path>]\n",
+        "  schedule enable  --task-id <id> [--db-path <path>]\n",
+        "  schedule disable --task-id <id> [--db-path <path>]\n",
+        "  schedule delete  --task-id <id> [--db-path <path>]\n",
+        "  schedule run     --task-id <id> [--db-path <path>] [--headless-only] [--wait-timeout-secs <n>]\n",
         "  schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]\n",
         "  schedule list    [--db-path <path>]\n",
         "  schedule status  --task-id <id> [--db-path <path>]\n",
@@ -2305,6 +3766,11 @@ mod tests {
             "thread watch --thread-id",
             "thread watches",
             "thread cancel",
+            "schedule create --prompt",
+            "schedule update --task-id",
+            "schedule enable/disable/delete/run/status --task-id",
+            "schedule list",
+            "schedule sync",
             "--format compact",
             "--help",
         ] {
@@ -2601,5 +4067,478 @@ mod tests {
                 dry_run: true,
             })
         );
+    }
+
+    /// Minimal faithful Bash word splitter supporting `'...'` (with `'\''`) and ANSI-C `$'...'`.
+    fn split_bash_words(cmd: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_word = false;
+        let chars: Vec<char> = cmd.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_ascii_whitespace() {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                i += 1;
+            } else if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+                in_word = true;
+                i += 2;
+                while i < chars.len() && chars[i] != '\'' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        match chars[i] {
+                            'n' => cur.push('\n'),
+                            'r' => cur.push('\r'),
+                            't' => cur.push('\t'),
+                            '\\' => cur.push('\\'),
+                            '\'' => cur.push('\''),
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        }
+                    } else {
+                        cur.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                i += 1; // closing quote
+            } else if ch == '\'' {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+                i += 1; // closing quote
+            } else if ch == '\\' && i + 1 < chars.len() {
+                in_word = true;
+                i += 1;
+                cur.push(chars[i]);
+                i += 1;
+            } else {
+                in_word = true;
+                cur.push(ch);
+                i += 1;
+            }
+        }
+        if in_word {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// Minimal faithful PowerShell word splitter supporting `'...'` (with `''`) and `"..."` (with `` ` `` escapes).
+    fn split_powershell_words(cmd: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_word = false;
+        let chars: Vec<char> = cmd.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_ascii_whitespace() {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                i += 1;
+            } else if ch == '\'' {
+                in_word = true;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            cur.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        cur.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else if ch == '"' {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '`' && i + 1 < chars.len() {
+                        i += 1;
+                        match chars[i] {
+                            'n' => cur.push('\n'),
+                            'r' => cur.push('\r'),
+                            't' => cur.push('\t'),
+                            '`' => cur.push('`'),
+                            '"' => cur.push('"'),
+                            '$' => cur.push('$'),
+                            other => cur.push(other),
+                        }
+                    } else {
+                        cur.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                i += 1;
+            } else if ch == '\\' && i + 1 < chars.len() {
+                in_word = true;
+                i += 1;
+                cur.push(chars[i]);
+                i += 1;
+            } else {
+                in_word = true;
+                cur.push(ch);
+                i += 1;
+            }
+        }
+        if in_word {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn wo_223_cli_parses_full_schedule_management_commands_and_matches_formatter_output() {
+        use workbench_core::model::{HarnessKind, ThinkingLevel};
+        use workbench_core::schedule::{
+            CliShellKind, ScheduleSpec, ScheduleWeekday, ScheduledTaskDraft,
+            ScheduledTaskFallbackTarget, ScheduledTaskFallbackTrigger,
+            format_scheduled_task_cli_command_with_tz, local_civil_to_epoch_ms,
+            local_tz_offset_minutes_at,
+        };
+
+        // 1. Parse create with fallbacks & fallback-on & --disabled
+        let created = parse_args(&to_args(&[
+            "schedule",
+            "create",
+            "--prompt",
+            "每日巡检日志",
+            "--workspace",
+            "ws-alpha",
+            "--name",
+            "早间巡检",
+            "--workdays",
+            "09:00",
+            "--harness",
+            "agy",
+            "--model",
+            "gemini-4-neon",
+            "--thinking",
+            "high",
+            "--permission",
+            "plan",
+            "--fallback",
+            "pi:office/cpa/gpt-6.3-astra:max",
+            "--fallback",
+            "codex:gpt-5.3-codex:medium",
+            "--fallback-on",
+            "rate_limit,quota_exhausted",
+            "--disabled",
+        ]))
+        .expect("parse schedule create");
+        match created.action {
+            CliAction::Schedule(ScheduleCliAction::Create {
+                prompt,
+                workspace,
+                name,
+                spec,
+                harness,
+                model_id,
+                thinking_level,
+                permission_mode,
+                fallback_models,
+                fallback_triggers,
+                enabled,
+                ..
+            }) => {
+                assert_eq!(prompt, "每日巡检日志");
+                assert_eq!(workspace, "ws-alpha");
+                assert_eq!(name.as_deref(), Some("早间巡检"));
+                assert_eq!(harness, HarnessKind::Agy);
+                assert_eq!(model_id.as_deref(), Some("gemini-4-neon"));
+                assert_eq!(thinking_level, Some(ThinkingLevel::High));
+                assert_eq!(permission_mode.as_deref(), Some("plan"));
+                assert_eq!(fallback_models.len(), 2);
+                assert_eq!(
+                    fallback_triggers,
+                    vec![
+                        ScheduledTaskFallbackTrigger::RateLimit,
+                        ScheduledTaskFallbackTrigger::QuotaExhausted,
+                    ]
+                );
+                assert!(!enabled);
+                assert_eq!(
+                    spec,
+                    ScheduleSpec::Weekly {
+                        weekdays: vec![
+                            ScheduleWeekday::Mon,
+                            ScheduleWeekday::Tue,
+                            ScheduleWeekday::Wed,
+                            ScheduleWeekday::Thu,
+                            ScheduleWeekday::Fri,
+                        ],
+                        hour: 9,
+                        minute: 0,
+                    }
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // 2. Reject invalid schedule combinations and invalid dates
+        assert_eq!(
+            parse_args(&to_args(&[
+                "schedule",
+                "create",
+                "--prompt",
+                "x",
+                "--workspace",
+                "ws-1",
+                "--daily",
+                "09:00",
+                "--every",
+                "15m",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            parse_args(&to_args(&[
+                "schedule",
+                "create",
+                "--prompt",
+                "x",
+                "--workspace",
+                "ws-1",
+                "--weekly",
+                "mon,fri",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            parse_args(&to_args(&[
+                "schedule",
+                "create",
+                "--prompt",
+                "x",
+                "--workspace",
+                "ws-1",
+                "--once",
+                "2027-02-29 09:00",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            parse_args(&to_args(&[
+                "schedule",
+                "update",
+                "--task-id",
+                "sched-1",
+                "--clear-fallbacks",
+                "--fallback",
+                "codex",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+
+        // 3. Parse update/enable/disable/delete/run
+        assert!(matches!(
+            parse_args(&to_args(&[
+                "schedule",
+                "update",
+                "--task-id",
+                "sched-1",
+                "--every",
+                "2h",
+                "--clear-fallbacks",
+            ]))
+            .unwrap()
+            .action,
+            CliAction::Schedule(ScheduleCliAction::Update {
+                clear_fallbacks: true,
+                spec: Some(ScheduleSpec::Interval { every_minutes: 120 }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(&to_args(&["schedule", "enable", "--task-id", "sched-1"]))
+                .unwrap()
+                .action,
+            CliAction::Schedule(ScheduleCliAction::Enable { .. })
+        ));
+        assert!(matches!(
+            parse_args(&to_args(&["schedule", "disable", "--task-id", "sched-1"]))
+                .unwrap()
+                .action,
+            CliAction::Schedule(ScheduleCliAction::Disable { .. })
+        ));
+        assert!(matches!(
+            parse_args(&to_args(&["schedule", "delete", "--task-id", "sched-1"]))
+                .unwrap()
+                .action,
+            CliAction::Schedule(ScheduleCliAction::Delete { .. })
+        ));
+        assert!(matches!(
+            parse_args(&to_args(&["schedule", "run", "--task-id", "sched-1"]))
+                .unwrap()
+                .action,
+            CliAction::Schedule(ScheduleCliAction::Run { .. })
+        ));
+
+        // 4. End-to-end syntax consistency: format_scheduled_task_cli_command -> shell unquote -> parse_args
+        let now = workbench_core::store::unix_epoch_ms();
+        let tz = local_tz_offset_minutes_at(now);
+        let drafts = vec![
+            (
+                None,
+                ScheduledTaskDraft {
+                    id: None,
+                    workspace_id: "ws-core".into(),
+                    name: "晨报 'Daily'".into(),
+                    prompt: "第一行 $PATH\n第二行 \"核对\" & '输出'".into(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-4-neon".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                    permission_mode: Some("plan".into()),
+                    fallback_models: vec![ScheduledTaskFallbackTarget {
+                        harness: HarnessKind::Pi,
+                        model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                        thinking_level: Some(ThinkingLevel::Max),
+                    }],
+                    fallback_triggers: vec![
+                        ScheduledTaskFallbackTrigger::RateLimit,
+                        ScheduledTaskFallbackTrigger::Unavailable,
+                    ],
+                    spec: ScheduleSpec::Weekly {
+                        weekdays: vec![ScheduleWeekday::Mon, ScheduleWeekday::Wed, ScheduleWeekday::Fri],
+                        hour: 18,
+                        minute: 30,
+                    },
+                    enabled: false,
+                },
+            ),
+            (
+                Some("sched-edit-99"),
+                ScheduledTaskDraft {
+                    id: Some("sched-edit-99".into()),
+                    workspace_id: "ws-core".into(),
+                    name: "每2小时巡检".into(),
+                    prompt: "检查服务健康状态".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: Some("gpt-5.3-codex".into()),
+                    thinking_level: Some(ThinkingLevel::Medium),
+                    permission_mode: Some("codex-auto".into()),
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Cron {
+                        expr: "0 9 1 * 1".into(),
+                    },
+                    enabled: true,
+                },
+            ),
+            (
+                None,
+                ScheduledTaskDraft {
+                    id: None,
+                    workspace_id: "ws-core".into(),
+                    name: "单次复核".into(),
+                    prompt: "复核发布单".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Once {
+                        run_at_ms: local_civil_to_epoch_ms(2028, 2, 29, 10, 15, tz),
+                    },
+                    enabled: true,
+                },
+            ),
+        ];
+
+        for (edit_id, draft) in drafts {
+            let norm = draft.normalized().expect("normalize draft");
+            for shell in [CliShellKind::PowerShell, CliShellKind::Bash] {
+                let rendered = format_scheduled_task_cli_command_with_tz(&norm, edit_id, shell, tz);
+                let words = match shell {
+                    CliShellKind::PowerShell => split_powershell_words(&rendered),
+                    CliShellKind::Bash => split_bash_words(&rendered),
+                };
+                assert_eq!(words[0], "p4d-cli");
+                let parsed = parse_args(&words[1..]).unwrap_or_else(|err| {
+                    panic!("formatter output failed parse_args ({shell:?}): {rendered}\nerr={err}")
+                });
+                match (edit_id, parsed.action) {
+                    (
+                        None,
+                        CliAction::Schedule(ScheduleCliAction::Create {
+                            prompt,
+                            workspace,
+                            name,
+                            spec,
+                            harness,
+                            model_id,
+                            thinking_level,
+                            permission_mode,
+                            fallback_models,
+                            enabled,
+                            ..
+                        }),
+                    ) => {
+                        assert_eq!(prompt, norm.prompt);
+                        assert_eq!(workspace, norm.workspace_id);
+                        assert_eq!(name.as_deref(), Some(norm.name.as_str()));
+                        assert_eq!(spec, norm.spec);
+                        assert_eq!(harness, norm.harness);
+                        assert_eq!(model_id, norm.model_id);
+                        assert_eq!(thinking_level, norm.thinking_level);
+                        assert_eq!(permission_mode, norm.permission_mode);
+                        assert_eq!(fallback_models, norm.fallback_models);
+                        assert_eq!(enabled, norm.enabled);
+                    }
+                    (
+                        Some(expected_id),
+                        CliAction::Schedule(ScheduleCliAction::Update {
+                            task_id,
+                            prompt,
+                            workspace,
+                            name,
+                            spec,
+                            harness,
+                            model_id,
+                            thinking_level,
+                            permission_mode,
+                            clear_fallbacks,
+                            ..
+                        }),
+                    ) => {
+                        assert_eq!(task_id, expected_id);
+                        assert_eq!(prompt.as_deref(), Some(norm.prompt.as_str()));
+                        assert_eq!(workspace.as_deref(), Some(norm.workspace_id.as_str()));
+                        assert_eq!(name.as_deref(), Some(norm.name.as_str()));
+                        assert_eq!(spec, Some(norm.spec.clone()));
+                        assert_eq!(harness, Some(norm.harness));
+                        assert_eq!(model_id, norm.model_id);
+                        assert_eq!(thinking_level, norm.thinking_level);
+                        assert_eq!(permission_mode, norm.permission_mode);
+                        assert_eq!(clear_fallbacks, norm.fallback_models.is_empty());
+                    }
+                    other => panic!("unexpected parsed action for {rendered}: {other:?}"),
+                }
+            }
+        }
     }
 }

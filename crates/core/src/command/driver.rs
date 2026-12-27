@@ -1406,6 +1406,7 @@ pub(super) fn run_worker_loop(
         db_file_path,
         enable_os_scheduler_sync,
         schedule_endpoint_path,
+        active_scheduled_runs_by_thread: HashMap::new(),
     };
 
     if worker.enable_os_scheduler_sync {

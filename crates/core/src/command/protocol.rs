@@ -949,6 +949,12 @@ pub enum UiCommand {
     UpsertScheduledTask {
         draft: crate::schedule::ScheduledTaskDraft,
     },
+    /// Creates or updates a system-level scheduled task with optional immediate first run and
+    /// emits [`CoreEvent::ScheduledTaskUpserted`] carrying real OS sync state (`WO-223`).
+    UpsertScheduledTaskWithOptions {
+        draft: crate::schedule::ScheduledTaskDraft,
+        run_immediately: bool,
+    },
     /// Enables or disables a scheduled task and registers/removes it from the OS scheduler (`WO-159`).
     SetScheduledTaskEnabled {
         task_id: String,
@@ -1088,6 +1094,7 @@ impl UiCommand {
             Self::RotateMcpBridgeToken => "RotateMcpBridgeToken",
             Self::RemoveMcpBridgeSubscription { .. } => "RemoveMcpBridgeSubscription",
             Self::UpsertScheduledTask { .. } => "UpsertScheduledTask",
+            Self::UpsertScheduledTaskWithOptions { .. } => "UpsertScheduledTaskWithOptions",
             Self::SetScheduledTaskEnabled { .. } => "SetScheduledTaskEnabled",
             Self::DeleteScheduledTask { .. } => "DeleteScheduledTask",
             Self::RunScheduledTaskNow { .. } => "RunScheduledTaskNow",
@@ -1642,6 +1649,13 @@ pub enum CoreEvent {
     /// Full authoritative list of persisted system-level scheduled tasks (`WO-159`).
     ScheduledTasksUpdated {
         tasks: Vec<crate::schedule::ScheduledTaskRecord>,
+    },
+    /// Authoritative confirmation emitted after saving a scheduled task and running single-task
+    /// OS scheduler sync, carrying the freshly read `ScheduledTaskRecord` (`WO-223`).
+    ScheduledTaskUpserted {
+        task: crate::schedule::ScheduledTaskRecord,
+        triggered_run: Option<crate::schedule::ScheduledTaskRunRecord>,
+        trigger_error: Option<String>,
     },
     /// Recent execution history for one scheduled task (`WO-159`).
     ScheduledTaskRunsUpdated {

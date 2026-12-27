@@ -1850,6 +1850,8 @@ mod tests {
             model_id: None,
             thinking_level: None,
             permission_mode: None,
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
             spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
             enabled: true,
             next_run_at_ms: Some(local_civil_to_epoch_ms(2026, 12, 25, 9, 0, UTC8)),

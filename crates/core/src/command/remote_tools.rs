@@ -34,8 +34,15 @@ impl CoreWorker {
             SessionControlCommand::ThreadStatus
             | SessionControlCommand::ThreadWatches
             | SessionControlCommand::ScheduleTrigger
+            | SessionControlCommand::ScheduleCreate
+            | SessionControlCommand::ScheduleUpdate
+            | SessionControlCommand::ScheduleEnable
+            | SessionControlCommand::ScheduleDisable
+            | SessionControlCommand::ScheduleDelete
+            | SessionControlCommand::ScheduleRun
             | SessionControlCommand::ScheduleList
-            | SessionControlCommand::ScheduleStatus => {
+            | SessionControlCommand::ScheduleStatus
+            | SessionControlCommand::ScheduleSync => {
                 return Some(reply_tx);
             }
         };

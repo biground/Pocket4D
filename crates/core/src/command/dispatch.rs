@@ -2904,15 +2904,22 @@ impl CoreWorker {
                 Ok(None)
             }
             UiCommand::UpsertScheduledTask { draft } => {
-                self.handle_upsert_scheduled_task(draft, now).map(|()| None)
+                self.handle_upsert_scheduled_task(draft, false, now)
+                    .map(|_| None)
             }
+            UiCommand::UpsertScheduledTaskWithOptions {
+                draft,
+                run_immediately,
+            } => self
+                .handle_upsert_scheduled_task(draft, run_immediately, now)
+                .map(|_| None),
             UiCommand::SetScheduledTaskEnabled { task_id, enabled } => {
                 self.handle_set_scheduled_task_enabled(&task_id, enabled, now)
-                    .map(|()| None)
+                    .map(|_| None)
             }
             UiCommand::DeleteScheduledTask { task_id } => {
                 self.handle_delete_scheduled_task(&task_id, now)
-                    .map(|()| None)
+                    .map(|_| None)
             }
             UiCommand::RunScheduledTaskNow { task_id } => {
                 self.trigger_scheduled_task(&task_id, "manual", None, true, now)

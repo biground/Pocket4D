@@ -1816,6 +1816,8 @@ struct CoreWorker {
     enable_os_scheduler_sync: bool,
     /// Path of the runtime `schedule-endpoint.json` descriptor to clean up on shutdown (`WO-159`).
     schedule_endpoint_path: Option<PathBuf>,
+    /// Active scheduled task run fallback state keyed by current execution `thread_id` (`WO-223`).
+    active_scheduled_runs_by_thread: HashMap<String, schedule::ActiveScheduledRunFallback>,
 }
 
 #[derive(Debug, Clone)]

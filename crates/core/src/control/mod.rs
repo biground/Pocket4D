@@ -65,8 +65,15 @@ pub enum SessionControlCommand {
     ThreadWatch,
     ThreadWatches,
     ScheduleTrigger,
+    ScheduleCreate,
+    ScheduleUpdate,
+    ScheduleEnable,
+    ScheduleDisable,
+    ScheduleDelete,
+    ScheduleRun,
     ScheduleList,
     ScheduleStatus,
+    ScheduleSync,
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::ExecuteSessionTool`].
