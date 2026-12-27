@@ -30,6 +30,10 @@ pub(super) struct ActiveScheduledRunFallback {
     pub triggers: Vec<ScheduledTaskFallbackTrigger>,
     pub current_index: usize,
     pub trail: Vec<String>,
+    /// Set to `true` once a prompt dispatch enters unknown acceptance state (post-send transport
+    /// disconnect or read timeout). Fallback MUST NEVER fire when acceptance is unknown so we
+    /// never duplicate execution or billing (`R-223` P1-2).
+    pub unknown_acceptance: bool,
 }
 
 fn format_candidate_ref(target: &ScheduledTaskFallbackTarget) -> String {
@@ -78,19 +82,19 @@ fn effective_permission_for_candidate(
 }
 
 /// Classifies a scheduled run failure into a [`ScheduledTaskFallbackTrigger`] when the error is
-/// eligible for automatic model/engine fallback (`WO-223`).
+/// eligible for automatic model/engine fallback (`WO-223` / `R-223`).
 ///
-/// Explicitly returns `None` for user cancellations, auth/permission errors, policy rejections,
-/// context-window rejections, and ordinary non-trigger application errors so fallback never fires
-/// blindly.
+/// Explicitly returns `None` for:
+/// - non-`Failed` terminal outcomes (`Succeeded`, `Cancelled`, `Interrupted`, `TimedOut`),
+/// - unknown-acceptance / post-dispatch transport failures & read-response timeouts (to prevent
+///   duplicate execution or double billing),
+/// - user cancellations, auth/permission errors, policy rejections, context-window rejections,
+///   and ordinary non-trigger application errors.
 pub(crate) fn classify_scheduled_fallback_trigger(
     outcome: WatchTerminalOutcome,
     reason: Option<&str>,
 ) -> Option<ScheduledTaskFallbackTrigger> {
-    if matches!(
-        outcome,
-        WatchTerminalOutcome::Succeeded | WatchTerminalOutcome::Cancelled
-    ) {
+    if outcome != WatchTerminalOutcome::Failed {
         return None;
     }
     let raw = reason.unwrap_or_default().trim();
@@ -101,6 +105,30 @@ pub(crate) fn classify_scheduled_fallback_trigger(
         "canceled",
         "已取消",
         "主动中止",
+        // Unknown acceptance / post-dispatch transport or response-read errors MUST NEVER trigger
+        // fallback because the model may have already accepted and started executing the prompt.
+        "unknown_acceptance",
+        "unknown acceptance",
+        "acceptance unknown",
+        "unknown_dispatch",
+        "unknown dispatch",
+        "undeliverable",
+        "受理状态未知",
+        "受理未知",
+        "无法确认是否已受理",
+        "未能确认是否已受理",
+        "无法确认原生终态",
+        "未自动重发",
+        "未自动重跑",
+        "派发回合途中连接断开",
+        "发送后断连",
+        "进程断开",
+        "reading response",
+        "read response",
+        "response timeout",
+        "读取响应超时",
+        "in-flight",
+        "mid-turn",
         "content_policy",
         "content policy",
         "policy_violation",
@@ -158,21 +186,40 @@ pub(crate) fn classify_scheduled_fallback_trigger(
         return Some(ScheduledTaskFallbackTrigger::RateLimit);
     }
 
-    if outcome == WatchTerminalOutcome::TimedOut {
-        return Some(ScheduledTaskFallbackTrigger::StartupTimeout);
-    }
-    let timeout_needles = [
+    // Only pre-dispatch startup / handshake / session-initialization timeouts qualify as
+    // `StartupTimeout`. Ordinary turn timeouts, response-read timeouts, or bare "timeout"/"超时"
+    // must NOT fall back because the request may already be executing remotely.
+    let startup_timeout_needles = [
         "startup timeout",
         "startup_timeout",
+        "startup timed out",
+        "handshake timeout",
+        "handshake timed out",
         "initialize timeout",
-        "timed out",
-        "timeout",
+        "initialize timed out",
+        "launch timeout",
+        "launch timed out",
+        "spawn timeout",
+        "spawn timed out",
+        "connect timeout",
+        "connect timed out",
+        "connection timeout",
         "启动超时",
-        "连接超时",
         "初始化超时",
-        "超时",
+        "握手超时",
+        "启动握手超时",
+        "连接超时",
+        "启动阶段超时",
     ];
-    if timeout_needles.iter().any(|n| lower.contains(n)) {
+    let has_timeout_word =
+        lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时");
+    let is_pre_dispatch_rpc = lower.contains("'initialize'")
+        || lower.contains("'thread/start'")
+        || lower.contains("'session/new'")
+        || lower.contains("`get_state`");
+    if startup_timeout_needles.iter().any(|n| lower.contains(n))
+        || (has_timeout_word && is_pre_dispatch_rpc)
+    {
         return Some(ScheduledTaskFallbackTrigger::StartupTimeout);
     }
 
@@ -181,9 +228,7 @@ pub(crate) fn classify_scheduled_fallback_trigger(
         "service unavailable",
         "503",
         "502",
-        "504",
         "bad gateway",
-        "gateway timeout",
         "overloaded",
         "binary missing",
         "not installed",
@@ -199,11 +244,13 @@ pub(crate) fn classify_scheduled_fallback_trigger(
         "不在当前可用模型目录",
         "适配器未启用",
         "不可用",
+        "未在本机找到",
+        "找不到",
+        "可执行文件不存在",
+        "缺少可执行文件",
         "未找到可执行文件",
+        "未安装",
         "connection refused",
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
     ];
     if unavailable_needles.iter().any(|n| lower.contains(n)) {
         return Some(ScheduledTaskFallbackTrigger::Unavailable);
@@ -519,6 +566,20 @@ impl CoreWorker {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.next_notice_id("srun"));
+        // R-223 P1-3: Reject duplicate `run_id` before mutating threads or run records so an
+        // active or historical run is never overwritten and `consecutive_failures` is not polluted.
+        if let Some(existing_run) = self
+            .db
+            .get_scheduled_task_run(&run_id)
+            .map_err(|err| err.to_string())?
+        {
+            return Err(format!(
+                "conflict: 定时任务运行 ID '{}' 已存在（任务 {}，状态：{}），已拒绝重复触发",
+                run_id,
+                existing_run.task_id,
+                existing_run.status.label_zh()
+            ));
+        }
         let tz = local_tz_offset_minutes_at(now);
         let next_run = if task.enabled && !task.spec.is_one_shot() {
             compute_next_run_at_ms(&task.spec, now, Some(now), tz)
@@ -569,14 +630,19 @@ impl CoreWorker {
                     } else {
                         format!("{base_err}（{}）", trail.join("；"))
                     };
-                    let _ = self.db.record_scheduled_task_run_started(
+                    if let Err(insert_err) = self.db.record_scheduled_task_run_started(
                         &task.id,
                         &run_id,
                         None,
                         trigger_source,
                         next_run,
                         now,
-                    );
+                    ) {
+                        return Err(format!(
+                            "conflict: 定时任务运行 ID '{}' 写入冲突，已保留原运行记录（{}）",
+                            run_id, insert_err
+                        ));
+                    }
                     let _ = self.db.finish_scheduled_task_run(
                         &run_id,
                         ScheduledRunStatus::Failed,
@@ -636,25 +702,49 @@ impl CoreWorker {
             ) {
             Ok(res) => res,
             Err(err) => {
-                let err_msg = format!("创建定时执行会话失败：{err}");
-                let _ = self.db.record_scheduled_task_run_started(
-                    &task.id,
-                    &run_id,
-                    None,
-                    trigger_source,
-                    next_run,
-                    now,
-                );
-                let _ = self.db.finish_scheduled_task_run(
-                    &run_id,
-                    ScheduledRunStatus::Failed,
-                    Some(&err_msg),
-                    None,
-                    next_run,
-                    now,
-                );
-                self.emit_all_scheduled_tasks();
-                self.emit_scheduled_task_runs(&task.id, 12);
+                let err_text = err.to_string();
+                let is_unique_conflict = err_text.contains("UNIQUE constraint failed")
+                    || self
+                        .db
+                        .get_scheduled_task_run(&run_id)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if is_unique_conflict {
+                    return Err(format!(
+                        "conflict: 定时任务运行 ID '{}' 发生唯一键冲突，已保留原运行记录（{}）",
+                        run_id, err_text
+                    ));
+                }
+                let err_msg = format!("创建定时执行会话失败：{err_text}");
+                if self
+                    .db
+                    .record_scheduled_task_run_started(
+                        &task.id,
+                        &run_id,
+                        None,
+                        trigger_source,
+                        next_run,
+                        now,
+                    )
+                    .is_ok()
+                {
+                    let _ = self.db.finish_scheduled_task_run(
+                        &run_id,
+                        ScheduledRunStatus::Failed,
+                        Some(&err_msg),
+                        None,
+                        next_run,
+                        now,
+                    );
+                    self.emit_all_scheduled_tasks();
+                    self.emit_scheduled_task_runs(&task.id, 12);
+                } else {
+                    return Err(format!(
+                        "conflict: 定时任务运行 ID '{}' 已存在，已保留原运行记录",
+                        run_id
+                    ));
+                }
                 return Err(err_msg);
             }
         };
@@ -692,7 +782,14 @@ impl CoreWorker {
                 next_run,
                 now,
             )
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| {
+                let text = err.to_string();
+                if text.contains("UNIQUE constraint failed") {
+                    format!("conflict: 定时任务运行 ID '{run_id}' 已存在，已保留原运行记录（{text}）")
+                } else {
+                    text
+                }
+            })?;
 
         if !trail.is_empty() {
             self.persist_and_emit_notice(
@@ -730,6 +827,7 @@ impl CoreWorker {
             triggers,
             current_index: start_idx,
             trail,
+            unknown_acceptance: false,
         };
         self.active_scheduled_runs_by_thread
             .insert(thread.id.clone(), fallback_state);
@@ -834,6 +932,7 @@ impl CoreWorker {
         let hop = format_fallback_hop(&prev_target, &next_target);
         fb.trail.push(hop.clone());
         fb.current_index = next_idx;
+        fb.unknown_acceptance = false;
 
         let _ = self.db.append_journal_event(
             Some(failed_thread_id),
@@ -949,6 +1048,15 @@ impl CoreWorker {
         true
     }
 
+    /// Marks the active scheduled run attempt for `thread_id` as having entered unknown
+    /// acceptance state after prompt dispatch (`R-223` P1-2), permanently suppressing automatic
+    /// model fallback for this attempt so we never duplicate execution or billing.
+    pub(super) fn mark_scheduled_run_unknown_acceptance(&mut self, thread_id: &str) {
+        if let Some(fb) = self.active_scheduled_runs_by_thread.get_mut(thread_id) {
+            fb.unknown_acceptance = true;
+        }
+    }
+
     /// Settles an active scheduled task run when its execution thread reaches a terminal state
     /// (`Succeeded` / `Failed` / `Cancelled`), seamlessly invoking model fallback when a failure
     /// matches `fallback_triggers` and remaining candidates exist (`WO-159`/`WO-223`).
@@ -964,15 +1072,29 @@ impl CoreWorker {
             return;
         };
 
-        if matches!(
-            outcome,
-            WatchTerminalOutcome::Failed
-                | WatchTerminalOutcome::Interrupted
-                | WatchTerminalOutcome::TimedOut
-        ) && let Some(ref mut fb) = active_fb
-            && self.try_advance_scheduled_run_fallback(thread_id, outcome, reason, fb, now)
+        let acceptance_unknown = active_fb.as_ref().is_some_and(|fb| fb.unknown_acceptance)
+            || self.pending_disconnect_checks.contains_key(thread_id)
+            || self.pending_disconnect_retries.contains_key(thread_id);
+
+        if outcome == WatchTerminalOutcome::Failed
+            && let Some(ref mut fb) = active_fb
         {
-            return;
+            if acceptance_unknown {
+                let _ = self.db.append_journal_event(
+                    Some(thread_id),
+                    "schedule.fallback.skipped",
+                    &serde_json::json!({
+                        "task_id": fb.task_id,
+                        "run_id": fb.run_id,
+                        "reason": reason,
+                        "detail": "unknown_acceptance_state",
+                    })
+                    .to_string(),
+                    now,
+                );
+            } else if self.try_advance_scheduled_run_fallback(thread_id, outcome, reason, fb, now) {
+                return;
+            }
         }
 
         let status = match outcome {
@@ -1239,15 +1361,24 @@ impl CoreWorker {
                         "mode": "live_desktop",
                         "run": run,
                     })),
-                    Err(msg) => SessionToolReply::err(
-                        400,
-                        serde_json::json!({
-                            "ok": false,
-                            "status_code": 400,
-                            "error": "schedule_trigger_failed",
-                            "message": msg,
-                        }),
-                    ),
+                    Err(msg) => {
+                        let is_conflict = msg.starts_with("conflict:");
+                        let status = if is_conflict { 409 } else { 400 };
+                        let error_code = if is_conflict {
+                            "conflict"
+                        } else {
+                            "schedule_trigger_failed"
+                        };
+                        SessionToolReply::err(
+                            status,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": status,
+                                "error": error_code,
+                                "message": msg,
+                            }),
+                        )
+                    }
                 }
             }
             SessionControlCommand::ScheduleCreate => {
@@ -1423,6 +1554,37 @@ impl CoreWorker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                // R-223 P1-4: `schedule create` must reject an already-existing `task_id` with
+                // 409 Conflict rather than silently overwriting the existing scheduled task.
+                if let Some(ref explicit_id) = id {
+                    match self.db.get_scheduled_task(explicit_id) {
+                        Ok(Some(_)) => {
+                            return SessionToolReply::err(
+                                409,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "status_code": 409,
+                                    "error": "already_exists",
+                                    "message": format!(
+                                        "scheduled task '{explicit_id}' already exists; use 'schedule update' to modify it"
+                                    ),
+                                }),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return SessionToolReply::err(
+                                500,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "status_code": 500,
+                                    "error": "store_error",
+                                    "message": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
                 let enabled = arguments
                     .get("enabled")
                     .and_then(serde_json::Value::as_bool)
@@ -1822,15 +1984,24 @@ impl CoreWorker {
                                 "mode": "live_desktop",
                                 "run": run,
                             })),
-                            Err(msg) => SessionToolReply::err(
-                                400,
-                                serde_json::json!({
-                                    "ok": false,
-                                    "status_code": 400,
-                                    "error": "schedule_run_failed",
-                                    "message": msg,
-                                }),
-                            ),
+                            Err(msg) => {
+                                let is_conflict = msg.starts_with("conflict:");
+                                let status = if is_conflict { 409 } else { 400 };
+                                let error_code = if is_conflict {
+                                    "conflict"
+                                } else {
+                                    "schedule_run_failed"
+                                };
+                                SessionToolReply::err(
+                                    status,
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "status_code": status,
+                                        "error": error_code,
+                                        "message": msg,
+                                    }),
+                                )
+                            }
                         }
                     }
                     Err(err) => SessionToolReply::err(
@@ -2688,15 +2859,36 @@ mod tests {
         );
         assert_eq!(
             classify_scheduled_fallback_trigger(
-                WatchTerminalOutcome::TimedOut,
-                Some("worker stopped")
+                WatchTerminalOutcome::Failed,
+                Some("initialize timeout after 10s")
             ),
             Some(ScheduledTaskFallbackTrigger::StartupTimeout)
         );
         assert_eq!(
             classify_scheduled_fallback_trigger(
                 WatchTerminalOutcome::Failed,
-                Some("initialize timeout after 10s")
+                Some("JSON-RPC request 'initialize' (id=1) timed out after 30000ms")
+            ),
+            Some(ScheduledTaskFallbackTrigger::StartupTimeout)
+        );
+        assert_eq!(
+            classify_scheduled_fallback_trigger(
+                WatchTerminalOutcome::Failed,
+                Some("agy ACP 请求 'initialize' (id=1) 超时（30000ms）")
+            ),
+            Some(ScheduledTaskFallbackTrigger::StartupTimeout)
+        );
+        assert_eq!(
+            classify_scheduled_fallback_trigger(
+                WatchTerminalOutcome::Failed,
+                Some("Pi RPC 指令 `get_state` 等待响应超时或连接中断：Timeout")
+            ),
+            Some(ScheduledTaskFallbackTrigger::StartupTimeout)
+        );
+        assert_eq!(
+            classify_scheduled_fallback_trigger(
+                WatchTerminalOutcome::Failed,
+                Some("启动握手超时")
             ),
             Some(ScheduledTaskFallbackTrigger::StartupTimeout)
         );
@@ -2707,6 +2899,25 @@ mod tests {
             ),
             Some(ScheduledTaskFallbackTrigger::Unavailable)
         );
+        // R-223 P1-1: Real Chinese missing-executable errors from all 3 harnesses MUST trigger Unavailable
+        for chinese_missing in [
+            "未在本机找到 codex.exe（请通过 --codex-path 或 WORKBENCH_CODEX_PATH 指定路径）",
+            "未在本机找到 pi 可执行文件（请通过 --pi-path 或 WORKBENCH_PI_PATH 指定路径）",
+            "未在本机找到 agy.EXE（请通过 --agy-path 或 WORKBENCH_AGY_PATH 指定路径）",
+            "找不到可执行文件",
+            "可执行文件不存在",
+            "未安装",
+            "服务不可用",
+        ] {
+            assert_eq!(
+                classify_scheduled_fallback_trigger(
+                    WatchTerminalOutcome::Failed,
+                    Some(chinese_missing)
+                ),
+                Some(ScheduledTaskFallbackTrigger::Unavailable),
+                "expected Unavailable for '{chinese_missing}'"
+            );
+        }
 
         // Non-eligible errors MUST NEVER trigger fallback
         assert_eq!(
@@ -2723,6 +2934,49 @@ mod tests {
             ),
             None
         );
+        // R-223 P1-2: TimedOut/Interrupted terminal outcomes and unknown-acceptance / post-send
+        // response-read timeouts MUST NEVER trigger fallback!
+        assert_eq!(
+            classify_scheduled_fallback_trigger(
+                WatchTerminalOutcome::TimedOut,
+                Some("startup timeout")
+            ),
+            None
+        );
+        assert_eq!(
+            classify_scheduled_fallback_trigger(
+                WatchTerminalOutcome::Interrupted,
+                Some("service unavailable")
+            ),
+            None
+        );
+        for unknown_or_post_send in [
+            "unknown_acceptance: disconnected after prompt",
+            "acceptance unknown (rate_limit)",
+            "Codex 唤醒派发途中连接异常，受理未知（未自动重发）：broken pipe",
+            "Codex 在派发回合途中连接断开（EOF），未自动重发",
+            "发送后断连",
+            "读取响应超时",
+            "reading response timed out",
+            "response timeout after 60s",
+            "JSON-RPC request 'turn/start' (id=3) timed out after 30000ms",
+            "Pi RPC 指令 `prompt` 等待响应超时或连接中断：Timeout",
+            "agy ACP 请求 'session/prompt' (id=3) 超时（30000ms）",
+            "request timed out",
+            "响应超时",
+            "broken pipe",
+            "unexpected eof",
+            "connection reset",
+        ] {
+            assert_eq!(
+                classify_scheduled_fallback_trigger(
+                    WatchTerminalOutcome::Failed,
+                    Some(unknown_or_post_send)
+                ),
+                None,
+                "must NOT fall back for '{unknown_or_post_send}'"
+            );
+        }
         assert_eq!(
             classify_scheduled_fallback_trigger(
                 WatchTerminalOutcome::Failed,
@@ -2751,5 +3005,446 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn r_223_p1_1_chinese_missing_binary_error_triggers_unavailable_fallback() {
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let pi_calls = Arc::new(AtomicUsize::new(0));
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        let agy_c = Arc::clone(&agy_calls);
+        let agy_factory: AgyClientFactory = Arc::new(move |_| {
+            agy_c.fetch_add(1, Ordering::SeqCst);
+            Err(HarnessError::new(
+                "未在本机找到 agy.EXE（请通过 --agy-path 或 WORKBENCH_AGY_PATH 指定路径）",
+            ))
+        });
+
+        let pi_c = Arc::clone(&pi_calls);
+        let pi_factory: PiClientFactory = Arc::new(move |_| {
+            pi_c.fetch_add(1, Ordering::SeqCst);
+            Err(HarnessError::new(
+                "未在本机找到 pi 可执行文件（请通过 --pi-path 或 WORKBENCH_PI_PATH 指定路径）",
+            ))
+        });
+
+        let codex_factory = make_succeeding_codex_factory(
+            "中文缺失错误已稳定切至 Codex 备选模型",
+            Arc::clone(&codex_calls),
+        );
+
+        let handle = CoreRuntime::spawn_in_memory_with_all_factories(
+            CoreRuntimeConfig {
+                enable_control_pipe: false,
+                ..CoreRuntimeConfig::default()
+            },
+            Some(codex_factory),
+            Some(pi_factory),
+            Some(agy_factory),
+        );
+
+        handle
+            .try_send(UiCommand::OpenUncategorizedWorkspace)
+            .expect("open ws");
+        let ws_id = recv_until(&handle, "WorkspaceOpened", |ev| match ev {
+            CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+            _ => None,
+        });
+
+        handle
+            .try_send(UiCommand::UpsertScheduledTaskWithOptions {
+                draft: ScheduledTaskDraft {
+                    id: Some("sched-r223-zh-missing".into()),
+                    workspace_id: ws_id,
+                    name: "中文引擎缺失回退验证".into(),
+                    prompt: "请输出巡检报告".into(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-4-neon".into()),
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: vec![
+                        ScheduledTaskFallbackTarget {
+                            harness: HarnessKind::Pi,
+                            model_id: Some("office/cpa/gpt-6.3-astra".into()),
+                            thinking_level: None,
+                        },
+                        ScheduledTaskFallbackTarget {
+                            harness: HarnessKind::Codex,
+                            model_id: Some("gpt-5.3-codex".into()),
+                            thinking_level: None,
+                        },
+                    ],
+                    fallback_triggers: vec![ScheduledTaskFallbackTrigger::Unavailable],
+                    spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+                    enabled: true,
+                },
+                run_immediately: true,
+            })
+            .expect("upsert zh missing test task");
+
+        let settled = recv_until(&handle, "ScheduledTaskRunsUpdated(zh missing)", |ev| match ev {
+            CoreEvent::ScheduledTaskRunsUpdated { task_id, runs }
+                if task_id == "sched-r223-zh-missing" =>
+            {
+                runs.into_iter()
+                    .find(|r| r.status == ScheduledRunStatus::Succeeded)
+            }
+            _ => None,
+        });
+
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pi_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 1);
+        let summary = settled.result_summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("fallback: agy/gemini-4-neon -> pi/office/cpa/gpt-6.3-astra"));
+        assert!(summary.contains("fallback: pi/office/cpa/gpt-6.3-astra -> codex/gpt-5.3-codex"));
+        assert!(summary.contains("中文缺失错误已稳定切至 Codex 备选模型"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn r_223_p1_2_unknown_acceptance_and_post_send_disconnect_never_fallback() {
+        let pi_calls = Arc::new(AtomicUsize::new(0));
+        let agy_calls = Arc::new(AtomicUsize::new(0));
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        // Mock Pi client: succeeds on `get_state`, then receives `prompt` (so `attempted == true`
+        // in `pi.rs`) and IMMEDIATELY drops its stdout pipe without responding -> true unknown
+        // acceptance state!
+        let pi_c = Arc::clone(&pi_calls);
+        let pi_factory: PiClientFactory = Arc::new(move |_| {
+            pi_c.fetch_add(1, Ordering::SeqCst);
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut line = String::new();
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        line.clear();
+                        continue;
+                    };
+                    let id = msg["id"].as_str().unwrap_or("").to_string();
+                    let cmd = msg["type"].as_str().unwrap_or("");
+                    match cmd {
+                        "get_state" => {
+                            let resp = serde_json::json!({
+                                "id": id,
+                                "type": "response",
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-unk-acc-1",
+                                    "model": { "provider": "office", "id": "mock-pi" },
+                                    "isStreaming": false,
+                                    "isCompacting": false
+                                }
+                            });
+                            let _ = writeln!(s2c_write, "{}", resp);
+                            let _ = s2c_write.flush();
+                        }
+                        "get_available_models" => {
+                            let resp = serde_json::json!({
+                                "id": id,
+                                "type": "response",
+                                "command": "get_available_models",
+                                "success": true,
+                                "data": { "models": [] }
+                            });
+                            let _ = writeln!(s2c_write, "{}", resp);
+                            let _ = s2c_write.flush();
+                        }
+                        "get_commands" => {
+                            let resp = serde_json::json!({
+                                "id": id,
+                                "type": "response",
+                                "command": "get_commands",
+                                "success": true,
+                                "data": { "commands": [] }
+                            });
+                            let _ = writeln!(s2c_write, "{}", resp);
+                            let _ = s2c_write.flush();
+                        }
+                        "prompt" => {
+                            // Prompt was sent to Pi; close the pipe without replying!
+                            break;
+                        }
+                        other => {
+                            let resp = serde_json::json!({
+                                "id": id,
+                                "type": "response",
+                                "command": other,
+                                "success": true,
+                                "data": {}
+                            });
+                            let _ = writeln!(s2c_write, "{}", resp);
+                            let _ = s2c_write.flush();
+                        }
+                    }
+                    line.clear();
+                }
+                drop(s2c_write);
+            });
+            Ok(PiClient::from_io(s2c_read, c2s_write))
+        });
+
+        // Mock Agy factory returning explicit unknown-acceptance / response-read timeout error
+        let agy_c = Arc::clone(&agy_calls);
+        let agy_factory: AgyClientFactory = Arc::new(move |_| {
+            agy_c.fetch_add(1, Ordering::SeqCst);
+            Err(HarnessError::new(
+                "unknown_acceptance: 读取响应超时 (startup_timeout must not fire)",
+            ))
+        });
+
+        let codex_factory = make_succeeding_codex_factory(
+            "不应被调用的备选模型",
+            Arc::clone(&codex_calls),
+        );
+
+        let handle = CoreRuntime::spawn_in_memory_with_all_factories(
+            CoreRuntimeConfig {
+                enable_control_pipe: false,
+                ..CoreRuntimeConfig::default()
+            },
+            Some(codex_factory),
+            Some(pi_factory),
+            Some(agy_factory),
+        );
+
+        handle
+            .try_send(UiCommand::OpenUncategorizedWorkspace)
+            .expect("open ws");
+        let ws_id = recv_until(&handle, "WorkspaceOpened", |ev| match ev {
+            CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+            _ => None,
+        });
+
+        // Case 1: Post-prompt Pi transport disconnect (real unknown acceptance state) -> NO fallback
+        handle
+            .try_send(UiCommand::UpsertScheduledTaskWithOptions {
+                draft: ScheduledTaskDraft {
+                    id: Some("sched-r223-pi-unk".into()),
+                    workspace_id: ws_id.clone(),
+                    name: "派发后断连禁止回退".into(),
+                    prompt: "执行扣费敏感操作".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: vec![ScheduledTaskFallbackTarget {
+                        harness: HarnessKind::Codex,
+                        model_id: Some("gpt-5.3-codex".into()),
+                        thinking_level: None,
+                    }],
+                    fallback_triggers: crate::schedule::default_fallback_triggers(),
+                    spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+                    enabled: true,
+                },
+                run_immediately: true,
+            })
+            .expect("upsert pi unknown acceptance task");
+
+        let failed_pi = recv_until(&handle, "ScheduledTaskRunsUpdated(pi unk)", |ev| match ev {
+            CoreEvent::ScheduledTaskRunsUpdated { task_id, runs }
+                if task_id == "sched-r223-pi-unk" =>
+            {
+                runs.into_iter()
+                    .find(|r| r.status == ScheduledRunStatus::Failed)
+            }
+            _ => None,
+        });
+        assert_eq!(pi_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            codex_calls.load(Ordering::SeqCst),
+            0,
+            "backup model MUST NOT run when primary entered post-send unknown acceptance state"
+        );
+        assert!(failed_pi.error_summary.is_some());
+
+        // Case 2: Explicit unknown_acceptance / read-response timeout diagnostic -> NO fallback
+        handle
+            .try_send(UiCommand::UpsertScheduledTaskWithOptions {
+                draft: ScheduledTaskDraft {
+                    id: Some("sched-r223-agy-unk".into()),
+                    workspace_id: ws_id,
+                    name: "读取响应超时禁止回退".into(),
+                    prompt: "执行扣费敏感操作 2".into(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-4-neon".into()),
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: vec![ScheduledTaskFallbackTarget {
+                        harness: HarnessKind::Codex,
+                        model_id: Some("gpt-5.3-codex".into()),
+                        thinking_level: None,
+                    }],
+                    fallback_triggers: crate::schedule::default_fallback_triggers(),
+                    spec: ScheduleSpec::Daily { hour: 10, minute: 0 },
+                    enabled: true,
+                },
+                run_immediately: true,
+            })
+            .expect("upsert agy unknown acceptance task");
+
+        let failed_agy = recv_until(&handle, "ScheduledTaskRunsUpdated(agy unk)", |ev| match ev {
+            CoreEvent::ScheduledTaskRunsUpdated { task_id, runs }
+                if task_id == "sched-r223-agy-unk" =>
+            {
+                runs.into_iter()
+                    .find(|r| r.status == ScheduledRunStatus::Failed)
+            }
+            _ => None,
+        });
+        assert_eq!(agy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            codex_calls.load(Ordering::SeqCst),
+            0,
+            "backup model MUST NOT run on unknown_acceptance / response timeout"
+        );
+        assert!(
+            failed_agy
+                .error_summary
+                .as_deref()
+                .is_some_and(|e| e.contains("unknown_acceptance"))
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn r_223_p1_3_and_p1_4_duplicate_run_id_preserves_active_run_and_create_rejects_existing_task_id() {
+        let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        });
+
+        handle
+            .try_send(UiCommand::OpenUncategorizedWorkspace)
+            .expect("open ws");
+        let ws_id = recv_until(&handle, "WorkspaceOpened", |ev| match ev {
+            CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+            _ => None,
+        });
+
+        let call_sys = |cmd: SessionControlCommand, args: serde_json::Value| {
+            match handle
+                .control()
+                .call(
+                    ControlRequest::ExecuteSessionTool {
+                        caller_thread_id: SYSTEM_SCHEDULER_THREAD_ID.into(),
+                        harness: HarnessKind::Codex,
+                        caller_principal: SYSTEM_SCHEDULER_PRINCIPAL.into(),
+                        command: cmd,
+                        arguments: args,
+                    },
+                    Duration::from_secs(3),
+                )
+                .expect("control call")
+            {
+                ControlResponse::SessionToolResult(reply) => reply,
+                other => panic!("unexpected response: {other:?}"),
+            }
+        };
+
+        // P1-4: Create with explicit task_id succeeds once, second create with same task_id MUST return 409!
+        let created = call_sys(
+            SessionControlCommand::ScheduleCreate,
+            serde_json::json!({
+                "task_id": "sched-r223-fixed",
+                "workspace": ws_id,
+                "name": "原始任务名称",
+                "prompt": "原始任务提示词",
+                "spec": { "kind": "daily", "hour": 9, "minute": 0 },
+                "enabled": true
+            }),
+        );
+        assert!(created.ok, "initial create failed: {:?}", created.body);
+
+        let dup_create = call_sys(
+            SessionControlCommand::ScheduleCreate,
+            serde_json::json!({
+                "task_id": "sched-r223-fixed",
+                "workspace": ws_id,
+                "name": "试图静默覆盖",
+                "prompt": "恶意覆盖提示词",
+                "spec": { "kind": "daily", "hour": 23, "minute": 59 },
+                "enabled": false
+            }),
+        );
+        assert!(!dup_create.ok);
+        assert_eq!(dup_create.status_code, 409);
+        assert_eq!(dup_create.body["error"], "already_exists");
+
+        // Confirm original task was NOT mutated
+        let status_before = call_sys(
+            SessionControlCommand::ScheduleStatus,
+            serde_json::json!({ "task_id": "sched-r223-fixed" }),
+        );
+        assert!(status_before.ok);
+        assert_eq!(status_before.body["task"]["name"], "原始任务名称");
+        assert_eq!(status_before.body["task"]["prompt"], "原始任务提示词");
+        assert_eq!(status_before.body["task"]["enabled"], true);
+
+        // P1-3: Trigger with explicit run_id -> active Running record; duplicate trigger/run with
+        // SAME run_id MUST return 409 and leave original Running record + consecutive_failures untouched!
+        let first_trig = call_sys(
+            SessionControlCommand::ScheduleTrigger,
+            serde_json::json!({
+                "task_id": "sched-r223-fixed",
+                "run_id": "run-r223-active-1",
+                "trigger_source": "os_scheduler",
+                "force": true
+            }),
+        );
+        assert!(first_trig.ok, "first trigger failed: {:?}", first_trig.body);
+        assert_eq!(first_trig.body["run"]["run_id"], "run-r223-active-1");
+        assert_eq!(first_trig.body["run"]["status"], "running");
+        let original_thread_id = first_trig.body["run"]["thread_id"]
+            .as_str()
+            .expect("original thread_id")
+            .to_string();
+
+        let dup_trig = call_sys(
+            SessionControlCommand::ScheduleTrigger,
+            serde_json::json!({
+                "task_id": "sched-r223-fixed",
+                "run_id": "run-r223-active-1",
+                "trigger_source": "os_scheduler",
+                "force": true
+            }),
+        );
+        assert!(!dup_trig.ok);
+        assert_eq!(dup_trig.status_code, 409);
+        assert_eq!(dup_trig.body["error"], "conflict");
+
+        let dup_run = call_sys(
+            SessionControlCommand::ScheduleRun,
+            serde_json::json!({
+                "task_id": "sched-r223-fixed",
+                "run_id": "run-r223-active-1"
+            }),
+        );
+        assert!(!dup_run.ok);
+        assert_eq!(dup_run.status_code, 409);
+        assert_eq!(dup_run.body["error"], "conflict");
+
+        let status_after = call_sys(
+            SessionControlCommand::ScheduleStatus,
+            serde_json::json!({ "task_id": "sched-r223-fixed" }),
+        );
+        assert!(status_after.ok);
+        assert_eq!(status_after.body["task"]["last_run_status"], "running");
+        assert_eq!(status_after.body["task"]["consecutive_failures"], 0);
+        let runs = status_after.body["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["run_id"], "run-r223-active-1");
+        assert_eq!(runs[0]["status"], "running");
+        assert_eq!(runs[0]["thread_id"], original_thread_id);
+        assert!(runs[0]["error_summary"].is_null());
+
+        handle.shutdown();
     }
 }

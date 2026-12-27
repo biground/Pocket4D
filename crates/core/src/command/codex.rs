@@ -816,6 +816,7 @@ impl CoreWorker {
         // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
         let watch_failure_action =
             if turn_start_attempted && is_unknown_acceptance_transport_error(&err) {
+                self.mark_scheduled_run_unknown_acceptance(&thread.id);
                 self.fail_in_flight_watch_wake_undeliverable(
                     &thread.id,
                     &format!(

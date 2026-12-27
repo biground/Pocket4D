@@ -1840,10 +1840,14 @@ pub fn format_scheduled_task_cli_command_with_tz(
     {
         parts.push("--model".into());
         parts.push(quote_cli_arg(model, shell));
+    } else if edit_id.is_some() {
+        parts.push("--clear-model".into());
     }
     if let Some(thinking) = draft.thinking_level {
         parts.push("--thinking".into());
         parts.push(thinking.code().to_string());
+    } else if edit_id.is_some() {
+        parts.push("--clear-thinking".into());
     }
     if let Some(perm) = draft
         .permission_mode
@@ -1853,6 +1857,8 @@ pub fn format_scheduled_task_cli_command_with_tz(
     {
         parts.push("--permission".into());
         parts.push(quote_cli_arg(perm, shell));
+    } else if edit_id.is_some() {
+        parts.push("--clear-permission".into());
     }
 
     let primary = ScheduledTaskFallbackTarget {
@@ -1884,6 +1890,8 @@ pub fn format_scheduled_task_cli_command_with_tz(
 
     if !draft.enabled {
         parts.push("--disabled".into());
+    } else if edit_id.is_some() {
+        parts.push("--enabled".into());
     }
 
     parts.join(" ")
@@ -2250,11 +2258,61 @@ mod tests {
         assert!(ps.contains("--fallback pi:office/cpa/gpt-6.3-astra:max"));
         assert!(ps.contains("--fallback-on 'rate_limit,quota_exhausted'"));
         assert!(ps.contains("--disabled"));
+        assert!(!ps.contains("--enabled"));
+        assert!(!ps.contains("--clear-model"));
+        assert!(!ps.contains("--clear-thinking"));
+        assert!(!ps.contains("--clear-permission"));
+        assert!(!ps.contains("--clear-fallbacks"));
         assert!(ps.contains("`$HOME`n"));
 
         let sh = format_scheduled_task_cli_command_with_tz(&draft, Some("sched-42"), CliShellKind::Bash, UTC8);
         assert!(sh.starts_with("p4d-cli schedule update --task-id sched-42 "));
         assert!(sh.contains("$'第一行 $HOME\\n第二行 \"检查\" & \\'汇总\\''"));
         assert!(sh.contains("--name '晨报 '\\''Daily'\\'''"));
+        assert!(sh.contains("--disabled"));
+
+        // 6. R-223 Obs-6: `update` formatter explicitly emits reset & enable flags when cleared/enabled
+        let reset_draft = ScheduledTaskDraft {
+            id: Some("sched-42".into()),
+            workspace_id: "ws-main".into(),
+            name: "重置状态".into(),
+            prompt: "清理配置并重新启用".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            permission_mode: None,
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
+            spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        };
+        for shell in [CliShellKind::PowerShell, CliShellKind::Bash] {
+            let upd = format_scheduled_task_cli_command_with_tz(
+                &reset_draft,
+                Some("sched-42"),
+                shell,
+                UTC8,
+            );
+            assert!(upd.contains("--clear-model"), "missing --clear-model in {upd}");
+            assert!(upd.contains("--clear-thinking"), "missing --clear-thinking in {upd}");
+            assert!(
+                upd.contains("--clear-permission"),
+                "missing --clear-permission in {upd}"
+            );
+            assert!(
+                upd.contains("--clear-fallbacks"),
+                "missing --clear-fallbacks in {upd}"
+            );
+            assert!(upd.contains("--enabled"), "missing --enabled in {upd}");
+            assert!(!upd.contains("--disabled"), "unexpected --disabled in {upd}");
+
+            let create_cmd =
+                format_scheduled_task_cli_command_with_tz(&reset_draft, None, shell, UTC8);
+            assert!(!create_cmd.contains("--clear-model"));
+            assert!(!create_cmd.contains("--clear-thinking"));
+            assert!(!create_cmd.contains("--clear-permission"));
+            assert!(!create_cmd.contains("--clear-fallbacks"));
+            assert!(!create_cmd.contains("--enabled"));
+        }
     }
 }

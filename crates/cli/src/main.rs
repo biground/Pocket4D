@@ -377,19 +377,26 @@ fn try_send_online_schedule_command(
         request_id: None,
         args,
     };
-    let Ok(encoded) = serde_json::to_string(&req) else {
-        return Ok(None);
-    };
-    let Ok(raw_reply) = send_pipe_line(
+    let encoded = serde_json::to_string(&req)
+        .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize control request: {err}")))?;
+    // R-223 Obs-5: Only fall back to offline SQLite when connecting to the desktop control pipe
+    // fails (e.g. desktop app is not running). Once connected / sent, any write/read/timeout or
+    // malformed response MUST surface as an error to avoid duplicate offline execution.
+    let raw_reply = match send_pipe_line_classified(
         &pipe_name,
         &encoded,
         Duration::from_millis(connect_timeout_ms.min(5_000)),
-    ) else {
-        return Ok(None);
+    ) {
+        Ok(reply) => reply,
+        Err(PipeRoundtripError::ConnectFailed(_)) => return Ok(None),
+        Err(PipeRoundtripError::AfterConnect(err)) => return Err(err),
     };
-    let Ok(resp) = serde_json::from_str::<PipeResponseFrame>(raw_reply.trim()) else {
-        return Ok(None);
-    };
+    let resp: PipeResponseFrame = serde_json::from_str(raw_reply.trim()).map_err(|err| {
+        CliError::runtime(
+            EXIT_ERROR,
+            format!("invalid JSON response from online control pipe '{pipe_name}': {err}"),
+        )
+    })?;
     emit_response(&resp, format)?;
     Ok(Some(if resp.ok {
         EXIT_OK
@@ -632,6 +639,32 @@ fn run_headless_schedule_trigger(
                 format,
             )?;
             return Ok(EXIT_OK);
+        }
+        // R-223 P1-3: Fast-reject duplicate `--run-id` before spawning CoreRuntime so an active
+        // or completed run record is never mutated.
+        if let Some(ref explicit_run_id) = run_id
+            && let Some(existing_run) = db
+                .get_scheduled_task_run(explicit_run_id)
+                .map_err(|err| {
+                    CliError::runtime(EXIT_ERROR, format!("read scheduled task run: {err}"))
+                })?
+        {
+            emit_json_value(
+                &json!({
+                    "ok": false,
+                    "mode": "headless",
+                    "status_code": 409,
+                    "error": "conflict",
+                    "message": format!(
+                        "scheduled task run '{}' already exists (task {}, status {})",
+                        explicit_run_id,
+                        existing_run.task_id,
+                        existing_run.status.code()
+                    ),
+                }),
+                format,
+            )?;
+            return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
         }
     }
 
@@ -899,6 +932,33 @@ fn run_schedule_action(
             let mut db = WorkbenchDb::open(&db_path).map_err(|err| {
                 CliError::runtime(EXIT_ERROR, format!("open db '{}': {err}", db_path.display()))
             })?;
+            // R-223 P1-4: `schedule create` must reject an already-existing `--task-id` with 409
+            // Conflict rather than silently overwriting the existing task.
+            if let Some(ref explicit_id) = task_id
+                && db
+                    .get_scheduled_task(explicit_id)
+                    .map_err(|err| {
+                        CliError::runtime(
+                            EXIT_ERROR,
+                            format!("check existing scheduled task: {err}"),
+                        )
+                    })?
+                    .is_some()
+            {
+                emit_json_value(
+                    &json!({
+                        "ok": false,
+                        "mode": "offline",
+                        "status_code": 409,
+                        "error": "already_exists",
+                        "message": format!(
+                            "scheduled task '{explicit_id}' already exists; use 'schedule update' to modify it"
+                        ),
+                    }),
+                    format,
+                )?;
+                return Ok(EXIT_NOT_FOUND_OR_CONFLICT);
+            }
             let now = unix_epoch_ms();
             let tz = local_tz_offset_minutes_at(now);
             let (project, _) = match db.resolve_or_open_schedule_workspace(&workspace, now) {
@@ -1450,20 +1510,37 @@ fn run_schedule_action(
                         request_id: None,
                         args: trigger_args,
                     };
-                    if let Ok(encoded) = serde_json::to_string(&req)
-                        && let Ok(raw_reply) = send_pipe_line(
-                            &pipe_name,
-                            &encoded,
-                            Duration::from_millis(connect_timeout_ms.min(2_000)),
-                        )
-                        && let Ok(resp) = serde_json::from_str::<PipeResponseFrame>(raw_reply.trim())
-                    {
-                        emit_response(&resp, format)?;
-                        return Ok(if resp.ok {
-                            EXIT_OK
-                        } else {
-                            exit_code_for_status(resp.status_code)
-                        });
+                    let encoded = serde_json::to_string(&req).map_err(|err| {
+                        CliError::runtime(EXIT_ERROR, format!("serialize trigger request: {err}"))
+                    })?;
+                    // R-223 Obs-5: Fall back to headless execution ONLY if connecting to the
+                    // desktop pipe fails (desktop not running). If the request was already sent
+                    // over an established pipe and reading/parsing the reply fails, surface the
+                    // error instead of double-dispatching offline!
+                    match send_pipe_line_classified(
+                        &pipe_name,
+                        &encoded,
+                        Duration::from_millis(connect_timeout_ms.min(2_000)),
+                    ) {
+                        Ok(raw_reply) => {
+                            let resp: PipeResponseFrame =
+                                serde_json::from_str(raw_reply.trim()).map_err(|err| {
+                                    CliError::runtime(
+                                        EXIT_ERROR,
+                                        format!(
+                                            "invalid JSON response from online control pipe '{pipe_name}': {err}"
+                                        ),
+                                    )
+                                })?;
+                            emit_response(&resp, format)?;
+                            return Ok(if resp.ok {
+                                EXIT_OK
+                            } else {
+                                exit_code_for_status(resp.status_code)
+                            });
+                        }
+                        Err(PipeRoundtripError::ConnectFailed(_)) => {}
+                        Err(PipeRoundtripError::AfterConnect(err)) => return Err(err),
                     }
                 }
             }
@@ -2291,6 +2368,8 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             let mut clear_fallbacks = false;
             let mut fallback_triggers: Option<Vec<workbench_core::schedule::ScheduledTaskFallbackTrigger>> = None;
             let mut enabled: Option<bool> = None;
+            let mut saw_enabled_flag = false;
+            let mut saw_disabled_flag = false;
             let mut db_path: Option<PathBuf> = None;
             let mut no_os_sync = false;
 
@@ -2388,9 +2467,11 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         fallback_triggers = Some(parsed);
                     }
                     "--disabled" => {
+                        saw_disabled_flag = true;
                         enabled = Some(!parse_bool_flag(&val, "--disabled")?);
                     }
                     "--enabled" => {
+                        saw_enabled_flag = true;
                         enabled = Some(parse_bool_flag(&val, "--enabled")?);
                     }
                     "--db-path" => {
@@ -2413,9 +2494,29 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             let task_id = task_id.ok_or_else(|| {
                 CliError::usage("'schedule update' requires --task-id <id>")
             })?;
+            if clear_model && model_id.is_some() {
+                return Err(CliError::usage(
+                    "cannot combine '--clear-model' with '--model'",
+                ));
+            }
+            if clear_thinking && thinking_level.is_some() {
+                return Err(CliError::usage(
+                    "cannot combine '--clear-thinking' with '--thinking'",
+                ));
+            }
+            if clear_permission && permission_mode.is_some() {
+                return Err(CliError::usage(
+                    "cannot combine '--clear-permission' with '--permission'",
+                ));
+            }
             if clear_fallbacks && fallback_models.is_some() {
                 return Err(CliError::usage(
                     "cannot combine '--clear-fallbacks' with '--fallback'",
+                ));
+            }
+            if saw_enabled_flag && saw_disabled_flag {
+                return Err(CliError::usage(
+                    "cannot combine '--enabled' with '--disabled'",
                 ));
             }
             let spec = parse_cli_schedule_spec_flags(
@@ -2988,27 +3089,68 @@ fn arm_parent_exit_watchdog(parent_pid: u32) -> Result<(), CliError> {
     }
 }
 
+enum PipeRoundtripError {
+    /// Failed before opening a connection to the live desktop control pipe (desktop not running /
+    /// endpoint unavailable). Safe for schedule commands to fall back to offline SQLite.
+    ConnectFailed(CliError),
+    /// Failed after opening a connection (write, read, EOF/broken pipe before reply, timeout, or
+    /// invalid UTF-8). Callers MUST NOT fall back to offline execution to avoid duplicate dispatch.
+    AfterConnect(CliError),
+}
+
+impl PipeRoundtripError {
+    fn into_cli_error(self) -> CliError {
+        match self {
+            Self::ConnectFailed(err) | Self::AfterConnect(err) => err,
+        }
+    }
+}
+
 fn send_pipe_line(pipe_name: &str, line: &str, timeout: Duration) -> Result<String, CliError> {
+    send_pipe_line_classified(pipe_name, line, timeout).map_err(PipeRoundtripError::into_cli_error)
+}
+
+fn send_pipe_line_classified(
+    pipe_name: &str,
+    line: &str,
+    timeout: Duration,
+) -> Result<String, PipeRoundtripError> {
     #[cfg(windows)]
     {
-        windows_native::roundtrip_pipe_line(pipe_name, line, timeout)
+        windows_native::roundtrip_pipe_line_classified(pipe_name, line, timeout)
     }
     #[cfg(unix)]
     {
         use std::io::{BufRead, BufReader, Write};
-        let roundtrip = || -> std::io::Result<String> {
-            let mut stream = std::os::unix::net::UnixStream::connect(pipe_name)?;
-            stream.set_write_timeout(Some(timeout))?;
-            // Leave room for the server's 10-second control call.
-            stream.set_read_timeout(Some(timeout + Duration::from_secs(10)))?;
-            writeln!(stream, "{line}")?;
-            let mut reply = String::new();
-            BufReader::new(stream).read_line(&mut reply)?;
-            Ok(reply)
+        let mut stream = std::os::unix::net::UnixStream::connect(pipe_name).map_err(|err| {
+            PipeRoundtripError::ConnectFailed(CliError::runtime(
+                EXIT_ERROR,
+                format!("control socket '{pipe_name}': {err}"),
+            ))
+        })?;
+        let map_after = |err: std::io::Error| {
+            PipeRoundtripError::AfterConnect(CliError::runtime(
+                EXIT_ERROR,
+                format!("control socket '{pipe_name}' I/O after connect: {err}"),
+            ))
         };
-        roundtrip().map_err(|err| {
-            CliError::runtime(EXIT_ERROR, format!("control socket '{pipe_name}': {err}"))
-        })
+        stream.set_write_timeout(Some(timeout)).map_err(map_after)?;
+        // Leave room for the server's 10-second control call.
+        stream
+            .set_read_timeout(Some(timeout + Duration::from_secs(10)))
+            .map_err(map_after)?;
+        writeln!(stream, "{line}").map_err(map_after)?;
+        let mut reply = String::new();
+        let n = BufReader::new(stream)
+            .read_line(&mut reply)
+            .map_err(map_after)?;
+        if n == 0 || reply.trim().is_empty() {
+            return Err(PipeRoundtripError::AfterConnect(CliError::runtime(
+                EXIT_ERROR,
+                format!("control socket '{pipe_name}' closed before sending a response"),
+            )));
+        }
+        Ok(reply)
     }
 }
 
@@ -3018,7 +3160,7 @@ mod windows_native {
     use std::ptr::{null, null_mut};
     use std::time::{Duration, Instant};
 
-    use super::{CliError, EXIT_ERROR};
+    use super::{CliError, EXIT_ERROR, PipeRoundtripError};
 
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const INFINITE: u32 = 0xFFFF_FFFF;
@@ -3110,11 +3252,11 @@ mod windows_native {
         Ok(())
     }
 
-    pub(super) fn roundtrip_pipe_line(
+    pub(super) fn roundtrip_pipe_line_classified(
         pipe_name: &str,
         line: &str,
         connect_timeout: Duration,
-    ) -> Result<String, CliError> {
+    ) -> Result<String, PipeRoundtripError> {
         let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
         let deadline = Instant::now() + connect_timeout;
 
@@ -3136,10 +3278,10 @@ mod windows_native {
             let err = unsafe { GetLastError() };
             let now = Instant::now();
             if now >= deadline {
-                return Err(CliError::runtime(
+                return Err(PipeRoundtripError::ConnectFailed(CliError::runtime(
                     EXIT_ERROR,
                     format!("failed to connect to control pipe '{pipe_name}' (Win32 error {err})"),
-                ));
+                )));
             }
             if err == ERROR_PIPE_BUSY {
                 let wait_ms =
@@ -3150,10 +3292,10 @@ mod windows_native {
             } else if err == ERROR_FILE_NOT_FOUND {
                 std::thread::sleep(Duration::from_millis(15));
             } else {
-                return Err(CliError::runtime(
+                return Err(PipeRoundtripError::ConnectFailed(CliError::runtime(
                     EXIT_ERROR,
                     format!("CreateFileW('{pipe_name}') failed with Win32 error {err}"),
-                ));
+                )));
             }
         };
 
@@ -3176,10 +3318,10 @@ mod windows_native {
             };
             if ok == 0 || written == 0 {
                 let err = unsafe { GetLastError() };
-                return Err(CliError::runtime(
+                return Err(PipeRoundtripError::AfterConnect(CliError::runtime(
                     EXIT_ERROR,
                     format!("WriteFile(control pipe) failed with Win32 error {err}"),
-                ));
+                )));
             }
             remaining = &remaining[written as usize..];
         }
@@ -3202,10 +3344,10 @@ mod windows_native {
                 if err == ERROR_BROKEN_PIPE {
                     break;
                 }
-                return Err(CliError::runtime(
+                return Err(PipeRoundtripError::AfterConnect(CliError::runtime(
                     EXIT_ERROR,
                     format!("ReadFile(control pipe) failed with Win32 error {err}"),
-                ));
+                )));
             }
             if read_n == 0 {
                 break;
@@ -3218,8 +3360,19 @@ mod windows_native {
             response.extend_from_slice(slice);
         }
 
-        String::from_utf8(response)
-            .map_err(|err| CliError::runtime(EXIT_ERROR, format!("invalid UTF-8 reply: {err}")))
+        if response.is_empty() {
+            return Err(PipeRoundtripError::AfterConnect(CliError::runtime(
+                EXIT_ERROR,
+                format!("control pipe '{pipe_name}' closed before sending a response"),
+            )));
+        }
+
+        String::from_utf8(response).map_err(|err| {
+            PipeRoundtripError::AfterConnect(CliError::runtime(
+                EXIT_ERROR,
+                format!("invalid UTF-8 reply: {err}"),
+            ))
+        })
     }
 }
 
@@ -4352,6 +4505,18 @@ mod tests {
             .exit_code,
             EXIT_USAGE
         );
+        for conflicting in [
+            vec!["schedule", "update", "--task-id", "sched-1", "--clear-model", "--model", "gpt-5.3"],
+            vec!["schedule", "update", "--task-id", "sched-1", "--clear-thinking", "--thinking", "high"],
+            vec!["schedule", "update", "--task-id", "sched-1", "--clear-permission", "--permission", "plan"],
+            vec!["schedule", "update", "--task-id", "sched-1", "--enabled", "--disabled"],
+        ] {
+            assert_eq!(
+                parse_args(&to_args(&conflicting)).unwrap_err().exit_code,
+                EXIT_USAGE,
+                "expected usage conflict for {conflicting:?}"
+            );
+        }
 
         // 3. Parse update/enable/disable/delete/run
         assert!(matches!(
@@ -4449,6 +4614,23 @@ mod tests {
                 },
             ),
             (
+                Some("sched-clear-all"),
+                ScheduledTaskDraft {
+                    id: Some("sched-clear-all".into()),
+                    workspace_id: "ws-core".into(),
+                    name: "清空全部可选字段并重新启用".into(),
+                    prompt: "恢复默认模型与权限".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Daily { hour: 8, minute: 0 },
+                    enabled: true,
+                },
+            ),
+            (
                 None,
                 ScheduledTaskDraft {
                     id: None,
@@ -4519,9 +4701,13 @@ mod tests {
                             spec,
                             harness,
                             model_id,
+                            clear_model,
                             thinking_level,
+                            clear_thinking,
                             permission_mode,
+                            clear_permission,
                             clear_fallbacks,
+                            enabled,
                             ..
                         }),
                     ) => {
@@ -4532,9 +4718,13 @@ mod tests {
                         assert_eq!(spec, Some(norm.spec.clone()));
                         assert_eq!(harness, Some(norm.harness));
                         assert_eq!(model_id, norm.model_id);
+                        assert_eq!(clear_model, norm.model_id.is_none());
                         assert_eq!(thinking_level, norm.thinking_level);
+                        assert_eq!(clear_thinking, norm.thinking_level.is_none());
                         assert_eq!(permission_mode, norm.permission_mode);
+                        assert_eq!(clear_permission, norm.permission_mode.is_none());
                         assert_eq!(clear_fallbacks, norm.fallback_models.is_empty());
+                        assert_eq!(enabled, Some(norm.enabled));
                     }
                     other => panic!("unexpected parsed action for {rendered}: {other:?}"),
                 }

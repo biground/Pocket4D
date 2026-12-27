@@ -468,3 +468,590 @@ fn wo_223_cli_online_named_pipe_routes_schedule_management_to_live_desktop_core(
     runtime.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn run_cli_unparsed(pipe_and_token: Option<(&str, &str)>, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(CLI_BIN);
+    cmd.args(args)
+        .env("P4D_DISABLE_OS_SCHEDULER_SYNC", "1")
+        .env_remove(ENV_P4D_CONTROL_PIPE)
+        .env_remove(ENV_P4D_SESSION_TOKEN)
+        .env_remove(ENV_P4D_PARENT_PID)
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
+        .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
+        .env_remove(ENV_WORKBENCH_PARENT_PID);
+    if let Some((pipe, token)) = pipe_and_token {
+        cmd.env(ENV_P4D_CONTROL_PIPE, pipe)
+            .env(ENV_P4D_SESSION_TOKEN, token);
+    }
+    let output = cmd.output().expect("spawn p4d-cli");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn spawn_one_shot_mock_pipe(
+    pipe_name: String,
+    reply_bytes: Option<Vec<u8>>,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut c_void,
+        ) -> *mut c_void;
+        fn ConnectNamedPipe(h_named_pipe: *mut c_void, lp_overlapped: *mut c_void) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let received = Arc::new(AtomicBool::new(false));
+    let received_bg = Arc::clone(&received);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+
+    let handle = std::thread::spawn(move || {
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                5_000,
+                null_mut(),
+            )
+        };
+        assert!(
+            !h.is_null() && h != INVALID_HANDLE_VALUE,
+            "CreateNamedPipeW failed with Win32 error {}",
+            unsafe { GetLastError() }
+        );
+        let _ = ready_tx.send(());
+
+        let connected = unsafe { ConnectNamedPipe(h, null_mut()) };
+        if connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
+            let mut buf = [0u8; 4096];
+            let mut read_n: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    h,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read_n,
+                    null_mut(),
+                )
+            };
+            if ok != 0 && read_n > 0 {
+                received_bg.store(true, Ordering::SeqCst);
+            }
+            if let Some(reply) = reply_bytes {
+                let mut written: u32 = 0;
+                unsafe {
+                    let _ = WriteFile(
+                        h,
+                        reply.as_ptr().cast(),
+                        reply.len() as u32,
+                        &mut written,
+                        null_mut(),
+                    );
+                    let _ = FlushFileBuffers(h);
+                }
+            }
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    });
+
+    ready_rx.recv().expect("mock pipe ready");
+    (received, handle)
+}
+
+#[cfg(unix)]
+fn spawn_one_shot_mock_pipe(
+    pipe_name: String,
+    reply_bytes: Option<Vec<u8>>,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let received = Arc::new(AtomicBool::new(false));
+    let received_bg = Arc::clone(&received);
+    let listener = UnixListener::bind(&pipe_name).expect("bind mock unix socket");
+
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) > 0 {
+                received_bg.store(true, Ordering::SeqCst);
+            }
+            if let Some(reply) = reply_bytes {
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+            }
+        }
+        let _ = std::fs::remove_file(&pipe_name);
+    });
+
+    (received, handle)
+}
+
+#[test]
+fn r_223_cli_rejects_duplicate_task_id_on_create_and_duplicate_run_id_preserves_active_run() {
+    let dir = temp_test_dir("r223-conflicts");
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("create repo dir");
+    let db_str = db_path.to_string_lossy().into_owned();
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    // 1. Offline P1-4: create with explicit --task-id succeeds once, second create returns exit 4 / 409
+    let (code, first, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "create",
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--task-id",
+            "sched-dup-offline",
+            "--workspace",
+            &ws_str,
+            "--name",
+            "原任务",
+            "--prompt",
+            "原提示词",
+            "--daily",
+            "09:00",
+        ],
+    );
+    assert_eq!(code, 0, "first create failed: {first}");
+
+    let (code, dup, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "create",
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--task-id",
+            "sched-dup-offline",
+            "--workspace",
+            &ws_str,
+            "--name",
+            "覆盖尝试",
+            "--prompt",
+            "覆盖提示词",
+            "--daily",
+            "22:00",
+        ],
+    );
+    assert_eq!(code, 4, "duplicate create must return exit 4: {dup}");
+    assert_eq!(dup["ok"], false);
+    assert_eq!(dup["status_code"], 409);
+    assert_eq!(dup["error"], "already_exists");
+
+    let (code, status, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "status",
+            "--task-id",
+            "sched-dup-offline",
+            "--db-path",
+            &db_str,
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(status["task"]["name"], "原任务");
+    assert_eq!(status["task"]["prompt"], "原提示词");
+
+    // 2. Offline headless P1-3: seed an active Running run owned by current live PID, then trigger
+    // with the SAME --run-id -> must return exit 4 / 409 without mutating the running record!
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let now = unix_epoch_ms();
+        db.record_scheduled_task_run_started(
+            "sched-dup-offline",
+            "run-dup-cli-1",
+            None,
+            "os_scheduler",
+            None,
+            now,
+        )
+        .expect("seed active run");
+    }
+    let (code, dup_trig, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "trigger",
+            "--task-id",
+            "sched-dup-offline",
+            "--db-path",
+            &db_str,
+            "--run-id",
+            "run-dup-cli-1",
+            "--headless-only",
+            "--force",
+        ],
+    );
+    assert_eq!(code, 4, "duplicate --run-id trigger must return exit 4: {dup_trig}");
+    assert_eq!(dup_trig["ok"], false);
+    assert_eq!(dup_trig["status_code"], 409);
+    assert_eq!(dup_trig["error"], "conflict");
+
+    let (code, status_after, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "status",
+            "--task-id",
+            "sched-dup-offline",
+            "--db-path",
+            &db_str,
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(status_after["task"]["last_run_status"], "running");
+    assert_eq!(status_after["task"]["consecutive_failures"], 0);
+    assert_eq!(status_after["runs"][0]["run_id"], "run-dup-cli-1");
+    assert_eq!(status_after["runs"][0]["status"], "running");
+    assert!(status_after["runs"][0]["error_summary"].is_null());
+
+    // 3. Online Named Pipe P1-4: duplicate --task-id over live desktop pipe returns exit 4 / 409
+    let (ws_id, caller_tid) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let now = unix_epoch_ms();
+        let ws = db.open_or_create_project(&ws_str, now).expect("project");
+        let origin = workbench_core::model::SubmitOrigin::user(None, 0);
+        let (thr, _, _) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "在线测试上下文",
+                HarnessKind::Codex,
+                None,
+                None,
+                &origin,
+                now,
+            )
+            .expect("caller thread");
+        (ws.id, thr.id)
+    };
+    let runtime = CoreRuntime::spawn_file(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_control_pipe(true)
+            .with_os_scheduler_sync(false)
+            .with_publish_schedule_endpoint(false),
+    );
+    let pipe_name = runtime.control_pipe_name().expect("pipe").to_string();
+    let cred = runtime
+        .session_credentials()
+        .issue(caller_tid, HarnessKind::Codex, None)
+        .expect("token");
+
+    let (code, online_dup, _) = run_cli_raw(
+        Some((&pipe_name, &cred.token)),
+        &[
+            "schedule",
+            "create",
+            "--task-id",
+            "sched-dup-offline",
+            "--workspace",
+            &ws_id,
+            "--name",
+            "在线覆盖尝试",
+            "--prompt",
+            "不应生效",
+            "--daily",
+            "10:00",
+        ],
+    );
+    assert_eq!(code, 4, "online duplicate create must return exit 4: {online_dup}");
+    assert_eq!(online_dup["status_code"], 409);
+    assert_eq!(online_dup["error"], "already_exists");
+
+    runtime.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r_223_cli_pipe_after_connect_failure_never_falls_back_to_offline() {
+    use std::sync::atomic::Ordering;
+
+    let dir = temp_test_dir("r223-pipe-boundary");
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("create repo dir");
+    let db_str = db_path.to_string_lossy().into_owned();
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    // Seed one task in SQLite so we can prove `schedule trigger` does NOT fall back to headless!
+    let (code, created, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "create",
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--task-id",
+            "sched-pipe-guard",
+            "--workspace",
+            &ws_str,
+            "--name",
+            "管道边界测试",
+            "--prompt",
+            "检查防重发",
+            "--daily",
+            "09:00",
+        ],
+    );
+    assert_eq!(code, 0, "seed task failed: {created}");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    // Case 1: Mock pipe accepts connection, reads `schedule_run`, and drops WITHOUT replying!
+    // `p4d-cli schedule run` MUST exit non-zero and NEVER fall back to offline headless run.
+    #[cfg(windows)]
+    let pipe_drop = format!(r"\\.\pipe\p4d-r223-drop-{}-{nanos}", std::process::id());
+    #[cfg(unix)]
+    let pipe_drop = dir.join("mock-drop.sock").to_string_lossy().into_owned();
+
+    let (received_drop, server_drop) = spawn_one_shot_mock_pipe(pipe_drop.clone(), None);
+    let (code, stdout, stderr) = run_cli_unparsed(
+        Some((&pipe_drop, "mock-token")),
+        &["schedule", "run", "--task-id", "sched-pipe-guard"],
+    );
+    server_drop.join().expect("join drop mock pipe");
+    assert!(
+        received_drop.load(Ordering::SeqCst),
+        "mock pipe must have accepted connection and received request"
+    );
+    assert_ne!(
+        code, 0,
+        "after-connect pipe drop must fail instead of falling back offline (stdout={stdout}, stderr={stderr})"
+    );
+    assert!(
+        stderr.contains("closed before sending a response") || stderr.contains("control"),
+        "expected pipe after-connect diagnostic on stderr, got: {stderr}"
+    );
+
+    // Case 2: Mock pipe accepts `schedule_trigger`, reads request, and returns corrupted non-JSON!
+    // `p4d-cli schedule trigger` MUST exit non-zero and NOT run headless Tier 2 against `--db-path`.
+    // Note: `schedule trigger` resolves its online endpoint from `--pipe`/`--token` (or
+    // `schedule-endpoint.json` beside `--db-path`), so pass `--pipe`/`--token` explicitly.
+    #[cfg(windows)]
+    let pipe_corrupt = format!(r"\\.\pipe\p4d-r223-corrupt-{}-{nanos}", std::process::id());
+    #[cfg(unix)]
+    let pipe_corrupt = dir.join("mock-corrupt.sock").to_string_lossy().into_owned();
+
+    let (received_corrupt, server_corrupt) =
+        spawn_one_shot_mock_pipe(pipe_corrupt.clone(), Some(b"not-valid-json\n".to_vec()));
+    let (code, stdout, stderr) = run_cli_unparsed(
+        None,
+        &[
+            "--pipe",
+            &pipe_corrupt,
+            "--token",
+            "mock-token",
+            "schedule",
+            "trigger",
+            "--task-id",
+            "sched-pipe-guard",
+            "--db-path",
+            &db_str,
+            "--force",
+        ],
+    );
+    server_corrupt.join().expect("join corrupt mock pipe");
+    assert!(
+        received_corrupt.load(Ordering::SeqCst),
+        "mock pipe must have accepted connection and received trigger request"
+    );
+    assert_ne!(
+        code, 0,
+        "corrupted pipe reply must fail instead of falling back to headless trigger (stdout={stdout}, stderr={stderr})"
+    );
+    assert!(
+        stderr.contains("invalid JSON response"),
+        "expected invalid JSON reply error on stderr, got: {stderr}"
+    );
+
+    // Verify ZERO runs were created in SQLite (no offline double-dispatch occurred!)
+    let db = WorkbenchDb::open(&db_path).expect("open db");
+    let runs = db
+        .list_scheduled_task_runs("sched-pipe-guard", 10)
+        .expect("list runs");
+    assert!(
+        runs.is_empty(),
+        "expected 0 offline fallback runs after post-connect pipe error, found {runs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r_223_cli_formatter_update_resets_model_thinking_permission_fallbacks_and_enabled() {
+    let dir = temp_test_dir("r223-update-reset");
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("create repo dir");
+    let db_str = db_path.to_string_lossy().into_owned();
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    // 1. Create a disabled task with model, thinking, permission, and fallback populated.
+    let (code, created, _) = run_cli_raw(
+        None,
+        &[
+            "schedule",
+            "create",
+            "--db-path",
+            &db_str,
+            "--no-os-sync",
+            "--workspace",
+            &ws_str,
+            "--name",
+            "满配暂停任务",
+            "--prompt",
+            "旧提示词",
+            "--daily",
+            "09:00",
+            "--harness",
+            "agy",
+            "--model",
+            "gemini-4-neon",
+            "--thinking",
+            "high",
+            "--permission",
+            "plan",
+            "--fallback",
+            "pi:office/cpa/gpt-6.3-astra:max",
+            "--disabled",
+        ],
+    );
+    assert_eq!(code, 0, "create failed: {created}");
+    let task_id = created["task"]["id"].as_str().expect("task_id").to_string();
+    let ws_id = created["task"]["workspace_id"]
+        .as_str()
+        .expect("workspace_id")
+        .to_string();
+    assert_eq!(created["task"]["enabled"], false);
+    assert_eq!(created["task"]["model_id"], "gemini-4-neon");
+    assert_eq!(created["task"]["thinking_level"], "High");
+    assert_eq!(created["task"]["permission_mode"], "plan");
+    assert_eq!(
+        created["task"]["fallback_models"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // 2. Generate `schedule update` CLI via `format_scheduled_task_cli_command_with_tz` clearing
+    // model/thinking/permission/fallbacks and re-enabling the task.
+    let tz = local_tz_offset_minutes_at(unix_epoch_ms());
+    let reset_draft = ScheduledTaskDraft {
+        id: Some(task_id.clone()),
+        workspace_id: ws_id,
+        name: "已重置并启用".into(),
+        prompt: "新提示词".into(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        permission_mode: None,
+        fallback_models: Vec::new(),
+        fallback_triggers: Vec::new(),
+        spec: ScheduleSpec::Daily { hour: 10, minute: 30 },
+        enabled: true,
+    };
+    let generated = format_scheduled_task_cli_command_with_tz(
+        &reset_draft,
+        Some(&task_id),
+        CliShellKind::Bash,
+        tz,
+    );
+    assert!(generated.contains("--clear-model"));
+    assert!(generated.contains("--clear-thinking"));
+    assert!(generated.contains("--clear-permission"));
+    assert!(generated.contains("--clear-fallbacks"));
+    assert!(generated.contains("--enabled"));
+
+    let mut words = split_bash_words(&generated);
+    assert_eq!(words.remove(0), "p4d-cli");
+    words.push("--db-path".into());
+    words.push(db_str.clone());
+    words.push("--no-os-sync".into());
+    let arg_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (code, updated, _) = run_cli_raw(None, &arg_refs);
+    assert_eq!(code, 0, "generated update failed: {generated}\nresp={updated}");
+    assert_eq!(updated["task"]["name"], "已重置并启用");
+    assert_eq!(updated["task"]["prompt"], "新提示词");
+    assert_eq!(updated["task"]["harness"], "Codex");
+    assert_eq!(updated["task"]["enabled"], true);
+    assert!(updated["task"]["model_id"].is_null());
+    assert!(updated["task"]["thinking_level"].is_null());
+    assert!(updated["task"]["permission_mode"].is_null());
+    assert_eq!(
+        updated["task"]["fallback_models"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert!(updated["task"]["next_run_at_ms"].is_i64());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
