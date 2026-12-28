@@ -2,6 +2,14 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [v0.1.15] - 2026-12-28
+
+| 简体中文 | English |
+| --- | --- |
+| **修复桌面端消费 `p4dpair2` 分权限配对码无法真正配对（WO-162）** — 修复桌面端「连接远程主机」消费 `p4dpair2` 分权限配对码时未能完成真实配对的问题：补齐桌面端异步远端握手，支持经 Relay 隧道与直连 mTLS 兑换配对码，落地 `issuer_fp` 证书固定与 `grant_digest` 常量时间核验，并在本地通过事务写库与信任同步完成落盘；新增无 `ListThreads` 权限时的独立在线探测与自动上线，完善设置页防重入、取消与脱敏状态机，同时完整兼容旧版 `p4dpair1` 配对码与双桌面互配。 | **Fix desktop `p4dpair2` scoped pairing code redemption (WO-162)** — Fixed desktop **Connect to remote host** failing to complete real pairing when redeeming `p4dpair2` scoped pairing codes: implemented asynchronous desktop remote handshake supporting redemption over both Relay tunnels and direct mTLS, enforced `issuer_fp` certificate pinning and constant-time `grant_digest` verification, and persisted peers via local transactional database writes with trust synchronization. Added standalone online probing and automatic online status even without `ListThreads` permission, hardened the Settings pairing state machine with re-entrancy guards, cancellation, and sensitive-data redaction, and preserved full compatibility with legacy `p4dpair1` codes and desktop-to-desktop pairing. |
+
+[v0.1.15]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.15
+
 ## [v0.1.14] - 2026-12-28
 
 | 简体中文 | English |
