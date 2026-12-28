@@ -1312,7 +1312,7 @@ fn menu_button(
             "查看上下文与会话明细".to_string()
         }
         ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp) => {
-            "了解超长会话自动保养原理".to_string()
+            "了解超长会话优化原理".to_string()
         }
         _ => label.to_string(),
     };

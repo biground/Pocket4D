@@ -3383,7 +3383,7 @@ impl SettingsWindow {
         if !crate::dispatch_settings_command(UiCommand::UpdateLongSessionPolicy(normalized), cx) {
             self.show_toast(
                 crate::theme::ToastTone::Warning,
-                "超长会话自动保养策略未能发送到 Core（当前可能处于离线预览模式）。",
+                "超长会话优化策略未能发送到 Core（当前可能处于离线预览模式）。",
                 cx,
             );
         }

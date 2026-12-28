@@ -889,7 +889,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Quota, HarnessKind::Codex) => "账户额度（Codex）",
         (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
-        (UsagePopoverKind::LongSessionHelp, _) => "超长会话自动保养（仅当前会话）",
+        (UsagePopoverKind::LongSessionHelp, _) => "超长会话优化（仅当前会话）",
     }
 }
 
@@ -1488,8 +1488,8 @@ pub fn render_usage_metrics_bar(
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let long_session_help_open = open_popover == Some(UsagePopoverKind::LongSessionHelp);
     let show_long_session_controls = long_session.is_visible(state.is_remote);
-    let show_mini_bars = host_width >= 520.0;
-    let show_cost_meter = host_width >= 360.0;
+    let show_mini_bars = host_width >= if show_long_session_controls { 600.0 } else { 520.0 };
+    let show_cost_meter = host_width >= if show_long_session_controls { 430.0 } else { 360.0 };
     let show_chevron = host_width >= 420.0;
     let quota_item = summary.quota_item;
     let quota_remaining_permille = summary.quota_remaining_permille;
@@ -1758,9 +1758,9 @@ pub fn render_usage_metrics_bar(
                 theme.signal_success_ink
             };
             let toggle_tip = if ls_enabled {
-                "当前会话已开启超长会话自动保养（点击关闭，不影响其他会话）"
+                "当前会话已开启超长会话优化（点击关闭，不影响其他会话）"
             } else {
-                "当前会话未开启超长会话自动保养（点击仅对本会话开启，默认关闭）"
+                "当前会话未开启超长会话优化（点击仅对本会话开启，默认关闭）"
             };
             bar.child(
                 div()
@@ -1800,7 +1800,7 @@ pub fn render_usage_metrics_bar(
                                     .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
                                     .whitespace_nowrap()
-                                    .child("保养"),
+                                    .child("超长会话优化"),
                             )
                             .child(mini_long_session_switch(theme, ls_enabled, ls_active))
                             .child(
@@ -1827,7 +1827,7 @@ pub fn render_usage_metrics_bar(
                             .items_center()
                             .justify_center()
                             .tooltip(|window, cx| {
-                                Tooltip::new("了解超长会话自动保养原理").build(window, cx)
+                                Tooltip::new("了解超长会话优化原理").build(window, cx)
                             })
                             .capture_any_mouse_down(cx.listener(
                                 |this, event: &MouseDownEvent, window, cx| {
@@ -4469,7 +4469,7 @@ mod tests {
         );
         assert_eq!(
             usage_popover_title(UsagePopoverKind::LongSessionHelp),
-            "超长会话自动保养（仅当前会话）"
+            "超长会话优化（仅当前会话）"
         );
         assert_eq!(
             compute_usage_popover_bounds(UsagePopoverKind::LongSessionHelp, 600.0, 320.0),

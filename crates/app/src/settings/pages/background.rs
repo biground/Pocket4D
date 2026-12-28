@@ -480,8 +480,8 @@ fn long_session_card(
 
     render_inspector_section(
         theme,
-        "超长会话自动保养参数（按会话在底部栏开启）",
-        Some("请在各会话底部用量条右侧按需开启，所有会话默认关闭。以下参数对已开启保养的会话生效，仅在安全点调用官方 /compact，绝不篡改请求流。"),
+        "超长会话优化参数（按会话在底部栏开启）",
+        Some("请在各会话底部用量条右侧按需开启，所有会话默认关闭。以下参数对已开启优化的会话生效，仅在安全点调用官方 /compact，绝不篡改请求流。"),
     )
     .child(render_inspector_row(
         theme,
