@@ -400,7 +400,7 @@ impl CoreWorker {
     }
 
     pub(super) fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
-        let text = clean_harness_text(&text);
+        let text = crate::context::sanitize_diagnostic_log_text(&clean_harness_text(&text));
         if text.trim().is_empty() {
             return;
         }
@@ -589,6 +589,20 @@ impl CoreWorker {
                         )
                     })
             });
+        // WO-160 (§3.4(1), P2-2): Pre-persistence 4096 B pinned-fact budget preflight so an
+        // oversized context set is refused cleanly BEFORE mutating `transcript_items`.
+        if let Err(reason) = self.preflight_context_budget_before_persist(
+            &workspace_id,
+            thread_id.as_deref(),
+            &content,
+            None,
+        ) {
+            self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: reason,
+            });
+            return;
+        }
         match self.db.submit_prompt_with_attachments(
             &workspace_id,
             thread_id.as_deref(),
@@ -2612,6 +2626,7 @@ impl CoreWorker {
                             && meta.harness == HarnessKind::Codex
                         {
                             let _ = self.best_effort_codex_rename_thread(
+                                &thread_id,
                                 meta.native_session_id.as_deref(),
                                 &final_title,
                             );
@@ -2728,6 +2743,7 @@ impl CoreWorker {
                     for meta in &restored_threads {
                         if meta.harness == HarnessKind::Codex {
                             let _ = self.best_effort_codex_unarchive_thread(
+                                &meta.id,
                                 meta.native_session_id.as_deref(),
                             );
                         }
@@ -2826,6 +2842,20 @@ impl CoreWorker {
                         });
                     }
                 };
+                let mut known_receipts_by_key: HashMap<(HarnessKind, String), HashSet<String>> =
+                    HashMap::new();
+                for item in &items {
+                    let ext_id = item.external_session_id.trim();
+                    if !ext_id.is_empty()
+                        && let Ok(Some(local_tid)) = self
+                            .db
+                            .find_thread_id_by_harness_and_native_session(item.harness, ext_id)
+                        && let Ok(receipts) = self.db.list_known_receipt_ids_for_thread(&local_tid)
+                        && !receipts.is_empty()
+                    {
+                        known_receipts_by_key.insert((item.harness, ext_id.to_string()), receipts);
+                    }
+                }
                 self.local_session_workers.retain(|h| !h.is_finished());
                 self.next_local_import_batch_id = self.next_local_import_batch_id.saturating_add(1);
                 let batch_id = self.next_local_import_batch_id;
@@ -2844,9 +2874,11 @@ impl CoreWorker {
                                 if !key.1.is_empty() && existing_map.contains_key(&key) {
                                     LocalSessionPreparedItem::Duplicate
                                 } else {
-                                    match crate::harness::local_sessions::load_local_session_transcript(
+                                    let known = known_receipts_by_key.get(&key);
+                                    match crate::harness::local_sessions::load_local_session_transcript_with_known_receipts(
                                         &item,
                                         roots.as_ref(),
+                                        known,
                                     ) {
                                         Ok(transcript_items) => {
                                             LocalSessionPreparedItem::Ready(item, transcript_items)
@@ -2986,12 +3018,16 @@ impl CoreWorker {
                 conventions_text,
                 delegation_override,
             } => (|| -> Result<Option<CoreEvent>, String> {
+                // WO-160 (P1-3): Step 0 BEFORE SQLite commit — invalidate active Pi sidecars
+                // under `project_id` so concurrent compaction cannot project stale conventions.
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
                 self.db
                     .upsert_project_conventions(&project_id, &conventions_text, now)
                     .map_err(|e| e.to_string())?;
                 self.db
                     .set_project_delegation_override(&project_id, &delegation_override, now)
                     .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
                 self.build_project_context_event(&project_id, now).map(Some)
             })(),
             UiCommand::UpsertProjectCredentialGuide {
@@ -3002,6 +3038,7 @@ impl CoreWorker {
                 usage_hint,
                 require_approval,
             } => (|| -> Result<Option<CoreEvent>, String> {
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
                 self.db
                     .upsert_project_credential_guide(
                         &project_id,
@@ -3013,15 +3050,18 @@ impl CoreWorker {
                         now,
                     )
                     .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
                 self.build_project_context_event(&project_id, now).map(Some)
             })(),
             UiCommand::RevokeProjectCredentialGuide {
                 guide_id,
                 project_id,
             } => (|| -> Result<Option<CoreEvent>, String> {
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
                 self.db
                     .revoke_project_credential_guide(&guide_id, now)
                     .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
                 self.build_project_context_event(&project_id, now).map(Some)
             })(),
             UiCommand::LoadThreadContextInspector { thread_id } => self
@@ -3036,6 +3076,29 @@ impl CoreWorker {
                 source_item_id,
                 source_item_seq,
             } => (|| -> Result<Option<CoreEvent>, String> {
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) = match scope_kind {
+                    crate::context::FactScopeKind::Thread => {
+                        if let Some(tid) = thread_id.as_deref()
+                            && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                            && meta.harness == HarnessKind::Pi
+                        {
+                            self.invalidate_active_pi_sidecar_step0(tid, &meta.workspace_id, now);
+                            (vec![tid.to_string()], Some(meta.workspace_id))
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                    crate::context::FactScopeKind::Project => {
+                        if let Some(pid) = project_id.as_deref() {
+                            (
+                                self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                                Some(pid.to_string()),
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                };
                 self.db
                     .add_pinned_fact(
                         scope_kind,
@@ -3048,6 +3111,9 @@ impl CoreWorker {
                         now,
                     )
                     .map_err(|e| e.to_string())?;
+                if let Some(ref pid) = step0_pid {
+                    self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                }
                 if let Some(tid) = thread_id.as_deref() {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
@@ -3062,10 +3128,60 @@ impl CoreWorker {
                 thread_id,
                 project_id,
             } => (|| -> Result<Option<CoreEvent>, String> {
+                // WO-160 (R3-P1-02 / P1-3): Step 0 BEFORE SQLite commit — inspect the fact's scope
+                // and atomically invalidate affected active Pi sidecars on disk first so zero-IPC
+                // extension can NEVER project a revoked fact during or after the revocation window!
+                let existing_fact = self.db.get_pinned_fact(&fact_id).ok().flatten();
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) =
+                    if let Some(ref existing) = existing_fact {
+                        match existing.scope_kind {
+                            crate::context::FactScopeKind::Thread => {
+                                if let Some(tid) = existing.thread_id.as_deref()
+                                    && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                                    && meta.harness == HarnessKind::Pi
+                                {
+                                    self.invalidate_active_pi_sidecar_step0(
+                                        tid,
+                                        &meta.workspace_id,
+                                        now,
+                                    );
+                                    (vec![tid.to_string()], Some(meta.workspace_id))
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                            crate::context::FactScopeKind::Project => {
+                                if let Some(pid) = existing.project_id.as_deref() {
+                                    (
+                                        self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                                        Some(pid.to_string()),
+                                    )
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                        }
+                    } else if let Some(tid) = thread_id.as_deref()
+                        && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                        && meta.harness == HarnessKind::Pi
+                    {
+                        self.invalidate_active_pi_sidecar_step0(tid, &meta.workspace_id, now);
+                        (vec![tid.to_string()], Some(meta.workspace_id))
+                    } else if let Some(pid) = project_id.as_deref() {
+                        (
+                            self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                            Some(pid.to_string()),
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
                 let revoked = self
                     .db
                     .revoke_pinned_fact(&fact_id, now)
                     .map_err(|e| e.to_string())?;
+                if let Some(ref pid) = step0_pid {
+                    self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                }
                 if let Some(tid) = thread_id.as_deref().or(revoked.thread_id.as_deref()) {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
@@ -3325,9 +3441,15 @@ impl CoreWorker {
             .filter(|(_, p)| p.local_thread_id == thread_id)
             .map(|(iid, _)| iid.clone())
             .collect();
+        let fallback_role = self.codex_role_for_thread(thread_id);
         for interaction_id in &pending_ids {
+            let req_role = self
+                .context_runtime
+                .pending_server_request_roles
+                .remove(interaction_id)
+                .unwrap_or(fallback_role);
             if let Some(pending) = self.pending_server_requests.remove(interaction_id)
-                && let Some(ref client) = self.codex_client
+                && let Some(client) = self.codex_client_for_role(req_role)
             {
                 let _ = client.reply_server_request(
                     &pending.request_key,

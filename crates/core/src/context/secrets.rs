@@ -594,3 +594,58 @@ pub fn classify_composer_paste(text: &str, live_tokens: &[&str]) -> ComposerPast
         ComposerPasteDecision::AllowClean
     }
 }
+
+/// Sanitizes diagnostic logs / persisted notices via `SecretSurface::DiagnosticLog` (`WO-160`, P1-5):
+/// returns `text` untouched on the clean fast path, and replaces any suspected secret or host
+/// session token span with `[REDACTED:<rule_id>]` (safe inside both plain text and JSON strings).
+pub fn sanitize_diagnostic_log_text(text: &str) -> String {
+    let env_tokens: Vec<String> = [
+        "P4D_SESSION_TOKEN",
+        "SB_SESSION_TOKEN",
+        "WORKBENCH_SESSION_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .filter(|v| !v.trim().is_empty())
+    .collect();
+    let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
+    let Err(block) =
+        ensure_no_managed_secret_with_live_tokens(text, SecretSurface::DiagnosticLog, &token_refs)
+    else {
+        return text.to_string();
+    };
+    let mut spans: Vec<(usize, usize, &str)> = block
+        .scan
+        .findings
+        .iter()
+        .filter(|f| {
+            f.byte_start < f.byte_end
+                && f.byte_end <= text.len()
+                && text.is_char_boundary(f.byte_start)
+                && text.is_char_boundary(f.byte_end)
+        })
+        .map(|f| (f.byte_start, f.byte_end, f.rule_id.as_str()))
+        .collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+    // Merge overlapping spans so reverse replacement is always strictly disjoint.
+    let mut merged: Vec<(usize, usize, &str)> = Vec::with_capacity(spans.len());
+    for (start, end, rule) in spans {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end, rule));
+        }
+    }
+    let mut out = text.to_string();
+    for (start, end, rule) in merged.into_iter().rev() {
+        out.replace_range(start..end, &format!("[REDACTED:{rule}]"));
+    }
+    out
+}

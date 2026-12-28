@@ -535,6 +535,21 @@ impl CoreWorker {
         );
         let drift_summary = drift_tuple.as_ref().and_then(|(_, _, d)| d.summary.clone());
 
+        // WO-160 (§3.4(1), P2-2): Pre-commit 4096 B pinned-fact & Band-0 target-window budget
+        // preflight BEFORE writing `thread_handoffs` or appending `UserMessage`.
+        if let Err(reason) = self.preflight_context_budget_before_persist(
+            &source_meta.workspace_id,
+            Some(&source_thread_id),
+            &content,
+            Some((&packed.wire_block, target_window)),
+        ) {
+            self.emit(CoreEvent::Error {
+                operation: op.into(),
+                message: reason,
+            });
+            return;
+        }
+
         let commit_params = CommitHandoffParams {
             source_thread_id: source_thread_id.clone(),
             target_harness,
@@ -813,6 +828,21 @@ impl CoreWorker {
                 source_user_item_id: exclude_user_id.map(str::to_string),
             }
         });
+        // WO-160 (§3.4(1), P2-2): Pre-commit 4096 B pinned-fact & Band-0 target-window budget
+        // preflight BEFORE writing `thread_handoffs` on rate-limit handoff too.
+        if let Err(reason) = self.preflight_context_budget_before_persist(
+            &source_meta.workspace_id,
+            Some(&source_thread_id),
+            "",
+            Some((&packed.wire_block, target_window)),
+        ) {
+            self.emit(CoreEvent::Error {
+                operation: op.into(),
+                message: reason,
+            });
+            return;
+        }
+
         let commit_params = CommitHandoffParams {
             source_thread_id: source_thread_id.clone(),
             target_harness,

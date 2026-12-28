@@ -261,6 +261,13 @@ impl CoreWorker {
         for tid in review_local_tids {
             self.context_runtime.active_turn_roles.remove(&tid);
             self.active_turns.remove(&tid);
+            self.compacting_threads.remove(&tid);
+            self.interrupting_turns.remove(&tid);
+            self.active_background_tasks.remove(&tid);
+            self.pending_codex_interrupts.remove(&tid);
+            self.cancelled_codex_turns.remove(&tid);
+            self.codex_cancelled_unconfirmed_launches.remove(&tid);
+            self.codex_hosted_threads.remove(&tid);
             self.clear_child_turn_activity(&tid);
         }
         let review_req_ids: Vec<String> = self
@@ -391,11 +398,20 @@ impl CoreWorker {
         leaf_id: Option<&str>,
         now: i64,
     ) -> Option<(PathBuf, i64, Option<PathBuf>)> {
-        if !self.context_runtime.enable_managed_pi_extension
-            || self
-                .context_runtime
+        if !self.context_runtime.enable_managed_pi_extension {
+            return None;
+        }
+        // When launching a fresh Pi subprocess (no live client), allow recovery from an earlier
+        // Step-0 disk write failure on a retired process instance.
+        if !self.pi_clients.contains_key(thread_id) {
+            self.context_runtime
                 .pi_sidecar_disabled_threads
-                .contains(thread_id)
+                .remove(thread_id);
+        }
+        if self
+            .context_runtime
+            .pi_sidecar_disabled_threads
+            .contains(thread_id)
         {
             return None;
         }
@@ -506,6 +522,99 @@ impl CoreWorker {
                 self.shutdown_pi_session_for_relay(thread_id, now);
             }
         }
+    }
+
+    /// Step 0 BEFORE project-scoped revocation/profile update commits (`WO-160`, P1-3):
+    /// invalidates disk sidecars for every Pi thread belonging to `project_id` and returns their
+    /// thread IDs so Step 2 can refresh any live Pi sessions after SQLite commits.
+    pub(super) fn invalidate_pi_sidecars_for_project_step0(
+        &mut self,
+        project_id: &str,
+        now: i64,
+    ) -> Vec<String> {
+        let threads = self
+            .db
+            .list_threads_for_workspace(project_id)
+            .unwrap_or_default();
+        let mut pi_tids = Vec::new();
+        for (tid, harness, _) in threads {
+            if harness == HarnessKind::Pi {
+                self.invalidate_active_pi_sidecar_step0(&tid, project_id, now);
+                pi_tids.push(tid);
+            }
+        }
+        pi_tids
+    }
+
+    /// Step 2 AFTER SQLite commit (`WO-160`, P1-3): refreshes sidecars for any still-running Pi
+    /// sessions in `thread_ids` using the newly committed DB state (cold threads keep their
+    /// `invalidated: true` sidecar on disk until next launch).
+    pub(super) fn refresh_live_pi_sidecars_after_tx(
+        &mut self,
+        thread_ids: &[String],
+        project_id: &str,
+        now: i64,
+    ) {
+        for tid in thread_ids {
+            if self.pi_clients.contains_key(tid)
+                && !self
+                    .context_runtime
+                    .pi_sidecar_disabled_threads
+                    .contains(tid)
+            {
+                let _ = self.reconcile_pi_sidecar_before_launch(tid, project_id, None, None, now);
+            }
+        }
+    }
+
+    /// Pre-persistence budget preflight (`WO-160`, §3.4(1), P2-2): verifies active pinned facts +
+    /// dynamic policy fit within `MAX_PINNED_FACTS_BYTES` (4096 B) and, when committing a cross-
+    /// harness handoff, verifies Band 0 fits the target context window BEFORE writing a
+    /// `UserMessage` or `thread_handoffs` edge to SQLite.
+    pub(super) fn preflight_context_budget_before_persist(
+        &self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        raw_content: &str,
+        handoff_body_and_window: Option<(&str, Option<u64>)>,
+    ) -> Result<(), String> {
+        if raw_content.trim().starts_with('/') {
+            return Ok(());
+        }
+        let effective_set = match thread_id {
+            Some(tid) => {
+                let worktree_delta = self.effective_worktree_forbid_dirs(tid, workspace_id);
+                self.db
+                    .compute_effective_context_set_for_thread(tid, worktree_delta)
+                    .map_err(|err| format!("计算会话有效上下文集合失败：{err}"))?
+            }
+            None => self
+                .db
+                .compute_project_preflight_context_set(workspace_id)
+                .map_err(|err| format!("计算项目有效上下文集合失败：{err}"))?,
+        };
+        let dynamic_block_opt =
+            match render_dynamic_context_block(&effective_set, MAX_PINNED_FACTS_BYTES) {
+                FactBlockRenderOutcome::Empty => None,
+                FactBlockRenderOutcome::Rendered { text, .. } => Some(text),
+                FactBlockRenderOutcome::Overflow {
+                    actual_bytes,
+                    max_bytes,
+                    over_by_bytes,
+                } => {
+                    return Err(format!(
+                        "必留事实与动态策略渲染总字节（{actual_bytes} B）超出 {max_bytes} B 上限（超出 {over_by_bytes} B），已拒绝静默裁剪，请先精简或撤销部分必留事实"
+                    ));
+                }
+            };
+        if let Some((non_fact_body, target_window_tokens)) = handoff_body_and_window {
+            let _ = combine_handoff_band0_and_non_fact_body(
+                dynamic_block_opt.as_deref(),
+                non_fact_body,
+                target_window_tokens,
+            )?;
+        }
+        Ok(())
     }
 
     /// Final send-point envelope assembly + receipt staging (`state = 'staged'`) called strictly
@@ -658,6 +767,7 @@ impl CoreWorker {
         let mut managed_sections: Vec<String> = Vec::new();
         let mut channel = "turn_prompt".to_string();
         let mut handoff_edge_id: Option<String> = None;
+        let mut reuse_initial_receipt_id: Option<String> = None;
         let mut clears_relay_excerpt = false;
         let mut request_ref: Option<String> = None;
 
@@ -674,12 +784,16 @@ impl CoreWorker {
             channel = "handoff_bundle".to_string();
             handoff_edge_id = Some(carrier.edge_id.clone());
             request_ref = Some(carrier.edge_id.clone());
-            // Supersede initial staged receipt if facts changed during reclaim / async window (`T-11`).
-            if let Some(ref init_rid) = carrier.initial_receipt_id
-                && carrier.initial_effective_digest.as_deref()
-                    != Some(effective_set.effective_digest.as_str())
-            {
-                let _ = self.db.mark_fact_delivery_receipt_superseded(init_rid, now);
+            // P2-4 / T-11: Reuse the initial staged handoff receipt when the fact-set digest did
+            // not change; supersede it and stage a fresh receipt when facts changed in flight.
+            if let Some(ref init_rid) = carrier.initial_receipt_id {
+                if carrier.initial_effective_digest.as_deref()
+                    == Some(effective_set.effective_digest.as_str())
+                {
+                    reuse_initial_receipt_id = Some(init_rid.clone());
+                } else {
+                    let _ = self.db.mark_fact_delivery_receipt_superseded(init_rid, now);
+                }
             }
             let combined = combine_handoff_band0_and_non_fact_body(
                 dynamic_block_opt.as_deref(),
@@ -726,32 +840,51 @@ impl CoreWorker {
             WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let payload_sha256 = sha256_hex(managed_body.as_bytes());
-        let staged = self
-            .db
-            .stage_fact_delivery_receipt(
-                &StageFactReceiptParams {
-                    receipt_id: None,
-                    thread_id: thread.id.clone(),
-                    native_epoch: state.native_epoch,
-                    native_session_id: native_session_id
-                        .map(str::to_string)
-                        .or_else(|| state.native_session_id.clone()),
-                    attempt_id: attempt_id.clone(),
+        let resolved_native_sid = native_session_id
+            .map(str::to_string)
+            .or_else(|| state.native_session_id.clone());
+        let reused = if let Some(ref init_rid) = reuse_initial_receipt_id {
+            self.db
+                .update_staged_fact_delivery_receipt_for_send(
+                    init_rid,
+                    resolved_native_sid.as_deref(),
+                    &attempt_id,
                     connection_generation,
-                    compaction_generation: state.compaction_generation,
-                    thread_facts_revision: effective_set.thread_facts_revision,
-                    project_facts_revision: effective_set.project_facts_revision,
-                    project_profile_revision: effective_set.project_profile_revision,
-                    effective_digest: effective_set.effective_digest.clone(),
-                    fact_ids: effective_set.active_fact_ids(),
-                    payload_sha256,
-                    payload_bytes: managed_body.len(),
-                    channel: channel.clone(),
-                    request_ref,
-                },
-                now,
-            )
-            .map_err(|err| format!("暂存必留事实投递回执失败：{err}"))?;
+                    &payload_sha256,
+                    managed_body.len(),
+                    now,
+                )
+                .map_err(|err| format!("更新接力初始投递回执失败：{err}"))?
+        } else {
+            None
+        };
+        let staged = match reused {
+            Some(rec) => rec,
+            None => self
+                .db
+                .stage_fact_delivery_receipt(
+                    &StageFactReceiptParams {
+                        receipt_id: None,
+                        thread_id: thread.id.clone(),
+                        native_epoch: state.native_epoch,
+                        native_session_id: resolved_native_sid,
+                        attempt_id: attempt_id.clone(),
+                        connection_generation,
+                        compaction_generation: state.compaction_generation,
+                        thread_facts_revision: effective_set.thread_facts_revision,
+                        project_facts_revision: effective_set.project_facts_revision,
+                        project_profile_revision: effective_set.project_profile_revision,
+                        effective_digest: effective_set.effective_digest.clone(),
+                        fact_ids: effective_set.active_fact_ids(),
+                        payload_sha256,
+                        payload_bytes: managed_body.len(),
+                        channel: channel.clone(),
+                        request_ref,
+                    },
+                    now,
+                )
+                .map_err(|err| format!("暂存必留事实投递回执失败：{err}"))?,
+        };
 
         let wire_content = wrap_wire_user_prompt(
             &EnvelopeMeta {

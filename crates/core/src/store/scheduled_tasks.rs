@@ -16,6 +16,43 @@ use super::{StoreError, WorkbenchDb, next_unique_id};
 
 const DEFAULT_RECENT_RUNS_PER_TASK: usize = 12;
 
+/// Enforces `SecretSurface::ScheduledTask` scanning on all persisted user-supplied scheduled task
+/// fields (`WO-160`, P1-5), blocking both third-party API keys/PEMs and active host control tokens.
+fn validate_scheduled_task_no_secrets(draft: &ScheduledTaskDraft) -> Result<(), StoreError> {
+    let env_tokens: Vec<String> = [
+        "P4D_SESSION_TOKEN",
+        "SB_SESSION_TOKEN",
+        "WORKBENCH_SESSION_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .filter(|v| !v.trim().is_empty())
+    .collect();
+    let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
+    let check = |field: &str| -> Result<(), StoreError> {
+        crate::context::ensure_no_managed_secret_with_live_tokens(
+            field,
+            crate::context::SecretSurface::ScheduledTask,
+            &token_refs,
+        )
+        .map_err(|err| StoreError::InvalidInput(err.to_string()))
+    };
+    check(&draft.name)?;
+    check(&draft.prompt)?;
+    if let Some(ref model) = draft.model_id {
+        check(model)?;
+    }
+    if let Some(ref mode) = draft.permission_mode {
+        check(mode)?;
+    }
+    for fb in &draft.fallback_models {
+        if let Some(ref model) = fb.model_id {
+            check(model)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTaskRecord> {
     let harness_code: String = row.get(4)?;
     let thinking_code: Option<String> = row.get(6)?;
@@ -182,6 +219,7 @@ impl WorkbenchDb {
         tz_offset_minutes: i32,
     ) -> Result<ScheduledTaskRecord, StoreError> {
         let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        validate_scheduled_task_no_secrets(&clean)?;
         let ws_exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
             params![clean.workspace_id],
@@ -323,6 +361,7 @@ impl WorkbenchDb {
         tz_offset_minutes: i32,
     ) -> Result<ScheduledTaskRecord, StoreError> {
         let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        validate_scheduled_task_no_secrets(&clean)?;
         let ws_exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
             params![clean.workspace_id],

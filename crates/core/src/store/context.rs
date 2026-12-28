@@ -966,28 +966,7 @@ impl WorkbenchDb {
         thread_id: &str,
         active_only: bool,
     ) -> Result<Vec<PinnedFact>, StoreError> {
-        let sql = if active_only {
-            "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                    content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             FROM pinned_facts
-             WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
-             ORDER BY created_at_ms ASC, fact_id ASC"
-        } else {
-            "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                    content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             FROM pinned_facts
-             WHERE scope_kind = 'thread' AND thread_id = ?1
-             ORDER BY created_at_ms ASC, fact_id ASC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![thread_id], read_pinned_fact_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        list_pinned_facts_for_thread_in_conn(&self.conn, thread_id, active_only)
     }
 
     /// Lists pinned facts for a project (optionally only `active`).
@@ -996,28 +975,7 @@ impl WorkbenchDb {
         project_id: &str,
         active_only: bool,
     ) -> Result<Vec<PinnedFact>, StoreError> {
-        let sql = if active_only {
-            "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                    content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             FROM pinned_facts
-             WHERE scope_kind = 'project' AND project_id = ?1 AND status = 'active'
-             ORDER BY created_at_ms ASC, fact_id ASC"
-        } else {
-            "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                    content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             FROM pinned_facts
-             WHERE scope_kind = 'project' AND project_id = ?1
-             ORDER BY created_at_ms ASC, fact_id ASC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![project_id], read_pinned_fact_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        list_pinned_facts_for_project_in_conn(&self.conn, project_id, active_only)
     }
 
     /// Reads `project_context_profiles` for `project_id`.
@@ -1239,37 +1197,7 @@ impl WorkbenchDb {
         project_id: &str,
         include_revoked: bool,
     ) -> Result<Vec<CredentialGuideSummary>, StoreError> {
-        let sql = if include_revoked {
-            "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
-             FROM project_credential_guides
-             WHERE project_id = ?1
-             ORDER BY revoked_at_ms IS NOT NULL ASC, alias ASC"
-        } else {
-            "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
-             FROM project_credential_guides
-             WHERE project_id = ?1 AND revoked_at_ms IS NULL
-             ORDER BY alias ASC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            let actions_json: String = row.get(3)?;
-            let allowed_actions: Vec<String> =
-                serde_json::from_str(&actions_json).unwrap_or_default();
-            Ok(CredentialGuideSummary {
-                guide_id: row.get(0)?,
-                alias: row.get(1)?,
-                purpose: row.get(2)?,
-                allowed_actions,
-                usage_hint: row.get(4)?,
-                require_approval: row.get::<_, i64>(5)? != 0,
-                revoked_at_ms: row.get(6)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        list_project_credential_guides_in_conn(&self.conn, project_id, include_revoked)
     }
 
     /// Computes the live [`EffectiveContextSet`] for `thread_id` directly from SQLite (`T-18`).
@@ -1282,104 +1210,40 @@ impl WorkbenchDb {
         thread_id: &str,
         worktree_forbid_delta: Vec<String>,
     ) -> Result<EffectiveContextSet, StoreError> {
-        let project_id: String = self
-            .conn
-            .query_row(
-                "SELECT project_id FROM threads WHERE id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("thread '{thread_id}' not found")))?;
+        compute_effective_context_set_in_conn(&self.conn, thread_id, worktree_forbid_delta)
+    }
 
-        let ctx_state = read_thread_context_state_in_conn(&self.conn, thread_id)?;
-        let profile = read_project_context_profile_in_conn(&self.conn, &project_id)?;
-
-        let thread_facts_revision = ctx_state.as_ref().map_or(0, |s| s.thread_facts_revision);
+    /// Computes a project-scoped [`EffectiveContextSet`] for pre-persistence budget preflight when
+    /// creating a brand-new thread (`thread_id == None`, `WO-160`, P2-2).
+    pub fn compute_project_preflight_context_set(
+        &self,
+        project_id: &str,
+    ) -> Result<EffectiveContextSet, StoreError> {
+        let profile = read_project_context_profile_in_conn(&self.conn, project_id)?;
         let project_facts_revision = profile.as_ref().map_or(0, |p| p.project_facts_revision);
         let project_profile_revision = profile
             .as_ref()
             .map_or(0, ProjectContextProfileRecord::combined_profile_revision);
-        let project_deleted_notice = ctx_state
-            .as_ref()
-            .and_then(|s| s.native_prefix_invalidated_reason.as_deref())
-            == Some("project_deleted");
-
-        let mut active_facts = self.list_pinned_facts_for_project(&project_id, true)?;
-        active_facts.extend(self.list_pinned_facts_for_thread(thread_id, true)?);
-
-        // Collect revoked facts from both thread & project scopes.
-        let mut revoked_fact_notices = Vec::new();
-        for f in self.list_pinned_facts_for_project(&project_id, false)? {
-            if f.status == FactStatus::Revoked {
-                let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
-                    s.delivered_project_facts_revision >= project_facts_revision
-                        && s.delivery_status == ContextDeliveryStatus::Synced
-                });
-                revoked_fact_notices.push(RevokedFactNotice {
-                    fact_id: f.fact_id,
-                    scope_kind: FactScopeKind::Project,
-                    updated_at_ms: f.updated_at_ms,
-                    already_confirmed,
-                });
-            }
-        }
-        for f in self.list_pinned_facts_for_thread(thread_id, false)? {
-            if f.status == FactStatus::Revoked {
-                let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
-                    s.delivered_facts_revision >= thread_facts_revision
-                        && s.delivery_status == ContextDeliveryStatus::Synced
-                });
-                revoked_fact_notices.push(RevokedFactNotice {
-                    fact_id: f.fact_id,
-                    scope_kind: FactScopeKind::Thread,
-                    updated_at_ms: f.updated_at_ms,
-                    already_confirmed,
-                });
-            }
-        }
-
-        let credential_guides = self.list_project_credential_guides(&project_id, true)?;
-
-        // Emit project conventions dynamically when changed after frozen prefix or when no frozen
-        // prefix exists yet (e.g. Agy).
+        let active_facts = list_pinned_facts_for_project_in_conn(&self.conn, project_id, true)?;
+        let credential_guides =
+            list_project_credential_guides_in_conn(&self.conn, project_id, true)?;
         let project_conventions_delta = profile.as_ref().and_then(|p| {
             let text = p.conventions_text.trim();
-            if text.is_empty() {
-                return None;
-            }
-            let delivered_prof = ctx_state
-                .as_ref()
-                .map_or(0, |s| s.delivered_project_profile_revision);
-            let has_frozen = ctx_state
-                .as_ref()
-                .and_then(|s| s.frozen_prefix_hash.as_deref())
-                .is_some();
-            if !has_frozen || p.combined_profile_revision() > delivered_prof {
-                Some(text.to_string())
-            } else {
-                None
-            }
+            (!text.is_empty()).then(|| text.to_string())
         });
-
-        let revoked_all = active_facts.is_empty()
-            && (!revoked_fact_notices.is_empty()
-                || thread_facts_revision > 0
-                || project_facts_revision > 0);
-
         let mut set = EffectiveContextSet {
-            thread_id: thread_id.to_string(),
-            project_id,
-            thread_facts_revision,
+            thread_id: String::new(),
+            project_id: project_id.to_string(),
+            thread_facts_revision: 0,
             project_facts_revision,
             project_profile_revision,
             active_facts,
-            revoked_fact_notices,
+            revoked_fact_notices: Vec::new(),
             project_conventions_delta,
             credential_guides,
-            worktree_forbid_delta,
-            project_deleted_notice,
-            revoked_all,
+            worktree_forbid_delta: Vec::new(),
+            project_deleted_notice: false,
+            revoked_all: false,
             effective_digest: String::new(),
         };
         set.recompute_digest();
@@ -1404,6 +1268,45 @@ impl WorkbenchDb {
     ) -> Result<(), StoreError> {
         let encoded = serde_json::to_string(routes)?;
         self.set_preference(PREF_DELEGATION_ROUTES_JSON, &encoded, now_ms)
+    }
+
+    /// Updates an already-`staged` initial handoff receipt in place when the fact-set digest did
+    /// not change between commit and final wire assembly (`WO-160`, P2-4), returning `Ok(Some(_))`
+    /// if the receipt was still `staged` and reused, or `Ok(None)` if it had already transitioned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_staged_fact_delivery_receipt_for_send(
+        &mut self,
+        receipt_id: &str,
+        native_session_id: Option<&str>,
+        attempt_id: &str,
+        connection_generation: Option<i64>,
+        payload_sha256: &str,
+        payload_bytes: usize,
+        now_ms: i64,
+    ) -> Result<Option<FactDeliveryReceiptRecord>, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE fact_delivery_receipts
+             SET native_session_id = COALESCE(?1, native_session_id),
+                 attempt_id = ?2,
+                 connection_generation = COALESCE(?3, connection_generation),
+                 payload_sha256 = ?4,
+                 payload_bytes = ?5,
+                 updated_at_ms = ?6
+             WHERE receipt_id = ?7 AND state = 'staged'",
+            params![
+                native_session_id,
+                attempt_id,
+                connection_generation,
+                payload_sha256,
+                i64::try_from(payload_bytes).unwrap_or(i64::MAX),
+                now_ms,
+                receipt_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        read_fact_receipt_in_conn(&self.conn, receipt_id)
     }
 
     /// Stages a fact delivery receipt (`state = 'staged'`) prior to external wire dispatch.
@@ -3997,4 +3900,206 @@ fn read_fact_receipt_in_conn(
     )
     .optional()
     .map_err(StoreError::from)
+}
+
+fn list_pinned_facts_for_thread_in_conn(
+    conn: &Connection,
+    thread_id: &str,
+    active_only: bool,
+) -> Result<Vec<PinnedFact>, StoreError> {
+    let sql = if active_only {
+        "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+         FROM pinned_facts
+         WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
+         ORDER BY created_at_ms ASC, fact_id ASC"
+    } else {
+        "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+         FROM pinned_facts
+         WHERE scope_kind = 'thread' AND thread_id = ?1
+         ORDER BY created_at_ms ASC, fact_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![thread_id], read_pinned_fact_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn list_pinned_facts_for_project_in_conn(
+    conn: &Connection,
+    project_id: &str,
+    active_only: bool,
+) -> Result<Vec<PinnedFact>, StoreError> {
+    let sql = if active_only {
+        "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+         FROM pinned_facts
+         WHERE scope_kind = 'project' AND project_id = ?1 AND status = 'active'
+         ORDER BY created_at_ms ASC, fact_id ASC"
+    } else {
+        "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+         FROM pinned_facts
+         WHERE scope_kind = 'project' AND project_id = ?1
+         ORDER BY created_at_ms ASC, fact_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![project_id], read_pinned_fact_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn list_project_credential_guides_in_conn(
+    conn: &Connection,
+    project_id: &str,
+    include_revoked: bool,
+) -> Result<Vec<CredentialGuideSummary>, StoreError> {
+    let sql = if include_revoked {
+        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
+         FROM project_credential_guides
+         WHERE project_id = ?1
+         ORDER BY revoked_at_ms IS NOT NULL ASC, alias ASC"
+    } else {
+        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
+         FROM project_credential_guides
+         WHERE project_id = ?1 AND revoked_at_ms IS NULL
+         ORDER BY alias ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![project_id], |row| {
+        let actions_json: String = row.get(3)?;
+        let allowed_actions: Vec<String> = serde_json::from_str(&actions_json).unwrap_or_default();
+        Ok(CredentialGuideSummary {
+            guide_id: row.get(0)?,
+            alias: row.get(1)?,
+            purpose: row.get(2)?,
+            allowed_actions,
+            usage_hint: row.get(4)?,
+            require_approval: row.get::<_, i64>(5)? != 0,
+            revoked_at_ms: row.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Computes the live [`EffectiveContextSet`] for `thread_id` on an arbitrary connection or open
+/// transaction (`WO-160`, `T-18`, `P2-4`).
+pub(crate) fn compute_effective_context_set_in_conn(
+    conn: &Connection,
+    thread_id: &str,
+    worktree_forbid_delta: Vec<String>,
+) -> Result<EffectiveContextSet, StoreError> {
+    let project_id: String = conn
+        .query_row(
+            "SELECT project_id FROM threads WHERE id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("thread '{thread_id}' not found")))?;
+
+    let ctx_state = read_thread_context_state_in_conn(conn, thread_id)?;
+    let profile = read_project_context_profile_in_conn(conn, &project_id)?;
+
+    let thread_facts_revision = ctx_state.as_ref().map_or(0, |s| s.thread_facts_revision);
+    let project_facts_revision = profile.as_ref().map_or(0, |p| p.project_facts_revision);
+    let project_profile_revision = profile
+        .as_ref()
+        .map_or(0, ProjectContextProfileRecord::combined_profile_revision);
+    let project_deleted_notice = ctx_state
+        .as_ref()
+        .and_then(|s| s.native_prefix_invalidated_reason.as_deref())
+        == Some("project_deleted");
+
+    let mut active_facts = list_pinned_facts_for_project_in_conn(conn, &project_id, true)?;
+    active_facts.extend(list_pinned_facts_for_thread_in_conn(conn, thread_id, true)?);
+
+    let mut revoked_fact_notices = Vec::new();
+    for f in list_pinned_facts_for_project_in_conn(conn, &project_id, false)? {
+        if f.status == FactStatus::Revoked {
+            let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
+                s.delivered_project_facts_revision >= project_facts_revision
+                    && s.delivery_status == ContextDeliveryStatus::Synced
+            });
+            revoked_fact_notices.push(RevokedFactNotice {
+                fact_id: f.fact_id,
+                scope_kind: FactScopeKind::Project,
+                updated_at_ms: f.updated_at_ms,
+                already_confirmed,
+            });
+        }
+    }
+    for f in list_pinned_facts_for_thread_in_conn(conn, thread_id, false)? {
+        if f.status == FactStatus::Revoked {
+            let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
+                s.delivered_facts_revision >= thread_facts_revision
+                    && s.delivery_status == ContextDeliveryStatus::Synced
+            });
+            revoked_fact_notices.push(RevokedFactNotice {
+                fact_id: f.fact_id,
+                scope_kind: FactScopeKind::Thread,
+                updated_at_ms: f.updated_at_ms,
+                already_confirmed,
+            });
+        }
+    }
+
+    let credential_guides = list_project_credential_guides_in_conn(conn, &project_id, true)?;
+
+    let project_conventions_delta = profile.as_ref().and_then(|p| {
+        let text = p.conventions_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let delivered_prof = ctx_state
+            .as_ref()
+            .map_or(0, |s| s.delivered_project_profile_revision);
+        let has_frozen = ctx_state
+            .as_ref()
+            .and_then(|s| s.frozen_prefix_hash.as_deref())
+            .is_some();
+        if !has_frozen || p.combined_profile_revision() > delivered_prof {
+            Some(text.to_string())
+        } else {
+            None
+        }
+    });
+
+    let revoked_all = active_facts.is_empty()
+        && (!revoked_fact_notices.is_empty()
+            || thread_facts_revision > 0
+            || project_facts_revision > 0);
+
+    let mut set = EffectiveContextSet {
+        thread_id: thread_id.to_string(),
+        project_id,
+        thread_facts_revision,
+        project_facts_revision,
+        project_profile_revision,
+        active_facts,
+        revoked_fact_notices,
+        project_conventions_delta,
+        credential_guides,
+        worktree_forbid_delta,
+        project_deleted_notice,
+        revoked_all,
+        effective_digest: String::new(),
+    };
+    set.recompute_digest();
+    Ok(set)
 }

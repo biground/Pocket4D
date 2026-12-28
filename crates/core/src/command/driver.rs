@@ -1797,8 +1797,8 @@ pub(super) fn run_worker_loop(
                 drop(worker.async_result_rx.take());
                 worker.shutdown_btw_tasks();
                 worker.shutdown_local_session_workers();
-                worker.shutdown_codex();
                 worker.shutdown_codex_review();
+                worker.shutdown_codex();
                 worker.shutdown_all_pi();
                 worker.shutdown_all_agy();
                 worker.emit(CoreEvent::ShutdownComplete);
@@ -1948,6 +1948,7 @@ pub(super) fn run_worker_loop(
             drop(worker.async_result_rx.take());
             worker.shutdown_btw_tasks();
             worker.shutdown_local_session_workers();
+            worker.shutdown_codex_review();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
             worker.shutdown_all_agy();

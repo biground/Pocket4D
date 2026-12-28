@@ -11,7 +11,7 @@
 //! - Skips symlinks and non-regular files via `symlink_metadata`, enforces bounded recursion
 //!   depth, file byte limits, and line byte limits.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -492,6 +492,17 @@ pub fn load_local_session_transcript(
     item: &LocalSessionImportItem,
     roots: Option<&LocalSessionScanRoots>,
 ) -> Result<Vec<TranscriptItem>, String> {
+    load_local_session_transcript_with_known_receipts(item, roots, None)
+}
+
+/// Variant of [`load_local_session_transcript`] that forwards persisted Pocket4D receipt IDs
+/// (`WO-160`, P2-1) so host-emitted envelopes are verified against SQLite while user-typed
+/// lookalike headers are preserved verbatim.
+pub fn load_local_session_transcript_with_known_receipts(
+    item: &LocalSessionImportItem,
+    roots: Option<&LocalSessionScanRoots>,
+    known_receipt_ids: Option<&HashSet<String>>,
+) -> Result<Vec<TranscriptItem>, String> {
     let expected_id = item.external_session_id.trim();
     if expected_id.is_empty() {
         return Err("外部会话 ID 不能为空".to_string());
@@ -509,7 +520,7 @@ pub fn load_local_session_transcript(
                 .as_deref()
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("Codex 会话 {expected_id} 缺少源文件路径"))?;
-            let parsed = parse_codex_jsonl_file(&path, true)?;
+            let parsed = parse_codex_jsonl_file(&path, true, known_receipt_ids)?;
             if parsed.session_id != expected_id {
                 return Err(format!(
                     "Codex 源文件会话 ID 不匹配（期望 {expected_id}，实际 {}）",
@@ -534,7 +545,7 @@ pub fn load_local_session_transcript(
                     header.id
                 ));
             }
-            let parsed = parse_pi_jsonl_file(&path, true)?;
+            let parsed = parse_pi_jsonl_file(&path, true, known_receipt_ids)?;
             parsed.items
         }
         HarnessKind::Agy => {
@@ -555,7 +566,12 @@ pub fn load_local_session_transcript(
                         "agy 源文件路径与预期脑区目录不匹配: {raw_source}"
                     ));
                 }
-                let parsed = parse_agy_transcript_file(&expected_path, expected_id, true)?;
+                let parsed = parse_agy_transcript_file(
+                    &expected_path,
+                    expected_id,
+                    true,
+                    known_receipt_ids,
+                )?;
                 if !parsed.items.is_empty() {
                     parsed.items
                 } else {
@@ -795,7 +811,7 @@ fn scan_codex_sessions(
 
     let mut seen_ids = HashMap::<String, usize>::new();
     for path in files {
-        match parse_codex_jsonl_file(&path, false) {
+        match parse_codex_jsonl_file(&path, false, None) {
             Ok(parsed) => {
                 if seen_ids.contains_key(&parsed.session_id) {
                     continue;
@@ -885,7 +901,11 @@ fn parse_codex_effort(raw: &str) -> Option<ThinkingLevel> {
     }
 }
 
-fn parse_codex_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedCodexSession, String> {
+fn parse_codex_jsonl_file(
+    path: &Path,
+    collect_items: bool,
+    known_receipt_ids: Option<&HashSet<String>>,
+) -> Result<ParsedCodexSession, String> {
     validate_regular_bounded_file(path)?;
     let file = File::open(path).map_err(|e| format!("无法打开文件: {e}"))?;
     let mut reader = BufReader::new(file);
@@ -1181,7 +1201,9 @@ fn parse_codex_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedCode
             .filter_map(|(idx, (is_user, content, ts))| {
                 let item_id = format!("imp-codex-{}-{idx}", short_key(&session_id));
                 if is_user {
-                    let clean_env = crate::context::strip_managed_context_envelope(&content, None).clean_text;
+                    let clean_env =
+                        crate::context::strip_managed_context_envelope(&content, known_receipt_ids)
+                            .clean_text;
                     Some(TranscriptItem::user(
                         item_id,
                         strip_prediction_instruction(&clean_env),
@@ -1509,6 +1531,7 @@ fn parse_agy_transcript_file(
     path: &Path,
     conversation_id: &str,
     collect_items: bool,
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> Result<ParsedAgyTranscript, String> {
     validate_regular_bounded_file(path)?;
     let file = File::open(path).map_err(|e| format!("无法打开文件: {e}"))?;
@@ -1607,7 +1630,9 @@ fn parse_agy_transcript_file(
         match val["type"].as_str() {
             Some("USER_INPUT") => {
                 let raw_text = strip_user_request_tags(text);
-                let clean_env = crate::context::strip_managed_context_envelope(raw_text, None).clean_text;
+                let clean_env =
+                    crate::context::strip_managed_context_envelope(raw_text, known_receipt_ids)
+                        .clean_text;
                 let content = strip_prediction_instruction(&clean_env);
                 if first_user_text.is_none() {
                     first_user_text = Some(sanitize_title(&content, ""));
@@ -1795,7 +1820,7 @@ fn scan_agy_sessions(
                 }
             };
             let db_summary = db_rows.remove(conv_id);
-            match parse_agy_transcript_file(&transcript_path, conv_id, false) {
+            match parse_agy_transcript_file(&transcript_path, conv_id, false, None) {
                 Ok(parsed) => {
                     let fallback_title = short_id_title("agy 会话", conv_id);
                     let raw_title = db_summary
@@ -1916,7 +1941,7 @@ fn scan_pi_sessions(
 
     let mut seen_ids = HashMap::<String, usize>::new();
     for path in files {
-        match parse_pi_jsonl_file(&path, false) {
+        match parse_pi_jsonl_file(&path, false, None) {
             Ok(parsed) => {
                 if seen_ids.contains_key(&parsed.session_id) {
                     continue;
@@ -1982,7 +2007,11 @@ fn extract_pi_message_text(content: Option<&Value>) -> String {
     parts.join("\n")
 }
 
-fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSession, String> {
+fn parse_pi_jsonl_file(
+    path: &Path,
+    collect_items: bool,
+    known_receipt_ids: Option<&HashSet<String>>,
+) -> Result<ParsedPiSession, String> {
     validate_regular_bounded_file(path)?;
     // Enforce the exact same first-line JSONL v3 header rules as `harness/pi.rs` cold resume.
     let header = parse_and_validate_pi_session_header(path, None)
@@ -2066,7 +2095,11 @@ fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSessi
                 match role {
                     "user" => {
                         let text = extract_pi_message_text(msg.get("content"));
-                        let text = crate::context::strip_managed_context_envelope(&text, None).clean_text;
+                        let text = crate::context::strip_managed_context_envelope(
+                            &text,
+                            known_receipt_ids,
+                        )
+                        .clean_text;
                         let text = strip_prediction_instruction(&text);
                         let trimmed_text = text.trim();
                         if !trimmed_text.is_empty() {
@@ -2356,12 +2389,12 @@ mod tests {
             ]
             .join("\n"),
         );
-        let scan = parse_agy_transcript_file(&path, "conv", false).unwrap();
+        let scan = parse_agy_transcript_file(&path, "conv", false, None).unwrap();
         assert_eq!(scan.first_user_text.as_deref(), Some("提问"));
         assert_eq!(scan.message_count, 5);
         assert!(scan.items.is_empty());
         AGY_FULL_OPEN_ATTEMPTS.set(0);
-        let items = parse_agy_transcript_file(&path, "conv", true)
+        let items = parse_agy_transcript_file(&path, "conv", true, None)
             .unwrap()
             .items;
         assert_eq!(AGY_FULL_OPEN_ATTEMPTS.get(), 1);
@@ -2401,7 +2434,7 @@ mod tests {
             r#"{"step_index":1,"content":"wrong"}"#,
         );
         AGY_FULL_OPEN_ATTEMPTS.set(0);
-        let parsed = parse_agy_transcript_file(&path, "conv", true).unwrap();
+        let parsed = parse_agy_transcript_file(&path, "conv", true, None).unwrap();
         assert_eq!(AGY_FULL_OPEN_ATTEMPTS.get(), 0);
         assert_eq!(parsed.items[0].copyable_message_text(), Some("plain"));
         assert_eq!(parsed.items[1].copyable_message_text(), Some("kept"));
@@ -2424,7 +2457,7 @@ mod tests {
             "x".repeat(MAX_AGY_FULL_LINE_BYTES)
         );
         write_file(&path.with_file_name("transcript_full.jsonl"), &full);
-        let parsed = parse_agy_transcript_file(&path, "conv", true).unwrap();
+        let parsed = parse_agy_transcript_file(&path, "conv", true, None).unwrap();
         assert_eq!(parsed.items[0].copyable_message_text(), Some("fallback"));
         assert_eq!(parsed.items[1].copyable_message_text(), Some("restored"));
     }

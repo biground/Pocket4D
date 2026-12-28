@@ -1844,3 +1844,767 @@ fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R1 Regression (P1-1, P1-2, P1-4, P2-7):
+/// - P1-1: Reverse dual-client disconnect isolation — `Standard` dropping EOF mid-turn MUST NOT
+///   wipe or disrupt an in-flight `ReadOnlyReview` turn (`shutdown_codex()` role-filtered).
+/// - P2-7: `RenameThread` & `ArchiveThread` on a `ReadOnlyReview` thread route to the Review
+///   client (not `Standard`).
+/// - P1-2: `CheckDisconnectRecovery` (`thread/read`) on a `ReadOnlyReview` thread routes strictly
+///   to `CodexClientRole::ReadOnlyReview` and NEVER spawns `Standard`.
+/// - P1-4: Explicit `turn/start` rejection on a `ReadOnlyReview` thread immediately finalizes its
+///   pending `delegation_verifications` record to `unchecked` (never left stranded at `pending`).
+#[test]
+fn wo160_r1_p1_1_2_4_p2_7_reverse_disconnect_role_routing_and_turn_reject_unchecked() {
+    use std::collections::VecDeque;
+
+    // 1. Subtest A (P1-1 + P2-7): Standard disconnects mid-turn while ReadOnlyReview stays alive,
+    //    completes cleanly, and receives role-routed `thread/name/set` + `thread/archive`.
+    {
+        let dir = temp_p3_dir("r1-p1-1-rev-disconnect");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let rev_turn_started = Arc::new(AtomicBool::new(false));
+        let release_review_turn = Arc::new(AtomicBool::new(false));
+        let rev_renamed = Arc::new(AtomicBool::new(false));
+        let rev_archived = Arc::new(AtomicBool::new(false));
+
+        let rev_started_std = Arc::clone(&rev_turn_started);
+        let (std_c2s_r, std_c2s_w) = std::io::pipe().unwrap();
+        let (std_s2c_r, mut std_s2c_w) = std::io::pipe().unwrap();
+        let _std_srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(std_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-std", "version": "0.177.0" } } })
+                        );
+                    }
+                    "thread/start" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "std-rev-iso-1" } } })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "std-turn-iso-1" } } })
+                        );
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "std-rev-iso-1", "turn": { "id": "std-turn-iso-1" } } })
+                        );
+                        let _ = std_s2c_w.flush();
+                        let wait_dl = Instant::now() + Duration::from_secs(5);
+                        while !rev_started_std.load(Ordering::SeqCst) && Instant::now() < wait_dl {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        // Drop Standard pipe EOF while ReadOnlyReview turn is actively running!
+                        break;
+                    }
+                    _ => {}
+                }
+                let _ = std_s2c_w.flush();
+                line.clear();
+            }
+            drop(std_s2c_w);
+        });
+
+        let rev_started_rev = Arc::clone(&rev_turn_started);
+        let rel_rev = Arc::clone(&release_review_turn);
+        let rev_renamed_srv = Arc::clone(&rev_renamed);
+        let rev_archived_srv = Arc::clone(&rev_archived);
+        let (rev_c2s_r, rev_c2s_w) = std::io::pipe().unwrap();
+        let (rev_s2c_r, mut rev_s2c_w) = std::io::pipe().unwrap();
+        let _rev_srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(rev_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/start" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": { "id": "rev-iso-1" },
+                                    "sandbox": { "type": "readOnly" },
+                                    "approvalPolicy": "never",
+                                    "model": "gpt-5.4-review"
+                                }
+                            })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "rev-turn-iso-1" } } })
+                        );
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "rev-iso-1", "turn": { "id": "rev-turn-iso-1" } } })
+                        );
+                        let _ = rev_s2c_w.flush();
+                        rev_started_rev.store(true, Ordering::SeqCst);
+                        let wait_dl = Instant::now() + Duration::from_secs(6);
+                        while !rel_rev.load(Ordering::SeqCst) && Instant::now() < wait_dl {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "rev-iso-1", "turn": { "id": "rev-turn-iso-1", "status": "completed" } } })
+                        );
+                    }
+                    "thread/name/set" => {
+                        rev_renamed_srv.store(true, Ordering::SeqCst);
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        );
+                    }
+                    "thread/archive" => {
+                        rev_archived_srv.store(true, Ordering::SeqCst);
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = rev_s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let (ws_id, std_tid, rev_tid): (String, String, String);
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let t_std = db
+                .create_thread(&proj.id, "Std", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            let t_rev = db
+                .create_thread(&proj.id, "Rev", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            db.set_thread_capability_profile(&t_rev.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&t_rev.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
+                .unwrap();
+            std_tid = t_std.id;
+            rev_tid = t_rev.id;
+        }
+
+        let std_slot = Arc::new(Mutex::new(Some((std_s2c_r, std_c2s_w))));
+        let rev_slot = Arc::new(Mutex::new(Some((rev_s2c_r, rev_c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            Some(Arc::new(move || {
+                let (r, w) = std_slot.lock().unwrap().take().expect("std client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("rev client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: Some(std_tid.clone()),
+                content: "standard job".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(rev_tid.clone()),
+                content: "review job".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        // Standard disconnects while Review is running -> MUST NOT disrupt Review!
+        let dl_std = Instant::now() + Duration::from_secs(6);
+        let mut std_disconnected = false;
+        while Instant::now() < dl_std {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::DisconnectCheckPending { thread_id, .. } if thread_id == std_tid => {
+                    std_disconnected = true;
+                    break;
+                }
+                CoreEvent::DisconnectCheckPending { thread_id, .. } if thread_id == rev_tid => {
+                    panic!("P1-1: ReadOnlyReview MUST NOT disconnect when Standard disconnects");
+                }
+                _ => {}
+            }
+        }
+        assert!(std_disconnected, "Standard disconnect must emit DisconnectCheckPending");
+
+        // Now release Review turn and verify it completes cleanly on the surviving Review client!
+        release_review_turn.store(true, Ordering::SeqCst);
+        let dl_rev = Instant::now() + Duration::from_secs(6);
+        let mut rev_completed = false;
+        while Instant::now() < dl_rev {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && thread_id == rev_tid
+            {
+                rev_completed = true;
+                break;
+            }
+        }
+        assert!(
+            rev_completed,
+            "P1-1: ReadOnlyReview turn must complete cleanly after Standard client disconnect"
+        );
+
+        // P2-7: Rename & Archive on ReadOnlyReview route to Review client (Standard is already dead!).
+        handle
+            .try_send(UiCommand::RenameThread {
+                thread_id: rev_tid.clone(),
+                title: "Renamed Review".into(),
+            })
+            .unwrap();
+        let dl_ren = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl_ren {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadTitleUpdated { ref thread_id, .. } if thread_id == &rev_tid
+            ) {
+                break;
+            }
+        }
+        assert!(
+            rev_renamed.load(Ordering::SeqCst),
+            "P2-7: RenameThread on ReadOnlyReview must route thread/name/set to review client"
+        );
+
+        handle
+            .try_send(UiCommand::ArchiveThread {
+                thread_id: rev_tid.clone(),
+            })
+            .unwrap();
+        let dl_arc = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl_arc {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadArchived { ref root_thread_id, .. } if root_thread_id == &rev_tid
+            ) {
+                break;
+            }
+        }
+        assert!(
+            rev_archived.load(Ordering::SeqCst),
+            "P2-7: ArchiveThread on ReadOnlyReview must route thread/archive to review client"
+        );
+
+        handle.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Subtest B (P1-2): `CheckDisconnectRecovery` (`thread/read`) on a `ReadOnlyReview` thread
+    //    routes strictly to the Review client and NEVER invokes Standard client!
+    {
+        let dir = temp_p3_dir("r1-p1-2-rev-read");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let std_spawned = Arc::new(AtomicUsize::new(0));
+        let rev_read_called = Arc::new(AtomicBool::new(false));
+
+        let (r1_c2s_r, r1_c2s_w) = std::io::pipe().unwrap();
+        let (r1_s2c_r, mut r1_s2c_w) = std::io::pipe().unwrap();
+        let _rev_srv_1 = std::thread::spawn(move || {
+            let mut br = BufReader::new(r1_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method.is_empty() && id == Some(json!("sync-perm-1")) {
+                    break;
+                }
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev-1", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/start" => {
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": { "id": "rev-rec-1" },
+                                    "sandbox": { "type": "readOnly" },
+                                    "approvalPolicy": "never"
+                                }
+                            })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "rev-rec-t1" } } })
+                        );
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "rev-rec-1", "turn": { "id": "rev-rec-t1" } } })
+                        );
+                        let _ = writeln!(
+                            r1_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": "sync-perm-1",
+                                "method": "item/permissions/requestApproval",
+                                "params": { "threadId": "rev-rec-1", "turnId": "rev-rec-t1", "itemId": "p1", "permissions": {} }
+                            })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = r1_s2c_w.flush();
+                line.clear();
+            }
+            drop(r1_s2c_w);
+        });
+
+        let rev_read_flag = Arc::clone(&rev_read_called);
+        let (r2_c2s_r, r2_c2s_w) = std::io::pipe().unwrap();
+        let (r2_s2c_r, mut r2_s2c_w) = std::io::pipe().unwrap();
+        let _rev_srv_2 = std::thread::spawn(move || {
+            let mut br = BufReader::new(r2_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            r2_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev-2", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            r2_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/read" => {
+                        rev_read_flag.store(true, Ordering::SeqCst);
+                        let _ = writeln!(
+                            r2_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": {
+                                        "id": "rev-rec-1",
+                                        "turns": [{
+                                            "id": "rev-rec-t1",
+                                            "status": "completed",
+                                            "durationMs": 40,
+                                            "items": [
+                                                { "id": "u-rr1", "type": "userMessage", "content": [{ "type": "text", "text": "check review recovery" }] },
+                                                { "id": "a-rr1", "type": "agentMessage", "text": "review recovery ok" }
+                                            ]
+                                        }]
+                                    }
+                                }
+                            })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = r2_s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let (ws_id, rev_tid): (String, String);
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let t_rev = db
+                .create_thread(&proj.id, "Rev Recovery", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            db.set_thread_capability_profile(&t_rev.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&t_rev.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
+                .unwrap();
+            rev_tid = t_rev.id;
+        }
+
+        let std_cnt = Arc::clone(&std_spawned);
+        let rev_queue = Arc::new(Mutex::new(VecDeque::from([
+            (r1_s2c_r, r1_c2s_w),
+            (r2_s2c_r, r2_c2s_w),
+        ])));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            Some(Arc::new(move || {
+                std_cnt.fetch_add(1, Ordering::SeqCst);
+                Err(crate::harness::HarnessError::new(
+                    "Standard client MUST NOT be spawned for ReadOnlyReview recovery",
+                ))
+            })),
+            Some(Arc::new(move || {
+                let (r, w) = rev_queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("review client slot");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(rev_tid.clone()),
+                content: "check review recovery".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl1 = Instant::now() + Duration::from_secs(6);
+        let mut saw_disc = false;
+        while Instant::now() < dl1 {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::DisconnectCheckPending { ref thread_id, .. } if thread_id == &rev_tid
+            ) {
+                saw_disc = true;
+                break;
+            }
+        }
+        assert!(saw_disc, "Review disconnect must emit DisconnectCheckPending");
+
+        handle
+            .try_send(UiCommand::CheckDisconnectRecovery {
+                thread_id: rev_tid.clone(),
+            })
+            .unwrap();
+        let dl2 = Instant::now() + Duration::from_secs(6);
+        let mut recovered = false;
+        while Instant::now() < dl2 {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadStateUpdated {
+                    ref thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == &rev_tid
+            ) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "P1-2: CheckDisconnectRecovery must reconcile review turn via Review client");
+        assert!(rev_read_called.load(Ordering::SeqCst));
+        assert_eq!(
+            std_spawned.load(Ordering::SeqCst),
+            0,
+            "P1-2: ReadOnlyReview thread/read must NEVER spawn Standard client"
+        );
+        handle.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Subtest C (P1-4): Explicit `turn/start` rejection on a `ReadOnlyReview` thread immediately
+    //    finalizes its pending `delegation_verifications` row to `unchecked`.
+    {
+        let dir = temp_p3_dir("r1-p1-4-turn-reject");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+        let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+        let _rev_srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev-rej", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/start" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": { "id": "rev-rej-native-1" },
+                                    "sandbox": { "type": "readOnly" },
+                                    "approvalPolicy": "never"
+                                }
+                            })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "model unavailable for review" }
+                            })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let (ws_id, rev_tid, verification_id): (String, String, String);
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let exec_thr = db
+                .create_thread(&proj.id, "Exec", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            let rev_thr = db
+                .create_thread(&proj.id, "Review Rej", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            db.set_thread_capability_profile(&rev_thr.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&rev_thr.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
+                .unwrap();
+            let exec_del = register_delegation(
+                &mut db,
+                &RegisterDelegationRequest {
+                    caller_principal: format!("codex:{}", exec_thr.id),
+                    request_id: "req-r1-p1-4-exec".into(),
+                    payload_hash: "h-exec".into(),
+                    parent_thread_id: None,
+                    target_host_id: None,
+                    workspace_id: proj.id.clone(),
+                    harness: HarnessKind::Codex,
+                    worktree_branch: None,
+                    worktree_base_ref: None,
+                },
+                now,
+            )
+            .unwrap()
+            .record()
+            .clone();
+            let rev_del = register_delegation(
+                &mut db,
+                &RegisterDelegationRequest {
+                    caller_principal: format!("codex:{}", rev_thr.id),
+                    request_id: "req-r1-p1-4-rev".into(),
+                    payload_hash: "h-rev".into(),
+                    parent_thread_id: None,
+                    target_host_id: None,
+                    workspace_id: proj.id.clone(),
+                    harness: HarnessKind::Codex,
+                    worktree_branch: None,
+                    worktree_base_ref: None,
+                },
+                now + 1,
+            )
+            .unwrap()
+            .record()
+            .clone();
+            set_delegation_read_only_enforced(&mut db, &rev_del.id, true, None, now + 1).unwrap();
+            let v = db
+                .create_delegation_verification_baseline(
+                    &CreateVerificationBaselineParams {
+                        execution_delegation_id: exec_del.id,
+                        execution_thread_id: exec_thr.id,
+                        execution_cwd: ws_dir.to_string_lossy().into_owned(),
+                        execution_worktree_branch: None,
+                        execution_result_cursor_seq: 1,
+                        execution_result_item_id: "item-1".into(),
+                        execution_result_sha256: "sha-1".into(),
+                        execution_turn_ref: None,
+                        requirements_revision: 0,
+                        brief_id: None,
+                        brief_digest: None,
+                        workspace_content_fingerprint: "fp-1".into(),
+                        actual_execution_model: None,
+                        require_distinct_model: false,
+                    },
+                    now + 2,
+                )
+                .unwrap();
+            db.bind_verification_review_delegation(
+                &v.verification_id,
+                &rev_del.id,
+                &rev_thr.id,
+                None,
+                now + 3,
+            )
+            .unwrap();
+            rev_tid = rev_thr.id;
+            verification_id = v.verification_id;
+        }
+
+        let rev_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("rev client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(rev_tid),
+                content: "run review".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut saw_err = false;
+        while Instant::now() < dl {
+            if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+                && operation == "CodexSubmitPrompt"
+                && message.contains("model unavailable for review")
+            {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "turn/start rejection must emit CodexSubmitPrompt error");
+        handle.shutdown_sync();
+
+        let db_check = WorkbenchDb::open(&db_path).unwrap();
+        let finalized = db_check
+            .get_delegation_verification(&verification_id)
+            .unwrap()
+            .expect("verification row exists");
+        assert_eq!(
+            finalized.verdict_status, "unchecked",
+            "P1-4: explicit turn/start rejection must finalize pending verification to unchecked"
+        );
+        assert!(
+            finalized.verdict_finalized_at_ms.is_some(),
+            "P1-4: finalized timestamp must be stamped so verification is never stranded pending"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

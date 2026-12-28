@@ -157,6 +157,24 @@ impl PendingTurnLaunchGuard {
         stale
     }
 
+    /// Invalidates all pending launches whose `connection_generation != keep_generation`
+    /// (preserving in-flight launches belonging to a sibling `CodexClientRole`).
+    pub fn cancel_except_generation(&mut self, keep_generation: u64) -> Vec<String> {
+        if keep_generation == 0 {
+            return self.clear();
+        }
+        let stale: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, token)| token.connection_generation != keep_generation)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in &stale {
+            self.pending.remove(tid);
+        }
+        stale
+    }
+
     /// Clears all pending launches (e.g. during full Codex shutdown).
     pub fn clear(&mut self) -> Vec<String> {
         self.pending.drain().map(|(tid, _)| tid).collect()

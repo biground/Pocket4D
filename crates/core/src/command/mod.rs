@@ -416,6 +416,12 @@ impl SharedChannelState {
         }
     }
 
+    fn clear_deferred_codex_prompts_except(&self, keep_tids: &HashSet<String>) {
+        if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
+            guard.retain(|tid, _| keep_tids.contains(tid));
+        }
+    }
+
     fn set_latest_memory_breakdown(
         &self,
         breakdown: crate::process::memory::EngineMemoryBreakdown,

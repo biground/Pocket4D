@@ -1656,10 +1656,10 @@ impl WorkbenchShell {
             &mut self.last_core_error,
         );
         if !outcome.handled {
-            // WO-160 (T-15b): Scan pasted clipboard text BEFORE letting it enter `Textarea`,
-            // SQLite draft persistence, or FTS5!
-            if !is_composing
-                && let Some(clip_text) = clip.text()
+            // WO-160 (T-15b / P2-5): Scan pasted clipboard text BEFORE letting it enter `Textarea`,
+            // SQLite draft persistence, or FTS5! Host control-plane tokens (`P4D_SESSION_TOKEN`
+            // etc.) are HARD-BLOCKED unconditionally even while IME composition is active.
+            if let Some(clip_text) = clip.text()
                 && !clip_text.is_empty()
             {
                 let env_tokens: Vec<String> = [
@@ -1679,7 +1679,7 @@ impl WorkbenchShell {
                         masked_preview,
                         suggested_env_ref,
                         original_text,
-                    } => {
+                    } if !is_composing => {
                         self.pending_paste_guard = Some(crate::composer::PendingPasteGuardState {
                             rule_id,
                             masked_preview,
@@ -1690,6 +1690,7 @@ impl WorkbenchShell {
                         cx.notify();
                         return true;
                     }
+                    crate::composer::ComposerPasteGuardDecision::WarnThirdPartySecret { .. } => {}
                     crate::composer::ComposerPasteGuardDecision::HardBlockHostToken {
                         rule_id,
                         masked_preview,

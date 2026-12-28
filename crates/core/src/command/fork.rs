@@ -91,8 +91,11 @@ fn codex_turns_strictly_truncated(
     true
 }
 
-fn normalize_native_user_prompt(raw: &str) -> String {
-    let stripped_env = crate::context::strip_managed_context_envelope(raw, None).clean_text;
+fn normalize_native_user_prompt(
+    raw: &str,
+    known_receipt_ids: Option<&HashSet<String>>,
+) -> String {
+    let stripped_env = crate::context::strip_managed_context_envelope(raw, known_receipt_ids).clean_text;
     let stripped = strip_prediction_instruction(&stripped_env);
     stripped.trim().to_string()
 }
@@ -102,13 +105,14 @@ fn codex_turn_matches_target(
     target_user_text: Option<&str>,
     target_assistant_text: Option<&str>,
     allow_empty_text_positional: bool,
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> bool {
     let user_ok = target_user_text.is_some_and(|txt| {
         cand.matches_user_prompt(txt)
             || cand
                 .user_prompt_texts
                 .iter()
-                .any(|p| normalize_native_user_prompt(p) == txt)
+                .any(|p| normalize_native_user_prompt(p, known_receipt_ids) == txt)
     });
     if target_user_text.is_some() && !cand.user_prompt_texts.is_empty() && !user_ok {
         return false;
@@ -139,6 +143,7 @@ fn resolve_codex_fork_turn_index(
     source_items: &[StoredTranscriptForkRow],
     cutoff_seq: i64,
     native_turns: &[NativeTurnRecord],
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> Option<usize> {
     if native_turns.is_empty() {
         return None;
@@ -226,6 +231,7 @@ fn resolve_codex_fork_turn_index(
             target_user_text,
             target_assistant_text,
             true,
+            known_receipt_ids,
         )
         .then_some(cand_idx);
     }
@@ -240,6 +246,7 @@ fn resolve_codex_fork_turn_index(
                 target_user_text,
                 target_assistant_text,
                 false,
+                known_receipt_ids,
             )
         })
         .collect();
@@ -279,6 +286,7 @@ fn resolve_pi_fork_target_entry(
     plan: &PiBranchPlan,
     source_items: &[StoredTranscriptForkRow],
     cutoff_seq: i64,
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> Option<PiForkTargetResolution> {
     if plan.active_branch.is_empty() {
         return None;
@@ -333,7 +341,10 @@ fn resolve_pi_fork_target_entry(
             .enumerate()
             .filter_map(|(idx, e)| {
                 (e.entry_type == "message" && e.role.as_deref() == Some("user")).then(|| {
-                    let normalized = e.visible_text.as_deref().map(normalize_native_user_prompt);
+                    let normalized = e
+                        .visible_text
+                        .as_deref()
+                        .map(|raw| normalize_native_user_prompt(raw, known_receipt_ids));
                     (idx, normalized)
                 })
             })
@@ -846,9 +857,16 @@ impl CoreWorker {
             }
         };
         let native_turns = parse_codex_thread_read_turns(&source_raw);
-        let Some(target_idx) =
-            resolve_codex_fork_turn_index(source_items, cutoff_seq, &native_turns)
-        else {
+        let known_receipts = self
+            .db
+            .list_known_receipt_ids_for_thread(&source.id)
+            .ok();
+        let Some(target_idx) = resolve_codex_fork_turn_index(
+            source_items,
+            cutoff_seq,
+            &native_turns,
+            known_receipts.as_ref(),
+        ) else {
             return NativeForkAttempt::Fallback {
                 reason: "未能将所选分叉节点精确对齐到 Codex 原生回合边界，已降级为摘录新建"
                     .to_string(),
@@ -1137,8 +1155,16 @@ impl CoreWorker {
             }
         };
 
-        let Some(target) = resolve_pi_fork_target_entry(&branch_plan, source_items, cutoff_seq)
-        else {
+        let known_receipts = self
+            .db
+            .list_known_receipt_ids_for_thread(&source.id)
+            .ok();
+        let Some(target) = resolve_pi_fork_target_entry(
+            &branch_plan,
+            source_items,
+            cutoff_seq,
+            known_receipts.as_ref(),
+        ) else {
             return NativeForkAttempt::Fallback {
                 reason: "未能在源 Pi JSONL v3 分支中定位指定分叉节点，已降级为摘录新建"
                     .to_string(),

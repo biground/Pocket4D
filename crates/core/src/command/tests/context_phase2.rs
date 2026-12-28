@@ -1555,3 +1555,341 @@ fn wo160_t26_handoff_crash_recovery_staged_vs_unknown_and_replay_integrity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R1 Regression (P1-3, P1-5, P2-2, P2-4):
+/// - P1-3: Real `UiCommand::RevokePinnedFact` & `UiCommand::RevokeProjectCredentialGuide` execute
+///   Step-0 disk invalidation (`invalidated: true`) on affected Pi sidecars BEFORE DB commit.
+/// - P1-5: Real `create_scheduled_task` & `upsert_scheduled_task` block secrets via
+///   `SecretSurface::ScheduledTask` (third-party key & host session token), and `append_journal_event`
+///   redacts secrets via `SecretSurface::DiagnosticLog`.
+/// - P2-2: Real `UiCommand::SubmitPrompt` rejects >4096 B active pinned facts BEFORE persisting
+///   any `UserMessage` to SQLite.
+/// - P2-4: `commit_cross_harness_handoff` records the real `EffectiveContextSet.effective_digest`
+///   domain on the initial `staged` handoff receipt so unchanged sends reuse it cleanly.
+#[test]
+fn wo160_r1_p1_3_p1_5_p2_2_p2_4_pi_step0_scheduled_secrets_budget_preflight_and_handoff_digest() {
+    let dir = temp_test_dir("r1-p1-3-5-p2-2-4");
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let now = 1_700_000_000_000i64;
+
+    let (proj_id, pi_tid, big_tid, fact_id, guide_id, sidecar_path) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), now)
+            .unwrap();
+        let pi_thr = db
+            .create_thread(&proj.id, "Pi Step0", HarnessKind::Pi, None, None, None, now)
+            .unwrap();
+        let big_thr = db
+            .create_thread(
+                &proj.id,
+                "Budget Preflight",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+
+        let fact = db
+            .add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&pi_thr.id),
+                None,
+                FactKind::TaskConstraint,
+                "必须遵守 Pi 事实 1",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
+        let guide = db
+            .upsert_project_credential_guide(
+                &proj.id,
+                "DeployBot",
+                "CI 发布认证",
+                &["read".to_string()],
+                "从 DEPLOY_BOT_TOKEN 读取",
+                true,
+                now + 2,
+            )
+            .unwrap();
+        db.ensure_thread_context_state(&pi_thr.id, now + 3).unwrap();
+
+        // Pre-publish a live-looking sidecar on disk for `pi_thr` (epoch 1).
+        let sc_payload = PiContextSidecarPayload {
+            schema_version: PI_SIDECAR_SCHEMA_VERSION,
+            invalidated: false,
+            thread_id: pi_thr.id.clone(),
+            project_id: proj.id.clone(),
+            native_epoch: 1,
+            native_session_id: None,
+            branch_leaf_hint: None,
+            thread_facts_revision: 1,
+            project_facts_revision: 0,
+            project_profile_revision: 1,
+            effective_digest: "pre-revoke-dig".into(),
+            revoked_all: false,
+            recovery_block: "必须遵守 Pi 事实 1".into(),
+            updated_at_ms: now + 3,
+        };
+        let sc_path = publish_pi_sidecar_after_tx(&dir, &sc_payload).unwrap();
+        assert!(!read_pi_sidecar(&sc_path).unwrap().invalidated);
+
+        // Seed 9 oversized thread facts (> 4096 B) on `big_thr` for P2-2 pre-DB preflight.
+        for i in 0..9 {
+            let body = format!("超限规则{i}: {}", "B".repeat(480));
+            db.add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&big_thr.id),
+                None,
+                FactKind::TaskConstraint,
+                &body,
+                None,
+                None,
+                now + 10 + i,
+            )
+            .unwrap();
+        }
+
+        // Part B (P1-5): ScheduledTask secret scanning in store create & upsert + DiagnosticLog redaction.
+        let leaky_key = format!("{}1234567890abcdef1234567890abcdef1234", "ghp_");
+        let bad_draft = ScheduledTaskDraft {
+            id: None,
+            workspace_id: proj.id.clone(),
+            name: "Daily sync".into(),
+            prompt: format!("Push using {leaky_key}"),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            permission_mode: None,
+            fallback_models: Vec::new(),
+            fallback_triggers: Vec::new(),
+            spec: ScheduleSpec::Interval { every_minutes: 60 },
+            enabled: true,
+        };
+        assert!(
+            db.create_scheduled_task(&bad_draft, now + 20).is_err(),
+            "create_scheduled_task must block API keys via SecretSurface::ScheduledTask"
+        );
+        assert!(
+            db.upsert_scheduled_task(&bad_draft, now + 21).is_err(),
+            "upsert_scheduled_task must block API keys via SecretSurface::ScheduledTask"
+        );
+        assert!(
+            db.list_scheduled_tasks().unwrap().is_empty(),
+            "blocked secret scheduled task must leave zero persisted rows"
+        );
+
+        let clean_draft = ScheduledTaskDraft {
+            prompt: "Run daily lint check via $GITHUB_TOKEN".into(),
+            ..bad_draft.clone()
+        };
+        let created_task = db.create_scheduled_task(&clean_draft, now + 22).unwrap();
+        let host_tok_update = ScheduledTaskDraft {
+            id: Some(created_task.id.clone()),
+            name: format!("{}={}", "P4D_SESSION_TOKEN", "0123456789abcdef0123456789abcdef"),
+            ..clean_draft
+        };
+        assert!(
+            db.upsert_scheduled_task(&host_tok_update, now + 23).is_err(),
+            "upsert_scheduled_task must block host session control tokens in name/prompt"
+        );
+
+        let diag_payload = format!(r#"{{"diag":"leaked {leaky_key}"}}"#);
+        db.append_journal_event(Some(&pi_thr.id), "test.r1.diag", &diag_payload, now + 24)
+            .unwrap();
+        let entries = db.read_journal_events(Some(&pi_thr.id), 0, 10).unwrap();
+        let diag = entries
+            .iter()
+            .find(|e| e.event_type == "test.r1.diag")
+            .expect("journal entry present");
+        assert!(
+            diag.payload_json.contains("[REDACTED:github_pat]")
+                && !diag.payload_json.contains(&leaky_key),
+            "append_journal_event must redact secrets via SecretSurface::DiagnosticLog: {}",
+            diag.payload_json
+        );
+
+        // Part D (P2-4): `commit_cross_harness_handoff` initial staged receipt uses real
+        // `EffectiveContextSet.effective_digest` domain (matching live target thread set).
+        let src_handoff = db
+            .create_thread(&proj.id, "Handoff Src", HarnessKind::Codex, None, None, None, now + 25)
+            .unwrap();
+        db.add_pinned_fact(
+            FactScopeKind::Thread,
+            Some(&src_handoff.id),
+            None,
+            FactKind::TaskConstraint,
+            "接力必留端口 8443",
+            None,
+            None,
+            now + 26,
+        )
+        .unwrap();
+        let committed = db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: src_handoff.id.clone(),
+                    target_harness: HarnessKind::Pi,
+                    target_model_id: None,
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::ManualSwitch,
+                    handoff_mode: crate::model::HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: None,
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 20,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: None,
+                    append_user_message: None,
+                    pending_non_fact_body: Some("非事实交接摘录".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: None,
+                },
+                now + 27,
+            )
+            .unwrap();
+        let live_set = db
+            .compute_effective_context_set_for_thread(&committed.new_head_thread.id, Vec::new())
+            .unwrap();
+        assert_eq!(
+            committed.initial_effective_digest.as_deref(),
+            Some(live_set.effective_digest.as_str()),
+            "P2-4: initial staged handoff digest must match live EffectiveContextSet digest"
+        );
+        let init_rec = db
+            .get_fact_delivery_receipt(committed.initial_receipt_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(init_rec.effective_digest, live_set.effective_digest);
+        assert_ne!(init_rec.effective_digest, init_rec.payload_sha256);
+
+        (
+            proj.id,
+            pi_thr.id,
+            big_thr.id,
+            fact.fact_id,
+            guide.guide_id,
+            sc_path,
+        )
+    };
+
+    // Part A (P1-3) + Part C (P2-2): Live `CoreRuntime` dispatch paths!
+    let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    // P1-3a: `UiCommand::RevokePinnedFact` invalidates Pi disk sidecar via Step 0 BEFORE DB commit.
+    handle
+        .try_send(UiCommand::RevokePinnedFact {
+            fact_id,
+            thread_id: Some(pi_tid.clone()),
+            project_id: None,
+        })
+        .unwrap();
+    let dl1 = Instant::now() + Duration::from_secs(3);
+    let mut saw_inspector = false;
+    while Instant::now() < dl1 {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadContextInspectorLoaded(_)
+        ) {
+            saw_inspector = true;
+            break;
+        }
+    }
+    assert!(saw_inspector, "RevokePinnedFact must emit ThreadContextInspectorLoaded");
+    let sc_after_fact = read_pi_sidecar(&sidecar_path).unwrap();
+    assert!(
+        sc_after_fact.invalidated && sc_after_fact.recovery_block.is_empty(),
+        "P1-3: RevokePinnedFact must Step-0 invalidate Pi disk sidecar"
+    );
+
+    // Re-publish sidecar, then verify `UiCommand::RevokeProjectCredentialGuide` also triggers Step 0.
+    let sc_payload_2 = PiContextSidecarPayload {
+        schema_version: PI_SIDECAR_SCHEMA_VERSION,
+        invalidated: false,
+        thread_id: pi_tid.clone(),
+        project_id: proj_id.clone(),
+        native_epoch: 1,
+        native_session_id: None,
+        branch_leaf_hint: None,
+        thread_facts_revision: 2,
+        project_facts_revision: 0,
+        project_profile_revision: 1,
+        effective_digest: "pre-guide-revoke-dig".into(),
+        revoked_all: false,
+        recovery_block: "DeployBot".into(),
+        updated_at_ms: now + 35,
+    };
+    let _ = publish_pi_sidecar_after_tx(&dir, &sc_payload_2).unwrap();
+    assert!(!read_pi_sidecar(&sidecar_path).unwrap().invalidated);
+
+    handle
+        .try_send(UiCommand::RevokeProjectCredentialGuide {
+            guide_id,
+            project_id: proj_id.clone(),
+        })
+        .unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    let mut saw_proj = false;
+    while Instant::now() < dl2 {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ProjectContextLoaded { .. }
+        ) {
+            saw_proj = true;
+            break;
+        }
+    }
+    assert!(saw_proj, "RevokeProjectCredentialGuide must emit ProjectContextLoaded");
+    let sc_after_guide = read_pi_sidecar(&sidecar_path).unwrap();
+    assert!(
+        sc_after_guide.invalidated && sc_after_guide.recovery_block.is_empty(),
+        "P1-3: RevokeProjectCredentialGuide must Step-0 invalidate project Pi sidecars"
+    );
+
+    // P2-2: `UiCommand::SubmitPrompt` rejects >4096 B active pinned facts BEFORE persisting any UserMessage!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            request_next_prompts: false,
+            workspace_id: proj_id,
+            thread_id: Some(big_tid.clone()),
+            content: "should not be persisted".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl3 = Instant::now() + Duration::from_secs(3);
+    let mut saw_budget_err = false;
+    while Instant::now() < dl3 {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "SubmitPrompt"
+            && message.contains("4096")
+        {
+            saw_budget_err = true;
+            break;
+        }
+    }
+    assert!(saw_budget_err, "P2-2: SubmitPrompt must reject >4096 B facts before DB write");
+    handle.shutdown_sync();
+
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db_check.load_transcript_tail(&big_tid, 20).unwrap();
+    assert!(
+        tail.items.is_empty(),
+        "P2-2: rejected oversized SubmitPrompt must leave zero UserMessage rows in SQLite, got {}",
+        tail.items.len()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1040,19 +1040,20 @@ impl CoreWorker {
                 let _ = self.execute_seamless_session_relay(thread_id, now);
             }
             SafePointDecision::TriggerCompact => {
-                if !self.has_harness_factory(meta.harness) {
-                    return;
-                }
-                // WO-160 (T-17): Real per-engine native compaction triggers (replacing the old
-                // broken `/compact` plain-text trigger for Codex & Pi, and gating Agy on ACP
-                // `available_commands` capability discovery).
+                // WO-160 (T-17 / P1-2): Real per-engine native compaction triggers (replacing the
+                // old broken `/compact` plain-text trigger for Codex & Pi, gating Agy on ACP
+                // `available_commands`, and routing Codex by thread `CodexClientRole`).
                 match meta.harness {
                     HarnessKind::Codex => {
+                        let client_role = self.codex_role_for_thread(thread_id);
+                        if !self.has_codex_factory_for_role(client_role) {
+                            return;
+                        }
                         let Some(native_tid) = meta.native_session_id.clone() else {
                             return;
                         };
                         let Ok(rpc) = self
-                            .ensure_codex_client()
+                            .ensure_codex_client_for_role(client_role)
                             .and_then(CodexClient::rpc_handle)
                         else {
                             return;
@@ -1086,6 +1087,9 @@ impl CoreWorker {
                         }
                     }
                     HarnessKind::Pi => {
+                        if !self.has_harness_factory(HarnessKind::Pi) {
+                            return;
+                        }
                         let compacting_phase = LongSessionPhase::Compacting { usage_permille };
                         {
                             let st = self
@@ -1113,6 +1117,9 @@ impl CoreWorker {
                         }
                     }
                     HarnessKind::Agy => {
+                        if !self.has_harness_factory(HarnessKind::Agy) {
+                            return;
+                        }
                         let supports_compact = self
                             .db
                             .load_agy_workspace_commands(&meta.workspace_id)

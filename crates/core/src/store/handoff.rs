@@ -1233,13 +1233,22 @@ impl WorkbenchDb {
                  FROM threads WHERE id = ?1",
                 params![&target_thread_id, obs, now_ms],
             )?;
-            let (native_epoch, native_sid, comp_gen, tf_rev): (i64, Option<String>, i64, i64) = tx
+            let (native_epoch, native_sid, comp_gen): (i64, Option<String>, i64) = tx
                 .query_row(
-                    "SELECT native_epoch, native_session_id, compaction_generation, thread_facts_revision
+                    "SELECT native_epoch, native_session_id, compaction_generation
                      FROM thread_context_states WHERE thread_id = ?1",
                     params![&target_thread_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
+            // WO-160 (P2-4): Compute the real fact-set `EffectiveContextSet` inside `tx` so the
+            // initial `staged` handoff receipt records the exact fact-set `effective_digest`
+            // domain (allowing clean reuse when unchanged and real supersede detection on drift).
+            let eff_set = crate::store::context::compute_effective_context_set_in_conn(
+                &tx,
+                &target_thread_id,
+                Vec::new(),
+            )?;
+            let fact_ids_json = serde_json::to_string(&eff_set.active_fact_ids())?;
             let rid = next_unique_id("handoff", now_ms);
             let attempt_id = next_unique_id("att", now_ms);
             let body_sha = crate::peer::sha256_hex(body.as_bytes());
@@ -1253,9 +1262,9 @@ impl WorkbenchDb {
                  ) VALUES (
                     ?1, ?2, ?3, ?4,
                     ?5, NULL, ?6,
-                    ?7, 0, 0,
-                    ?8, '[]', ?8, ?9,
-                    'handoff_bundle', ?10, NULL, 'staged', ?11, ?11
+                    ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13,
+                    'handoff_bundle', ?14, NULL, 'staged', ?15, ?15
                  )",
                 params![
                     &rid,
@@ -1264,14 +1273,18 @@ impl WorkbenchDb {
                     native_sid,
                     attempt_id,
                     comp_gen,
-                    tf_rev,
+                    eff_set.thread_facts_revision,
+                    eff_set.project_facts_revision,
+                    eff_set.project_profile_revision,
+                    &eff_set.effective_digest,
+                    &fact_ids_json,
                     &body_sha,
                     i64::try_from(body.len()).unwrap_or(i64::MAX),
                     &edge_id,
                     now_ms,
                 ],
             )?;
-            (Some(rid), Some(body_sha))
+            (Some(rid), Some(eff_set.effective_digest))
         } else {
             (None, None)
         };

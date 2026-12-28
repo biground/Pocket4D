@@ -6032,10 +6032,11 @@ impl WorkbenchDb {
         payload_json: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
+        let safe_payload = crate::context::sanitize_diagnostic_log_text(payload_json);
         self.conn.execute(
             "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
-            params![thread_id, event_type, payload_json, now_ms],
+            params![thread_id, event_type, safe_payload, now_ms],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
