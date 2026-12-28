@@ -4208,17 +4208,47 @@ impl WorkbenchDb {
             }
         }
         if let Some(bid) = brief_id {
+            // WO-160 (R2-P1-01): Use the actual `delegation_briefs.bound_delegation_id` column
+            // and reject revoked briefs or briefs already bound to a different delegation.
+            let existing_brief: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT bound_delegation_id, revoked_at_ms
+                     FROM delegation_briefs
+                     WHERE brief_id = ?1",
+                    params![bid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((existing_bound_del, revoked_at_ms)) = existing_brief else {
+                return Err(StoreError::NotFound(format!(
+                    "delegation brief '{bid}' not found during atomic review thread creation"
+                )));
+            };
+            if revoked_at_ms.is_some() {
+                return Err(StoreError::InvalidInput(format!(
+                    "delegation brief '{bid}' has been revoked and cannot be bound"
+                )));
+            }
+            if let Some(bound_del) = existing_bound_del.as_deref()
+                && bound_del != delegation_id
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "delegation brief '{bid}' is already bound to delegation '{bound_del}' (expected '{delegation_id}')"
+                )));
+            }
             let attached = tx.execute(
                 "UPDATE delegation_briefs
-                 SET delegation_id = ?1,
+                 SET bound_delegation_id = COALESCE(bound_delegation_id, ?1),
                      child_thread_id = ?2,
                      updated_at_ms = ?3
-                 WHERE brief_id = ?4",
+                 WHERE brief_id = ?4
+                   AND revoked_at_ms IS NULL
+                   AND (bound_delegation_id IS NULL OR bound_delegation_id = ?1)",
                 params![delegation_id, target_thread_id, now_ms, bid],
             )?;
             if attached != 1 {
-                return Err(StoreError::NotFound(format!(
-                    "delegation brief '{bid}' not found during atomic review thread creation"
+                return Err(StoreError::InvalidInput(format!(
+                    "failed to atomically bind delegation brief '{bid}' to delegation '{delegation_id}'"
                 )));
             }
         }

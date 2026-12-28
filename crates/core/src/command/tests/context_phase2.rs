@@ -3235,3 +3235,1071 @@ fn wo160_gpt_r1_p1_11_and_12_live_registry_tokens_full_pem_and_schedule_redactio
         "P1-12: scheduled_tasks.os_sync_error must be redacted"
     );
 }
+
+/// GPT R-2 P1-02 & P1-03:
+/// - R2-P1-02: Agy async `PromptCompleted` explicit rejection clears `in_flight_watch_wakes` and
+///   reverts parent Watch back to `PendingDelivery`; transport unknown error transitions parent
+///   Watch to `Undeliverable` and clears `in_flight_watch_wakes`.
+/// - R2-P1-03: After cold crash recovery of a persisted handoff (`pending_handoff_carriers` empty),
+///   an explicit Agy rejection atomically restages a fresh `staged` `handoff_bundle` receipt bound
+///   to `edge_id` so BOTH immediate retry AND a subsequent crash cold-recovery retain
+///   `non_fact_body` + `replay_user_input`; an `unknown` transport error still forbids restaging.
+#[test]
+fn wo160_gpt_r2_p1_02_and_03_agy_watch_recovery_and_cold_handoff_restage() {
+    // --- R2-P1-02: Agy async explicit rejection vs unknown transport error on deferred Watch wake ---
+    {
+        let (mut worker, parent_thr, now) = agy::agy_worker_with_active_turn();
+        let pid = parent_thr.id.clone();
+        let target_thr = worker
+            .db
+            .create_thread(
+                &parent_thr.workspace_id,
+                "r2-p1-02-target",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
+        let (pipe_r, pipe_w) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(pipe_r, std::io::sink());
+        let inst_id = client.client_instance_id().to_string();
+        worker.agy_clients.insert(pid.clone(), client);
+        worker
+            .agy_session_ids
+            .insert(pid.clone(), "native-agy-final".into());
+
+        // Case A: Explicit ACP rejection -> Watch reverts to PendingDelivery & parent unblocked!
+        let w1 = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: target_thr.id.clone(),
+                target_host_id: None,
+                notify_thread_id: pid.clone(),
+                timeout_ms: None,
+            },
+            None,
+            now + 2,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        worker
+            .db
+            .conn()
+            .execute(
+                "UPDATE delegation_watches SET state = 'delivering', updated_at_ms = ?1 WHERE id = ?2",
+                rusqlite::params![now + 3, &w1.id],
+            )
+            .unwrap();
+        worker.in_flight_watch_wakes.insert(
+            pid.clone(),
+            InFlightWatchWake {
+                watch_ids: vec![w1.id.clone()],
+                harness: HarnessKind::Agy,
+                codex_launch_id: None,
+                dispatch_attempted: true,
+                wake_digest: Some("digest-r2-p1-02-a".into()),
+            },
+        );
+        let prep1 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &parent_thr,
+                "watch wake 1",
+                Some("native-agy-final"),
+                None,
+                now + 4,
+            )
+            .unwrap();
+        let rec1 = prep1.staged_receipt.expect("first Agy turn stages receipt");
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &pid,
+                Some(rec1),
+                Some("native-agy-final"),
+                None,
+                None,
+                now + 5,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&pid, &inst_id, 1, now + 6);
+
+        worker.handle_agy_event(
+            pid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-final".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                message_id: None,
+                error: Some(HarnessError::new("ACP server explicitly rejected prompt")),
+            },
+        );
+        assert!(
+            !worker.in_flight_watch_wakes.contains_key(&pid),
+            "R2-P1-02: explicit ACP rejection MUST release in_flight_watch_wakes so parent is not stuck busy"
+        );
+        let w1_after = crate::watch::get_watch(&worker.db, &w1.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            w1_after.state,
+            WatchState::PendingDelivery,
+            "R2-P1-02: explicit ACP rejection must revert watch to retryable PendingDelivery"
+        );
+
+        // Case B: Transport unknown error -> Watch transitions to Undeliverable & parent unblocked!
+        let w2 = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: target_thr.id.clone(),
+                target_host_id: None,
+                notify_thread_id: pid.clone(),
+                timeout_ms: None,
+            },
+            None,
+            now + 10,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        worker
+            .db
+            .conn()
+            .execute(
+                "UPDATE delegation_watches SET state = 'delivering', updated_at_ms = ?1 WHERE id = ?2",
+                rusqlite::params![now + 11, &w2.id],
+            )
+            .unwrap();
+        worker.in_flight_watch_wakes.insert(
+            pid.clone(),
+            InFlightWatchWake {
+                watch_ids: vec![w2.id.clone()],
+                harness: HarnessKind::Agy,
+                codex_launch_id: None,
+                dispatch_attempted: true,
+                wake_digest: Some("digest-r2-p1-02-b".into()),
+            },
+        );
+        let mut p2_ids = HashSet::new();
+        p2_ids.insert(2);
+        worker.active_agy_turns.insert(
+            pid.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: p2_ids,
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now(),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 0,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+        let prep2 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &parent_thr,
+                "watch wake 2",
+                Some("native-agy-final"),
+                None,
+                now + 12,
+            )
+            .unwrap();
+        let rec2 = prep2.staged_receipt.expect("second Agy turn stages receipt");
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &pid,
+                Some(rec2),
+                Some("native-agy-final"),
+                None,
+                None,
+                now + 13,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&pid, &inst_id, 2, now + 14);
+
+        worker.handle_agy_event(
+            pid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 2,
+                session_id: "native-agy-final".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                message_id: None,
+                error: Some(HarnessError::new("broken pipe while awaiting ACP reply")),
+            },
+        );
+        assert!(
+            !worker.in_flight_watch_wakes.contains_key(&pid),
+            "R2-P1-02: unknown transport error must release in_flight_watch_wakes"
+        );
+        let w2_after = crate::watch::get_watch(&worker.db, &w2.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            w2_after.state,
+            WatchState::Undeliverable,
+            "R2-P1-02: unknown acceptance error must transition watch to Undeliverable"
+        );
+        drop(pipe_w);
+    }
+
+    // --- R2-P1-03: Cold crash recovery -> Agy explicit rejection -> carrier & staged receipt survive ---
+    {
+        let (mut worker, src_thr, now) = agy::agy_worker_with_active_turn();
+        std::fs::create_dir_all(worker.db.attachments_dir()).unwrap();
+        let img_rel = "r2-p1-03-cold.png";
+        std::fs::write(worker.db.attachments_dir().join(img_rel), b"png-r2-p1-03").unwrap();
+        let replay_img = ImageAttachment {
+            id: "img-r2-p1-03".into(),
+            rel_path: img_rel.into(),
+            mime_type: "image/png".into(),
+            byte_len: 12,
+            width: 1,
+            height: 1,
+            sha256: sha256_hex(b"png-r2-p1-03"),
+            file_name: Some("cold.png".into()),
+        };
+        let replay_input = PendingHandoffReplayInput {
+            user_content: "修复冷恢复接力重试任务".into(),
+            user_content_sha256: sha256_hex("修复冷恢复接力重试任务".as_bytes()),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![replay_img],
+            source_user_item_id: Some("u-r2-p1-03".into()),
+        };
+
+        let committed = worker
+            .db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: src_thr.id.clone(),
+                    target_harness: HarnessKind::Agy,
+                    target_model_id: Some("gemini-4-neon-high".into()),
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::RateLimitRetry,
+                    handoff_mode: crate::model::HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: Some("u-r2-p1-03".into()),
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 96,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("冷恢复接力摘要".into()),
+                    append_user_message: None,
+                    pending_non_fact_body: Some("冷恢复非事实交接上下文正文".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: Some(replay_input),
+                },
+                now + 10,
+            )
+            .unwrap();
+        let tgt = committed.new_head_thread.clone();
+        let tgt_id = tgt.id.clone();
+
+        // Simulate cold restart right after handoff commit: memory map is completely empty!
+        worker.context_runtime.pending_handoff_carriers.clear();
+
+        let (pipe_r, pipe_w) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(pipe_r, std::io::sink());
+        let inst_id = client.client_instance_id().to_string();
+        worker.agy_clients.insert(tgt_id.clone(), client);
+        worker
+            .agy_session_ids
+            .insert(tgt_id.clone(), "native-agy-cold".into());
+        let mut t1_ids = HashSet::new();
+        t1_ids.insert(1);
+        worker.active_agy_turns.insert(
+            tgt_id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: t1_ids,
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now(),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 0,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+
+        let prep1 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "继续",
+                Some("native-agy-cold"),
+                None,
+                now + 15,
+            )
+            .unwrap();
+        assert!(prep1.wire_content.contains("冷恢复非事实交接上下文正文"));
+        assert!(prep1.wire_content.contains("修复冷恢复接力重试任务"));
+        let first_rec = prep1.staged_receipt.expect("handoff stages receipt");
+        let first_rid = first_rec.receipt_id.clone();
+
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tgt_id,
+                Some(first_rec),
+                Some("native-agy-cold"),
+                None,
+                None,
+                now + 16,
+            )
+            .unwrap();
+        // Overwrites `request_ref` on the dispatched receipt to `<inst>:1`.
+        worker.bind_in_flight_agy_prompt_identity(&tgt_id, &inst_id, 1, now + 17);
+
+        // Agy explicitly rejects initial prompt -> old receipt `failed`, fresh `staged` receipt
+        // bound to `edge_id` atomically created, AND memory carrier preserved!
+        worker.handle_agy_event(
+            tgt_id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-cold".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                message_id: None,
+                error: Some(HarnessError::new("ACP rejected cold-recovered prompt")),
+            },
+        );
+        assert_eq!(
+            worker
+                .db
+                .get_fact_delivery_receipt(&first_rid)
+                .unwrap()
+                .unwrap()
+                .state,
+            FactReceiptState::Failed,
+            "R2-P1-03: rejected attempt receipt must be marked failed"
+        );
+        assert!(
+            worker
+                .context_runtime
+                .pending_handoff_carriers
+                .contains_key(&tgt_id),
+            "R2-P1-03: cold-recovered carrier must be re-hydrated and preserved in memory after explicit rejection"
+        );
+
+        // Even after a SECOND cold restart (clearing memory completely), SQLite STILL recovers
+        // the handoff carrier & original replay input via the newly restaged `staged` receipt!
+        worker.context_runtime.pending_handoff_carriers.clear();
+        let recovered_db = worker
+            .db
+            .get_pending_staged_handoff_carrier(&tgt_id)
+            .unwrap()
+            .expect("R2-P1-03: fresh staged handoff receipt must keep carrier recoverable across crash");
+        assert_ne!(recovered_db.staged_receipt_id, first_rid);
+        assert_eq!(recovered_db.non_fact_body, "冷恢复非事实交接上下文正文");
+        assert!(recovered_db.replay_user_input.is_some());
+
+        let prep2 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "",
+                Some("native-agy-cold"),
+                None,
+                now + 20,
+            )
+            .unwrap();
+        assert!(
+            prep2.wire_content.contains("冷恢复非事实交接上下文正文"),
+            "R2-P1-03: retry after cold rejection must still carry handoff body"
+        );
+        assert!(
+            prep2.wire_content.contains("修复冷恢复接力重试任务"),
+            "R2-P1-03: retry after cold rejection must still carry replay user prompt"
+        );
+        assert_eq!(
+            prep2.recovered_images.as_ref().map(Vec::len),
+            Some(1),
+            "R2-P1-03: retry after cold rejection must still carry replay images"
+        );
+
+        // Conversely, an `unknown` transport error MUST NOT restage or allow auto-replay!
+        let second_rec = prep2.staged_receipt.unwrap();
+        let mut t2_ids = HashSet::new();
+        t2_ids.insert(2);
+        worker.active_agy_turns.insert(
+            tgt_id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: t2_ids,
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now(),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 0,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tgt_id,
+                Some(second_rec),
+                Some("native-agy-cold"),
+                None,
+                None,
+                now + 21,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&tgt_id, &inst_id, 2, now + 22);
+        worker.handle_agy_event(
+            tgt_id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 2,
+                session_id: "native-agy-cold".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                message_id: None,
+                error: Some(HarnessError::new("broken pipe")),
+            },
+        );
+        assert!(
+            !worker
+                .context_runtime
+                .pending_handoff_carriers
+                .contains_key(&tgt_id),
+            "R2-P1-03: unknown acceptance must drop memory carrier"
+        );
+        assert!(
+            worker
+                .db
+                .get_pending_staged_handoff_carrier(&tgt_id)
+                .unwrap()
+                .is_none(),
+            "R2-P1-03: unknown acceptance must NEVER restage a staged handoff receipt"
+        );
+        drop(pipe_w);
+    }
+}
+
+/// GPT R-2 P1-04: Codex startup reconciliation for a persisted `unknown` receipt MUST NOT falsely
+/// confirm an older completed same-text turn (e.g. "继续") when neither `expected_turn_id` nor
+/// `receipt_id` appears in `thread/read`.
+#[test]
+fn wo160_gpt_r2_p1_04_codex_startup_unknown_never_confirms_older_same_text_turn() {
+    let dir = temp_test_dir("r2-p1-04-codex-same-text");
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let now = 1_700_000_000_000i64;
+
+    let codex_tid: String;
+    let rcpt_id = "fdr-r2-p1-04-new-attempt".to_string();
+    let del_id: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), now)
+            .unwrap();
+        let c_thr = db
+            .create_thread(
+                &proj.id,
+                "codex-same-text",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("native-codex-r2-p1-04"),
+                now + 1,
+            )
+            .unwrap();
+        codex_tid = c_thr.id.clone();
+
+        // Persist user message "继续" (same text as an older completed turn!).
+        db.upsert_transcript_item(
+            &codex_tid,
+            &TranscriptItem::user("u-r2-p1-04".into(), "继续".into(), "12:00".into()),
+            now + 2,
+        )
+        .unwrap();
+        // Add a brand-new pinned fact that was NEVER delivered in the older turn.
+        db.add_pinned_fact(
+            FactScopeKind::Thread,
+            Some(&codex_tid),
+            None,
+            FactKind::TaskConstraint,
+            "新必留约束：严禁误认旧回合",
+            None,
+            None,
+            now + 3,
+        )
+        .unwrap();
+        let eff = db
+            .compute_effective_context_set_for_thread(&codex_tid, Vec::new())
+            .unwrap();
+        db.stage_fact_delivery_receipt(
+            &StageFactReceiptParams {
+                receipt_id: Some(rcpt_id.clone()),
+                thread_id: codex_tid.clone(),
+                native_epoch: 1,
+                native_session_id: Some("native-codex-r2-p1-04".into()),
+                attempt_id: "att-r2-p1-04".into(),
+                connection_generation: Some(1),
+                compaction_generation: 0,
+                thread_facts_revision: eff.thread_facts_revision,
+                project_facts_revision: eff.project_facts_revision,
+                project_profile_revision: eff.project_profile_revision,
+                effective_digest: eff.effective_digest.clone(),
+                fact_ids: eff.active_fact_ids(),
+                payload_sha256: sha256_hex(b"r2-p1-04"),
+                payload_bytes: 48,
+                channel: "codex_user_envelope".into(),
+                request_ref: None,
+            },
+            now + 4,
+        )
+        .unwrap();
+        db.mark_fact_delivery_receipt_dispatched_for_attempt(
+            &rcpt_id,
+            "att-r2-p1-04",
+            Some("native-codex-r2-p1-04"),
+            Some(1),
+            None,
+            now + 5,
+        )
+        .unwrap();
+
+        let del = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:parent".into(),
+                request_id: "req-r2-p1-04".into(),
+                payload_hash: "h-r2-p1-04".into(),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 6,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut db, &del.id, Some(&codex_tid), now + 6).unwrap();
+        del_id = del.id;
+    }
+
+    // Mock Codex server returns ONLY an earlier completed turn with identical plain text "继续"
+    // (NO `fdr-r2-p1-04-new-attempt` receipt ID!).
+    let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+    let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+    let saw_turn_start = Arc::new(AtomicBool::new(false));
+    let saw_turn_start_srv = Arc::clone(&saw_turn_start);
+    let srv_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(c2s_r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            if method == "turn/start" {
+                saw_turn_start_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(id_val) = id {
+                let result = match method {
+                    "initialize" => serde_json::json!({}),
+                    "thread/read" => serde_json::json!({
+                        "thread": {
+                            "id": "native-codex-r2-p1-04",
+                            "turns": [{
+                                "id": "turn-older-same-text",
+                                "status": "completed",
+                                "durationMs": 300,
+                                "items": [
+                                    {
+                                        "id": "u-old-1",
+                                        "type": "userMessage",
+                                        "content": [{
+                                            "type": "text",
+                                            "text": "继续"
+                                        }]
+                                    },
+                                    {
+                                        "id": "a-old-1",
+                                        "type": "agentMessage",
+                                        "text": "上一轮已经完成"
+                                    }
+                                ]
+                            }]
+                        }
+                    }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({"jsonrpc": "2.0", "id": id_val, "result": result});
+                let _ = writeln!(s2c_w, "{resp}");
+                let _ = s2c_w.flush();
+            }
+            line.clear();
+        }
+    });
+
+    let codex_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Arc::new(move || {
+            let (r, w) = codex_slot.lock().unwrap().take().expect("codex client once");
+            Ok(CodexClient::from_io(r, w, None))
+        }),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    let mut saw_retry_prompt = false;
+    let mut saw_false_accepted = false;
+    let dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < dl && !saw_retry_prompt {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::DisconnectRetryPrompt { thread_id, .. } if thread_id == codex_tid => {
+                saw_retry_prompt = true;
+            }
+            CoreEvent::DisconnectRecoveryResolved {
+                thread_id,
+                accepted_by_native: true,
+                ..
+            } if thread_id == codex_tid => {
+                saw_false_accepted = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_false_accepted,
+        "R2-P1-04: older same-text turn MUST NEVER confirm new unknown receipt"
+    );
+    assert!(
+        saw_retry_prompt,
+        "R2-P1-04: unmatched unknown receipt must prompt manual retry/dismiss"
+    );
+    assert!(
+        !saw_turn_start.load(std::sync::atomic::Ordering::SeqCst),
+        "R2-P1-04: startup reconciliation must never auto-resend turn/start"
+    );
+    handle.shutdown_sync();
+    let _ = srv_handle.join();
+
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    assert_eq!(
+        db_check
+            .get_fact_delivery_receipt(&rcpt_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FactReceiptState::Failed,
+        "R2-P1-04: unmatched unknown receipt must NOT become Accepted"
+    );
+    assert_eq!(
+        db_check
+            .get_thread_context_state(&codex_tid)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        ContextDeliveryStatus::Pending,
+        "R2-P1-04: unsent pinned fact MUST remain Pending (not falsely Synced)"
+    );
+    assert_ne!(
+        get_delegation(&db_check, &del_id).unwrap().unwrap().phase,
+        DelegationPhase::Succeeded,
+        "R2-P1-04: linked delegation MUST NEVER settle Succeeded from older same-text turn"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GPT R-2 P1-05: Pi & Agy structured native JSONL reconciliation respects turn boundaries and
+/// never classifies error/aborted/tool-call/thinking-only/later-turn entries as `Succeeded`.
+#[test]
+fn wo160_gpt_r2_p1_05_pi_and_agy_structured_native_reconciliation_outcomes() {
+    let dir = temp_test_dir("r2-p1-05-structured-reconcile");
+    let fake_home = dir.join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let (mut worker, base_thr, now) = agy::agy_worker_with_active_turn();
+    worker.agy_native_home = Some(fake_home.clone());
+    let ws_id = base_thr.workspace_id.clone();
+
+    let run_pi_case = |worker: &mut CoreWorker,
+                       tag: &str,
+                       jsonl_lines: &[String],
+                       expected_phase: DelegationPhase,
+                       ts: i64| {
+        let thr = worker
+            .db
+            .create_thread(
+                &ws_id,
+                &format!("pi-{tag}"),
+                HarnessKind::Pi,
+                None,
+                None,
+                Some(&format!("pi-sid-{tag}")),
+                ts,
+            )
+            .unwrap();
+        let sfile = dir.join(format!("pi-{tag}.jsonl"));
+        std::fs::write(&sfile, jsonl_lines.join("\n")).unwrap();
+        worker
+            .db
+            .update_thread_native_session_file(&thr.id, Some(&sfile.to_string_lossy()), ts + 1)
+            .unwrap();
+        let rid = format!("fdr-pi-{tag}");
+        worker
+            .db
+            .ensure_thread_context_state(&thr.id, ts + 1)
+            .unwrap();
+        worker
+            .db
+            .stage_fact_delivery_receipt(
+                &StageFactReceiptParams {
+                    receipt_id: Some(rid.clone()),
+                    thread_id: thr.id.clone(),
+                    native_epoch: 1,
+                    native_session_id: Some(format!("pi-sid-{tag}")),
+                    attempt_id: format!("att-pi-{tag}"),
+                    connection_generation: None,
+                    compaction_generation: 0,
+                    thread_facts_revision: 0,
+                    project_facts_revision: 0,
+                    project_profile_revision: 0,
+                    effective_digest: format!("dig-pi-{tag}"),
+                    fact_ids: Vec::new(),
+                    payload_sha256: sha256_hex(tag.as_bytes()),
+                    payload_bytes: 16,
+                    channel: "pi_user_envelope".into(),
+                    request_ref: None,
+                },
+                ts + 2,
+            )
+            .unwrap();
+        worker
+            .db
+            .mark_fact_delivery_receipt_dispatched_for_attempt(
+                &rid,
+                &format!("att-pi-{tag}"),
+                Some(&format!("pi-sid-{tag}")),
+                None,
+                None,
+                ts + 3,
+            )
+            .unwrap();
+        worker
+            .db
+            .mark_fact_delivery_receipt_unknown(&rid, ts + 4)
+            .unwrap();
+        let rec = worker
+            .db
+            .get_fact_delivery_receipt(&rid)
+            .unwrap()
+            .unwrap();
+        let del = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:p".into(),
+                request_id: format!("req-pi-{tag}"),
+                payload_hash: format!("h-pi-{tag}"),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: ws_id.clone(),
+                harness: HarnessKind::Pi,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            ts + 5,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut worker.db, &del.id, Some(&thr.id), ts + 5).unwrap();
+
+        worker.reconcile_startup_unknown_receipts(vec![rec], ts + 6);
+        assert_eq!(
+            worker
+                .db
+                .get_fact_delivery_receipt(&rid)
+                .unwrap()
+                .unwrap()
+                .state,
+            FactReceiptState::Accepted,
+            "R2-P1-05 Pi ({tag}): accepted user receipt must reconcile to Accepted"
+        );
+        assert_eq!(
+            get_delegation(&worker.db, &del.id).unwrap().unwrap().phase,
+            expected_phase,
+            "R2-P1-05 Pi ({tag}): unexpected delegation phase"
+        );
+    };
+
+    // Pi Case 1: stopReason == "error" -> Failed (NEVER Succeeded)
+    run_pi_case(
+        &mut worker,
+        "error",
+        &[
+            r#"{"type":"session","version":3,"id":"pi-sid-error","cwd":"/tmp"}"#.into(),
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"[Pocket4D:ctx v=1 receipt=fdr-pi-error kind=pi_user_envelope]\nctx\n[/Pocket4D:ctx]\n\ntask"}]}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"partial"}],"stopReason":"error","errorMessage":"upstream 500"}}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 100,
+    );
+
+    // Pi Case 2: stopReason == "aborted" -> Cancelled (NEVER Succeeded)
+    run_pi_case(
+        &mut worker,
+        "aborted",
+        &[
+            r#"{"type":"session","version":3,"id":"pi-sid-aborted","cwd":"/tmp"}"#.into(),
+            r#"{"type":"message","message":{"role":"user","content":"receipt=fdr-pi-aborted task"}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"stopping"}],"stopReason":"aborted"}}"#.into(),
+        ],
+        DelegationPhase::Cancelled,
+        now + 200,
+    );
+
+    // Pi Case 3: intermediate toolUse followed by a LATER user turn's clean "stop" -> turn boundary respected (Failed, NEVER Succeeded)!
+    run_pi_case(
+        &mut worker,
+        "tool-then-next-turn",
+        &[
+            r#"{"type":"session","version":3,"id":"pi-sid-tool-then-next-turn","cwd":"/tmp"}"#.into(),
+            r#"{"type":"message","message":{"role":"user","content":"receipt=fdr-pi-tool-then-next-turn task"}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc1","name":"read"}],"stopReason":"toolUse"}}"#.into(),
+            r#"{"type":"message","message":{"role":"user","content":"unrelated follow-up turn"}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"later turn ok"}],"stopReason":"stop"}}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 300,
+    );
+
+    // Pi Case 4: toolUse -> toolResult -> final clean "stop" within SAME turn -> Succeeded!
+    run_pi_case(
+        &mut worker,
+        "clean-stop",
+        &[
+            r#"{"type":"session","version":3,"id":"pi-sid-clean-stop","cwd":"/tmp"}"#.into(),
+            r#"{"type":"message","message":{"role":"user","content":"receipt=fdr-pi-clean-stop task"}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc1","name":"read"}],"stopReason":"toolUse"}}"#.into(),
+            r#"{"type":"message","message":{"role":"toolResult","content":"ok"}}"#.into(),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}"#.into(),
+        ],
+        DelegationPhase::Succeeded,
+        now + 400,
+    );
+
+    let run_agy_case = |worker: &mut CoreWorker,
+                        tag: &str,
+                        jsonl_lines: &[String],
+                        expected_phase: DelegationPhase,
+                        ts: i64| {
+        let sid = format!("agy-sid-{tag}");
+        let thr = worker
+            .db
+            .create_thread(
+                &ws_id,
+                &format!("agy-{tag}"),
+                HarnessKind::Agy,
+                None,
+                None,
+                Some(&sid),
+                ts,
+            )
+            .unwrap();
+        let logs_dir = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(logs_dir.join("transcript_full.jsonl"), jsonl_lines.join("\n")).unwrap();
+        let rid = format!("fdr-agy-{tag}");
+        worker
+            .db
+            .ensure_thread_context_state(&thr.id, ts + 1)
+            .unwrap();
+        worker
+            .db
+            .stage_fact_delivery_receipt(
+                &StageFactReceiptParams {
+                    receipt_id: Some(rid.clone()),
+                    thread_id: thr.id.clone(),
+                    native_epoch: 1,
+                    native_session_id: Some(sid.clone()),
+                    attempt_id: format!("att-agy-{tag}"),
+                    connection_generation: None,
+                    compaction_generation: 0,
+                    thread_facts_revision: 0,
+                    project_facts_revision: 0,
+                    project_profile_revision: 0,
+                    effective_digest: format!("dig-agy-{tag}"),
+                    fact_ids: Vec::new(),
+                    payload_sha256: sha256_hex(tag.as_bytes()),
+                    payload_bytes: 16,
+                    channel: "agy_user_envelope".into(),
+                    request_ref: Some("inst:1".into()),
+                },
+                ts + 2,
+            )
+            .unwrap();
+        worker
+            .db
+            .mark_fact_delivery_receipt_dispatched_for_attempt(
+                &rid,
+                &format!("att-agy-{tag}"),
+                Some(&sid),
+                None,
+                Some("inst:1"),
+                ts + 3,
+            )
+            .unwrap();
+        worker
+            .db
+            .mark_fact_delivery_receipt_unknown(&rid, ts + 4)
+            .unwrap();
+        let rec = worker
+            .db
+            .get_fact_delivery_receipt(&rid)
+            .unwrap()
+            .unwrap();
+        let del = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:p".into(),
+                request_id: format!("req-agy-{tag}"),
+                payload_hash: format!("h-agy-{tag}"),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: ws_id.clone(),
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            ts + 5,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut worker.db, &del.id, Some(&thr.id), ts + 5).unwrap();
+
+        worker.reconcile_startup_unknown_receipts(vec![rec], ts + 6);
+        assert_eq!(
+            worker
+                .db
+                .get_fact_delivery_receipt(&rid)
+                .unwrap()
+                .unwrap()
+                .state,
+            FactReceiptState::Accepted,
+            "R2-P1-05 Agy ({tag}): accepted user receipt must reconcile to Accepted"
+        );
+        assert_eq!(
+            get_delegation(&worker.db, &del.id).unwrap().unwrap().phase,
+            expected_phase,
+            "R2-P1-05 Agy ({tag}): unexpected delegation phase"
+        );
+    };
+
+    // Agy Case 1: thinking-only PLANNER_RESPONSE (no visible content) -> Failed (NEVER Succeeded)
+    run_agy_case(
+        &mut worker,
+        "thinking-only",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"[Pocket4D:ctx v=1 receipt=fdr-agy-thinking-only kind=agy_user_envelope]\nctx\n[/Pocket4D:ctx]\n\ntask"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"analyzing codebase..."}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 500,
+    );
+
+    // Agy Case 2: tool-call PLANNER_RESPONSE (via truncated_fields) followed by a LATER user turn's DONE -> turn boundary respected (Failed, NEVER Succeeded)!
+    run_agy_case(
+        &mut worker,
+        "tool-then-next-turn",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-tool-then-next-turn task"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"checking files","truncated_fields":["tool_calls"]}"#.into(),
+            r#"{"step_index":2,"type":"USER_INPUT","content":"new user turn"}"#.into(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"new turn complete"}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 600,
+    );
+
+    // Agy Case 3: ERROR_MESSAGE after intermediate PLANNER_RESPONSE -> Failed (NEVER Succeeded)
+    run_agy_case(
+        &mut worker,
+        "error-msg",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-error-msg task"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"trying..."}"#.into(),
+            r#"{"step_index":2,"type":"ERROR_MESSAGE","error":"quota exceeded"}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 700,
+    );
+
+    // Agy Case 4: intermediate thinking/tool step followed by clean terminal DONE PLANNER_RESPONSE in SAME turn -> Succeeded!
+    run_agy_case(
+        &mut worker,
+        "clean-done",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-clean-done task"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"inspecting","tool_calls":[{"name":"read_file"}]}"#.into(),
+            r#"{"step_index":2,"type":"TOOL_RESULT","content":"file contents"}"#.into(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成全部修复。"}"#.into(),
+        ],
+        DelegationPhase::Succeeded,
+        now + 800,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

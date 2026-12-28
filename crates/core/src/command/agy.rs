@@ -3695,13 +3695,20 @@ impl CoreWorker {
                     if aborted.is_empty() {
                         self.agy_aborted_prompt_ids.remove(&local_tid);
                     }
-                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                    let settled_initial = self.settle_agy_in_flight_receipt_on_prompt_error(
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
                         false,
                         now,
                     );
+                    if settled_initial {
+                        let _ = self.revert_in_flight_watch_wake_to_pending(
+                            &local_tid,
+                            "agy 回合已取消",
+                            now,
+                        );
+                    }
                     return;
                 }
 
@@ -3710,26 +3717,54 @@ impl CoreWorker {
                 {
                     return;
                 }
-                // WO-160 (P1-02): Settle the staged Agy receipt strictly on real ACP response for
-                // the owning `(client_instance_id, initial_request_id)` BEFORE intermediate steer
-                // early returns; a concurrent steer `request_id` is strictly a no-op here.
+                // WO-160 (P1-02, R2-P1-02): Settle the staged Agy receipt strictly on real ACP
+                // response for the owning `(client_instance_id, initial_request_id)` BEFORE
+                // intermediate steer early returns; also release/recover any deferred parent
+                // Watch wake so an explicit ACP rejection never leaves `in_flight_watch_wakes`
+                // stuck busy, and an unknown transport error transitions it to `Undeliverable`.
+                let mut initial_unknown_acceptance = false;
                 if let Some(ref err) = error {
                     let is_unknown = is_unknown_acceptance_transport_error(err);
-                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                    let settled_initial = self.settle_agy_in_flight_receipt_on_prompt_error(
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
                         is_unknown,
                         now,
                     );
+                    if settled_initial {
+                        let err_msg = clean_diagnostic(&err.message);
+                        if is_unknown {
+                            initial_unknown_acceptance = true;
+                            self.mark_scheduled_run_unknown_acceptance(&local_tid);
+                            self.fail_in_flight_watch_wake_undeliverable(
+                                &local_tid,
+                                &err_msg,
+                                now,
+                            );
+                        } else {
+                            let _ = self.revert_in_flight_watch_wake_to_pending(
+                                &local_tid,
+                                &err_msg,
+                                now,
+                            );
+                        }
+                    }
                 } else if stop_reason == "cancelled" {
-                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                    let settled_initial = self.settle_agy_in_flight_receipt_on_prompt_error(
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
                         false,
                         now,
                     );
+                    if settled_initial {
+                        let _ = self.revert_in_flight_watch_wake_to_pending(
+                            &local_tid,
+                            "agy 回合已取消",
+                            now,
+                        );
+                    }
                 } else {
                     let workspace_id = self
                         .db
@@ -4167,24 +4202,38 @@ impl CoreWorker {
 
                 if let Some(mut err) = error {
                     err.message = clean_diagnostic(&err.message);
-                    self.evaluate_agy_turn_rate_limit(
-                        &local_tid,
-                        err.rpc_code,
-                        &err.message,
-                        now,
-                    );
-                    self.record_delegation_terminal_for_child(
-                        &local_tid,
-                        DelegationPhase::Failed,
-                        Some(&err.message),
-                        now,
-                    );
-                    self.on_target_thread_terminal(
-                        &local_tid,
-                        WatchTerminalOutcome::Failed,
-                        Some(&err.message),
-                        now,
-                    );
+                    if initial_unknown_acceptance {
+                        self.record_delegation_unknown_dispatch_for_child(
+                            &local_tid,
+                            &err.message,
+                            now,
+                        );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Interrupted,
+                            Some(&err.message),
+                            now,
+                        );
+                    } else {
+                        self.evaluate_agy_turn_rate_limit(
+                            &local_tid,
+                            err.rpc_code,
+                            &err.message,
+                            now,
+                        );
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Failed,
+                            Some(&err.message),
+                            now,
+                        );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Failed,
+                            Some(&err.message),
+                            now,
+                        );
+                    }
                     self.persist_and_emit_notice(
                         &local_tid,
                         "agy-turn-failed",

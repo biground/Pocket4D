@@ -1680,18 +1680,23 @@ impl CoreWorker {
         };
 
         let native_turns = parse_codex_thread_read_turns(&raw_thread);
-        let mut outcome = reconcile_disconnect_against_native_turns(&check, &native_turns);
-        if matches!(outcome, DisconnectReconcileOutcome::NotFound { .. })
-            && let Some(unk_rec) = self
-                .context_runtime
-                .pending_unknown_receipts
-                .get(&thread_id)
+        let outcome = if let Some(unk_rec) = self
+            .context_runtime
+            .pending_unknown_receipts
+            .get(&thread_id)
         {
+            // WO-160 (R2-P1-04): When reconciling a persisted `unknown` receipt, strictly match
+            // ONLY by confirmed native `turn_id` (`expected_turn_id` / `request_ref`) or the
+            // unique `receipt_id` embedded in the wire envelope — NEVER fall back to plain
+            // user-text equality (which would misidentify an earlier completed same-text turn
+            // such as "继续" as the current post-crash attempt).
             let receipt_needle = format!("receipt={}", unk_rec.receipt_id);
-            let mut known_ids = HashSet::new();
-            known_ids.insert(unk_rec.receipt_id.clone());
-            let display_prompt = check.display_prompt();
-            let display_trimmed = display_prompt.trim();
+            let expected_turn_id = check
+                .expected_turn_id
+                .as_deref()
+                .or(unk_rec.request_ref.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let matched_unknown = native_turns.iter().rev().find(|turn| {
                 let is_prior = check
                     .prior_turn_id
@@ -1700,29 +1705,34 @@ impl CoreWorker {
                 if is_prior {
                     return false;
                 }
+                if let Some(exp_tid) = expected_turn_id
+                    && turn.turn_id == exp_tid
+                {
+                    return true;
+                }
                 turn.user_prompt_texts.iter().any(|txt| {
-                    txt.contains(&receipt_needle)
-                        || txt.contains(&unk_rec.receipt_id)
-                        || (!display_trimmed.is_empty()
-                            && crate::context::strip_managed_context_envelope(
-                                txt,
-                                Some(&known_ids),
-                            )
-                            .clean_text
-                            .trim()
-                                == display_trimmed)
+                    txt.contains(&receipt_needle) || txt.contains(&unk_rec.receipt_id)
                 })
             });
             if let Some(turn) = matched_unknown {
-                outcome = DisconnectReconcileOutcome::AlreadyAccepted {
+                DisconnectReconcileOutcome::AlreadyAccepted {
                     matched_turn_id: turn.turn_id.clone(),
                     turn_status: turn.status,
                     missing_items: turn.syncable_transcript_items(),
                     duration_ms: turn.duration_ms,
                     error_message: turn.error_message.as_deref().map(clean_diagnostic),
-                };
+                }
+            } else {
+                DisconnectReconcileOutcome::NotFound {
+                    reason: format!(
+                        "Codex 原生记录中未找到与未确认回执（receipt={}）匹配的原生 turn_id 或回执标识；已禁止凭同文历史回合确认成功，请手动核对后重试或放弃",
+                        unk_rec.receipt_id
+                    ),
+                }
             }
-        }
+        } else {
+            reconcile_disconnect_against_native_turns(&check, &native_turns)
+        };
         match outcome {
             DisconnectReconcileOutcome::AlreadyAccepted {
                 matched_turn_id,

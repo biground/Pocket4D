@@ -3326,3 +3326,242 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// GPT R-2 P1-01: `create_readonly_review_child_thread_atomic` with `Some(brief_id)` uses
+/// `bound_delegation_id` (not non-existent `delegation_id`), succeeds for unbound or same-bound
+/// briefs, and rejects + rolls back when the brief is bound to a different delegation or revoked.
+#[test]
+fn wo160_gpt_r2_p1_01_atomic_review_thread_with_brief_binding() {
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = 1_700_000_000_000i64;
+    let ws = db
+        .open_or_create_project("C:/tmp/wo160-r2-p1-01", now)
+        .unwrap();
+    let parent_thr = db
+        .create_thread(&ws.id, "parent", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let exec_thr = db
+        .create_thread(
+            &ws.id,
+            "exec",
+            HarnessKind::Codex,
+            None,
+            None,
+            None,
+            now + 1,
+        )
+        .unwrap();
+
+    let mk_review_pair = |db: &mut WorkbenchDb, tag: &str, ts: i64| {
+        let exec_del = register_delegation(
+            db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent_thr.id),
+                request_id: format!("req-r2-p1-01-exec-{tag}"),
+                payload_hash: format!("h-exec-{tag}"),
+                parent_thread_id: Some(parent_thr.id.clone()),
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            ts,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        let rev_del = register_delegation(
+            db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent_thr.id),
+                request_id: format!("req-r2-p1-01-rev-{tag}"),
+                payload_hash: format!("h-rev-{tag}"),
+                parent_thread_id: Some(parent_thr.id.clone()),
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            ts + 1,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        let ver = db
+            .create_delegation_verification_baseline(
+                &CreateVerificationBaselineParams {
+                    execution_delegation_id: exec_del.id,
+                    execution_thread_id: exec_thr.id.clone(),
+                    execution_cwd: "C:/tmp/wo160-r2-p1-01".into(),
+                    execution_worktree_branch: None,
+                    execution_result_cursor_seq: 1,
+                    execution_result_item_id: format!("item-{tag}"),
+                    execution_result_sha256: format!("sha-{tag}"),
+                    execution_turn_ref: None,
+                    requirements_revision: 0,
+                    brief_id: None,
+                    brief_digest: None,
+                    workspace_content_fingerprint: format!("fp-{tag}"),
+                    actual_execution_model: None,
+                    require_distinct_model: false,
+                },
+                ts + 2,
+            )
+            .unwrap();
+        (rev_del, ver)
+    };
+
+    // Case 1: Unbound brief passed as `Some(brief_id)` binds atomically via `bound_delegation_id`.
+    let (rev_del_a, ver_a) = mk_review_pair(&mut db, "a", now + 10);
+    let brief_a = db
+        .create_delegation_brief(
+            &ws.id,
+            Some(&parent_thr.id),
+            "review",
+            "R2-P1-01 验收简报 A",
+            "核对只读验收绑定 SQL 字段",
+            &["必须写入 bound_delegation_id".into()],
+            now + 15,
+        )
+        .unwrap();
+    let origin_a = SubmitOrigin::Delegation {
+        request_id: rev_del_a.id.clone(),
+        parent_thread_id: parent_thr.id.clone(),
+    };
+    let (rev_thr_a, _, created_a) = db
+        .create_readonly_review_child_thread_atomic(
+            &ws.id,
+            "verify brief a",
+            HarnessKind::Codex,
+            Some("gpt-5.4"),
+            None,
+            &origin_a,
+            None,
+            Some(&ver_a.verification_id),
+            &rev_del_a.id,
+            Some(&brief_a.brief_id),
+            now + 16,
+        )
+        .expect("R2-P1-01: atomic review creation with Some(brief_id) MUST succeed");
+    assert!(created_a);
+    assert_eq!(
+        db.get_thread_capability_profile(&rev_thr_a.id).unwrap(),
+        Some(CapabilityProfile::ReadOnlyReview)
+    );
+    assert_eq!(
+        rev_thr_a.permission_mode.as_deref(),
+        Some(CODEX_MODE_READ_ONLY_STRICT)
+    );
+    let brief_a_after = db
+        .get_delegation_brief(&brief_a.brief_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        brief_a_after.bound_delegation_id.as_deref(),
+        Some(rev_del_a.id.as_str()),
+        "R2-P1-01: bound_delegation_id must match review delegation"
+    );
+    assert_eq!(
+        brief_a_after.child_thread_id.as_deref(),
+        Some(rev_thr_a.id.as_str()),
+        "R2-P1-01: child_thread_id must match created review thread"
+    );
+
+    // Case 2: Reusing a brief already bound to a DIFFERENT delegation MUST fail & roll back!
+    let (rev_del_b, ver_b) = mk_review_pair(&mut db, "b", now + 20);
+    let threads_before_conflict = db.list_threads_for_workspace(&ws.id).unwrap().len();
+    let origin_b = SubmitOrigin::Delegation {
+        request_id: rev_del_b.id.clone(),
+        parent_thread_id: parent_thr.id.clone(),
+    };
+    let conflict_err = db.create_readonly_review_child_thread_atomic(
+        &ws.id,
+        "verify brief conflict",
+        HarnessKind::Codex,
+        Some("gpt-5.4"),
+        None,
+        &origin_b,
+        None,
+        Some(&ver_b.verification_id),
+        &rev_del_b.id,
+        Some(&brief_a.brief_id),
+        now + 26,
+    );
+    assert!(
+        conflict_err.is_err(),
+        "R2-P1-01: brief already bound to another delegation must be rejected"
+    );
+    assert_eq!(
+        db.list_threads_for_workspace(&ws.id).unwrap().len(),
+        threads_before_conflict,
+        "R2-P1-01: conflicting brief must roll back review thread creation completely"
+    );
+    let brief_a_still = db
+        .get_delegation_brief(&brief_a.brief_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        brief_a_still.bound_delegation_id.as_deref(),
+        Some(rev_del_a.id.as_str())
+    );
+    assert_eq!(
+        brief_a_still.child_thread_id.as_deref(),
+        Some(rev_thr_a.id.as_str())
+    );
+
+    // Case 3: Pre-bound brief (from `authorize_and_bind_brief_for_delegation`) with matching
+    // `bound_delegation_id == rev_del_c.id` succeeds atomically and binds `child_thread_id`!
+    let (rev_del_c, ver_c) = mk_review_pair(&mut db, "c", now + 30);
+    let brief_c = db
+        .create_delegation_brief(
+            &ws.id,
+            Some(&parent_thr.id),
+            "review",
+            "R2-P1-01 预绑定简报 C",
+            "验证与 session.rs 预绑定流程完全兼容",
+            &["保持一致绑定".into()],
+            now + 35,
+        )
+        .unwrap();
+    db.authorize_and_bind_brief_for_delegation(
+        &brief_c.brief_id,
+        &ws.id,
+        &parent_thr.id,
+        Some(&rev_del_c.id),
+        now + 36,
+    )
+    .unwrap();
+    let origin_c = SubmitOrigin::Delegation {
+        request_id: rev_del_c.id.clone(),
+        parent_thread_id: parent_thr.id.clone(),
+    };
+    let (rev_thr_c, _, _) = db
+        .create_readonly_review_child_thread_atomic(
+            &ws.id,
+            "verify brief c",
+            HarnessKind::Codex,
+            Some("gpt-5.4"),
+            None,
+            &origin_c,
+            None,
+            Some(&ver_c.verification_id),
+            &rev_del_c.id,
+            Some(&brief_c.brief_id),
+            now + 37,
+        )
+        .expect("R2-P1-01: pre-bound matching brief must succeed atomically");
+    let brief_c_after = db
+        .get_delegation_brief(&brief_c.brief_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        brief_c_after.bound_delegation_id.as_deref(),
+        Some(rev_del_c.id.as_str())
+    );
+    assert_eq!(
+        brief_c_after.child_thread_id.as_deref(),
+        Some(rev_thr_c.id.as_str())
+    );
+}

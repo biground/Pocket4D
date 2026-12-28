@@ -738,6 +738,9 @@ impl CoreWorker {
             .map_err(|err| format!("读取会话上下文状态失败：{err}"))?;
 
         // Check in-memory carrier first, then crash-recovered persisted `staged` handoff carrier.
+        // WO-160 (R2-P1-03): Re-hydrate `pending_handoff_carriers` upon cold DB recovery so an
+        // explicit pre-accept rejection retains the carrier in memory alongside the atomically
+        // restaged DB `staged` receipt.
         let mem_carrier = self
             .context_runtime
             .pending_handoff_carriers
@@ -750,13 +753,19 @@ impl CoreWorker {
                 .get_pending_staged_handoff_carrier(&thread.id)
                 .ok()
                 .flatten()
-                .map(|persisted| PendingHandoffCarrier {
-                    edge_id: persisted.edge_id,
-                    non_fact_body: persisted.non_fact_body,
-                    target_window_tokens: persisted.target_window_tokens,
-                    replay_user_input: persisted.replay_user_input,
-                    initial_receipt_id: Some(persisted.staged_receipt_id),
-                    initial_effective_digest: Some(persisted.initial_effective_digest),
+                .map(|persisted| {
+                    let carrier = PendingHandoffCarrier {
+                        edge_id: persisted.edge_id,
+                        non_fact_body: persisted.non_fact_body,
+                        target_window_tokens: persisted.target_window_tokens,
+                        replay_user_input: persisted.replay_user_input,
+                        initial_receipt_id: Some(persisted.staged_receipt_id),
+                        initial_effective_digest: Some(persisted.initial_effective_digest),
+                    };
+                    self.context_runtime
+                        .pending_handoff_carriers
+                        .insert(thread.id.clone(), carrier.clone());
+                    carrier
                 }),
         };
 
@@ -1246,15 +1255,6 @@ impl CoreWorker {
             return false;
         }
         self.settle_in_flight_receipt_on_error(thread_id, is_unknown_acceptance, now);
-        if is_unknown_acceptance {
-            self.context_runtime.pending_handoff_carriers.remove(thread_id);
-        } else if let Some(carrier) = self
-            .context_runtime
-            .pending_handoff_carriers
-            .get_mut(thread_id)
-        {
-            carrier.initial_receipt_id = None;
-        }
         true
     }
 
@@ -1422,10 +1422,14 @@ impl CoreWorker {
         }
     }
 
-    /// Performs read-only native file inspection for Pi (`native_session_file` JSONL) or Agy
-    /// (`brain/<sid>/.system_generated/logs/transcript.jsonl`) to prove whether a persisted
-    /// `unknown` receipt reached the engine before crash (`WO-160` P1-03). Returns `true` iff
-    /// positive acceptance evidence was found and all linked records were settled.
+    /// Performs structured read-only native JSONL inspection for Pi (`native_session_file`) or
+    /// Agy (`brain/<sid>/.system_generated/logs/transcript[_full].jsonl`) to prove whether a
+    /// persisted `unknown` receipt reached the engine before crash AND strictly verify its
+    /// within-turn terminal outcome (`WO-160` P1-03, R2-P1-05).
+    ///
+    /// Returns `true` iff positive acceptance evidence for `rec.receipt_id` was found inside a
+    /// structured user entry and all linked records were settled without misclassifying
+    /// intermediate steps, error/aborted turns, or later turns as `Succeeded`.
     pub(super) fn reconcile_non_codex_unknown_receipt_from_native_files(
         &mut self,
         meta: &ThreadSummary,
@@ -1433,9 +1437,7 @@ impl CoreWorker {
         _last_user_prompt: &str,
         now: i64,
     ) -> bool {
-        let needle_quoted = format!("receipt={}", rec.receipt_id);
-        let needle_bare = rec.receipt_id.as_str();
-        let (matched_text, has_followup_assistant, evidence) = match meta.harness {
+        let (turn_outcome, evidence) = match meta.harness {
             HarnessKind::Pi => {
                 let Some(session_file) = self
                     .db
@@ -1448,31 +1450,17 @@ impl CoreWorker {
                 let Ok(raw) = std::fs::read_to_string(&session_file) else {
                     return false;
                 };
-                let mut found_idx = None;
-                let mut has_assistant_after = false;
-                for (idx, line) in raw.lines().enumerate() {
-                    if found_idx.is_none()
-                        && (line.contains(&needle_quoted) || line.contains(needle_bare))
-                    {
-                        found_idx = Some(idx);
-                    } else if found_idx.is_some()
-                        && (line.contains("\"role\":\"assistant\"")
-                            || line.contains("\"role\": \"assistant\""))
-                    {
-                        has_assistant_after = true;
-                    }
-                }
-                if found_idx.is_none() {
+                let Some(parsed_outcome) = parse_pi_jsonl_turn_outcome(&raw, &rec.receipt_id)
+                else {
                     return false;
-                }
+                };
                 let sid = rec
                     .native_session_id
                     .clone()
                     .or_else(|| meta.native_session_id.clone())
                     .unwrap_or_else(|| "pi-session".to_string());
                 (
-                    true,
-                    has_assistant_after,
+                    parsed_outcome,
                     NativeAcceptanceEvidence::Pi {
                         session_id: sid,
                         session_file,
@@ -1518,33 +1506,21 @@ impl CoreWorker {
                 let Ok(raw) = raw else {
                     return false;
                 };
-                let mut found_idx = None;
-                let mut has_assistant_after = false;
-                for (idx, line) in raw.lines().enumerate() {
-                    if found_idx.is_none()
-                        && (line.contains(&needle_quoted) || line.contains(needle_bare))
-                    {
-                        found_idx = Some(idx);
-                    } else if found_idx.is_some()
-                        && (line.contains("PLANNER_RESPONSE")
-                            || line.contains("\"role\":\"assistant\"")
-                            || line.contains("\"role\": \"assistant\""))
-                    {
-                        has_assistant_after = true;
-                    }
-                }
-                if found_idx.is_none() {
+                let native_status = self.agy_native_reader.read_conversation_status(&sid);
+                let Some(parsed_outcome) =
+                    parse_agy_jsonl_turn_outcome(&raw, &rec.receipt_id, native_status)
+                else {
                     return false;
-                }
+                };
                 let prompt_rpc_id = rec
                     .request_ref
                     .as_deref()
                     .and_then(|r| r.rsplit(':').next())
                     .and_then(|num| num.parse::<i64>().ok())
-                    .unwrap_or(0);
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1);
                 (
-                    true,
-                    has_assistant_after,
+                    parsed_outcome,
                     NativeAcceptanceEvidence::Agy {
                         session_id: sid,
                         prompt_rpc_id,
@@ -1554,27 +1530,41 @@ impl CoreWorker {
             HarnessKind::Codex => return false,
         };
 
-        if !matched_text {
-            return false;
-        }
-
         self.pending_disconnect_checks.remove(&meta.id);
         self.pending_disconnect_retries.remove(&meta.id);
         let _ = self.reconcile_pending_unknown_receipt_for_thread(&meta.id, true, now);
-        let (del_phase, watch_outcome, final_state, reason_opt) = if has_followup_assistant {
-            (
+        let (del_phase, watch_outcome, final_state, reason_opt, is_non_success) = match turn_outcome
+        {
+            NativeTurnReconcileOutcome::Succeeded => (
                 DelegationPhase::Succeeded,
                 WatchTerminalOutcome::Succeeded,
                 ThreadRunState::Completed,
                 None,
-            )
-        } else {
-            (
+                false,
+            ),
+            NativeTurnReconcileOutcome::Failed(err_msg) => (
+                DelegationPhase::Failed,
+                WatchTerminalOutcome::Failed,
+                ThreadRunState::Idle,
+                Some(err_msg),
+                true,
+            ),
+            NativeTurnReconcileOutcome::Cancelled(cancel_msg) => (
+                DelegationPhase::Cancelled,
+                WatchTerminalOutcome::Cancelled,
+                ThreadRunState::Idle,
+                Some(cancel_msg),
+                true,
+            ),
+            NativeTurnReconcileOutcome::AcceptedIncomplete => (
                 DelegationPhase::Failed,
                 WatchTerminalOutcome::Interrupted,
                 ThreadRunState::Idle,
-                Some("原生记录确认已受理该回合，但重启前未观察到完整助手终态（未自动重发）".to_string()),
-            )
+                Some(
+                    "原生记录确认已受理该回合，但未观察到完整成功终态（未自动重发）".to_string(),
+                ),
+                true,
+            ),
         };
         let _ = self.db.update_thread_state_and_metrics(
             &meta.id,
@@ -1587,10 +1577,16 @@ impl CoreWorker {
             state: final_state,
             turn_metrics: meta.turn_metrics.clone(),
         });
-        let notice_text = format!(
-            "启动只读核对已确认原生记录受理回执（receipt={}），已跳过重复发送。",
-            rec.receipt_id
-        );
+        let notice_text = match reason_opt.as_deref() {
+            Some(reason) => format!(
+                "启动只读核对已确认原生记录受理回执（receipt={}），已跳过重复发送；回合终态非成功：{reason}",
+                rec.receipt_id
+            ),
+            None => format!(
+                "启动只读核对已确认原生记录受理并完成回执（receipt={}），已跳过重复发送。",
+                rec.receipt_id
+            ),
+        };
         self.persist_and_emit_notice(
             &meta.id,
             "startup-unknown-accepted",
@@ -1602,7 +1598,7 @@ impl CoreWorker {
             accepted_by_native: true,
             message: notice_text,
         });
-        if !has_followup_assistant {
+        if is_non_success {
             self.mark_scheduled_run_unknown_acceptance(&meta.id);
         }
         self.reconcile_delegation_terminal_from_native_evidence(
@@ -1660,7 +1656,7 @@ impl CoreWorker {
             ReceiptConfirmOutcome::Accepted | ReceiptConfirmOutcome::AcceptedStale
         ) {
             self.context_runtime.pending_handoff_carriers.remove(thread_id);
-            if let Some(ref edge_id) = rec.handoff_edge_id {
+            if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
                 let _ = self.db.clear_thread_handoff_pending_carrier(edge_id);
             }
             if rec.clears_relay_excerpt {
@@ -1670,6 +1666,12 @@ impl CoreWorker {
     }
 
     /// Marks the active in-flight receipt for `thread_id` as `failed` or `unknown`.
+    ///
+    /// - When `is_unknown_acceptance == true`: transitions to `unknown` and drops the in-memory
+    ///   handoff carrier so no blind automatic resend can occur.
+    /// - When `is_unknown_acceptance == false` (explicit rejection): atomically transitions the
+    ///   rejected receipt to `failed` and, when bound to a persisted handoff edge, stages a fresh
+    ///   `staged` `handoff_bundle` receipt bound to `edge_id` (`WO-160` R2-P1-03).
     pub(super) fn settle_in_flight_receipt_on_error(
         &mut self,
         thread_id: &str,
@@ -1683,10 +1685,50 @@ impl CoreWorker {
             let _ = self
                 .db
                 .mark_fact_delivery_receipt_unknown(&rec.receipt_id, now);
+            self.context_runtime
+                .pending_handoff_carriers
+                .remove(thread_id);
+        } else if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
+            match self.db.fail_receipt_and_restage_handoff_carrier(
+                &rec.receipt_id,
+                thread_id,
+                edge_id,
+                now,
+            ) {
+                Ok(Some((new_rid, new_digest))) => {
+                    if let Some(carrier) = self
+                        .context_runtime
+                        .pending_handoff_carriers
+                        .get_mut(thread_id)
+                    {
+                        carrier.initial_receipt_id = Some(new_rid);
+                        carrier.initial_effective_digest = Some(new_digest);
+                    }
+                }
+                _ => {
+                    let _ = self
+                        .db
+                        .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+                    if let Some(carrier) = self
+                        .context_runtime
+                        .pending_handoff_carriers
+                        .get_mut(thread_id)
+                    {
+                        carrier.initial_receipt_id = None;
+                    }
+                }
+            }
         } else {
             let _ = self
                 .db
                 .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+            if let Some(carrier) = self
+                .context_runtime
+                .pending_handoff_carriers
+                .get_mut(thread_id)
+            {
+                carrier.initial_receipt_id = None;
+            }
         }
     }
 
@@ -1709,9 +1751,41 @@ impl CoreWorker {
         now: i64,
     ) {
         if let Some(rec) = staged_receipt {
-            let _ = self
-                .db
-                .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+            if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
+                match self.db.fail_receipt_and_restage_handoff_carrier(
+                    &rec.receipt_id,
+                    &thread.id,
+                    edge_id,
+                    now,
+                ) {
+                    Ok(Some((new_rid, new_digest))) => {
+                        if let Some(carrier) = self
+                            .context_runtime
+                            .pending_handoff_carriers
+                            .get_mut(&thread.id)
+                        {
+                            carrier.initial_receipt_id = Some(new_rid);
+                            carrier.initial_effective_digest = Some(new_digest);
+                        }
+                    }
+                    _ => {
+                        let _ = self
+                            .db
+                            .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+                        if let Some(carrier) = self
+                            .context_runtime
+                            .pending_handoff_carriers
+                            .get_mut(&thread.id)
+                        {
+                            carrier.initial_receipt_id = None;
+                        }
+                    }
+                }
+            } else {
+                let _ = self
+                    .db
+                    .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+            }
         }
         // WO-160 (P1-10): Any local preflight failure on a review thread MUST irreversibly settle
         // its pending verification as `unchecked` so it can never linger in `pending`.
@@ -1767,6 +1841,341 @@ impl CoreWorker {
             message: reason.to_string(),
         });
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeTurnReconcileOutcome {
+    Succeeded,
+    Failed(String),
+    Cancelled(String),
+    AcceptedIncomplete,
+}
+
+fn extract_structured_text_content(content: Option<&serde_json::Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for block in arr {
+        if matches!(
+            block.get("type").and_then(serde_json::Value::as_str),
+            Some("text" | "input_text" | "output_text")
+        ) && let Some(text) = block.get("text").and_then(serde_json::Value::as_str)
+            && !text.is_empty()
+        {
+            parts.push(text);
+        }
+    }
+    parts.join("\n")
+}
+
+/// Structurally parses a Pi JSONL session file to determine whether `receipt_id` was accepted as
+/// a user prompt AND strictly verifies its within-turn terminal outcome (`WO-160` R2-P1-05).
+///
+/// - Stops strictly at the next `role == "user"` entry (turn boundary).
+/// - Never treats `stopReason == "error"` / `"aborted"` / `"toolUse"`, `toolCall` blocks,
+///   non-empty `errorMessage`, or missing `stopReason` as `Succeeded`.
+fn parse_pi_jsonl_turn_outcome(raw: &str, receipt_id: &str) -> Option<NativeTurnReconcileOutcome> {
+    let needle_quoted = format!("receipt={receipt_id}");
+    let mut in_target_turn = false;
+    let mut outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let msg = if val.get("type").and_then(serde_json::Value::as_str) == Some("message") {
+            let Some(inner) = val.get("message").filter(|v| v.is_object()) else {
+                continue;
+            };
+            inner
+        } else if val.get("role").and_then(serde_json::Value::as_str).is_some() {
+            &val
+        } else {
+            continue;
+        };
+        let role = msg
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+
+        if !in_target_turn {
+            if role == "user" {
+                let text = extract_structured_text_content(msg.get("content"));
+                if text.contains(&needle_quoted) || text.contains(receipt_id) {
+                    in_target_turn = true;
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                }
+            }
+            continue;
+        }
+
+        match role {
+            "user" => break,
+            "toolResult" | "tool" => {
+                outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+            }
+            "assistant" => {
+                let stop_reason = msg
+                    .get("stopReason")
+                    .or_else(|| msg.get("stop_reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim);
+                let error_message = msg
+                    .get("errorMessage")
+                    .or_else(|| msg.get("error_message"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_tool_call = msg
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|b| {
+                            matches!(
+                                b.get("type").and_then(serde_json::Value::as_str),
+                                Some("toolCall" | "tool_call" | "toolUse" | "tool_use")
+                            )
+                        })
+                    });
+
+                if error_message.is_some()
+                    || stop_reason.is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    })
+                {
+                    outcome = NativeTurnReconcileOutcome::Failed(
+                        error_message
+                            .map(clean_diagnostic)
+                            .unwrap_or_else(|| "Pi 原生记录显示该回合以 error 结束".to_string()),
+                    );
+                } else if stop_reason.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("aborted")
+                        || s.eq_ignore_ascii_case("cancelled")
+                        || s.eq_ignore_ascii_case("canceled")
+                }) {
+                    outcome = NativeTurnReconcileOutcome::Cancelled(
+                        "Pi 原生记录显示该回合已中止".to_string(),
+                    );
+                } else if has_tool_call
+                    || stop_reason.is_some_and(|s| {
+                        s.eq_ignore_ascii_case("toolUse")
+                            || s.eq_ignore_ascii_case("tool_use")
+                            || s.eq_ignore_ascii_case("tool_calls")
+                    })
+                {
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                } else if stop_reason.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("stop")
+                        || s.eq_ignore_ascii_case("end_turn")
+                        || s.eq_ignore_ascii_case("length")
+                }) {
+                    outcome = NativeTurnReconcileOutcome::Succeeded;
+                } else {
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    in_target_turn.then_some(outcome)
+}
+
+/// Structurally parses an Agy `transcript[_full].jsonl` file to determine whether `receipt_id`
+/// was accepted as a `USER_INPUT` AND strictly verifies its within-turn terminal outcome
+/// (`WO-160` R2-P1-05).
+///
+/// - Stops strictly at the next `USER_INPUT` (turn boundary).
+/// - Treats `ERROR_MESSAGE`, error/cancelled `PLANNER_RESPONSE`, thinking-only `PLANNER_RESPONSE`
+///   (empty visible `content`), tool-calling `PLANNER_RESPONSE` (including `truncated_fields`
+///   containing `tool_calls`), or trailing tool steps as non-success (`Failed` / `Cancelled` /
+///   `AcceptedIncomplete`), NEVER `Succeeded`.
+fn parse_agy_jsonl_turn_outcome(
+    raw: &str,
+    receipt_id: &str,
+    native_status: AgyNativeStatus,
+) -> Option<NativeTurnReconcileOutcome> {
+    let needle_quoted = format!("receipt={receipt_id}");
+    let mut in_target_turn = false;
+    let mut saw_later_user_turn = false;
+    let mut outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let entry_type = val
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim);
+        let role = val
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim);
+        let is_user_entry = matches!(entry_type, Some("USER_INPUT"))
+            || (entry_type.is_none() && role == Some("user"));
+
+        if !in_target_turn {
+            if is_user_entry {
+                let text = extract_structured_text_content(val.get("content"));
+                if text.contains(&needle_quoted) || text.contains(receipt_id) {
+                    in_target_turn = true;
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                }
+            }
+            continue;
+        }
+
+        if is_user_entry {
+            saw_later_user_turn = true;
+            break;
+        }
+
+        match entry_type {
+            Some("ERROR_MESSAGE") => {
+                let err_raw = val
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| extract_structured_text_content(val.get("content")));
+                let err_msg = if err_raw.trim().is_empty() {
+                    "Agy 原生记录显示该回合以 ERROR_MESSAGE 结束".to_string()
+                } else {
+                    clean_diagnostic(&err_raw)
+                };
+                outcome = NativeTurnReconcileOutcome::Failed(err_msg);
+            }
+            Some("PLANNER_RESPONSE") => {
+                let status = val
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim);
+                let stop_reason = val
+                    .get("stop_reason")
+                    .or_else(|| val.get("stopReason"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim);
+                let err_field = val
+                    .get("error")
+                    .or_else(|| val.get("error_message"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_truncated_tool_calls = val
+                    .get("truncated_fields")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| {
+                            matches!(
+                                v.as_str(),
+                                Some("tool_calls" | "toolCalls" | "function_calls")
+                            )
+                        })
+                    });
+                let has_tool_calls = has_truncated_tool_calls
+                    || val
+                        .get("tool_calls")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    || val
+                        .get("toolCalls")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    || val
+                        .get("function_calls")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    || val
+                        .get("has_tool_calls")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                let visible_content = extract_structured_text_content(val.get("content"));
+
+                if err_field.is_some()
+                    || status.is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    })
+                    || stop_reason.is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    })
+                {
+                    outcome = NativeTurnReconcileOutcome::Failed(
+                        err_field
+                            .map(clean_diagnostic)
+                            .unwrap_or_else(|| "Agy 原生记录显示该回合执行失败".to_string()),
+                    );
+                } else if status.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("cancelled")
+                        || s.eq_ignore_ascii_case("canceled")
+                        || s.eq_ignore_ascii_case("aborted")
+                }) || stop_reason.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("cancelled")
+                        || s.eq_ignore_ascii_case("canceled")
+                        || s.eq_ignore_ascii_case("aborted")
+                }) {
+                    outcome = NativeTurnReconcileOutcome::Cancelled(
+                        "Agy 原生记录显示该回合已取消".to_string(),
+                    );
+                } else if has_tool_calls
+                    || stop_reason.is_some_and(|s| {
+                        !(s.eq_ignore_ascii_case("end_turn")
+                            || s.eq_ignore_ascii_case("stop")
+                            || s.eq_ignore_ascii_case("completed")
+                            || s.eq_ignore_ascii_case("length"))
+                    })
+                    || status.is_some_and(|s| {
+                        !(s.eq_ignore_ascii_case("done")
+                            || s.eq_ignore_ascii_case("completed")
+                            || s.eq_ignore_ascii_case("end_turn")
+                            || s.eq_ignore_ascii_case("stop"))
+                    })
+                    || visible_content.trim().is_empty()
+                {
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                } else {
+                    outcome = NativeTurnReconcileOutcome::Succeeded;
+                }
+            }
+            Some(other) => {
+                // Any subsequent non-metadata step (tool call / command / file step) after an
+                // earlier planner response proves the turn had not yet reached a final answer.
+                let is_benign_meta = other.eq_ignore_ascii_case("CHECKPOINT")
+                    || other.eq_ignore_ascii_case("USAGE")
+                    || other.eq_ignore_ascii_case("METRICS");
+                if !is_benign_meta && outcome == NativeTurnReconcileOutcome::Succeeded {
+                    outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+                }
+            }
+            None => {}
+        }
+    }
+
+    if in_target_turn
+        && !saw_later_user_turn
+        && native_status == AgyNativeStatus::Running
+        && outcome == NativeTurnReconcileOutcome::Succeeded
+    {
+        outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
+    }
+
+    in_target_turn.then_some(outcome)
 }
 
 fn strip_deleted_project_lines_from_relay_excerpt(excerpt: &str) -> String {

@@ -1529,4 +1529,126 @@ impl WorkbenchDb {
         )?;
         Ok(rows > 0)
     }
+
+    /// Atomically marks an explicitly rejected handoff receipt as `failed` and stages a fresh
+    /// `staged` `handoff_bundle` receipt anchored to `edge_id` (`WO-160` R2-P1-03).
+    ///
+    /// Guarantees that even after cold crash recovery followed by an explicit engine rejection
+    /// (where the rejected receipt's `request_ref` may have been bound to an ACP request identity),
+    /// both in-memory retries and subsequent crash restarts retain a recoverable `staged` carrier.
+    /// Returns `Ok(None)` without restaging if the handoff edge no longer has a pending body or
+    /// already has an `unknown`/`accepted`/`accepted_stale` receipt.
+    pub fn fail_receipt_and_restage_handoff_carrier(
+        &mut self,
+        failed_receipt_id: &str,
+        thread_id: &str,
+        edge_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "UPDATE fact_delivery_receipts
+             SET state = 'failed',
+                 updated_at_ms = ?1
+             WHERE receipt_id = ?2
+               AND state IN ('staged', 'dispatched')",
+            params![now_ms, failed_receipt_id],
+        )?;
+
+        let blocked_count: i64 = tx.query_row(
+            "SELECT COUNT(*)
+             FROM fact_delivery_receipts
+             WHERE thread_id = ?1
+               AND channel = 'handoff_bundle'
+               AND state IN ('unknown', 'accepted', 'accepted_stale')
+               AND (
+                   request_ref = ?2
+                   OR created_at_ms >= COALESCE(
+                       (SELECT created_at_ms FROM thread_handoffs WHERE id = ?2),
+                       0
+                   )
+               )",
+            params![thread_id, edge_id],
+            |row| row.get(0),
+        )?;
+        if blocked_count > 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let pending_body: Option<String> = tx
+            .query_row(
+                "SELECT pending_non_fact_body
+                 FROM thread_handoffs
+                 WHERE id = ?1
+                   AND to_thread_id = ?2
+                   AND pending_non_fact_body IS NOT NULL",
+                params![edge_id, thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(body) = pending_body else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let ctx_row: Option<(i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT native_epoch, native_session_id, compaction_generation
+                 FROM thread_context_states
+                 WHERE thread_id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (native_epoch, native_sid, comp_gen) = ctx_row.unwrap_or((1, None, 0));
+
+        let eff_set = crate::store::context::compute_effective_context_set_in_conn(
+            &tx,
+            thread_id,
+            Vec::new(),
+        )?;
+        let fact_ids_json = serde_json::to_string(&eff_set.active_fact_ids())?;
+        let new_rid = next_unique_id("handoff", now_ms);
+        let new_attempt_id = next_unique_id("att", now_ms);
+        let body_sha = crate::peer::sha256_hex(body.as_bytes());
+        tx.execute(
+            "INSERT INTO fact_delivery_receipts (
+                receipt_id, thread_id, native_epoch, native_session_id,
+                attempt_id, connection_generation, compaction_generation,
+                thread_facts_revision, project_facts_revision, project_profile_revision,
+                effective_digest, fact_ids_json, payload_sha256, payload_bytes,
+                channel, request_ref, native_message_id, state, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, NULL, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                'handoff_bundle', ?14, NULL, 'staged', ?15, ?15
+             )",
+            params![
+                &new_rid,
+                thread_id,
+                native_epoch,
+                native_sid,
+                &new_attempt_id,
+                comp_gen,
+                eff_set.thread_facts_revision,
+                eff_set.project_facts_revision,
+                eff_set.project_profile_revision,
+                &eff_set.effective_digest,
+                &fact_ids_json,
+                &body_sha,
+                i64::try_from(body.len()).unwrap_or(i64::MAX),
+                edge_id,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some((new_rid, eff_set.effective_digest)))
+    }
 }
