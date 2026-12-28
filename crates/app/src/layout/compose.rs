@@ -2104,7 +2104,7 @@ impl WorkbenchShell {
             model_id,
             model_label,
             thinking_level,
-            handoff_mode: workbench_core::model::HandoffMode::FreshSession,
+            handoff_mode: workbench_core::model::HandoffMode::FreshThread,
             has_earlier_session: false,
             from_rate_limit_partial: None,
         });

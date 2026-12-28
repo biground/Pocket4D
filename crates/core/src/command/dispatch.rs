@@ -1546,7 +1546,7 @@ impl CoreWorker {
                         for (tid, harness, native_sid) in &affected_threads {
                             let _ = crate::context::remove_pi_sidecar_files_for_thread(&data_dir, tid);
                             if *harness == HarnessKind::Codex
-                                && let Some(ref sid) = native_sid
+                                && let Some(sid) = native_sid
                             {
                                 self.attached_native_threads.remove(sid);
                             }

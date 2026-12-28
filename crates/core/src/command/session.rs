@@ -1134,7 +1134,7 @@ impl CoreWorker {
             child_thread.permission_mode =
                 Some(crate::model::CODEX_MODE_READ_ONLY_STRICT.to_string());
             if let Some((ref locked_cwd, ref locked_branch)) = review_locked_cwd
-                && let Some(ref b) = locked_branch
+                && let Some(b) = locked_branch
             {
                 let _ = self
                     .db
