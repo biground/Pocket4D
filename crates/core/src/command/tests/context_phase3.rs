@@ -2622,6 +2622,19 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
     {
         let mut db = WorkbenchDb::open_in_memory().unwrap();
         let now = 1_700_000_000_000i64;
+        db.set_global_delegation_routes(
+            &GlobalDelegationRoutes {
+                review_mode: DelegationReviewMode::IndependentReadOnly,
+                review: DelegationRouteSpec {
+                    harness: Some(HarnessKind::Codex),
+                    model_id: Some("gpt-5.4".into()),
+                    thinking_level: None,
+                },
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
         let ws_a = db.open_or_create_project("C:/tmp/wo160-p1-08-a", now).unwrap();
         let ws_b = db.open_or_create_project("C:/tmp/wo160-p1-08-b", now + 1).unwrap();
         let parent_a = db

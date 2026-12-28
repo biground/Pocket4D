@@ -2427,6 +2427,7 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
             )
             .unwrap();
         let ctid = codex_thr.id.clone();
+        worker.long_session_enabled_threads.insert(ctid.clone());
 
         // P1-06: Update gate rejects >4096 B too; seed legacy oversized facts via SQL so
         // `drain_thread_mailbox_on_idle` hits preflight failure and MUST retain FIFO mailbox!
@@ -2502,7 +2503,6 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
             &TurnMetrics::empty(),
             now + 27,
         );
-        worker.long_session_enabled_threads.insert(ctid.clone());
 
         // P1-07(a): Codex disconnect during active compaction (NO active turn!) clears
         // `auto_compacting` and drains queued mailbox!
