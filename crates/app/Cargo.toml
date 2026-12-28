@@ -16,6 +16,8 @@ gpui-base.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 gpui-platform.workspace = true
+image.workspace = true
+latex-rust.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-platform = { workspace = true, features = ["wayland", "x11"] }

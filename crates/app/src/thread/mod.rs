@@ -5,6 +5,7 @@
 
 pub mod annotations;
 pub mod handoff;
+pub mod math;
 pub mod prompt_rail;
 pub mod table;
 pub mod watch_notice;
@@ -7259,12 +7260,10 @@ fn render_user_message(
                         .style(theme.markdown_text_view_style())
                         .inline_code_style(theme.inline_code_text_view_style())
                         .on_link_click(transcript_link_handler(shell.clone(), false));
-                    if table::text_may_contain_table(body) {
-                        tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
-                            item_id.to_string(),
-                            false,
-                            shell.clone(),
-                        ));
+                    if let Some(exts) =
+                        transcript_markdown_extensions(item_id, body, false, shell.clone())
+                    {
+                        tv = tv.markdown_extensions(exts);
                     }
                     let is_folded = fold_stats.is_some() && !effectively_expanded;
                     let body_block = div()
@@ -8311,6 +8310,41 @@ fn render_evidence_chips(
         }))
 }
 
+fn transcript_markdown_extensions(
+    item_id: &str,
+    raw_content: &str,
+    allow_anchor_links: bool,
+    shell: WeakEntity<WorkbenchShell>,
+) -> Option<gpui_component::text::MarkdownExtensions> {
+    let has_table = table::text_may_contain_table(raw_content);
+    let has_math = math::may_contain_latex_math(raw_content);
+    match (has_table, has_math) {
+        (false, false) => None,
+        (true, false) => Some(table::transcript_table_markdown_extensions(
+            item_id.to_string(),
+            allow_anchor_links,
+            shell,
+        )),
+        (false, true) => Some(math::transcript_math_markdown_extensions(
+            item_id.to_string(),
+            Some(shell),
+        )),
+        (true, true) => {
+            let exts = table::transcript_table_markdown_extensions(
+                item_id.to_string(),
+                allow_anchor_links,
+                shell.clone(),
+            )
+            .parser_revision(math::WORKBENCH_TABLE_AND_MATH_PARSER_REVISION);
+            Some(math::attach_math_markdown_extensions(
+                exts,
+                item_id.to_string(),
+                Some(shell),
+            ))
+        }
+    }
+}
+
 fn transcript_link_handler(
     shell: WeakEntity<WorkbenchShell>,
     allow_anchor_links: bool,
@@ -8546,12 +8580,10 @@ fn render_assistant_message(
                                 )
                         })
                         .on_link_click(transcript_link_handler(link_shell, true));
-                    if table::text_may_contain_table(raw_content) {
-                        tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
-                            item_id.to_string(),
-                            true,
-                            table_shell,
-                        ));
+                    if let Some(exts) =
+                        transcript_markdown_extensions(item_id, raw_content, true, table_shell)
+                    {
+                        tv = tv.markdown_extensions(exts);
                     }
                     col.child(
                         div()
@@ -8721,12 +8753,10 @@ fn render_process_assistant_note(
                 .style(theme.markdown_text_view_style())
                 .inline_code_style(theme.inline_code_text_view_style())
                 .on_link_click(transcript_link_handler(link_shell, true));
-            if table::text_may_contain_table(raw_content) {
-                tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
-                    item_id.to_string(),
-                    true,
-                    table_shell,
-                ));
+            if let Some(exts) =
+                transcript_markdown_extensions(item_id, raw_content, true, table_shell)
+            {
+                tv = tv.markdown_extensions(exts);
             }
             col.child(
                 div()

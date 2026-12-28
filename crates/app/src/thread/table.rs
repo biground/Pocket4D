@@ -400,6 +400,15 @@ impl TableHorizontalWheelArea {
     }
 }
 
+/// Reusable horizontal-wheel + `Shift + vertical wheel` overlay for horizontally scrollable cards
+/// (tables and wide display LaTeX formula cards) without hijacking vertical transcript scroll.
+pub(crate) fn horizontal_wheel_area(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+) -> impl IntoElement {
+    TableHorizontalWheelArea::new(id, scroll_handle)
+}
+
 impl Element for TableHorizontalWheelArea {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -665,12 +674,20 @@ pub fn transcript_table_markdown_extensions(
             let inner_style = table_inner_text_view_style(&theme);
             let inline_code_style = theme.inline_code_text_view_style();
 
-            let table_view = TextView::new(&tv_state)
+            let mut table_view = TextView::new(&tv_state)
                 .selectable(true)
                 .scrollable(false)
                 .style(inner_style)
                 .inline_code_style(inline_code_style)
                 .on_link_click(super::transcript_link_handler(link_shell, allow_anchor_links));
+            if super::math::may_contain_latex_math(&table.markdown) {
+                table_view = table_view.markdown_extensions(
+                    super::math::transcript_math_markdown_extensions(
+                        format!("{item_id}-table-{span_key}"),
+                        Some(shell.clone()),
+                    ),
+                );
+            }
 
             div()
                 .id(ElementId::Name(SharedString::from(format!("{block_key}-card"))))
@@ -1236,16 +1253,28 @@ impl Render for TableLightbox {
                                                 .text_size(px(theme.typo.prose_size))
                                                 .line_height(px(theme.typo.prose_line_height_dip()))
                                                 .text_color(theme.text)
-                                                .child(
-                                                    TextView::new(tv)
+                                                .child({
+                                                    let mut lightbox_tv = TextView::new(tv)
                                                         .selectable(true)
                                                         .scrollable(false)
                                                         .style(inner_style)
                                                         .inline_code_style(inline_code_style)
                                                         .when_some(link_handler, |view, handler| {
                                                             view.on_link_click(handler)
-                                                        }),
-                                                ),
+                                                        });
+                                                    if super::math::may_contain_latex_math(
+                                                        &self.markdown,
+                                                    ) {
+                                                        lightbox_tv = lightbox_tv
+                                                            .markdown_extensions(
+                                                                super::math::transcript_math_markdown_extensions(
+                                                                    "table-lightbox".to_string(),
+                                                                    self.shell.clone(),
+                                                                ),
+                                                            );
+                                                    }
+                                                    lightbox_tv
+                                                }),
                                         )
                                     }),
                             )
