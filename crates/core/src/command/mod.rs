@@ -196,6 +196,7 @@ pub use btw::{BtwPromptExcerpt, BtwPromptHistoryTurn, build_btw_explain_prompt};
 mod codex;
 mod codex_events;
 mod context_sync;
+use context_sync::merge_recovered_images;
 mod dispatch;
 mod driver;
 mod fork;

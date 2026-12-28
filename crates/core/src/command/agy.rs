@@ -1593,6 +1593,9 @@ impl CoreWorker {
                             turn.prompt_is_compact = true;
                         }
                     }
+                    if let Some(rec) = self.context_runtime.in_flight_receipts.get_mut(&thread.id) {
+                        rec.agy_concurrent_steer_seen = true;
+                    }
                     let _ = self.db.append_journal_event(
                         Some(&thread.id),
                         "agy.turn.steered",
@@ -1704,12 +1707,9 @@ impl CoreWorker {
                     now,
                 )
                 .map_err(|reason| (HarnessError::new(reason), false))?;
-            let effective_images_ref: &[ImageAttachment] = prepared_wire
-                .recovered_images
-                .as_deref()
-                .unwrap_or(&images);
+            let merged_images = merge_recovered_images(prepared_wire.recovered_images, images);
 
-            let agy_images: Vec<AgyImageBlock> = if effective_images_ref.is_empty() {
+            let agy_images: Vec<AgyImageBlock> = if merged_images.is_empty() {
                 Vec::new()
             } else {
                 let prompt_cap = self
@@ -1734,7 +1734,7 @@ impl CoreWorker {
                     effective_model.as_deref(),
                 )
                 .map_err(|err| (err, false))?;
-                encode_validated_images_base64(self.db.attachments_dir(), effective_images_ref)
+                encode_validated_images_base64(self.db.attachments_dir(), &merged_images)
                     .map_err(|err| (err, false))?
                     .into_iter()
                     .map(|(mime_type, data_base64)| AgyImageBlock {
@@ -1744,7 +1744,7 @@ impl CoreWorker {
                     .collect()
             };
 
-            // Write-before-wire barrier (`staged -> dispatched`) BEFORE `session/prompt`.
+            // Strict write-before-wire barrier (`staged -> dispatched`) BEFORE `session/prompt` (`P1-01`).
             self.mark_receipt_dispatched_before_wire(
                 &thread.id,
                 prepared_wire.staged_receipt,
@@ -1752,12 +1752,14 @@ impl CoreWorker {
                 None,
                 None,
                 now,
-            );
+            )
+            .map_err(|reason| (HarnessError::new(reason), false))?;
 
             let client = self
                 .agy_clients
                 .get(&thread.id)
                 .ok_or_else(|| (HarnessError::new("agy ACP 会话进程未就绪"), false))?;
+            let client_instance_id = client.client_instance_id().to_string();
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
@@ -1778,19 +1780,15 @@ impl CoreWorker {
                     &agy_images,
                 )
                 .map_err(|err| (err, true))?;
-            Ok((sid, req_id, executed_model_id))
+            Ok((sid, req_id, client_instance_id, executed_model_id))
         })();
 
         match setup_res {
-            Ok((sid, req_id, executed_model_id)) => {
-                self.confirm_in_flight_receipt_on_accept(
-                    &thread.id,
-                    &thread.workspace_id,
-                    None,
-                    Some(&sid),
-                    Some(&req_id.to_string()),
-                    now,
-                );
+            Ok((sid, req_id, client_instance_id, executed_model_id)) => {
+                // WO-160 (P1-02): Local enqueue is NOT server-side ACP acceptance! Bind owning
+                // `(client_instance_id, initial_request_id)` and wait for genuine ACP response /
+                // unambiguous streaming evidence before confirming the receipt.
+                self.bind_in_flight_agy_prompt_identity(&thread.id, &client_instance_id, req_id, now);
                 let mut in_flight_prompt_ids = HashSet::new();
                 in_flight_prompt_ids.insert(req_id);
                 let metrics = TurnMetrics {
@@ -1840,12 +1838,22 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
-                let acceptance = NativeAcceptanceEvidence::Agy {
-                    session_id: sid,
-                    prompt_rpc_id: req_id,
-                };
-                self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
-                self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
+                // WO-160 (P1-02): When a WO-160 staged receipt is in flight, defer delegation &
+                // watch-wake acceptance until genuine ACP streaming/completion confirms the
+                // initial `(client_instance_id, request_id)` so a pre-accept crash cleanly marks
+                // `UnknownDispatch` instead of falsely `Accepted`.
+                if !self
+                    .context_runtime
+                    .in_flight_receipts
+                    .contains_key(&thread.id)
+                {
+                    let acceptance = NativeAcceptanceEvidence::Agy {
+                        session_id: sid,
+                        prompt_rpc_id: req_id,
+                    };
+                    self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
+                    self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
+                }
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: running,
@@ -1899,7 +1907,10 @@ impl CoreWorker {
                     return;
                 }
                 if !attempted
-                    && (message.contains("超出") || message.contains("已拦截") || message.contains("已硬阻断"))
+                    && (message.contains("超出")
+                        || message.contains("已拦截")
+                        || message.contains("已硬阻断")
+                        || message.contains("已阻止"))
                 {
                     self.suppress_scheduled_run_fallback_for_config_error(&thread.id);
                 }
@@ -2084,6 +2095,39 @@ impl CoreWorker {
         let settled_deferred_completion = self.finish_deferred_agy_completion(&local_tid, now);
         let had_unsettled_deferred_completion =
             had_pending_completion && !settled_deferred_completion;
+        let disconnected_instance_id = self
+            .agy_clients
+            .get(&local_tid)
+            .map(|c| c.client_instance_id().to_string());
+        let disconnected_sid = self.agy_session_ids.get(&local_tid).cloned();
+        let had_unconfirmed_agy_receipt = self
+            .context_runtime
+            .in_flight_receipts
+            .get(&local_tid)
+            .is_some_and(|rec| {
+                rec.agy_client_instance_id.is_none()
+                    || rec.agy_client_instance_id == disconnected_instance_id
+            });
+        let unconfirmed_receipt_record = if had_unconfirmed_agy_receipt {
+            let receipt_id = self
+                .context_runtime
+                .in_flight_receipts
+                .get(&local_tid)
+                .map(|r| r.receipt_id.clone());
+            self.settle_in_flight_receipt_on_error(&local_tid, true, now);
+            self.context_runtime
+                .pending_handoff_carriers
+                .remove(&local_tid);
+            self.mark_scheduled_run_unknown_acceptance(&local_tid);
+            receipt_id.and_then(|id| self.db.get_fact_delivery_receipt(&id).ok().flatten())
+        } else {
+            None
+        };
+        if let Some(ref rec) = unconfirmed_receipt_record {
+            self.context_runtime
+                .pending_unknown_receipts
+                .insert(local_tid.clone(), rec.clone());
+        }
         self.session_credentials
             .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
@@ -2168,35 +2212,74 @@ impl CoreWorker {
         );
         self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
         if !settled_deferred_completion {
-            let has_unresolved_delegation = self.resolve_active_delegation_id(&local_tid).is_some();
-            let has_target_watch = self.has_any_target_watch(&local_tid);
-            if had_active_agy_turn || had_unsettled_deferred_completion {
-                self.record_delegation_terminal_for_child(
-                    &local_tid,
-                    DelegationPhase::Failed,
-                    Some(&reason),
-                    now,
-                );
-                self.on_target_thread_terminal(
+            if had_unconfirmed_agy_receipt {
+                // WO-160 (P1-02): Disconnect before ACP acceptance evidence -> mark delegation
+                // `UnknownDispatch` (never `Failed`), suppress schedule fallback, expose manual
+                // disposal via `DisconnectCheckPending`, and NEVER auto-resend.
+                let meta_opt = self.db.get_thread_metadata(&local_tid, now).ok().flatten();
+                let check = PendingDisconnectCheck {
+                    thread_id: local_tid.clone(),
+                    native_session_id: disconnected_sid
+                        .or_else(|| meta_opt.as_ref().and_then(|m| m.native_session_id.clone()))
+                        .unwrap_or_default(),
+                    prompt_text: String::new(),
+                    image_sha256s: Vec::new(),
+                    images: Vec::new(),
+                    expected_turn_id: unconfirmed_receipt_record
+                        .as_ref()
+                        .and_then(|r| r.request_ref.clone()),
+                    prior_turn_id: None,
+                    model_id: meta_opt.as_ref().and_then(|m| m.model_id.clone()),
+                    thinking_level: meta_opt.as_ref().and_then(|m| m.thinking_level),
+                    disconnect_reason: reason.clone(),
+                };
+                self.pending_disconnect_checks
+                    .insert(local_tid.clone(), check.clone());
+                self.emit(CoreEvent::DisconnectCheckPending {
+                    thread_id: local_tid.clone(),
+                    native_session_id: check.native_session_id.clone(),
+                    prompt_text: check.display_prompt(),
+                    expected_turn_id: check.expected_turn_id.clone(),
+                    reason: reason.clone(),
+                });
+                self.record_delegation_unknown_dispatch_for_child(&local_tid, &reason, now);
+                self.settle_scheduled_task_run_for_thread(
                     &local_tid,
                     WatchTerminalOutcome::Failed,
                     Some(&reason),
                     now,
                 );
-            } else if had_active_bg_or_observer || has_unresolved_delegation || has_target_watch {
-                let exit_reason = format!("agy 后台监听或进程异常退出：{reason}");
-                self.record_delegation_terminal_for_child(
-                    &local_tid,
-                    DelegationPhase::Failed,
-                    Some(&exit_reason),
-                    now,
-                );
-                self.settle_target_watches_unconditionally(
-                    &local_tid,
-                    WatchTerminalOutcome::Interrupted,
-                    Some(&exit_reason),
-                    now,
-                );
+            } else {
+                let has_unresolved_delegation = self.resolve_active_delegation_id(&local_tid).is_some();
+                let has_target_watch = self.has_any_target_watch(&local_tid);
+                if had_active_agy_turn || had_unsettled_deferred_completion {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Failed,
+                        Some(&reason),
+                        now,
+                    );
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Failed,
+                        Some(&reason),
+                        now,
+                    );
+                } else if had_active_bg_or_observer || has_unresolved_delegation || has_target_watch {
+                    let exit_reason = format!("agy 后台监听或进程异常退出：{reason}");
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Failed,
+                        Some(&exit_reason),
+                        now,
+                    );
+                    self.settle_target_watches_unconditionally(
+                        &local_tid,
+                        WatchTerminalOutcome::Interrupted,
+                        Some(&exit_reason),
+                        now,
+                    );
+                }
             }
         }
         self.sample_and_emit_memory();
@@ -2635,6 +2718,11 @@ impl CoreWorker {
                         return;
                     }
                     self.record_child_turn_activity(&local_tid);
+                    self.confirm_agy_in_flight_receipt_on_sole_stream_evidence(
+                        &local_tid,
+                        &session_id,
+                        now,
+                    );
                     let fallback_id = if self
                         .active_agy_turns
                         .get(&local_tid)
@@ -2703,6 +2791,11 @@ impl CoreWorker {
                         return;
                     }
                     self.record_child_turn_activity(&local_tid);
+                    self.confirm_agy_in_flight_receipt_on_sole_stream_evidence(
+                        &local_tid,
+                        &session_id,
+                        now,
+                    );
                     let turn = self
                         .active_agy_turns
                         .get_mut(&local_tid)
@@ -2748,6 +2841,11 @@ impl CoreWorker {
                     self.touch_agy_activity(&local_tid);
                     if has_turn {
                         self.record_child_turn_activity(&local_tid);
+                        self.confirm_agy_in_flight_receipt_on_sole_stream_evidence(
+                            &local_tid,
+                            &session_id,
+                            now,
+                        );
                         if (starts_tool || incoming.tool_status().is_running())
                             && let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
                         {
@@ -3587,12 +3685,23 @@ impl CoreWorker {
                 error,
                 ..
             } => {
+                let live_instance_id = self
+                    .agy_clients
+                    .get(&local_tid)
+                    .map(|c| c.client_instance_id().to_string());
                 if let Some(aborted) = self.agy_aborted_prompt_ids.get_mut(&local_tid)
                     && aborted.remove(&request_id)
                 {
                     if aborted.is_empty() {
                         self.agy_aborted_prompt_ids.remove(&local_tid);
                     }
+                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                        &local_tid,
+                        live_instance_id.as_deref(),
+                        request_id,
+                        false,
+                        now,
+                    );
                     return;
                 }
 
@@ -3600,6 +3709,47 @@ impl CoreWorker {
                     && !turn.in_flight_prompt_ids.remove(&request_id)
                 {
                     return;
+                }
+                // WO-160 (P1-02): Settle the staged Agy receipt strictly on real ACP response for
+                // the owning `(client_instance_id, initial_request_id)` BEFORE intermediate steer
+                // early returns; a concurrent steer `request_id` is strictly a no-op here.
+                if let Some(ref err) = error {
+                    let is_unknown = is_unknown_acceptance_transport_error(err);
+                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                        &local_tid,
+                        live_instance_id.as_deref(),
+                        request_id,
+                        is_unknown,
+                        now,
+                    );
+                } else if stop_reason == "cancelled" {
+                    let _ = self.settle_agy_in_flight_receipt_on_prompt_error(
+                        &local_tid,
+                        live_instance_id.as_deref(),
+                        request_id,
+                        false,
+                        now,
+                    );
+                } else {
+                    let workspace_id = self
+                        .db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.workspace_id)
+                        .unwrap_or_default();
+                    if !workspace_id.is_empty() {
+                        let sid_owned = self.agy_session_ids.get(&local_tid).cloned();
+                        let _ = self.confirm_agy_in_flight_receipt_if_matching(
+                            &local_tid,
+                            &workspace_id,
+                            live_instance_id.as_deref(),
+                            Some(request_id),
+                            sid_owned.as_deref(),
+                            message_id.as_deref(),
+                            now,
+                        );
+                    }
                 }
                 // Do not bind a late completion for the detached text block to
                 // the new message that replaced it after a steer.

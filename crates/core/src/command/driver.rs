@@ -145,6 +145,7 @@ impl CoreWorker {
         }
 
         self.poll_codex_interrupts(now);
+        self.poll_timed_out_codex_compactions(now);
         self.tick_agy_background_and_wake_observers(now);
         self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
@@ -1328,8 +1329,11 @@ pub(super) fn run_worker_loop(
     //    and Schedule startup recovery runs so unreconciled unknown-acceptance threads are NOT
     //    prematurely settled as Interrupted/Failed prior to native readback reconciliation!
     let boot_now = unix_epoch_ms();
-    let _startup_unknown_receipts = db
+    let _promoted_unknown_receipts = db
         .promote_dispatched_receipts_to_unknown_on_startup(boot_now)
+        .unwrap_or_default();
+    let startup_unknown_receipts = db
+        .list_unresolved_unknown_fact_receipts()
         .unwrap_or_default();
     let _ = reconcile_in_flight_delegations(
         &mut db,
@@ -1621,6 +1625,10 @@ pub(super) fn run_worker_loop(
         }
     }
 
+    if !startup_unknown_receipts.is_empty() {
+        worker.reconcile_startup_unknown_receipts(startup_unknown_receipts, unix_epoch_ms());
+    }
+
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
         let has_stall_monitoring = (worker.watchdog.timeout.is_some()
@@ -1634,6 +1642,10 @@ pub(super) fn run_worker_loop(
             && worker.pi_reclaim_done_rxs.is_empty()
             && worker.agy_reclaim_done_rxs.is_empty()
             && worker.pending_turn_launches.is_empty()
+            && worker
+                .context_runtime
+                .pending_codex_compact_threads
+                .is_empty()
             && !has_watches
             && !has_stall_monitoring
         {

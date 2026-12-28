@@ -181,25 +181,26 @@ impl ThreadMailbox {
         self.has_pending(thread_id) && !self.paused.contains(thread_id)
     }
 
-    /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
-    /// leaving any overflow queued for subsequent idle turns.
-    pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+    /// Non-destructively packs as many leading FIFO messages as fit within `max_bytes`
+    /// (strict UTF-8 boundary), returning `(batch_text, entry_count)` so callers only consume
+    /// entries AFTER persistence succeeds (`WO-160` P1-06).
+    pub fn peek_next_batch(&self, thread_id: &str, max_bytes: usize) -> Option<(String, usize)> {
         if self.paused.contains(thread_id) {
             return None;
         }
-        let queue = self.queues.get_mut(thread_id)?;
+        let queue = self.queues.get(thread_id)?;
         if queue.is_empty() {
-            self.queues.remove(thread_id);
             return None;
         }
         let budget = max_bytes.max(1);
         const SEP: &str = "\n\n---\n\n";
         let mut out = String::new();
+        let mut count = 0usize;
 
-        while let Some(front) = queue.front() {
-            let formatted = format_mailbox_entry(front);
+        for entry in queue {
+            let formatted = format_mailbox_entry(entry);
             if out.is_empty() {
-                let _ = queue.pop_front();
+                count += 1;
                 if formatted.len() <= budget {
                     out.push_str(&formatted);
                 } else {
@@ -207,7 +208,7 @@ impl ThreadMailbox {
                     break;
                 }
             } else if out.len() + SEP.len() + formatted.len() <= budget {
-                let _ = queue.pop_front();
+                count += 1;
                 out.push_str(SEP);
                 out.push_str(&formatted);
             } else {
@@ -215,16 +216,38 @@ impl ThreadMailbox {
             }
         }
 
-        if queue.is_empty() {
-            self.queues.remove(thread_id);
-        }
-
-        if out.is_empty() {
+        if out.is_empty() || count == 0 {
             None
         } else {
             debug_assert!(out.len() <= budget);
-            Some(out)
+            Some((out, count))
         }
+    }
+
+    /// Consumes the first `count` FIFO entries after the drained batch has been durably
+    /// committed (`WO-160` P1-06).
+    pub fn consume_front_entries(&mut self, thread_id: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(queue) = self.queues.get_mut(thread_id) {
+            for _ in 0..count {
+                if queue.pop_front().is_none() {
+                    break;
+                }
+            }
+            if queue.is_empty() {
+                self.queues.remove(thread_id);
+            }
+        }
+    }
+
+    /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
+    /// leaving any overflow queued for subsequent idle turns.
+    pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+        let (batch, count) = self.peek_next_batch(thread_id, max_bytes)?;
+        self.consume_front_entries(thread_id, count);
+        Some(batch)
     }
 
     pub fn pending_len(&self, thread_id: &str) -> usize {
@@ -848,9 +871,9 @@ impl CoreWorker {
         if !is_idle {
             return false;
         }
-        let Some(batch) = self
+        let Some((batch, entry_count)) = self
             .thread_mailbox
-            .drain_next_batch(thread_id, MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .peek_next_batch(thread_id, MAX_THREAD_MAILBOX_BATCH_BYTES)
         else {
             return false;
         };
@@ -864,18 +887,28 @@ impl CoreWorker {
                 .clone()
                 .unwrap_or_else(|| thread_id.to_string()),
         };
-        self.handle_command(UiCommand::SubmitPrompt {
-            request_next_prompts: false,
-            workspace_id: meta.workspace_id,
-            thread_id: Some(meta.id),
-            content: batch,
-            harness: meta.harness,
-            model_id: meta.model_id,
-            thinking_level: meta.thinking_level,
+        // WO-160 (P1-06): Consume queued mailbox entries ONLY after `handle_submit_prompt_inner`
+        // passes preflight and commits to SQLite; retain FIFO entries intact on preflight failure!
+        let committed = self.handle_submit_prompt_inner(
+            "SubmitPrompt",
+            meta.workspace_id,
+            Some(meta.id),
+            batch,
+            meta.harness,
+            meta.model_id,
+            meta.thinking_level,
             origin,
-            references: Vec::new(),
-        });
-        true
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            now,
+        );
+        if committed {
+            self.thread_mailbox
+                .consume_front_entries(thread_id, entry_count);
+        }
+        committed
     }
 
     /// Records fresh context utilization telemetry and advances the safe-point state machine.
@@ -1045,7 +1078,9 @@ impl CoreWorker {
                 // `available_commands`, and routing Codex by thread `CodexClientRole`).
                 match meta.harness {
                     HarnessKind::Codex => {
-                        let client_role = self.codex_role_for_thread(thread_id);
+                        let Ok(client_role) = self.try_codex_role_for_thread(thread_id) else {
+                            return;
+                        };
                         if !self.has_codex_factory_for_role(client_role) {
                             return;
                         }
@@ -1071,7 +1106,7 @@ impl CoreWorker {
                         self.compacting_threads.insert(thread_id.to_string());
                         self.context_runtime
                             .pending_codex_compact_threads
-                            .insert(thread_id.to_string());
+                            .insert(thread_id.to_string(), (client_role, Instant::now()));
                         self.emit(CoreEvent::LongSessionPhaseUpdated {
                             thread_id: thread_id.to_string(),
                             phase: compacting_phase,
@@ -1084,6 +1119,7 @@ impl CoreWorker {
                                 .remove(thread_id);
                             self.on_long_session_compaction_finished(thread_id, false, now);
                             self.drain_thread_mailbox_on_idle(thread_id, now);
+                            self.drain_pending_watches_for_parent(thread_id, now);
                         }
                     }
                     HarnessKind::Pi => {

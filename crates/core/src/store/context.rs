@@ -792,6 +792,9 @@ impl WorkbenchDb {
                 now_ms,
             ],
         )?;
+        // WO-160 (P1-06): Write-time 4096 B rendered budget hard gate inside the transaction so
+        // oversized active fact sets roll back cleanly before commit (revocation is never gated).
+        validate_pinned_fact_budget_in_tx(&tx, scope_kind, thread_id, project_id)?;
         tx.commit()?;
 
         self.get_pinned_fact(&fact_id)?
@@ -872,6 +875,13 @@ impl WorkbenchDb {
                 }
             }
         }
+        // WO-160 (P1-06): Enforce 4096 B rendered budget inside the update transaction too.
+        validate_pinned_fact_budget_in_tx(
+            &tx,
+            existing.scope_kind,
+            existing.thread_id.as_deref(),
+            existing.project_id.as_deref(),
+        )?;
         tx.commit()?;
 
         self.get_pinned_fact(fact_id)?
@@ -1219,35 +1229,7 @@ impl WorkbenchDb {
         &self,
         project_id: &str,
     ) -> Result<EffectiveContextSet, StoreError> {
-        let profile = read_project_context_profile_in_conn(&self.conn, project_id)?;
-        let project_facts_revision = profile.as_ref().map_or(0, |p| p.project_facts_revision);
-        let project_profile_revision = profile
-            .as_ref()
-            .map_or(0, ProjectContextProfileRecord::combined_profile_revision);
-        let active_facts = list_pinned_facts_for_project_in_conn(&self.conn, project_id, true)?;
-        let credential_guides =
-            list_project_credential_guides_in_conn(&self.conn, project_id, true)?;
-        let project_conventions_delta = profile.as_ref().and_then(|p| {
-            let text = p.conventions_text.trim();
-            (!text.is_empty()).then(|| text.to_string())
-        });
-        let mut set = EffectiveContextSet {
-            thread_id: String::new(),
-            project_id: project_id.to_string(),
-            thread_facts_revision: 0,
-            project_facts_revision,
-            project_profile_revision,
-            active_facts,
-            revoked_fact_notices: Vec::new(),
-            project_conventions_delta,
-            credential_guides,
-            worktree_forbid_delta: Vec::new(),
-            project_deleted_notice: false,
-            revoked_all: false,
-            effective_digest: String::new(),
-        };
-        set.recompute_digest();
-        Ok(set)
+        compute_project_preflight_context_set_in_conn(&self.conn, project_id)
     }
 
     /// Reads [`GlobalDelegationRoutes`] from `app_preferences`, falling back safely to defaults
@@ -1387,7 +1369,57 @@ impl WorkbenchDb {
                 receipt_id,
             ],
         )?;
-        Ok(rows > 0)
+        Ok(rows == 1)
+    }
+
+    /// Strict write-before-wire barrier (`WO-160` P1-01): atomically promotes
+    /// `staged -> dispatched` ONLY when both `receipt_id` and `expected_attempt_id` match and
+    /// `state == 'staged'`, returning `Ok(true)` strictly when exactly 1 row was updated.
+    pub fn mark_fact_delivery_receipt_dispatched_for_attempt(
+        &mut self,
+        receipt_id: &str,
+        expected_attempt_id: &str,
+        native_session_id: Option<&str>,
+        connection_generation: Option<i64>,
+        request_ref: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE fact_delivery_receipts
+             SET state = 'dispatched',
+                 native_session_id = COALESCE(?1, native_session_id),
+                 connection_generation = COALESCE(?2, connection_generation),
+                 request_ref = COALESCE(?3, request_ref),
+                 updated_at_ms = ?4
+             WHERE receipt_id = ?5 AND attempt_id = ?6 AND state = 'staged'",
+            params![
+                native_session_id,
+                connection_generation,
+                request_ref,
+                now_ms,
+                receipt_id,
+                expected_attempt_id,
+            ],
+        )?;
+        Ok(rows == 1)
+    }
+
+    /// Binds `request_ref` (e.g. Agy `<client_instance_id>:<request_id>` or Codex `turn_id`)
+    /// onto an active `staged`/`dispatched` receipt for post-crash readback correlation (`P1-02`).
+    pub fn bind_fact_receipt_request_ref(
+        &mut self,
+        receipt_id: &str,
+        request_ref: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE fact_delivery_receipts
+             SET request_ref = ?1,
+                 updated_at_ms = ?2
+             WHERE receipt_id = ?3 AND state IN ('staged', 'dispatched')",
+            params![request_ref, now_ms, receipt_id],
+        )?;
+        Ok(rows == 1)
     }
 
     /// Backfills `native_session_id` onto an in-flight `staged`/`dispatched` receipt once the
@@ -2462,89 +2494,14 @@ impl WorkbenchDb {
         now_ms: i64,
     ) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
-        // Inherit security capability_profile (ReadOnlyReview MUST stay locked on fork!).
-        let src_profile: String = tx
-            .query_row(
-                "SELECT capability_profile FROM threads WHERE id = ?1",
-                params![source_thread_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "standard".to_string());
-        tx.execute(
-            "UPDATE threads SET capability_profile = ?1 WHERE id = ?2",
-            params![&src_profile, target_thread_id],
+        let copied = inherit_pinned_facts_for_fork_in_tx(
+            &tx,
+            source_thread_id,
+            target_thread_id,
+            cutoff_seq,
+            is_native_agy_fork_from_legacy,
+            now_ms,
         )?;
-
-        ensure_thread_context_state_in_tx(&tx, target_thread_id, now_ms)?;
-        if is_native_agy_fork_from_legacy {
-            tx.execute(
-                "UPDATE thread_context_states
-                 SET agy_billing_provenance = 'legacy_custom_prompt_unknown',
-                     updated_at_ms = ?1
-                 WHERE thread_id = ?2",
-                params![now_ms, target_thread_id],
-            )?;
-        }
-
-        // Copy only ACTIVE facts whose `source_item_seq IS NULL OR source_item_seq <= cutoff_seq`.
-        let facts_to_copy: Vec<PinnedFact> = {
-            let mut stmt = tx.prepare(
-                "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                        content, byte_len, source_item_id, source_item_seq,
-                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
-                 FROM pinned_facts
-                 WHERE scope_kind = 'thread'
-                   AND thread_id = ?1
-                   AND status = 'active'
-                   AND (source_item_seq IS NULL OR source_item_seq <= ?2)
-                 ORDER BY created_at_ms ASC, fact_id ASC",
-            )?;
-            let rows = stmt.query_map(params![source_thread_id, cutoff_seq], read_pinned_fact_row)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            out
-        };
-
-        let mut copied = 0usize;
-        for f in &facts_to_copy {
-            let new_fact_id = next_unique_id("fact", now_ms);
-            tx.execute(
-                "INSERT INTO pinned_facts (
-                    fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                    content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
-                 ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9)",
-                params![
-                    new_fact_id,
-                    target_thread_id,
-                    f.revision,
-                    f.fact_kind.code(),
-                    f.content,
-                    i64::try_from(f.byte_len).unwrap_or(i64::MAX),
-                    f.source_item_id,
-                    f.source_item_seq,
-                    now_ms,
-                ],
-            )?;
-            copied += 1;
-        }
-
-        if copied > 0 {
-            tx.execute(
-                "UPDATE thread_context_states
-                 SET thread_facts_revision = thread_facts_revision + 1,
-                     delivered_facts_revision = 0,
-                     delivered_effective_digest = NULL,
-                     delivery_status = 'pending',
-                     updated_at_ms = ?1
-                 WHERE thread_id = ?2",
-                params![now_ms, target_thread_id],
-            )?;
-        }
-
         tx.commit()?;
         Ok(copied)
     }
@@ -2692,6 +2649,32 @@ impl WorkbenchDb {
         let mut out = HashSet::new();
         for r in rows {
             out.insert(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists the latest unresolved `state = 'unknown'` receipt per thread so startup recovery
+    /// can schedule real read-only native reconciliation across Codex / Pi / Agy (`WO-160` P1-03).
+    pub fn list_unresolved_unknown_fact_receipts(
+        &self,
+    ) -> Result<Vec<FactDeliveryReceiptRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT receipt_id, thread_id
+             FROM fact_delivery_receipts
+             WHERE state = 'unknown'
+             ORDER BY updated_at_ms DESC, rowid DESC",
+        )?;
+        let pairs: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen_threads = HashSet::new();
+        let mut out = Vec::new();
+        for (receipt_id, thread_id) in pairs {
+            if seen_threads.insert(thread_id)
+                && let Some(rec) = read_fact_receipt_in_conn(&self.conn, &receipt_id)?
+            {
+                out.push(rec);
+            }
         }
         Ok(out)
     }
@@ -3266,6 +3249,43 @@ impl WorkbenchDb {
             params![tripwire_reason, &summary, now_ms, &rec.verification_id],
         )?;
         let updated = read_delegation_verification_in_conn(&tx, &rec.verification_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Reads the active `pending` verification contract owned by `review_thread_id`, if any
+    /// (`WO-160` P1-08 pre-dispatch `cwd == execution_cwd` enforcement).
+    pub fn get_pending_verification_for_review_thread(
+        &self,
+        review_thread_id: &str,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        find_pending_verification_for_review_thread_in_conn(&self.conn, review_thread_id)
+    }
+
+    /// Finalizes a specific `pending` verification row by `verification_id` as `unchecked` (used
+    /// when atomic review child thread creation fails before `review_thread_id` is bound, `P1-09`).
+    pub fn finalize_verification_unchecked_by_id(
+        &mut self,
+        verification_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE delegation_verifications
+             SET verdict_status = 'unchecked',
+                 verdict_summary = ?1,
+                 verdict_submitted_by = 'system_host',
+                 verdict_finalized_at_ms = ?2,
+                 updated_at_ms = ?2
+             WHERE verification_id = ?3
+               AND verdict_status = 'pending'
+               AND verdict_finalized_at_ms IS NULL",
+            params![reason, now_ms, verification_id],
+        )?;
+        let updated = read_delegation_verification_in_conn(&tx, verification_id)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -3999,6 +4019,222 @@ fn list_project_credential_guides_in_conn(
 
 /// Computes the live [`EffectiveContextSet`] for `thread_id` on an arbitrary connection or open
 /// transaction (`WO-160`, `T-18`, `P2-4`).
+pub(crate) fn inherit_pinned_facts_for_fork_in_tx(
+    tx: &Connection,
+    source_thread_id: &str,
+    target_thread_id: &str,
+    cutoff_seq: i64,
+    is_native_agy_fork_from_legacy: bool,
+    now_ms: i64,
+) -> Result<usize, StoreError> {
+    // Inherit security capability_profile strictly from source (fail closed if missing, `P1-09`).
+    let src_profile: String = tx
+        .query_row(
+            "SELECT capability_profile FROM threads WHERE id = ?1",
+            params![source_thread_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "source thread '{source_thread_id}' missing capability_profile during fork"
+            ))
+        })?;
+    let parsed_profile = CapabilityProfile::from_code(&src_profile).ok_or_else(|| {
+        StoreError::InvalidInput(format!(
+            "source thread '{source_thread_id}' has invalid capability_profile '{src_profile}'"
+        ))
+    })?;
+    if parsed_profile.is_readonly_review() {
+        tx.execute(
+            "UPDATE threads
+             SET capability_profile = ?1,
+                 permission_mode = ?2
+             WHERE id = ?3",
+            params![
+                parsed_profile.code(),
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+                target_thread_id,
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE threads SET capability_profile = ?1 WHERE id = ?2",
+            params![parsed_profile.code(), target_thread_id],
+        )?;
+    }
+
+    ensure_thread_context_state_in_tx(tx, target_thread_id, now_ms)?;
+    if is_native_agy_fork_from_legacy {
+        tx.execute(
+            "UPDATE thread_context_states
+             SET agy_billing_provenance = 'legacy_custom_prompt_unknown',
+                 updated_at_ms = ?1
+             WHERE thread_id = ?2",
+            params![now_ms, target_thread_id],
+        )?;
+    }
+
+    let facts_to_copy: Vec<PinnedFact> = {
+        let mut stmt = tx.prepare(
+            "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                    content, byte_len, source_item_id, source_item_seq,
+                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
+             FROM pinned_facts
+             WHERE scope_kind = 'thread'
+               AND thread_id = ?1
+               AND status = 'active'
+               AND (source_item_seq IS NULL OR source_item_seq <= ?2)
+             ORDER BY created_at_ms ASC, fact_id ASC",
+        )?;
+        let rows = stmt.query_map(params![source_thread_id, cutoff_seq], read_pinned_fact_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+
+    let mut copied = 0usize;
+    for f in &facts_to_copy {
+        let new_fact_id = next_unique_id("fact", now_ms);
+        tx.execute(
+            "INSERT INTO pinned_facts (
+                fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9)",
+            params![
+                new_fact_id,
+                target_thread_id,
+                f.revision,
+                f.fact_kind.code(),
+                f.content,
+                i64::try_from(f.byte_len).unwrap_or(i64::MAX),
+                f.source_item_id,
+                f.source_item_seq,
+                now_ms,
+            ],
+        )?;
+        copied += 1;
+    }
+
+    if copied > 0 {
+        tx.execute(
+            "UPDATE thread_context_states
+             SET thread_facts_revision = thread_facts_revision + 1,
+                 delivered_facts_revision = 0,
+                 delivered_effective_digest = NULL,
+                 delivery_status = 'pending',
+                 updated_at_ms = ?1
+             WHERE thread_id = ?2",
+            params![now_ms, target_thread_id],
+        )?;
+    }
+
+    Ok(copied)
+}
+
+pub(crate) fn compute_project_preflight_context_set_in_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<EffectiveContextSet, StoreError> {
+    let profile = read_project_context_profile_in_conn(conn, project_id)?;
+    let project_facts_revision = profile.as_ref().map_or(0, |p| p.project_facts_revision);
+    let project_profile_revision = profile
+        .as_ref()
+        .map_or(0, ProjectContextProfileRecord::combined_profile_revision);
+    let active_facts = list_pinned_facts_for_project_in_conn(conn, project_id, true)?;
+    let credential_guides = list_project_credential_guides_in_conn(conn, project_id, true)?;
+    let project_conventions_delta = profile.as_ref().and_then(|p| {
+        let text = p.conventions_text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    });
+    let mut set = EffectiveContextSet {
+        thread_id: String::new(),
+        project_id: project_id.to_string(),
+        thread_facts_revision: 0,
+        project_facts_revision,
+        project_profile_revision,
+        active_facts,
+        revoked_fact_notices: Vec::new(),
+        project_conventions_delta,
+        credential_guides,
+        worktree_forbid_delta: Vec::new(),
+        project_deleted_notice: false,
+        revoked_all: false,
+        effective_digest: String::new(),
+    };
+    set.recompute_digest();
+    Ok(set)
+}
+
+fn validate_pinned_fact_budget_in_tx(
+    conn: &Connection,
+    scope_kind: FactScopeKind,
+    thread_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(), StoreError> {
+    match scope_kind {
+        FactScopeKind::Thread => {
+            if let Some(tid) = thread_id {
+                let eff = compute_effective_context_set_in_conn(conn, tid, Vec::new())?;
+                if let crate::context::FactBlockRenderOutcome::Overflow {
+                    actual_bytes,
+                    max_bytes,
+                    over_by_bytes,
+                } = crate::context::render_dynamic_context_block(
+                    &eff,
+                    crate::context::MAX_PINNED_FACTS_BYTES,
+                ) {
+                    return Err(StoreError::InvalidInput(format!(
+                        "必留事实渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分必留事实后重试"
+                    )));
+                }
+            }
+        }
+        FactScopeKind::Project => {
+            if let Some(pid) = project_id {
+                let proj_eff = compute_project_preflight_context_set_in_conn(conn, pid)?;
+                if let crate::context::FactBlockRenderOutcome::Overflow {
+                    actual_bytes,
+                    max_bytes,
+                    over_by_bytes,
+                } = crate::context::render_dynamic_context_block(
+                    &proj_eff,
+                    crate::context::MAX_PINNED_FACTS_BYTES,
+                ) {
+                    return Err(StoreError::InvalidInput(format!(
+                        "项目级必留事实渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分必留事实后重试"
+                    )));
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM threads WHERE project_id = ?1 AND archived_at_ms IS NULL",
+                )?;
+                let tids: Vec<String> = stmt
+                    .query_map(params![pid], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for tid in tids {
+                    let eff = compute_effective_context_set_in_conn(conn, &tid, Vec::new())?;
+                    if let crate::context::FactBlockRenderOutcome::Overflow {
+                        actual_bytes,
+                        max_bytes,
+                        over_by_bytes,
+                    } = crate::context::render_dynamic_context_block(
+                        &eff,
+                        crate::context::MAX_PINNED_FACTS_BYTES,
+                    ) {
+                        return Err(StoreError::InvalidInput(format!(
+                            "新增/更新项目级必留事实将导致会话 '{tid}' 必留事实块超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分事实"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compute_effective_context_set_in_conn(
     conn: &Connection,
     thread_id: &str,

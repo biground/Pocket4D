@@ -215,9 +215,19 @@ struct CredentialStoreInner {
 }
 
 /// Thread-safe in-memory registry mapping 256-bit bearer tokens to verified Harness sessions.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SessionCredentialRegistry {
     inner: Arc<Mutex<CredentialStoreInner>>,
+    /// Weakly registered live-token matcher kept alive strictly for the lifetime of this registry
+    /// and its clones; matches active non-revoked non-expired tokens without exporting raw values
+    /// (`WO-160` P1-11).
+    _secret_matcher: Arc<crate::context::LiveHostTokenMatcher>,
+}
+
+impl Default for SessionCredentialRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for SessionCredentialRegistry {
@@ -230,7 +240,46 @@ impl fmt::Debug for SessionCredentialRegistry {
 
 impl SessionCredentialRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let inner = Arc::new(Mutex::new(CredentialStoreInner::default()));
+        let weak_inner = Arc::downgrade(&inner);
+        let matcher: Arc<crate::context::LiveHostTokenMatcher> = Arc::new(move |text: &str| {
+            let Some(arc_inner) = weak_inner.upgrade() else {
+                return Vec::new();
+            };
+            let now_ms = unix_epoch_ms();
+            let guard = arc_inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = Vec::new();
+            for (tok, cred) in &guard.by_token {
+                if cred.revoked {
+                    continue;
+                }
+                if let Some(exp) = cred.expires_at_ms
+                    && now_ms >= exp
+                {
+                    continue;
+                }
+                let trimmed = tok.trim();
+                if trimmed.len() < 16 {
+                    continue;
+                }
+                let preview = crate::context::redact_secret_preview(trimmed);
+                for (start, _) in text.match_indices(trimmed) {
+                    out.push(crate::context::LiveHostTokenMatch {
+                        byte_start: start,
+                        byte_end: start + trimmed.len(),
+                        preview_redacted: preview.clone(),
+                    });
+                }
+            }
+            out
+        });
+        crate::context::register_live_host_token_matcher(Arc::downgrade(&matcher));
+        Self {
+            inner,
+            _secret_matcher: matcher,
+        }
     }
 
     /// Generates a fresh 256-bit OS CSPRNG bearer token bound to `(local_thread_id, harness)`.

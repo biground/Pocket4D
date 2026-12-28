@@ -682,6 +682,75 @@ impl CoreWorker {
                     "delegation_id": delegation_id,
                 }));
             };
+            // WO-160 (P1-08): Defense-in-depth authorization, route, and workspace checks.
+            let owned = exec_del.caller_principal == caller.caller_principal
+                || exec_del.parent_thread_id.as_deref() == Some(caller.thread_id.as_str());
+            if !owned {
+                let msg = format!("无权验收不属于当前调用方的执行委派 '{exec_del_id}'");
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "forbidden",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            if !exec_del
+                .route_kind
+                .eq_ignore_ascii_case(crate::context::DelegationRouteKind::Execute.code())
+            {
+                let msg = format!(
+                    "执行委派 '{exec_del_id}' 属于 '{}' 路线，验收委派仅允许指向 execute 路线",
+                    exec_del.route_kind
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "invalid_execution_delegation_route",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            if exec_del.workspace_id != workspace_id {
+                let msg = format!(
+                    "验收委派所属项目 '{workspace_id}' 与执行委派所属项目 '{}' 不一致，已拒绝",
+                    exec_del.workspace_id
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "review_workspace_mismatch",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
             if exec_del.phase != DelegationPhase::Succeeded {
                 let msg = format!(
                     "执行委派 '{exec_del_id}' 尚未达到 Succeeded 终态（当前为 {}），禁止启动验收",
@@ -1107,59 +1176,99 @@ impl CoreWorker {
             request_id: delegation_id.clone(),
             parent_thread_id: caller.thread_id.clone(),
         };
-        let Ok((mut child_thread, user_item, created_new_thread)) = self.db.submit_prompt(
-            &workspace_id,
-            None,
-            &prompt,
-            target_harness,
-            model_id.as_deref(),
-            thinking_level,
-            &origin,
-            now,
-        ) else {
-            return resp;
-        };
-
-        if is_review_route {
-            let _ = self.db.set_thread_capability_profile(
-                &child_thread.id,
-                crate::context::CapabilityProfile::ReadOnlyReview,
+        let (mut child_thread, user_item, created_new_thread) = if is_review_route {
+            // WO-160 (P1-09): Create `readonly_review` child thread, lock strict read-only
+            // permission mode, bind locked worktree, bind `delegation_verifications`, and attach
+            // optional brief atomically inside ONE SQLite `IMMEDIATE` transaction; any failure
+            // rolls back completely and blocks dispatch!
+            let locked_wt = review_locked_cwd
+                .as_ref()
+                .and_then(|(cwd, branch)| branch.as_deref().map(|b| (cwd.as_str(), b)));
+            match self.db.create_readonly_review_child_thread_atomic(
+                &workspace_id,
+                &prompt,
+                target_harness,
+                model_id.as_deref(),
+                thinking_level,
+                &origin,
+                locked_wt,
+                created_verification_id.as_deref(),
+                &delegation_id,
+                brief_id.as_deref(),
                 now,
-            );
-            let _ = self.db.update_thread_permission_mode(
-                &child_thread.id,
-                Some(crate::model::CODEX_MODE_READ_ONLY_STRICT),
+            ) {
+                Ok(created) => created,
+                Err(err) => {
+                    let msg = format!("原子初始化只读验收子线程失败（已回滚并禁止派发）：{err}");
+                    if let Some(ref ver_id) = created_verification_id {
+                        let _ = self
+                            .db
+                            .finalize_verification_unchecked_by_id(ver_id, &msg, now);
+                    }
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &delegation_id,
+                        DelegationPhase::Failed,
+                        None,
+                        Some(&msg),
+                        now,
+                    );
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": 500,
+                        "error": "review_thread_init_failed",
+                        "message": msg,
+                        "caller_thread_id": caller.thread_id,
+                        "delegation_id": delegation_id,
+                    }));
+                }
+            }
+        } else {
+            let created = match self.db.submit_prompt(
+                &workspace_id,
+                None,
+                &prompt,
+                target_harness,
+                model_id.as_deref(),
+                thinking_level,
+                &origin,
                 now,
-            );
-            child_thread.permission_mode =
-                Some(crate::model::CODEX_MODE_READ_ONLY_STRICT.to_string());
-            if let Some((ref locked_cwd, ref locked_branch)) = review_locked_cwd
-                && let Some(b) = locked_branch
-            {
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!("创建执行子线程失败：{err}");
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &delegation_id,
+                        DelegationPhase::Failed,
+                        None,
+                        Some(&msg),
+                        now,
+                    );
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": 500,
+                        "error": "child_thread_init_failed",
+                        "message": msg,
+                        "caller_thread_id": caller.thread_id,
+                        "delegation_id": delegation_id,
+                    }));
+                }
+            };
+            let (mut ct, ui, is_new) = created;
+            if let Some(ref mode) = inherited_permission_mode {
                 let _ = self
                     .db
-                    .set_thread_worktree(&child_thread.id, locked_cwd, b, None, now);
+                    .update_thread_permission_mode(&ct.id, Some(mode), now);
+                ct.permission_mode = Some(mode.clone());
             }
-            if let Some(ref ver_id) = created_verification_id {
-                let _ = self.db.bind_verification_review_delegation(
-                    ver_id,
-                    &delegation_id,
-                    &child_thread.id,
-                    model_id.as_deref(),
-                    now,
-                );
+            if let Some(ref bid) = brief_id {
+                let _ = self
+                    .db
+                    .attach_brief_child_thread(bid, &delegation_id, &ct.id, now);
             }
-        } else if let Some(ref mode) = inherited_permission_mode {
-            let _ = self
-                .db
-                .update_thread_permission_mode(&child_thread.id, Some(mode), now);
-            child_thread.permission_mode = Some(mode.clone());
-        }
-        if let Some(ref bid) = brief_id {
-            let _ = self
-                .db
-                .attach_brief_child_thread(bid, &delegation_id, &child_thread.id, now);
-        }
+            (ct, ui, is_new)
+        };
 
         if let Some(ref wt) = provisioned_worktree {
             let _ = self.db.set_thread_worktree(

@@ -22,7 +22,8 @@ use crate::model::{
 use crate::peer::sha256_hex;
 use crate::store::{
     ConfirmFactReceiptParams, ContextDeliveryStatus, ContextObservabilityMode,
-    DelegationVerificationRecord, ReceiptConfirmOutcome, StageFactReceiptParams,
+    DelegationVerificationRecord, FactDeliveryReceiptRecord, ReceiptConfirmOutcome,
+    StageFactReceiptParams,
 };
 
 use super::*;
@@ -48,6 +49,31 @@ pub(super) struct InFlightFactReceipt {
     pub agy_bootstrap_included: bool,
     pub handoff_edge_id: Option<String>,
     pub clears_relay_excerpt: bool,
+    /// Process-unique Agy ACP client instance owning the initial `session/prompt` (`P1-02`).
+    pub agy_client_instance_id: Option<String>,
+    /// Initial ACP JSON-RPC `request_id` for the staged prompt (never overwritten by steer) (`P1-02`).
+    pub agy_initial_request_id: Option<i64>,
+    /// Set once a concurrent Agy steer is injected into the same active turn so ambiguous
+    /// `SessionUpdate` frames never prematurely confirm the initial receipt (`P1-02`).
+    pub agy_concurrent_steer_seen: bool,
+}
+
+/// Merges crash-recovered `RateLimitRetry` images ahead of any newly attached images,
+/// deduplicating by `sha256` (`WO-160` P1-04).
+pub(super) fn merge_recovered_images(
+    recovered: Option<Vec<ImageAttachment>>,
+    incoming: Vec<ImageAttachment>,
+) -> Vec<ImageAttachment> {
+    let Some(mut merged) = recovered else {
+        return incoming;
+    };
+    let mut seen: HashSet<String> = merged.iter().map(|img| img.sha256.clone()).collect();
+    for img in incoming {
+        if seen.insert(img.sha256.clone()) {
+            merged.push(img);
+        }
+    }
+    merged
 }
 
 /// Prepared wire payload produced strictly at the final engine send point (NEVER in `dispatch.rs`).
@@ -58,17 +84,26 @@ pub(super) struct PreparedWirePayload {
     pub recovered_images: Option<Vec<ImageAttachment>>,
 }
 
+/// Default maximum wall-clock wait for a Codex `thread/compact/start` completion signal before
+/// clearing `auto_compacting` and draining queued mailbox/watch traffic (`WO-160` P1-07).
+pub(super) const DEFAULT_CODEX_COMPACT_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Consolidated WO-160 context runtime & dual-client ReadOnlyReview state embedded in [`CoreWorker`].
-#[derive(Default)]
 pub(super) struct ContextRuntimeState {
     pub enable_managed_skill_sync: bool,
     pub enable_managed_pi_extension: bool,
     pub managed_skill_root: Option<PathBuf>,
     pub managed_skill_active: bool,
     pub in_flight_receipts: HashMap<String, InFlightFactReceipt>,
+    /// Persisted `state = 'unknown'` receipts loaded at startup awaiting native readback or
+    /// manual user disposal (`WO-160` P1-03).
+    pub pending_unknown_receipts: HashMap<String, FactDeliveryReceiptRecord>,
     pub pending_handoff_carriers: HashMap<String, PendingHandoffCarrier>,
     pub pending_agy_manual_compact_windows: HashMap<String, (Option<i64>, i64)>,
-    pub pending_codex_compact_threads: HashSet<String>,
+    /// Active Codex `thread/compact/start` invocations keyed by `local_tid -> (client_role, started_at)`
+    /// for role-isolated disconnect cleanup & completion-timeout recovery (`WO-160` P1-07).
+    pub pending_codex_compact_threads: HashMap<String, (CodexClientRole, Instant)>,
+    pub codex_compact_timeout: Duration,
     /// Tracks threads whose active Pi sidecar projection failed Step-0 invalidation and was
     /// force-disabled/reclaimed (`R4-P1-01`).
     pub pi_sidecar_disabled_threads: HashSet<String>,
@@ -85,6 +120,31 @@ pub(super) struct ContextRuntimeState {
     pub active_turn_roles: HashMap<String, CodexClientRole>,
     /// Maps `interaction_id -> CodexClientRole` for pending Codex ServerRequests.
     pub pending_server_request_roles: HashMap<String, CodexClientRole>,
+}
+
+impl Default for ContextRuntimeState {
+    fn default() -> Self {
+        Self {
+            enable_managed_skill_sync: false,
+            enable_managed_pi_extension: false,
+            managed_skill_root: None,
+            managed_skill_active: false,
+            in_flight_receipts: HashMap::new(),
+            pending_unknown_receipts: HashMap::new(),
+            pending_handoff_carriers: HashMap::new(),
+            pending_agy_manual_compact_windows: HashMap::new(),
+            pending_codex_compact_threads: HashMap::new(),
+            codex_compact_timeout: DEFAULT_CODEX_COMPACT_TIMEOUT,
+            pi_sidecar_disabled_threads: HashSet::new(),
+            codex_review_factory: None,
+            codex_review_client: None,
+            review_process_guard: crate::control::ReviewProcessGuard::default(),
+            attached_native_thread_meta: HashMap::new(),
+            verified_strict_readonly_threads: HashSet::new(),
+            active_turn_roles: HashMap::new(),
+            pending_server_request_roles: HashMap::new(),
+        }
+    }
 }
 
 impl CoreWorker {
@@ -105,9 +165,31 @@ impl CoreWorker {
             .unwrap_or_else(|| self.db.attachments_dir().to_path_buf())
     }
 
-    /// Determines the authoritative [`CodexClientRole`] for `local_tid` strictly from persisted
-    /// SQLite `threads.capability_profile` (`R3-P0-01`). NEVER falls back from `ReadOnlyReview`
-    /// to `Standard`.
+    /// Fail-closed [`CodexClientRole`] resolver (`WO-160` P1-09): reads persisted SQLite
+    /// `threads.capability_profile` and returns `Err` whenever the thread row is missing or the
+    /// query fails so security-critical dispatch/permission/fork paths NEVER fall back to
+    /// `Standard`.
+    pub(super) fn try_codex_role_for_thread(
+        &self,
+        local_tid: &str,
+    ) -> Result<CodexClientRole, String> {
+        match self.db.get_thread_capability_profile(local_tid) {
+            Ok(Some(profile)) => Ok(if profile.is_readonly_review() {
+                CodexClientRole::ReadOnlyReview
+            } else {
+                CodexClientRole::Standard
+            }),
+            Ok(None) => Err(format!(
+                "readonly_isolation_unverified: 会话 '{local_tid}' 缺少持久化 capability_profile，已按 fail-closed 拒绝执行"
+            )),
+            Err(err) => Err(format!(
+                "readonly_isolation_unverified: 读取会话 '{local_tid}' 的 capability_profile 失败（{err}），已按 fail-closed 拒绝执行"
+            )),
+        }
+    }
+
+    /// Best-effort [`CodexClientRole`] helper for cleanup/filtering paths. Security-critical
+    /// dispatch, permission, and fork paths MUST call [`Self::try_codex_role_for_thread`] instead.
     pub(super) fn codex_role_for_thread(&self, local_tid: &str) -> CodexClientRole {
         if self
             .db
@@ -258,6 +340,9 @@ impl CoreWorker {
             .filter(|(_, r)| **r == CodexClientRole::ReadOnlyReview)
             .map(|(tid, _)| tid.clone())
             .collect();
+        self.context_runtime
+            .pending_codex_compact_threads
+            .retain(|_, (r, _)| *r != CodexClientRole::ReadOnlyReview);
         for tid in review_local_tids {
             self.context_runtime.active_turn_roles.remove(&tid);
             self.active_turns.remove(&tid);
@@ -698,16 +783,25 @@ impl CoreWorker {
                     ));
                 }
             }
-            if effective_user_body.trim().is_empty() {
-                effective_user_body =
-                    crate::delegation::tools::format_prompt_with_references_and_annotations(
-                        &replay.user_content,
-                        &replay.references,
-                        &replay.annotations,
-                    );
-                if !replay.images.is_empty() {
-                    recovered_images = Some(replay.images.clone());
-                }
+            let original_prompt =
+                crate::delegation::tools::format_prompt_with_references_and_annotations(
+                    &replay.user_content,
+                    &replay.references,
+                    &replay.annotations,
+                );
+            let incoming_trimmed = effective_user_body.trim();
+            let original_trimmed = original_prompt.trim();
+            if incoming_trimmed.is_empty() {
+                effective_user_body = original_prompt;
+            } else if incoming_trimmed != original_trimmed
+                && !incoming_trimmed.contains(original_trimmed)
+            {
+                effective_user_body = format!(
+                    "[原始待重试任务]\n{original_prompt}\n\n[用户恢复补充说明]\n{incoming_trimmed}"
+                );
+            }
+            if !replay.images.is_empty() {
+                recovered_images = Some(replay.images.clone());
             }
         }
 
@@ -904,6 +998,9 @@ impl CoreWorker {
             agy_bootstrap_included: needs_agy_bootstrap,
             handoff_edge_id,
             clears_relay_excerpt,
+            agy_client_instance_id: None,
+            agy_initial_request_id: None,
+            agy_concurrent_steer_seen: false,
         };
 
         Ok(PreparedWirePayload {
@@ -913,9 +1010,10 @@ impl CoreWorker {
         })
     }
 
-    /// Write-before-wire persistence barrier (`R3-P1-03`): promotes `staged -> dispatched` right
-    /// BEFORE writing the request frame onto the external engine transport, and registers it in
-    /// `context_runtime.in_flight_receipts`.
+    /// Strict write-before-wire persistence barrier (`R3-P1-03`, `P1-01`): atomically promotes
+    /// `staged -> dispatched` (verifying `attempt_id`) right BEFORE writing the request frame
+    /// onto the external engine transport. Returns `Err` and blocks wire send unless exactly 1 row
+    /// was transitioned in SQLite.
     pub(super) fn mark_receipt_dispatched_before_wire(
         &mut self,
         thread_id: &str,
@@ -924,23 +1022,597 @@ impl CoreWorker {
         connection_generation: Option<i64>,
         request_ref: Option<&str>,
         now: i64,
-    ) {
+    ) -> Result<(), String> {
         let Some(mut rec) = receipt else {
-            return;
+            return Ok(());
         };
         if connection_generation.is_some() {
             rec.connection_generation = connection_generation;
         }
-        let _ = self.db.mark_fact_delivery_receipt_dispatched(
+        match self.db.mark_fact_delivery_receipt_dispatched_for_attempt(
             &rec.receipt_id,
+            &rec.attempt_id,
             native_session_id,
             rec.connection_generation,
             request_ref,
             now,
-        );
-        self.context_runtime
+        ) {
+            Ok(true) => {
+                self.context_runtime
+                    .in_flight_receipts
+                    .insert(thread_id.to_string(), rec);
+                Ok(())
+            }
+            Ok(false) => Err(format!(
+                "回执写线前屏障拒绝派发：receipt '{}' (attempt '{}') 已不在 staged 状态，已阻止外发",
+                rec.receipt_id, rec.attempt_id
+            )),
+            Err(err) => Err(format!(
+                "回执写线前持久化失败（{}），已阻止外发：{}",
+                rec.receipt_id, err
+            )),
+        }
+    }
+
+    /// Binds an in-flight Agy receipt to the owning ACP client instance and initial `request_id`
+    /// after local enqueue, WITHOUT prematurely confirming server-side acceptance (`WO-160` P1-02).
+    pub(super) fn bind_in_flight_agy_prompt_identity(
+        &mut self,
+        thread_id: &str,
+        client_instance_id: &str,
+        request_id: i64,
+        now: i64,
+    ) {
+        if let Some(rec) = self.context_runtime.in_flight_receipts.get_mut(thread_id) {
+            rec.agy_client_instance_id = Some(client_instance_id.to_string());
+            rec.agy_initial_request_id = Some(request_id);
+            let req_ref = format!("{client_instance_id}:{request_id}");
+            let _ = self
+                .db
+                .bind_fact_receipt_request_ref(&rec.receipt_id, &req_ref, now);
+        }
+    }
+
+    /// Confirms an in-flight Agy receipt ONLY when both the live ACP client instance and initial
+    /// `request_id` match (`WO-160` P1-02). A concurrent steer completion (`request_id != initial`)
+    /// is strictly ignored and can NEVER confirm the initial receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn confirm_agy_in_flight_receipt_if_matching(
+        &mut self,
+        thread_id: &str,
+        workspace_id: &str,
+        live_client_instance_id: Option<&str>,
+        expected_request_id: Option<i64>,
+        native_session_id: Option<&str>,
+        native_message_id: Option<&str>,
+        now: i64,
+    ) -> bool {
+        let matches = self
+            .context_runtime
             .in_flight_receipts
-            .insert(thread_id.to_string(), rec);
+            .get(thread_id)
+            .is_some_and(|rec| {
+                let instance_ok = match (rec.agy_client_instance_id.as_deref(), live_client_instance_id) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    _ => false,
+                };
+                let req_ok = match expected_request_id {
+                    Some(req_id) => rec.agy_initial_request_id == Some(req_id),
+                    None => rec.agy_initial_request_id.is_some(),
+                };
+                instance_ok && req_ok
+            });
+        if !matches {
+            return false;
+        }
+        let initial_req_id = self
+            .context_runtime
+            .in_flight_receipts
+            .get(thread_id)
+            .and_then(|r| r.agy_initial_request_id)
+            .or(expected_request_id)
+            .unwrap_or(0);
+        self.confirm_in_flight_receipt_on_accept(
+            thread_id,
+            workspace_id,
+            None,
+            native_session_id,
+            native_message_id,
+            now,
+        );
+        if let Some(sid) = native_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let acceptance = NativeAcceptanceEvidence::Agy {
+                session_id: sid.to_string(),
+                prompt_rpc_id: initial_req_id,
+            };
+            self.complete_in_flight_watch_wake_delivered(thread_id, &acceptance, now);
+            self.record_delegation_accepted_for_child(thread_id, acceptance, now);
+        }
+        true
+    }
+
+    /// Periodically times out stuck Codex `thread/compact/start` waits whose server never sent
+    /// `thread/compacted` or `contextCompaction`, clearing `auto_compacting` and resuming queued
+    /// mailbox & watch delivery (`WO-160` P1-07).
+    pub(super) fn poll_timed_out_codex_compactions(&mut self, now: i64) {
+        let timeout = self.context_runtime.codex_compact_timeout;
+        let timed_out: Vec<String> = self
+            .context_runtime
+            .pending_codex_compact_threads
+            .iter()
+            .filter(|(_, (_, started_at))| started_at.elapsed() >= timeout)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in timed_out {
+            self.context_runtime
+                .pending_codex_compact_threads
+                .remove(&tid);
+            self.compacting_threads.remove(&tid);
+            self.on_long_session_compaction_finished(&tid, false, now);
+            self.persist_and_emit_notice(
+                &tid,
+                "codex-compact-timeout",
+                "Codex 原生压缩等待超时，已退出压缩态并恢复待发消息投递。".to_string(),
+                now,
+            );
+            self.drain_thread_mailbox_on_idle(&tid, now);
+            self.drain_pending_watches_for_parent(&tid, now);
+        }
+    }
+
+    /// Confirms an in-flight Agy receipt upon real server-side ACP streaming output ONLY when no
+    /// concurrent steer has ever entered this turn (`!agy_concurrent_steer_seen && in_flight_prompt_ids.len() == 1`)
+    /// and the live client instance matches (`WO-160` P1-02).
+    pub(super) fn confirm_agy_in_flight_receipt_on_sole_stream_evidence(
+        &mut self,
+        thread_id: &str,
+        session_id: &str,
+        now: i64,
+    ) {
+        let Some(rec) = self.context_runtime.in_flight_receipts.get(thread_id) else {
+            return;
+        };
+        if rec.agy_concurrent_steer_seen {
+            return;
+        }
+        let Some(initial_req_id) = rec.agy_initial_request_id else {
+            return;
+        };
+        let is_sole_active = self.active_agy_turns.get(thread_id).is_some_and(|turn| {
+            turn.in_flight_prompt_ids.len() == 1 && turn.in_flight_prompt_ids.contains(&initial_req_id)
+        });
+        if !is_sole_active {
+            return;
+        }
+        let live_instance_id = self
+            .agy_clients
+            .get(thread_id)
+            .map(|c| c.client_instance_id().to_string());
+        let workspace_id = self
+            .db
+            .get_thread_metadata(thread_id, now)
+            .ok()
+            .flatten()
+            .map(|m| m.workspace_id)
+            .unwrap_or_default();
+        if workspace_id.is_empty() {
+            return;
+        }
+        let sid = (!session_id.trim().is_empty())
+            .then_some(session_id)
+            .or_else(|| self.agy_session_ids.get(thread_id).map(String::as_str));
+        let sid_owned = sid.map(str::to_string);
+        let _ = self.confirm_agy_in_flight_receipt_if_matching(
+            thread_id,
+            &workspace_id,
+            live_instance_id.as_deref(),
+            Some(initial_req_id),
+            sid_owned.as_deref(),
+            None,
+            now,
+        );
+    }
+
+    /// Settles an in-flight Agy receipt on `PromptCompleted` error/cancel strictly when
+    /// `(live_client_instance_id, request_id)` matches the initial staged prompt (`WO-160` P1-02).
+    ///
+    /// - Explicit ACP rejection (`!is_unknown_acceptance`): marks receipt `failed` while
+    ///   **preserving** `pending_handoff_carriers` (resetting `initial_receipt_id = None` so retry
+    ///   stages a fresh receipt) and preserving persisted `pending_non_fact_body` /
+    ///   `pending_relay_excerpt`!
+    /// - Unknown transport error (`is_unknown_acceptance`): marks receipt `unknown` and drops
+    ///   `pending_handoff_carriers` so no blind auto-resend can occur.
+    pub(super) fn settle_agy_in_flight_receipt_on_prompt_error(
+        &mut self,
+        thread_id: &str,
+        live_client_instance_id: Option<&str>,
+        request_id: i64,
+        is_unknown_acceptance: bool,
+        now: i64,
+    ) -> bool {
+        let matches = self
+            .context_runtime
+            .in_flight_receipts
+            .get(thread_id)
+            .is_some_and(|rec| {
+                let instance_ok = match (rec.agy_client_instance_id.as_deref(), live_client_instance_id) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (None, _) => true,
+                    _ => false,
+                };
+                instance_ok && rec.agy_initial_request_id == Some(request_id)
+            });
+        if !matches {
+            return false;
+        }
+        self.settle_in_flight_receipt_on_error(thread_id, is_unknown_acceptance, now);
+        if is_unknown_acceptance {
+            self.context_runtime.pending_handoff_carriers.remove(thread_id);
+        } else if let Some(carrier) = self
+            .context_runtime
+            .pending_handoff_carriers
+            .get_mut(thread_id)
+        {
+            carrier.initial_receipt_id = None;
+        }
+        true
+    }
+
+    /// Reconciles a persisted startup `unknown` receipt for `thread_id` once native readback or
+    /// explicit manual disposal completes (`WO-160` P1-03). Returns `true` if a pending unknown
+    /// receipt existed and was settled.
+    pub(super) fn reconcile_pending_unknown_receipt_for_thread(
+        &mut self,
+        thread_id: &str,
+        was_accepted: bool,
+        now: i64,
+    ) -> bool {
+        let Some(rec) = self
+            .context_runtime
+            .pending_unknown_receipts
+            .remove(thread_id)
+        else {
+            return false;
+        };
+        let _ = self
+            .db
+            .reconcile_unknown_fact_receipt(&rec.receipt_id, was_accepted, now);
+        if was_accepted {
+            self.context_runtime.pending_handoff_carriers.remove(thread_id);
+            if let Ok(Some(persisted)) = self.db.get_pending_staged_handoff_carrier(thread_id) {
+                let _ = self
+                    .db
+                    .clear_thread_handoff_pending_carrier(&persisted.edge_id);
+            }
+            let _ = self.db.clear_pending_relay_excerpt(thread_id, now);
+        }
+        true
+    }
+
+    /// Startup reconciliation entry point for persisted `state = 'unknown'` fact delivery receipts
+    /// (`WO-160` P1-03): rebuilds native read-only reconciliation tasks across Codex / Pi / Agy,
+    /// settles receipt + delegation + Watch + Schedule when native evidence is conclusive, and
+    /// retains actionable manual disposal (`DisconnectCheckPending` / `DisconnectRetryPrompt`)
+    /// with ZERO automatic resend when confirmation is impossible.
+    pub(super) fn reconcile_startup_unknown_receipts(
+        &mut self,
+        receipts: Vec<FactDeliveryReceiptRecord>,
+        now: i64,
+    ) {
+        for rec in receipts {
+            let Ok(Some(meta)) = self.db.get_thread_metadata(&rec.thread_id, now) else {
+                continue;
+            };
+            self.context_runtime
+                .pending_unknown_receipts
+                .insert(rec.thread_id.clone(), rec.clone());
+
+            let last_user_prompt = self
+                .db
+                .load_transcript_tail(&rec.thread_id, 20)
+                .ok()
+                .and_then(|page| {
+                    page.items.into_iter().rev().find_map(|item| match item.item {
+                        TranscriptItem::UserMessage { content, .. }
+                            if !content.trim().is_empty() =>
+                        {
+                            Some(content)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+
+            match meta.harness {
+                HarnessKind::Codex => {
+                    let native_sid = rec
+                        .native_session_id
+                        .clone()
+                        .or_else(|| meta.native_session_id.clone())
+                        .unwrap_or_default();
+                    let reason = format!(
+                        "启动恢复未确认回执（receipt={}），需只读核对 Codex 原生记录",
+                        rec.receipt_id
+                    );
+                    let check = PendingDisconnectCheck {
+                        thread_id: rec.thread_id.clone(),
+                        native_session_id: native_sid.clone(),
+                        prompt_text: last_user_prompt.clone(),
+                        image_sha256s: Vec::new(),
+                        images: Vec::new(),
+                        expected_turn_id: rec.request_ref.clone(),
+                        prior_turn_id: None,
+                        model_id: meta.model_id.clone(),
+                        thinking_level: meta.thinking_level,
+                        disconnect_reason: reason.clone(),
+                    };
+                    self.pending_disconnect_checks
+                        .insert(rec.thread_id.clone(), check.clone());
+                    self.emit(CoreEvent::DisconnectCheckPending {
+                        thread_id: rec.thread_id.clone(),
+                        native_session_id: native_sid.clone(),
+                        prompt_text: check.display_prompt(),
+                        expected_turn_id: check.expected_turn_id.clone(),
+                        reason,
+                    });
+                    if !native_sid.trim().is_empty()
+                        && let Ok(role) = self.try_codex_role_for_thread(&rec.thread_id)
+                        && self.has_codex_factory_for_role(role)
+                    {
+                        self.handle_check_disconnect_recovery(rec.thread_id.clone(), now);
+                    } else {
+                        self.persist_and_emit_notice(
+                            &rec.thread_id,
+                            "startup-unknown-unconfirmed",
+                            format!(
+                                "检测到重启前未确认回执（receipt={}），当前无法只读核对 Codex 原生记录；已禁止自动重发，请手动点击「核对并恢复」或「放弃」。",
+                                rec.receipt_id
+                            ),
+                            now,
+                        );
+                    }
+                }
+                HarnessKind::Pi | HarnessKind::Agy => {
+                    let settled = self.reconcile_non_codex_unknown_receipt_from_native_files(
+                        &meta,
+                        &rec,
+                        &last_user_prompt,
+                        now,
+                    );
+                    if !settled {
+                        let native_sid = rec
+                            .native_session_id
+                            .clone()
+                            .or_else(|| meta.native_session_id.clone())
+                            .unwrap_or_default();
+                        let reason = format!(
+                            "启动恢复未确认回执（receipt={}），原生记录中暂未找到受理证据；已禁止自动重发，请手动核对或放弃",
+                            rec.receipt_id
+                        );
+                        let check = PendingDisconnectCheck {
+                            thread_id: rec.thread_id.clone(),
+                            native_session_id: native_sid.clone(),
+                            prompt_text: last_user_prompt,
+                            image_sha256s: Vec::new(),
+                            images: Vec::new(),
+                            expected_turn_id: rec.request_ref.clone(),
+                            prior_turn_id: None,
+                            model_id: meta.model_id.clone(),
+                            thinking_level: meta.thinking_level,
+                            disconnect_reason: reason.clone(),
+                        };
+                        self.pending_disconnect_checks
+                            .insert(rec.thread_id.clone(), check.clone());
+                        self.persist_and_emit_notice(
+                            &rec.thread_id,
+                            "startup-unknown-unconfirmed",
+                            reason.clone(),
+                            now,
+                        );
+                        self.emit(CoreEvent::DisconnectCheckPending {
+                            thread_id: rec.thread_id.clone(),
+                            native_session_id: native_sid,
+                            prompt_text: check.display_prompt(),
+                            expected_turn_id: check.expected_turn_id,
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Performs read-only native file inspection for Pi (`native_session_file` JSONL) or Agy
+    /// (`brain/<sid>/.system_generated/logs/transcript.jsonl`) to prove whether a persisted
+    /// `unknown` receipt reached the engine before crash (`WO-160` P1-03). Returns `true` iff
+    /// positive acceptance evidence was found and all linked records were settled.
+    pub(super) fn reconcile_non_codex_unknown_receipt_from_native_files(
+        &mut self,
+        meta: &ThreadSummary,
+        rec: &FactDeliveryReceiptRecord,
+        _last_user_prompt: &str,
+        now: i64,
+    ) -> bool {
+        let needle_quoted = format!("receipt={}", rec.receipt_id);
+        let needle_bare = rec.receipt_id.as_str();
+        let (matched_text, has_followup_assistant, evidence) = match meta.harness {
+            HarnessKind::Pi => {
+                let Some(session_file) = self
+                    .db
+                    .get_thread_native_session_file(&meta.id)
+                    .ok()
+                    .flatten()
+                else {
+                    return false;
+                };
+                let Ok(raw) = std::fs::read_to_string(&session_file) else {
+                    return false;
+                };
+                let mut found_idx = None;
+                let mut has_assistant_after = false;
+                for (idx, line) in raw.lines().enumerate() {
+                    if found_idx.is_none()
+                        && (line.contains(&needle_quoted) || line.contains(needle_bare))
+                    {
+                        found_idx = Some(idx);
+                    } else if found_idx.is_some()
+                        && (line.contains("\"role\":\"assistant\"")
+                            || line.contains("\"role\": \"assistant\""))
+                    {
+                        has_assistant_after = true;
+                    }
+                }
+                if found_idx.is_none() {
+                    return false;
+                }
+                let sid = rec
+                    .native_session_id
+                    .clone()
+                    .or_else(|| meta.native_session_id.clone())
+                    .unwrap_or_else(|| "pi-session".to_string());
+                (
+                    true,
+                    has_assistant_after,
+                    NativeAcceptanceEvidence::Pi {
+                        session_id: sid,
+                        session_file,
+                    },
+                )
+            }
+            HarnessKind::Agy => {
+                let Some(sid) = rec
+                    .native_session_id
+                    .clone()
+                    .or_else(|| meta.native_session_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return false;
+                };
+                let base_home = self.agy_native_home.clone().or_else(|| {
+                    #[cfg(windows)]
+                    {
+                        std::env::var_os("USERPROFILE")
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(PathBuf::from)
+                    }
+                });
+                let Some(home) = base_home else {
+                    return false;
+                };
+                let logs_dir = home
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain")
+                    .join(&sid)
+                    .join(".system_generated")
+                    .join("logs");
+                let raw = std::fs::read_to_string(logs_dir.join("transcript_full.jsonl"))
+                    .or_else(|_| std::fs::read_to_string(logs_dir.join("transcript.jsonl")));
+                let Ok(raw) = raw else {
+                    return false;
+                };
+                let mut found_idx = None;
+                let mut has_assistant_after = false;
+                for (idx, line) in raw.lines().enumerate() {
+                    if found_idx.is_none()
+                        && (line.contains(&needle_quoted) || line.contains(needle_bare))
+                    {
+                        found_idx = Some(idx);
+                    } else if found_idx.is_some()
+                        && (line.contains("PLANNER_RESPONSE")
+                            || line.contains("\"role\":\"assistant\"")
+                            || line.contains("\"role\": \"assistant\""))
+                    {
+                        has_assistant_after = true;
+                    }
+                }
+                if found_idx.is_none() {
+                    return false;
+                }
+                let prompt_rpc_id = rec
+                    .request_ref
+                    .as_deref()
+                    .and_then(|r| r.rsplit(':').next())
+                    .and_then(|num| num.parse::<i64>().ok())
+                    .unwrap_or(0);
+                (
+                    true,
+                    has_assistant_after,
+                    NativeAcceptanceEvidence::Agy {
+                        session_id: sid,
+                        prompt_rpc_id,
+                    },
+                )
+            }
+            HarnessKind::Codex => return false,
+        };
+
+        if !matched_text {
+            return false;
+        }
+
+        self.pending_disconnect_checks.remove(&meta.id);
+        self.pending_disconnect_retries.remove(&meta.id);
+        let _ = self.reconcile_pending_unknown_receipt_for_thread(&meta.id, true, now);
+        let (del_phase, watch_outcome, final_state, reason_opt) = if has_followup_assistant {
+            (
+                DelegationPhase::Succeeded,
+                WatchTerminalOutcome::Succeeded,
+                ThreadRunState::Completed,
+                None,
+            )
+        } else {
+            (
+                DelegationPhase::Failed,
+                WatchTerminalOutcome::Interrupted,
+                ThreadRunState::Idle,
+                Some("原生记录确认已受理该回合，但重启前未观察到完整助手终态（未自动重发）".to_string()),
+            )
+        };
+        let _ = self.db.update_thread_state_and_metrics(
+            &meta.id,
+            &final_state,
+            &meta.turn_metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: meta.id.clone(),
+            state: final_state,
+            turn_metrics: meta.turn_metrics.clone(),
+        });
+        let notice_text = format!(
+            "启动只读核对已确认原生记录受理回执（receipt={}），已跳过重复发送。",
+            rec.receipt_id
+        );
+        self.persist_and_emit_notice(
+            &meta.id,
+            "startup-unknown-accepted",
+            notice_text.clone(),
+            now,
+        );
+        self.emit(CoreEvent::DisconnectRecoveryResolved {
+            thread_id: meta.id.clone(),
+            accepted_by_native: true,
+            message: notice_text,
+        });
+        if !has_followup_assistant {
+            self.mark_scheduled_run_unknown_acceptance(&meta.id);
+        }
+        self.reconcile_delegation_terminal_from_native_evidence(
+            &meta.id,
+            evidence,
+            del_phase,
+            reason_opt.as_deref(),
+            now,
+        );
+        self.on_target_thread_terminal(&meta.id, watch_outcome, reason_opt.as_deref(), now);
+        true
     }
 
     /// Confirms an in-flight `dispatched` receipt via two-phase conditional confirmation (`R3-P1-01`).
@@ -1040,6 +1712,15 @@ impl CoreWorker {
                 .db
                 .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
         }
+        // WO-160 (P1-10): Any local preflight failure on a review thread MUST irreversibly settle
+        // its pending verification as `unchecked` so it can never linger in `pending`.
+        let _ = self
+            .db
+            .finalize_pending_verification_unchecked_for_review_thread(
+                &thread.id,
+                &format!("验收回合本地前置校验失败（{reason}），终裁 unchecked"),
+                now,
+            );
         self.settle_in_flight_receipt_on_error(&thread.id, false, now);
         self.clear_child_turn_activity(&thread.id);
         self.on_long_session_compaction_finished(&thread.id, false, now);

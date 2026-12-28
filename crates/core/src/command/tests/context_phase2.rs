@@ -20,23 +20,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::context::{
-    AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL, CONTEXT_TEMPLATE_VERSION, CapabilityProfile, EnvelopeMeta,
-    FactKind, FactScopeKind, MAX_AGY_BOOTSTRAP_BYTES, MAX_FROZEN_PREFIX_BYTES,
-    MAX_PINNED_FACTS_BYTES, PI_SIDECAR_SCHEMA_VERSION, PiContextSidecarPayload,
-    STATIC_SOFTWARE_PREFIX, ensure_managed_pi_guard_extension, invalidate_pi_sidecar_before_tx,
-    publish_pi_sidecar_after_tx, read_pi_sidecar, sidecar_path_for,
+    AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL, CONTEXT_TEMPLATE_VERSION, CapabilityProfile,
+    ComposerPasteDecision, EnvelopeMeta, FactKind, FactScopeKind, FactStatus,
+    MAX_AGY_BOOTSTRAP_BYTES, MAX_FROZEN_PREFIX_BYTES, MAX_PINNED_FACTS_BYTES,
+    PI_SIDECAR_SCHEMA_VERSION, PiContextSidecarPayload, PinnedFact, STATIC_SOFTWARE_PREFIX,
+    SecretSurface, classify_composer_paste, ensure_managed_pi_guard_extension,
+    ensure_no_managed_secret, invalidate_pi_sidecar_before_tx, publish_pi_sidecar_after_tx,
+    read_pi_sidecar, sanitize_diagnostic_log_text, sidecar_path_for,
     strip_managed_context_envelope, wrap_wire_user_prompt,
 };
+use crate::control::SessionCredentialRegistry;
+use crate::delegation::{
+    DelegationPhase, RegisterDelegationRequest, get_delegation, mark_dispatching,
+    register_delegation,
+};
+use crate::harness::HarnessError;
+use crate::harness::agy::{AgyClient, AgyEvent};
 use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
 use crate::harness::agy_usage::probe_agy_max_compaction_step;
 use crate::harness::codex::CodexClient;
 use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
 use crate::model::{
     HandoffTriggerKind, HarnessKind, ImageAttachment, PendingHandoffReplayInput, SubmitOrigin,
-    ThreadRunState, combine_handoff_band0_and_non_fact_body,
+    ThreadReference, ThreadRunState, combine_handoff_band0_and_non_fact_body,
 };
 use crate::peer::sha256_hex;
-use crate::schedule::{ScheduleSpec, ScheduledTaskDraft};
+use crate::schedule::{ScheduleSpec, ScheduledRunStatus, ScheduledTaskDraft};
 use crate::store::{
     AgyBillingProvenance, CommitHandoffParams, CompactionRecordOutcome, ConfirmFactReceiptParams,
     ContextDeliveryStatus, FactReceiptState, ReceiptConfirmOutcome, StageFactReceiptParams,
@@ -714,10 +723,14 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
         .create_thread(&proj.id, "T-10", HarnessKind::Codex, None, None, None, now)
         .unwrap();
 
-    // Add 9 facts of ~500 B each (> 4096 B total).
-    for i in 0..9 {
+    // P1-06: Write-time 4096 B rendered budget hard gate inside `add_pinned_fact` transaction!
+    // Adding facts up to <= 4096 B succeeds, while the first overflowing fact is rejected and
+    // rolled back atomically before commit.
+    let mut added_count = 0usize;
+    let mut rejected_err = None;
+    for i in 0..12 {
         let body = format!("规则{i}: {}", "A".repeat(480));
-        db.add_pinned_fact(
+        match db.add_pinned_fact(
             FactScopeKind::Thread,
             Some(&thr.id),
             None,
@@ -726,14 +739,44 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
             None,
             None,
             now + i as i64,
-        )
-        .unwrap();
+        ) {
+            Ok(_) => added_count += 1,
+            Err(err) => {
+                rejected_err = Some(err.to_string());
+                break;
+            }
+        }
     }
+    assert!(added_count > 0 && added_count < 12, "expected write-time gate before 12th fact, added={added_count}");
+    let err_msg = rejected_err.expect("expected add_pinned_fact to reject overflow > 4096 B");
+    assert!(err_msg.contains("超出上限"), "unexpected error: {err_msg}");
+    // Verify committed state remains strictly <= 4096 B.
     let eff = db
         .compute_effective_context_set_for_thread(&thr.id, Vec::new())
         .unwrap();
-    let rendered = crate::context::render_dynamic_context_block(&eff, MAX_PINNED_FACTS_BYTES);
-    match rendered {
+    assert!(matches!(
+        crate::context::render_dynamic_context_block(&eff, MAX_PINNED_FACTS_BYTES),
+        crate::context::FactBlockRenderOutcome::Rendered(_)
+    ));
+    // Separately verify the renderer itself reports exact `Overflow` metrics for an oversized set.
+    let mut synthetic_eff = eff.clone();
+    synthetic_eff.active_facts.push(PinnedFact {
+        fact_id: "fact-synthetic-overflow".into(),
+        scope_kind: FactScopeKind::Thread,
+        thread_id: Some(thr.id.clone()),
+        project_id: None,
+        revision: 1,
+        fact_kind: FactKind::TaskConstraint,
+        content: "Z".repeat(2048),
+        byte_len: 2048,
+        source_item_id: None,
+        source_item_seq: None,
+        status: FactStatus::Active,
+        superseded_by_fact_id: None,
+        created_at_ms: now + 99,
+        updated_at_ms: now + 99,
+    });
+    match crate::context::render_dynamic_context_block(&synthetic_eff, MAX_PINNED_FACTS_BYTES) {
         crate::context::FactBlockRenderOutcome::Overflow {
             actual_bytes,
             max_bytes,
@@ -1639,20 +1682,26 @@ fn wo160_r1_p1_3_p1_5_p2_2_p2_4_pi_step0_scheduled_secrets_budget_preflight_and_
         let sc_path = publish_pi_sidecar_after_tx(&dir, &sc_payload).unwrap();
         assert!(!read_pi_sidecar(&sc_path).unwrap().invalidated);
 
-        // Seed 9 oversized thread facts (> 4096 B) on `big_thr` for P2-2 pre-DB preflight.
+        // Seed legacy/direct-SQL oversized thread facts (> 4096 B) on `big_thr` to exercise
+        // P2-2 pre-persistence defense-in-depth preflight even when legacy data predates P1-06.
         for i in 0..9 {
             let body = format!("超限规则{i}: {}", "B".repeat(480));
-            db.add_pinned_fact(
-                FactScopeKind::Thread,
-                Some(&big_thr.id),
-                None,
-                FactKind::TaskConstraint,
-                &body,
-                None,
-                None,
-                now + 10 + i,
-            )
-            .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO pinned_facts (
+                        fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                     ) VALUES (?1, 'thread', ?2, NULL, 1, 'task_constraint', ?3, ?4, NULL, NULL, 'active', NULL, ?5, ?5)",
+                    rusqlite::params![
+                        format!("fact-legacy-big-{i}"),
+                        &big_thr.id,
+                        &body,
+                        body.len() as i64,
+                        now + 10 + i,
+                    ],
+                )
+                .unwrap();
         }
 
         // Part B (P1-5): ScheduledTask secret scanning in store create & upsert + DiagnosticLog redaction.
@@ -1892,4 +1941,1289 @@ fn wo160_r1_p1_3_p1_5_p2_2_p2_4_pi_step0_scheduled_secrets_budget_preflight_and_
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GPT R-1 P1-01, P1-02, P1-04, P1-05, P1-06, P1-07 production-call-chain regressions:
+/// - P1-01: write-before-wire barrier binds `attempt_id` and blocks wire send when 0 rows updated;
+/// - P1-02: Agy enqueue does NOT confirm receipt, concurrent steer NEVER confirms initial receipt,
+///   explicit ACP error preserves handoff carrier, pre-accept disconnect enters `unknown` + `UnknownDispatch`;
+/// - P1-04: `RateLimitRetry` recovery preserves original prompt/refs/images even with non-empty new text;
+/// - P1-05: `ResumeExisting` syncs latest active facts + revocations while keeping original SID/epoch;
+/// - P1-06: write-time 4096 B tx gate on `add`/`update` (revocation allowed) + commit-before-consume mailbox;
+/// - P1-07: Codex compaction disconnect cleanup (no active turn) + completion timeout resume mailbox.
+#[test]
+fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
+    // --- P1-01 + P1-02: Receipt write-before-wire barrier & Agy real ACP acceptance ---
+    {
+        let (mut worker, thread, now) = agy::agy_worker_with_active_turn();
+        let tid = thread.id.clone();
+        let (pipe_r, _pipe_w) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(pipe_r, std::io::sink());
+        let instance_id = client.client_instance_id().to_string();
+        worker.agy_clients.insert(tid.clone(), client);
+
+        worker
+            .db
+            .add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&tid),
+                None,
+                FactKind::TaskConstraint,
+                "必须保留核心账本不变量",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
+        let prepared = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &thread,
+                "原始任务",
+                Some("native-agy-final"),
+                None,
+                now + 2,
+            )
+            .unwrap();
+        let mut staged = prepared.staged_receipt.expect("staged receipt");
+
+        // P1-01: Wrong `attempt_id` MUST fail conditional transition and block wire send!
+        let wrong_ok = worker
+            .db
+            .mark_fact_delivery_receipt_dispatched_for_attempt(
+                &staged.receipt_id,
+                "wrong-attempt-id",
+                Some("native-agy-final"),
+                None,
+                None,
+                now + 3,
+            )
+            .unwrap();
+        assert!(!wrong_ok, "P1-01: mismatched attempt_id must update 0 rows");
+
+        let mut wrong_inflight = staged.clone();
+        wrong_inflight.attempt_id = "wrong-attempt-id".into();
+        let barrier_err = worker.mark_receipt_dispatched_before_wire(
+            &tid,
+            Some(wrong_inflight),
+            Some("native-agy-final"),
+            None,
+            None,
+            now + 4,
+        );
+        assert!(
+            barrier_err.is_err(),
+            "P1-01: barrier must return Err when attempt_id fails to match"
+        );
+        assert!(
+            !worker.context_runtime.in_flight_receipts.contains_key(&tid),
+            "P1-01: failed barrier must NOT register in_flight_receipts"
+        );
+
+        // Now pass genuine `attempt_id` -> transitions staged -> dispatched!
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tid,
+                Some(staged.clone()),
+                Some("native-agy-final"),
+                None,
+                None,
+                now + 5,
+            )
+            .expect("valid attempt_id must pass write-before-wire barrier");
+
+        // Attach a pending handoff carrier to verify explicit ACP rejection preserves it!
+        worker.context_runtime.pending_handoff_carriers.insert(
+            tid.clone(),
+            context_sync::PendingHandoffCarrier {
+                edge_id: "edge-p1-02".into(),
+                non_fact_body: "保留交接上下文体".into(),
+                target_window_tokens: Some(64_000),
+                replay_user_input: None,
+                initial_receipt_id: Some(staged.receipt_id.clone()),
+                initial_effective_digest: None,
+            },
+        );
+
+        // P1-02: Bind local enqueue identity (request_id = 1) -> receipt MUST stay `dispatched`!
+        worker.bind_in_flight_agy_prompt_identity(&tid, &instance_id, 1, now + 6);
+        let after_enqueue = worker
+            .db
+            .get_fact_delivery_receipt(&staged.receipt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_enqueue.state,
+            FactReceiptState::Dispatched,
+            "P1-02: local enqueue must NOT prematurely confirm receipt"
+        );
+
+        // Inject concurrent steer (request_id = 2) and complete steer first -> initial receipt
+        // MUST NOT be confirmed by steer!
+        if let Some(turn) = worker.active_agy_turns.get_mut(&tid) {
+            turn.in_flight_prompt_ids.insert(2);
+        }
+        if let Some(rec) = worker.context_runtime.in_flight_receipts.get_mut(&tid) {
+            rec.agy_concurrent_steer_seen = true;
+        }
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 2,
+                session_id: "native-agy-final".into(),
+                stop_reason: "end_turn".into(),
+                usage: None,
+                message_id: Some("msg-steer-2".into()),
+                error: None,
+            },
+        );
+        let after_steer_done = worker
+            .db
+            .get_fact_delivery_receipt(&staged.receipt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_steer_done.state,
+            FactReceiptState::Dispatched,
+            "P1-02: concurrent steer completion MUST NEVER confirm initial receipt"
+        );
+
+        // Explicit ACP rejection on initial request_id = 1 -> marks `failed` AND preserves carrier!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-final".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                message_id: None,
+                error: Some(HarnessError::new("ACP server rejected invalid request")),
+            },
+        );
+        let after_reject = worker
+            .db
+            .get_fact_delivery_receipt(&staged.receipt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_reject.state,
+            FactReceiptState::Failed,
+            "P1-02: explicit ACP rejection must transition receipt to failed"
+        );
+        let kept_carrier = worker
+            .context_runtime
+            .pending_handoff_carriers
+            .get(&tid)
+            .expect("P1-02: explicit ACP rejection MUST preserve pending_handoff_carriers");
+        assert!(
+            kept_carrier.initial_receipt_id.is_none(),
+            "P1-02: preserved carrier clears failed initial_receipt_id so retry stages fresh receipt"
+        );
+
+        // Pre-accept disconnect on a fresh staged receipt -> `unknown` + delegation `UnknownDispatch`!
+        let (pipe_r2, _pipe_w2) = std::io::pipe().unwrap();
+        let client2 = AgyClient::from_io(pipe_r2, std::io::sink());
+        let inst2 = client2.client_instance_id().to_string();
+        worker.agy_clients.insert(tid.clone(), client2);
+        let del = register_delegation(
+            &mut worker.db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:parent".into(),
+                request_id: "req-agy-unk-p1-02".into(),
+                payload_hash: "h-agy-unk".into(),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: thread.workspace_id.clone(),
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 10,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut worker.db, &del.id, Some(&tid), now + 11).unwrap();
+        worker
+            .active_delegations_by_child
+            .insert(tid.clone(), del.id.clone());
+
+        let prep2 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &thread,
+                "第二轮任务",
+                Some("native-agy-final"),
+                None,
+                now + 12,
+            )
+            .unwrap();
+        staged = prep2.staged_receipt.unwrap();
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tid,
+                Some(staged.clone()),
+                Some("native-agy-final"),
+                None,
+                None,
+                now + 13,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&tid, &inst2, 5, now + 14);
+        worker.handle_agy_disconnect(tid.clone(), "stdio eof".into(), Vec::new(), now + 15);
+
+        let unk_rec = worker
+            .db
+            .get_fact_delivery_receipt(&staged.receipt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unk_rec.state,
+            FactReceiptState::Unknown,
+            "P1-02: disconnect before ACP accept must transition receipt to unknown"
+        );
+        assert!(
+            !worker.context_runtime.pending_handoff_carriers.contains_key(&tid),
+            "P1-02: disconnect unknown must clear pending_handoff_carriers to prevent blind auto-resend"
+        );
+        let del_after = get_delegation(&worker.db, &del.id).unwrap().unwrap();
+        assert_eq!(
+            del_after.phase,
+            DelegationPhase::UnknownDispatch,
+            "P1-02: disconnect before ACP accept must move delegation to UnknownDispatch"
+        );
+    }
+
+    // --- P1-04 + P1-05: RateLimitRetry recovery with non-empty user text + ResumeExisting sync ---
+    {
+        let (mut worker, thread_a, now) = agy::agy_worker_with_active_turn();
+        let tid_a = thread_a.id.clone();
+
+        // Bind original SID & epoch on A, pin fact X.
+        worker
+            .db
+            .update_thread_native_session(&tid_a, Some("sid-original-A"), now + 1)
+            .unwrap();
+        worker.db.ensure_thread_context_state(&tid_a, now + 1).unwrap();
+        worker
+            .db
+            .conn()
+            .execute(
+                "UPDATE thread_context_states SET native_epoch = 3 WHERE thread_id = ?1",
+                rusqlite::params![&tid_a],
+            )
+            .unwrap();
+        worker
+            .db
+            .add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&tid_a),
+                None,
+                FactKind::TaskConstraint,
+                "旧约束 X：端口 8080",
+                None,
+                None,
+                now + 2,
+            )
+            .unwrap();
+
+        // Write a real image file for P1-04 replay verification.
+        std::fs::create_dir_all(worker.db.attachments_dir()).unwrap();
+        let img_rel = "p1-04-replay.png";
+        std::fs::write(worker.db.attachments_dir().join(img_rel), b"png-data-p1-04").unwrap();
+        let replay_img = ImageAttachment {
+            id: "img-p1-04".into(),
+            rel_path: img_rel.into(),
+            mime_type: "image/png".into(),
+            byte_len: 14,
+            width: 1,
+            height: 1,
+            sha256: sha256_hex(b"png-data-p1-04"),
+            file_name: Some("err.png".into()),
+        };
+        let replay_ref = ThreadReference {
+            uri: ThreadReference::local_uri(&tid_a),
+            thread_id: tid_a.clone(),
+            host_id: None,
+            title: "上游参考".into(),
+            harness: HarnessKind::Agy,
+            pinned_item_seq: Some(1),
+        };
+        let replay_input = PendingHandoffReplayInput {
+            user_content: "修复对账精度漂移问题".into(),
+            user_content_sha256: sha256_hex("修复对账精度漂移问题".as_bytes()),
+            references: vec![replay_ref],
+            annotations: Vec::new(),
+            images: vec![replay_img],
+            source_user_item_id: Some("u-orig".into()),
+        };
+
+        // FreshThread A -> B carrying `RateLimitRetry` replay input.
+        let to_b = worker
+            .db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: tid_a.clone(),
+                    target_harness: HarnessKind::Codex,
+                    target_model_id: None,
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::RateLimitRetry,
+                    handoff_mode: crate::model::HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: Some("u-orig".into()),
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 80,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("交接摘要".into()),
+                    append_user_message: None,
+                    pending_non_fact_body: Some("交接背景摘要".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: Some(replay_input),
+                },
+                now + 10,
+            )
+            .unwrap();
+        let thread_b = to_b.new_head_thread.clone();
+
+        // P1-04: Crash recovery with NON-EMPTY new user input ("继续") MUST preserve original
+        // business prompt + references + images AND include the new user supplement without drop!
+        let wire_with_followup = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &thread_b,
+                "继续",
+                None,
+                None,
+                now + 11,
+            )
+            .unwrap();
+        assert!(
+            wire_with_followup.wire_content.contains("修复对账精度漂移问题"),
+            "P1-04: original business prompt must be preserved even when user types '继续'"
+        );
+        assert!(
+            wire_with_followup.wire_content.contains("上游参考"),
+            "P1-04: original references must be preserved"
+        );
+        assert!(
+            wire_with_followup.wire_content.contains("继续"),
+            "P1-04: new user follow-up text must be preserved alongside original prompt"
+        );
+        assert_eq!(
+            wire_with_followup.recovered_images.as_ref().map(Vec::len),
+            Some(1),
+            "P1-04: original images must be returned for merge"
+        );
+
+        // Also verify passing the identical original prompt does NOT duplicate it.
+        let wire_same = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &thread_b,
+                &crate::delegation::tools::format_prompt_with_references_and_annotations(
+                    "修复对账精度漂移问题",
+                    &[ThreadReference {
+                        uri: ThreadReference::local_uri(&tid_a),
+                        thread_id: tid_a.clone(),
+                        host_id: None,
+                        title: "上游参考".into(),
+                        harness: HarnessKind::Agy,
+                        pinned_item_seq: Some(1),
+                    }],
+                    &[],
+                ),
+                None,
+                None,
+                now + 12,
+            )
+            .unwrap();
+        assert_eq!(
+            wire_same.wire_content.matches("修复对账精度漂移问题").count(),
+            1,
+            "P1-04: identical prompt must not be duplicated"
+        );
+
+        // P1-05: On B, revoke fact X and pin new fact Y, then `ResumeExisting` back to A!
+        let b_facts = worker.db.list_pinned_facts_for_thread(&thread_b.id, true).unwrap();
+        assert_eq!(b_facts.len(), 1);
+        worker.db.revoke_pinned_fact(&b_facts[0].fact_id, now + 20).unwrap();
+        worker
+            .db
+            .add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&thread_b.id),
+                None,
+                FactKind::TaskConstraint,
+                "新约束 Y：端口改为 9443",
+                None,
+                None,
+                now + 21,
+            )
+            .unwrap();
+
+        let _resumed_a = worker
+            .db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: thread_b.id.clone(),
+                    target_harness: HarnessKind::Agy,
+                    target_model_id: None,
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::Manual,
+                    handoff_mode: crate::model::HandoffMode::ResumeExisting,
+                    resume_target_thread_id: Some(tid_a.clone()),
+                    source_user_item_id: None,
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 60,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("切回 A".into()),
+                    append_user_message: None,
+                    pending_non_fact_body: Some("切回 A 摘要".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: None,
+                },
+                now + 30,
+            )
+            .unwrap();
+
+        let a_active = worker.db.list_pinned_facts_for_thread(&tid_a, true).unwrap();
+        assert_eq!(a_active.len(), 1, "P1-05: A must have exactly 1 active fact (Y)");
+        assert_eq!(a_active[0].content, "新约束 Y：端口改为 9443");
+        let a_meta = worker.db.get_thread_metadata(&tid_a, now + 31).unwrap().unwrap();
+        assert_eq!(
+            a_meta.native_session_id.as_deref(),
+            Some("sid-original-A"),
+            "P1-05: ResumeExisting must preserve original native_session_id"
+        );
+        let a_ctx = worker.db.get_thread_context_state(&tid_a).unwrap().unwrap();
+        assert_eq!(
+            a_ctx.native_epoch, 3,
+            "P1-05: ResumeExisting must preserve original native_epoch"
+        );
+        assert_eq!(a_ctx.delivery_status, ContextDeliveryStatus::Pending);
+    }
+
+    // --- P1-06 + P1-07: Mailbox commit-before-consume & Codex compaction disconnect/timeout ---
+    {
+        let (mut worker, agy_thr, now) = agy::agy_worker_with_active_turn();
+        let codex_thr = worker
+            .db
+            .create_thread(
+                &agy_thr.workspace_id,
+                "p1-06-07-codex",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("native-codex-compact"),
+                now + 1,
+            )
+            .unwrap();
+        let ctid = codex_thr.id.clone();
+
+        // P1-06: Update gate rejects >4096 B too; seed legacy oversized facts via SQL so
+        // `drain_thread_mailbox_on_idle` hits preflight failure and MUST retain FIFO mailbox!
+        let f_ok = worker
+            .db
+            .add_pinned_fact(
+                FactScopeKind::Thread,
+                Some(&ctid),
+                None,
+                FactKind::TaskConstraint,
+                "初始短约束",
+                None,
+                None,
+                now + 2,
+            )
+            .unwrap();
+        assert!(
+            worker
+                .db
+                .update_pinned_fact(&f_ok.fact_id, &"X".repeat(4500), now + 3)
+                .is_err(),
+            "P1-06: update_pinned_fact must reject >4096 B inside tx"
+        );
+        let mut legacy_ids = Vec::new();
+        for i in 0..9 {
+            let fid = format!("fact-p1-06-legacy-{i}");
+            let body = format!("遗留超限规则{i}: {}", "M".repeat(480));
+            worker
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO pinned_facts (
+                        fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                     ) VALUES (?1, 'thread', ?2, NULL, 1, 'task_constraint', ?3, ?4, NULL, NULL, 'active', NULL, ?5, ?5)",
+                    rusqlite::params![&fid, &ctid, &body, body.len() as i64, now + 10 + i],
+                )
+                .unwrap();
+            legacy_ids.push(fid);
+        }
+        worker
+            .thread_mailbox
+            .enqueue(&ctid, "peer-1", "队列消息 1", now + 20);
+        worker
+            .thread_mailbox
+            .enqueue(&ctid, "peer-2", "队列消息 2", now + 21);
+        assert_eq!(worker.thread_mailbox.pending_len(&ctid), 2);
+        assert!(
+            !worker.drain_thread_mailbox_on_idle(&ctid, now + 22),
+            "P1-06: preflight budget overflow must fail drain without consuming mailbox"
+        );
+        assert_eq!(
+            worker.thread_mailbox.pending_len(&ctid),
+            2,
+            "P1-06: both queued mailbox messages must remain intact in FIFO order after preflight failure"
+        );
+
+        // Revoking overflowing facts is NEVER blocked -> unblocks mailbox drain!
+        for fid in &legacy_ids {
+            worker.db.revoke_pinned_fact(fid, now + 25).unwrap();
+        }
+        assert!(
+            worker.drain_thread_mailbox_on_idle(&ctid, now + 26),
+            "P1-06: mailbox must drain once budget overflow is resolved"
+        );
+        assert_eq!(worker.thread_mailbox.pending_len(&ctid), 0);
+
+        // Reset thread to idle for P1-07 compaction disconnect & timeout tests.
+        let _ = worker.db.update_thread_state_and_metrics(
+            &ctid,
+            &ThreadRunState::Idle,
+            &TurnMetrics::empty(),
+            now + 27,
+        );
+        worker.long_session_enabled_threads.insert(ctid.clone());
+
+        // P1-07(a): Codex disconnect during active compaction (NO active turn!) clears
+        // `auto_compacting` and drains queued mailbox!
+        {
+            let st = worker.long_session_states.entry(ctid.clone()).or_default();
+            st.auto_compacting = true;
+            st.phase = LongSessionPhase::Compacting {
+                usage_permille: Some(900),
+            };
+        }
+        worker.compacting_threads.insert(ctid.clone());
+        worker.context_runtime.pending_codex_compact_threads.insert(
+            ctid.clone(),
+            (CodexClientRole::Standard, Instant::now()),
+        );
+        worker
+            .thread_mailbox
+            .enqueue(&ctid, "peer-3", "断连后应恢复投递", now + 28);
+        worker.handle_codex_disconnect_for_role(
+            CodexClientRole::Standard,
+            "codex crash during compact".into(),
+            Vec::new(),
+            now + 29,
+        );
+        assert!(
+            !worker
+                .long_session_states
+                .get(&ctid)
+                .is_some_and(|s| s.auto_compacting),
+            "P1-07: disconnect during compaction must exit auto_compacting"
+        );
+        assert!(
+            !worker
+                .context_runtime
+                .pending_codex_compact_threads
+                .contains_key(&ctid),
+            "P1-07: pending_codex_compact_threads must be cleaned on disconnect"
+        );
+        assert_eq!(
+            worker.thread_mailbox.pending_len(&ctid),
+            0,
+            "P1-07: queued mailbox must drain once compaction exits on disconnect"
+        );
+
+        // P1-07(b): Compaction completion timeout clears `auto_compacting` and drains mailbox!
+        let _ = worker.db.update_thread_state_and_metrics(
+            &ctid,
+            &ThreadRunState::Idle,
+            &TurnMetrics::empty(),
+            now + 30,
+        );
+        {
+            let st = worker.long_session_states.entry(ctid.clone()).or_default();
+            st.auto_compacting = true;
+            st.phase = LongSessionPhase::Compacting {
+                usage_permille: Some(910),
+            };
+        }
+        worker.compacting_threads.insert(ctid.clone());
+        worker.context_runtime.codex_compact_timeout = Duration::ZERO;
+        worker.context_runtime.pending_codex_compact_threads.insert(
+            ctid.clone(),
+            (CodexClientRole::Standard, Instant::now()),
+        );
+        worker
+            .thread_mailbox
+            .enqueue(&ctid, "peer-4", "超时后应恢复投递", now + 31);
+        worker.poll_timed_out_codex_compactions(now + 32);
+        assert!(
+            !worker
+                .long_session_states
+                .get(&ctid)
+                .is_some_and(|s| s.auto_compacting),
+            "P1-07: compaction timeout must clear auto_compacting"
+        );
+        assert_eq!(
+            worker.thread_mailbox.pending_len(&ctid),
+            0,
+            "P1-07: compaction timeout must resume queued mailbox delivery"
+        );
+    }
+}
+
+/// GPT R-1 P1-03: Startup reconciliation for persisted `unknown` receipts via REAL `CoreRuntime`
+/// boot (Codex `thread/read` read-only reconciliation settling receipt + delegation + Watch +
+/// Schedule with ZERO `turn/start` resends; unconfirmed Pi receipt retaining manual disposal and
+/// settling cleanly on `DismissDisconnectRetry`).
+#[test]
+fn wo160_gpt_r1_p1_03_startup_unknown_receipt_real_reconciliation() {
+    let dir = temp_test_dir("p1-03-startup-reconcile");
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let now = 1_700_000_000_000i64;
+
+    let codex_tid: String;
+    let codex_rcpt_id: String;
+    let codex_del_id: String;
+    let codex_watch_id: String;
+    let codex_run_id: String;
+    let pi_tid: String;
+    let pi_rcpt_id: String;
+    let pi_del_id: String;
+    let pi_run_id: String;
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), now)
+            .unwrap();
+        let parent = db
+            .create_thread(&proj.id, "parent", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        let c_thr = db
+            .create_thread(
+                &proj.id,
+                "codex-crash",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("native-codex-p1-03"),
+                now + 1,
+            )
+            .unwrap();
+        codex_tid = c_thr.id.clone();
+        db.add_pinned_fact(
+            FactScopeKind::Thread,
+            Some(&codex_tid),
+            None,
+            FactKind::TaskConstraint,
+            "启动对账必留约束",
+            None,
+            None,
+            now + 2,
+        )
+        .unwrap();
+        let eff = db
+            .compute_effective_context_set_for_thread(&codex_tid, Vec::new())
+            .unwrap();
+        let staged = db
+            .stage_fact_delivery_receipt(
+                &StageFactReceiptParams {
+                    receipt_id: Some("fdr-p1-03-codex".into()),
+                    thread_id: codex_tid.clone(),
+                    native_epoch: 1,
+                    native_session_id: Some("native-codex-p1-03".into()),
+                    attempt_id: "att-p1-03".into(),
+                    connection_generation: Some(1),
+                    compaction_generation: 0,
+                    thread_facts_revision: eff.thread_facts_revision,
+                    project_facts_revision: eff.project_facts_revision,
+                    project_profile_revision: eff.project_profile_revision,
+                    effective_digest: eff.effective_digest.clone(),
+                    fact_ids: eff.active_fact_ids(),
+                    payload_sha256: sha256_hex(b"p1-03"),
+                    payload_bytes: 32,
+                    channel: "codex_user_envelope".into(),
+                    request_ref: None,
+                },
+                now + 3,
+            )
+            .unwrap();
+        codex_rcpt_id = staged.receipt_id.clone();
+        db.mark_fact_delivery_receipt_dispatched_for_attempt(
+            &codex_rcpt_id,
+            "att-p1-03",
+            Some("native-codex-p1-03"),
+            Some(1),
+            None,
+            now + 4,
+        )
+        .unwrap();
+
+        let del = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent.id),
+                request_id: "req-p1-03-codex".into(),
+                payload_hash: "h-p1-03-codex".into(),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 5,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut db, &del.id, Some(&codex_tid), now + 5).unwrap();
+        codex_del_id = del.id;
+
+        let watch = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: Some(codex_del_id.clone()),
+                target_thread_id: codex_tid.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            now + 6,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        codex_watch_id = watch.id;
+
+        let task = db
+            .create_scheduled_task(
+                &ScheduledTaskDraft {
+                    id: None,
+                    workspace_id: proj.id.clone(),
+                    name: "p1-03-codex-sched".into(),
+                    prompt: "clean task".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Interval { every_minutes: 60 },
+                    enabled: true,
+                },
+                now + 7,
+            )
+            .unwrap();
+        codex_run_id = "run-p1-03-codex".into();
+        db.record_scheduled_task_run_started_with_owner_pid(
+            &task.id,
+            &codex_run_id,
+            Some(&codex_tid),
+            "manual",
+            None,
+            Some(999_999),
+            now + 7,
+        )
+        .unwrap();
+
+        // Second thread: Pi with unconfirmed `dispatched` receipt (no session file evidence).
+        let p_thr = db
+            .create_thread(
+                &proj.id,
+                "pi-crash-unconfirmed",
+                HarnessKind::Pi,
+                None,
+                None,
+                Some("pi-sid-unconfirmed"),
+                now + 8,
+            )
+            .unwrap();
+        pi_tid = p_thr.id.clone();
+        db.ensure_thread_context_state(&pi_tid, now + 8).unwrap();
+        let pi_staged = db
+            .stage_fact_delivery_receipt(
+                &StageFactReceiptParams {
+                    receipt_id: Some("fdr-p1-03-pi".into()),
+                    thread_id: pi_tid.clone(),
+                    native_epoch: 1,
+                    native_session_id: Some("pi-sid-unconfirmed".into()),
+                    attempt_id: "att-p1-03-pi".into(),
+                    connection_generation: None,
+                    compaction_generation: 0,
+                    thread_facts_revision: 0,
+                    project_facts_revision: 0,
+                    project_profile_revision: 0,
+                    effective_digest: "dig-pi".into(),
+                    fact_ids: Vec::new(),
+                    payload_sha256: sha256_hex(b"p1-03-pi"),
+                    payload_bytes: 16,
+                    channel: "pi_user_envelope".into(),
+                    request_ref: None,
+                },
+                now + 9,
+            )
+            .unwrap();
+        pi_rcpt_id = pi_staged.receipt_id.clone();
+        db.mark_fact_delivery_receipt_dispatched_for_attempt(
+            &pi_rcpt_id,
+            "att-p1-03-pi",
+            Some("pi-sid-unconfirmed"),
+            None,
+            None,
+            now + 9,
+        )
+        .unwrap();
+        let p_del = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent.id),
+                request_id: "req-p1-03-pi".into(),
+                payload_hash: "h-p1-03-pi".into(),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Pi,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 10,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        mark_dispatching(&mut db, &p_del.id, Some(&pi_tid), now + 10).unwrap();
+        pi_del_id = p_del.id;
+        let p_task = db
+            .create_scheduled_task(
+                &ScheduledTaskDraft {
+                    id: None,
+                    workspace_id: proj.id.clone(),
+                    name: "p1-03-pi-sched".into(),
+                    prompt: "clean pi task".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: None,
+                    fallback_models: Vec::new(),
+                    fallback_triggers: Vec::new(),
+                    spec: ScheduleSpec::Interval { every_minutes: 60 },
+                    enabled: true,
+                },
+                now + 11,
+            )
+            .unwrap();
+        pi_run_id = "run-p1-03-pi".into();
+        db.record_scheduled_task_run_started_with_owner_pid(
+            &p_task.id,
+            &pi_run_id,
+            Some(&pi_tid),
+            "manual",
+            None,
+            Some(999_999),
+            now + 11,
+        )
+        .unwrap();
+    }
+
+    // Mock Codex server answering `thread/read` with the accepted turn containing `codex_rcpt_id`,
+    // and asserting ZERO `turn/start` resends occur!
+    let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+    let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+    let saw_turn_start = Arc::new(AtomicBool::new(false));
+    let saw_thread_read = Arc::new(AtomicBool::new(false));
+    let saw_turn_start_srv = Arc::clone(&saw_turn_start);
+    let saw_thread_read_srv = Arc::clone(&saw_thread_read);
+    let rcpt_for_srv = codex_rcpt_id.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(c2s_r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            if method == "turn/start" {
+                saw_turn_start_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(id_val) = id {
+                let result = match method {
+                    "initialize" => serde_json::json!({}),
+                    "thread/read" => {
+                        saw_thread_read_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        serde_json::json!({
+                            "thread": {
+                                "id": "native-codex-p1-03",
+                                "turns": [{
+                                    "id": "turn-accepted-before-crash",
+                                    "status": "completed",
+                                    "durationMs": 500,
+                                    "items": [
+                                        {
+                                            "id": "u-srv-1",
+                                            "type": "userMessage",
+                                            "content": [{
+                                                "type": "text",
+                                                "text": format!("[Pocket4D:ctx v=1 receipt={rcpt_for_srv} kind=codex_user_envelope]\n约束\n[/Pocket4D:ctx]\n\n原始任务")
+                                            }]
+                                        },
+                                        {
+                                            "id": "a-srv-1",
+                                            "type": "agentMessage",
+                                            "text": "任务已完成"
+                                        }
+                                    ]
+                                }]
+                            }
+                        })
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({"jsonrpc": "2.0", "id": id_val, "result": result});
+                let _ = writeln!(s2c_w, "{resp}");
+                let _ = s2c_w.flush();
+            }
+            line.clear();
+        }
+    });
+
+    let codex_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Arc::new(move || {
+            let (r, w) = codex_slot.lock().unwrap().take().expect("codex client once");
+            Ok(CodexClient::from_io(r, w, None))
+        }),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // Wait for BOTH startup reconciliation outcomes: Codex auto-reconciled & Pi pending manual check!
+    let mut saw_codex_resolved = false;
+    let mut saw_pi_pending_check = false;
+    let dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < dl && !(saw_codex_resolved && saw_pi_pending_check) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::DisconnectRecoveryResolved {
+                thread_id,
+                accepted_by_native,
+                ..
+            } if thread_id == codex_tid && accepted_by_native => {
+                saw_codex_resolved = true;
+            }
+            CoreEvent::DisconnectCheckPending { thread_id, .. } if thread_id == pi_tid => {
+                saw_pi_pending_check = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_thread_read.load(std::sync::atomic::Ordering::SeqCst), "P1-03: startup must invoke real read-only thread/read");
+    assert!(!saw_turn_start.load(std::sync::atomic::Ordering::SeqCst), "P1-03: startup reconciliation MUST NEVER auto-resend turn/start");
+    assert!(saw_codex_resolved, "P1-03: Codex unknown receipt must resolve as accepted_by_native");
+    assert!(saw_pi_pending_check, "P1-03: unconfirmed Pi unknown receipt must expose manual DisconnectCheckPending");
+
+    // Human manually dismisses the unconfirmed Pi receipt -> settles cleanly without resend!
+    handle
+        .try_send(UiCommand::DismissDisconnectRetry {
+            thread_id: pi_tid.clone(),
+        })
+        .unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(4);
+    let mut saw_pi_dismissed = false;
+    while Instant::now() < dl2 {
+        if let CoreEvent::DisconnectRecoveryResolved {
+            thread_id,
+            accepted_by_native: false,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && thread_id == pi_tid
+        {
+            saw_pi_dismissed = true;
+            break;
+        }
+    }
+    assert!(saw_pi_dismissed, "P1-03: DismissDisconnectRetry must settle unconfirmed Pi receipt");
+    handle.shutdown_sync();
+    let _ = srv_handle.join();
+
+    // Inspect SQLite durability for BOTH threads!
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    assert_eq!(
+        db_check.get_fact_delivery_receipt(&codex_rcpt_id).unwrap().unwrap().state,
+        FactReceiptState::Accepted,
+        "P1-03: Codex unknown receipt must be reconciled to Accepted"
+    );
+    assert_eq!(
+        get_delegation(&db_check, &codex_del_id).unwrap().unwrap().phase,
+        DelegationPhase::Succeeded,
+        "P1-03: Codex linked delegation must settle to Succeeded"
+    );
+    let watches = list_watches(
+        &db_check,
+        &WatchListFilter {
+            notify_thread_id: None,
+            target_thread_id: Some(codex_tid.clone()),
+            delegation_request_id: None,
+            state: None,
+            include_terminal: true,
+            limit: Some(10),
+        },
+    )
+    .unwrap();
+    assert!(
+        watches
+            .iter()
+            .any(|w| w.id == codex_watch_id && w.state != WatchState::Armed),
+        "P1-03: Codex linked watch must be settled out of Armed"
+    );
+    let codex_run_status: String = db_check
+        .conn()
+        .query_row(
+            "SELECT status FROM scheduled_task_runs WHERE run_id = ?1",
+            rusqlite::params![&codex_run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(codex_run_status, "succeeded");
+
+    assert_eq!(
+        db_check.get_fact_delivery_receipt(&pi_rcpt_id).unwrap().unwrap().state,
+        FactReceiptState::Failed,
+        "P1-03: dismissed Pi unknown receipt must transition to Failed"
+    );
+    assert_eq!(
+        get_delegation(&db_check, &pi_del_id).unwrap().unwrap().phase,
+        DelegationPhase::Cancelled
+    );
+    let pi_run_status: String = db_check
+        .conn()
+        .query_row(
+            "SELECT status FROM scheduled_task_runs WHERE run_id = ?1",
+            rusqlite::params![&pi_run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pi_run_status, "cancelled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GPT R-1 P1-11 & P1-12:
+/// - P1-11: Live dynamically issued tokens from `SessionCredentialRegistry` are matched across
+///   Composer paste guard, scheduled tasks, pinned facts, and diagnostic log redaction WITHOUT
+///   setting env vars or exporting raw tokens; revoked/dropped tokens cease matching.
+/// - P1-12: Full PEM block redaction (multiline, JSON-escaped `\n`, unclosed inside JSON, unclosed
+///   plain text) + scheduled run `error_summary`/`result_summary` & `os_sync_error` redaction.
+#[test]
+fn wo160_gpt_r1_p1_11_and_12_live_registry_tokens_full_pem_and_schedule_redaction() {
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = 1_700_000_000_000i64;
+    let proj = db.open_or_create_project("C:/tmp/wo160-p1-11-12", now).unwrap();
+    let thr = db
+        .create_thread(&proj.id, "sec", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+
+    // --- P1-11: Live dynamically issued SessionCredentialRegistry token ---
+    let registry = SessionCredentialRegistry::new();
+    let cred = registry
+        .issue("thr-dynamic-live", HarnessKind::Codex, None)
+        .unwrap();
+    let live_tok = cred.token.clone();
+
+    // Composer paste guard hard-blocks WITHOUT env vars and WITHOUT caller passing `live_tokens`!
+    assert!(
+        matches!(
+            classify_composer_paste(&format!("token is {live_tok}"), &[]),
+            ComposerPasteDecision::HardBlockHostToken(_)
+        ),
+        "P1-11: Composer paste guard must hard-block live SessionCredentialRegistry token"
+    );
+    // Scheduled task creation rejects dynamic host token!
+    assert!(
+        db.create_scheduled_task(
+            &ScheduledTaskDraft {
+                id: None,
+                workspace_id: proj.id.clone(),
+                name: "bad-dynamic-tok".into(),
+                prompt: format!("curl -H {live_tok}"),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
+                spec: ScheduleSpec::Interval { every_minutes: 60 },
+                enabled: true,
+            },
+            now + 1,
+        )
+        .is_err(),
+        "P1-11: scheduled task prompt with live registry token must be rejected"
+    );
+    // Pinned fact rejects dynamic host token!
+    assert!(
+        db.add_pinned_fact(
+            FactScopeKind::Thread,
+            Some(&thr.id),
+            None,
+            FactKind::TaskConstraint,
+            &format!("do not leak {live_tok}"),
+            None,
+            None,
+            now + 2,
+        )
+        .is_err(),
+        "P1-11: pinned fact with live registry token must be rejected"
+    );
+    // Diagnostic log redaction scrubs dynamic host token!
+    let redacted_live = sanitize_diagnostic_log_text(&format!("auth header={live_tok} failed"));
+    assert!(
+        !redacted_live.contains(&live_tok) && redacted_live.contains("[REDACTED:host_live_session_token]"),
+        "P1-11: diagnostic sanitizer must redact live registry token, got: {redacted_live}"
+    );
+    // Revoking stops matching stale tokens.
+    registry.revoke_for_thread("thr-dynamic-live", Some(HarnessKind::Codex));
+    assert!(
+        ensure_no_managed_secret(&format!("stale {live_tok}"), SecretSurface::DiagnosticLog).is_ok(),
+        "P1-11: revoked token should no longer trigger active matcher"
+    );
+    drop(registry);
+
+    // --- P1-12: Full PEM redaction (multiline, JSON-escaped, unclosed JSON, unclosed plain) ---
+    let secret_b64_line1 = "MIIEpAIBAAKCAQEA7V8secretBodyLineOne1234567890abcdef";
+    let secret_b64_line2 = "9876543210secretBodyLineTwoZYXWVUTSRQPONMLKJIHGFEDCBA";
+    let multiline_pem = format!(
+        "prefix\n-----BEGIN RSA PRIVATE KEY-----\n{secret_b64_line1}\n{secret_b64_line2}\n-----END RSA PRIVATE KEY-----\nsuffix"
+    );
+    let red_multi = sanitize_diagnostic_log_text(&multiline_pem);
+    assert!(
+        !red_multi.contains(secret_b64_line1)
+            && !red_multi.contains(secret_b64_line2)
+            && red_multi.contains("[REDACTED:pem_private_key]")
+            && red_multi.contains("prefix")
+            && red_multi.contains("suffix"),
+        "P1-12: multiline PEM body must be completely redacted: {red_multi}"
+    );
+
+    let json_escaped_pem = format!(
+        "{{\"pem\":\"-----BEGIN PRIVATE KEY-----\\n{secret_b64_line1}\\n{secret_b64_line2}\\n-----END PRIVATE KEY-----\",\"ok\":true}}"
+    );
+    let red_json = sanitize_diagnostic_log_text(&json_escaped_pem);
+    assert!(
+        !red_json.contains(secret_b64_line1) && !red_json.contains(secret_b64_line2),
+        "P1-12: JSON-escaped PEM body must be completely redacted: {red_json}"
+    );
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&red_json).expect("P1-12: redacted JSON-escaped PEM must stay valid JSON");
+    assert_eq!(parsed_json["ok"], true);
+    assert_eq!(parsed_json["pem"], "[REDACTED:pem_private_key]");
+
+    let unclosed_json_pem = format!(
+        "{{\"pem\":\"-----BEGIN PRIVATE KEY-----\\n{secret_b64_line1}\\n{secret_b64_line2}\",\"keep\":42}}"
+    );
+    let red_unclosed_json = sanitize_diagnostic_log_text(&unclosed_json_pem);
+    assert!(
+        !red_unclosed_json.contains(secret_b64_line1)
+            && !red_unclosed_json.contains(secret_b64_line2),
+        "P1-12: unclosed PEM in JSON must redact full key body: {red_unclosed_json}"
+    );
+    let parsed_unclosed: serde_json::Value = serde_json::from_str(&red_unclosed_json)
+        .expect("P1-12: unclosed PEM inside JSON must preserve valid JSON structure");
+    assert_eq!(parsed_unclosed["keep"], 42);
+
+    let unclosed_plain_pem = format!(
+        "crash dump:\n-----BEGIN EC PRIVATE KEY-----\n{secret_b64_line1}\n{secret_b64_line2}"
+    );
+    let red_unclosed_plain = sanitize_diagnostic_log_text(&unclosed_plain_pem);
+    assert!(
+        !red_unclosed_plain.contains(secret_b64_line1)
+            && !red_unclosed_plain.contains(secret_b64_line2)
+            && red_unclosed_plain.contains("[REDACTED:pem_private_key]"),
+        "P1-12: unclosed plain PEM must conservatively redact full remainder: {red_unclosed_plain}"
+    );
+
+    // P1-12: Scheduled task run `error_summary`, `result_summary`, and `os_sync_error` redaction!
+    let clean_task = db
+        .create_scheduled_task(
+            &ScheduledTaskDraft {
+                id: None,
+                workspace_id: proj.id.clone(),
+                name: "clean-sched-redaction".into(),
+                prompt: "Run nightly healthcheck".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                fallback_models: Vec::new(),
+                fallback_triggers: Vec::new(),
+                spec: ScheduleSpec::Interval { every_minutes: 60 },
+                enabled: true,
+            },
+            now + 5,
+        )
+        .unwrap();
+    let leaky_pat = format!("{}1234567890abcdef1234567890abcdef1234", "ghp_");
+    db.record_scheduled_task_run_started(
+        &clean_task.id,
+        "run-p1-12-fail",
+        Some(&thr.id),
+        "manual",
+        None,
+        now + 6,
+    )
+    .unwrap();
+    let (task_after_fail, run_after_fail) = db
+        .finish_scheduled_task_run(
+            "run-p1-12-fail",
+            ScheduledRunStatus::Failed,
+            Some(&format!("auth failed with {leaky_pat} and {multiline_pem}")),
+            Some(&format!("partial output leaked {leaky_pat}")),
+            None,
+            now + 7,
+        )
+        .unwrap()
+        .unwrap();
+    let err_sum = run_after_fail.error_summary.unwrap();
+    let res_sum = run_after_fail.result_summary.unwrap();
+    assert!(
+        !err_sum.contains(&leaky_pat) && !err_sum.contains(secret_b64_line1),
+        "P1-12: scheduled_task_runs.error_summary must redact PAT & full PEM: {err_sum}"
+    );
+    assert!(
+        !res_sum.contains(&leaky_pat),
+        "P1-12: scheduled_task_runs.result_summary must redact secrets: {res_sum}"
+    );
+    assert!(
+        !task_after_fail.last_error.unwrap_or_default().contains(&leaky_pat),
+        "P1-12: scheduled_tasks.last_error must be redacted"
+    );
+    db.update_scheduled_task_os_sync(
+        &clean_task.id,
+        crate::schedule::OsSchedulerKind::None,
+        None,
+        crate::schedule::OsSyncState::Error,
+        Some(&format!("sync failed with {leaky_pat}")),
+        now + 8,
+    )
+    .unwrap();
+    let synced_task = db.get_scheduled_task(&clean_task.id).unwrap().unwrap();
+    assert!(
+        !synced_task.os_sync_error.unwrap_or_default().contains(&leaky_pat),
+        "P1-12: scheduled_tasks.os_sync_error must be redacted"
+    );
 }

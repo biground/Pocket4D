@@ -173,9 +173,23 @@ impl CoreWorker {
             return;
         };
 
-        // WO-160 (R3-P0-01): Cross-verify persisted `capability_profile` matches the inbound
-        // client role; any cross-role mismatch is immediately rejected with 403 and audited!
-        let persisted_role = self.codex_role_for_thread(&caller_local_tid);
+        // WO-160 (R3-P0-01, P1-09): Fail-closed verification that persisted `capability_profile`
+        // exists and matches the inbound client role; any missing/error/cross-role mismatch is
+        // immediately rejected with 403 and audited!
+        let persisted_role = match self.try_codex_role_for_thread(&caller_local_tid) {
+            Ok(r) => r,
+            Err(reason) => {
+                let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "readonly_isolation_unverified",
+                    "message": reason,
+                    "caller_thread_id": caller_local_tid,
+                }));
+                self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+                return;
+            }
+        };
         if persisted_role != role {
             let _ = self.db.append_journal_event(
                 Some(&caller_local_tid),
@@ -915,6 +929,8 @@ impl CoreWorker {
                             );
                         }
                         self.on_long_session_compaction_finished(&local_tid, true, now);
+                        self.drain_thread_mailbox_on_idle(&local_tid, now);
+                        self.drain_pending_watches_for_parent(&local_tid, now);
                     }
                     CodexThreadItem::McpToolCall { tool, .. }
                         if role == CodexClientRole::ReadOnlyReview =>
@@ -1742,7 +1758,9 @@ impl CoreWorker {
                         .context_runtime
                         .pending_codex_compact_threads
                         .remove(&local_tid)
+                        .is_some()
                     {
+                        self.compacting_threads.remove(&local_tid);
                         self.on_long_session_compaction_finished(&local_tid, false, now);
                     }
                 }
@@ -2176,6 +2194,7 @@ impl CoreWorker {
                 );
                 self.on_long_session_compaction_finished(&local_tid, true, now);
                 self.drain_thread_mailbox_on_idle(&local_tid, now);
+                self.drain_pending_watches_for_parent(&local_tid, now);
             }
             CodexEvent::TransportClosed {
                 reason,

@@ -210,6 +210,9 @@ impl CoreWorker {
             .retain(|tid| protected_review_tids.contains(tid));
         self.compacting_threads
             .retain(|tid| protected_review_tids.contains(tid));
+        self.context_runtime
+            .pending_codex_compact_threads
+            .retain(|_, (r, _)| *r == CodexClientRole::ReadOnlyReview);
         self.interrupting_turns
             .retain(|tid, _| protected_review_tids.contains(tid));
         self.active_background_tasks
@@ -253,10 +256,13 @@ impl CoreWorker {
         &self,
         thread: &ThreadSummary,
     ) -> crate::model::CodexPermissionPolicy {
-        if self.codex_role_for_thread(&thread.id) == CodexClientRole::ReadOnlyReview {
-            return crate::model::codex_permission_policy(Some(
-                crate::model::CODEX_MODE_READ_ONLY_STRICT,
-            ));
+        match self.try_codex_role_for_thread(&thread.id) {
+            Ok(CodexClientRole::ReadOnlyReview) | Err(_) => {
+                return crate::model::codex_permission_policy(Some(
+                    crate::model::CODEX_MODE_READ_ONLY_STRICT,
+                ));
+            }
+            Ok(CodexClientRole::Standard) => {}
         }
         let mode = self
             .db
@@ -278,17 +284,25 @@ impl CoreWorker {
         prediction: Option<PredictionRequest>,
     ) {
         self.cancel_prediction(&thread.id);
-        let client_role = self.codex_role_for_thread(&thread.id);
+        let now = unix_epoch_ms();
+        let client_role = match self.try_codex_role_for_thread(&thread.id) {
+            Ok(role) => role,
+            Err(reason) => {
+                self.finalize_local_preflight_failure(
+                    thread,
+                    None,
+                    "CodexSubmitPrompt",
+                    &reason,
+                    true,
+                    now,
+                );
+                return;
+            }
+        };
         if !self.has_codex_factory_for_role(client_role) {
             if client_role == CodexClientRole::ReadOnlyReview {
                 let reason =
                     "readonly_isolation_unverified: 独立只读验收 Codex 客户端未配置（禁止回落普通客户端）";
-                let now = unix_epoch_ms();
-                let _ = self
-                    .db
-                    .finalize_pending_verification_unchecked_for_review_thread(
-                        &thread.id, reason, now,
-                    );
                 self.finalize_local_preflight_failure(
                     thread,
                     None,
@@ -301,7 +315,6 @@ impl CoreWorker {
             return;
         }
         self.prune_finished_dispatch_workers();
-        let now = unix_epoch_ms();
         let has_active_turn = self.active_turns.contains_key(&thread.id);
         if content.trim().is_empty() && images.is_empty() {
             let err = HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）");
@@ -328,6 +341,48 @@ impl CoreWorker {
             .ok()
             .flatten()
             .or_else(|| self.db.get_project_path(&thread.workspace_id).ok().flatten());
+        // WO-160 (P1-08): Before any `thread/start` or `turn/start`, enforce that a ReadOnlyReview
+        // thread with a pending verification contract dispatches strictly in `ver.execution_cwd`!
+        if client_role == CodexClientRole::ReadOnlyReview {
+            match self.db.get_pending_verification_for_review_thread(&thread.id) {
+                Ok(Some(ver)) => {
+                    let cwd_matches = cwd.as_deref().is_some_and(|actual| {
+                        crate::store::paths_refer_to_same_dir(actual, &ver.execution_cwd)
+                    });
+                    if !cwd_matches {
+                        let reason = format!(
+                            "review_cwd_mismatch: 只读验收工作目录（{}）与执行目录（'{}'）不一致，已阻止向只读实例派发",
+                            cwd.as_deref().unwrap_or("<none>"),
+                            ver.execution_cwd
+                        );
+                        self.finalize_local_preflight_failure(
+                            thread,
+                            None,
+                            "CodexSubmitPrompt",
+                            &reason,
+                            true,
+                            now,
+                        );
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let reason = format!(
+                        "readonly_isolation_unverified: 无法校验只读验收目录契约（{err}），已阻止派发"
+                    );
+                    self.finalize_local_preflight_failure(
+                        thread,
+                        None,
+                        "CodexSubmitPrompt",
+                        &reason,
+                        true,
+                        now,
+                    );
+                    return;
+                }
+            }
+        }
         let requested_model = model_id.or_else(|| thread.model_id.clone());
         let effective_thinking = thinking_level.or(thread.thinking_level);
         let (effective_model, effort) = match validate_codex_model_and_effort(
@@ -890,7 +945,7 @@ impl CoreWorker {
                 return;
             }
         };
-        let images = prepared_wire.recovered_images.unwrap_or(images);
+        let images = merge_recovered_images(prepared_wire.recovered_images, images);
         let content = prepared_wire.wire_content;
 
         let local_images =
@@ -918,14 +973,27 @@ impl CoreWorker {
             Some(request) => request.wire_prompt(&content),
             None => content,
         };
-        self.mark_receipt_dispatched_before_wire(
+        if let Err(reason) = self.mark_receipt_dispatched_before_wire(
             &thread.id,
             prepared_wire.staged_receipt,
             Some(&native_tid),
             Some(launch.connection_generation as i64),
             None,
             dispatch_now,
-        );
+        ) {
+            let live_gen = self.live_generation_for_role(client_role);
+            self.pending_turn_launches
+                .complete(&thread.id, launch, live_gen);
+            self.finalize_local_preflight_failure(
+                &thread,
+                None,
+                "CodexSubmitPrompt",
+                &reason,
+                true,
+                dispatch_now,
+            );
+            return;
+        }
         self.codex_hosted_threads.insert(thread.id.clone());
         self.interrupting_turns.remove(&thread.id);
         self.native_to_local_thread
@@ -1265,6 +1333,26 @@ impl CoreWorker {
     ) {
         let reason = clean_diagnostic(&reason);
         let disconnected_gen = self.live_generation_for_role(role);
+        // WO-160 (P1-07): Capture every thread awaiting Codex `thread/compact/start` completion
+        // on this disconnecting role BEFORE shutting down, even when it has no active turn!
+        let mut disconnected_compacting_threads: HashSet<String> = self
+            .context_runtime
+            .pending_codex_compact_threads
+            .iter()
+            .filter(|(_, (r, _))| *r == role)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in &self.compacting_threads {
+            if self.codex_role_for_thread(tid) == role {
+                disconnected_compacting_threads.insert(tid.clone());
+            }
+        }
+        for tid in &disconnected_compacting_threads {
+            self.context_runtime
+                .pending_codex_compact_threads
+                .remove(tid);
+            self.compacting_threads.remove(tid);
+        }
         let mut affected_threads: HashSet<String> = self
             .active_turns
             .keys()
@@ -1439,6 +1527,13 @@ impl CoreWorker {
         } else {
             self.shutdown_codex();
         }
+        // WO-160 (P1-07): Exit `auto_compacting` and resume queued mailbox & watch delivery for
+        // any thread that was awaiting Codex compaction on the disconnected client role.
+        for tid in disconnected_compacting_threads {
+            self.on_long_session_compaction_finished(&tid, false, now);
+            self.drain_thread_mailbox_on_idle(&tid, now);
+            self.drain_pending_watches_for_parent(&tid, now);
+        }
         let mut watched_checks_to_reconcile: Vec<(String, String)> = Vec::new();
         for check in pending_checks_to_emit {
             let prompt_text = check.display_prompt();
@@ -1523,7 +1618,40 @@ impl CoreWorker {
         let Some(check) = self.pending_disconnect_checks.get(&thread_id).cloned() else {
             return;
         };
-        let client_role = self.codex_role_for_thread(&thread_id);
+        if let Ok(Some(meta)) = self.db.get_thread_metadata(&thread_id, now)
+            && meta.harness != HarnessKind::Codex
+        {
+            if let Some(unk_rec) = self
+                .context_runtime
+                .pending_unknown_receipts
+                .get(&thread_id)
+                .cloned()
+                && self.reconcile_non_codex_unknown_receipt_from_native_files(
+                    &meta,
+                    &unk_rec,
+                    &check.prompt_text,
+                    now,
+                )
+            {
+                return;
+            }
+            self.emit(CoreEvent::Error {
+                operation: "CheckDisconnectRecovery".into(),
+                message: "原生记录中暂未查到受理证据；请确认结果后手动选择重试或放弃（已禁止自动重发）"
+                    .to_string(),
+            });
+            return;
+        }
+        let client_role = match self.try_codex_role_for_thread(&thread_id) {
+            Ok(role) => role,
+            Err(reason) => {
+                self.emit(CoreEvent::Error {
+                    operation: "CheckDisconnectRecovery".into(),
+                    message: reason,
+                });
+                return;
+            }
+        };
         if client_role == CodexClientRole::Standard && self.codex_lifecycle.is_reclaiming() {
             self.emit(CoreEvent::Error {
                 operation: "CheckDisconnectRecovery".into(),
@@ -1552,7 +1680,50 @@ impl CoreWorker {
         };
 
         let native_turns = parse_codex_thread_read_turns(&raw_thread);
-        match reconcile_disconnect_against_native_turns(&check, &native_turns) {
+        let mut outcome = reconcile_disconnect_against_native_turns(&check, &native_turns);
+        if matches!(outcome, DisconnectReconcileOutcome::NotFound { .. })
+            && let Some(unk_rec) = self
+                .context_runtime
+                .pending_unknown_receipts
+                .get(&thread_id)
+        {
+            let receipt_needle = format!("receipt={}", unk_rec.receipt_id);
+            let mut known_ids = HashSet::new();
+            known_ids.insert(unk_rec.receipt_id.clone());
+            let display_prompt = check.display_prompt();
+            let display_trimmed = display_prompt.trim();
+            let matched_unknown = native_turns.iter().rev().find(|turn| {
+                let is_prior = check
+                    .prior_turn_id
+                    .as_deref()
+                    .is_some_and(|prior| prior == turn.turn_id);
+                if is_prior {
+                    return false;
+                }
+                turn.user_prompt_texts.iter().any(|txt| {
+                    txt.contains(&receipt_needle)
+                        || txt.contains(&unk_rec.receipt_id)
+                        || (!display_trimmed.is_empty()
+                            && crate::context::strip_managed_context_envelope(
+                                txt,
+                                Some(&known_ids),
+                            )
+                            .clean_text
+                            .trim()
+                                == display_trimmed)
+                })
+            });
+            if let Some(turn) = matched_unknown {
+                outcome = DisconnectReconcileOutcome::AlreadyAccepted {
+                    matched_turn_id: turn.turn_id.clone(),
+                    turn_status: turn.status,
+                    missing_items: turn.syncable_transcript_items(),
+                    duration_ms: turn.duration_ms,
+                    error_message: turn.error_message.as_deref().map(clean_diagnostic),
+                };
+            }
+        }
+        match outcome {
             DisconnectReconcileOutcome::AlreadyAccepted {
                 matched_turn_id,
                 turn_status,
@@ -1562,6 +1733,7 @@ impl CoreWorker {
             } => {
                 self.pending_disconnect_checks.remove(&thread_id);
                 self.pending_disconnect_retries.remove(&thread_id);
+                let _ = self.reconcile_pending_unknown_receipt_for_thread(&thread_id, true, now);
                 self.last_completed_turn_ids
                     .insert(thread_id.clone(), matched_turn_id.clone());
 
@@ -1641,11 +1813,10 @@ impl CoreWorker {
                     message: notice_text,
                 });
 
-                // WO-B: Reconcile linked delegation (including UnknownDispatch) from native
-                // evidence and settle any armed watches with the real committed outcome.
+                // WO-B / WO-160: Reconcile linked delegation (including UnknownDispatch) from
+                // native evidence and settle any armed watches & running scheduled runs.
                 let conn_gen = self
-                    .codex_client
-                    .as_ref()
+                    .codex_client_for_role(client_role)
                     .map(CodexClient::connection_generation);
                 let evidence = NativeAcceptanceEvidence::Codex {
                     native_thread_id: check.native_session_id.clone(),
@@ -1703,6 +1874,8 @@ impl CoreWorker {
             }
             DisconnectReconcileOutcome::NotFound { reason } => {
                 self.pending_disconnect_checks.remove(&thread_id);
+                let had_startup_unknown =
+                    self.reconcile_pending_unknown_receipt_for_thread(&thread_id, false, now);
                 let prompt_text = check.display_prompt();
                 self.pending_disconnect_retries
                     .insert(thread_id.clone(), check);
@@ -1722,10 +1895,27 @@ impl CoreWorker {
                     now,
                 );
                 self.emit(CoreEvent::DisconnectRetryPrompt {
-                    thread_id,
+                    thread_id: thread_id.clone(),
                     prompt_text,
-                    reason,
+                    reason: reason.clone(),
                 });
+                if had_startup_unknown {
+                    // Settle startup-recovered unknown delegation / watch / schedule without
+                    // automatic resend or fallback (`WO-160` P1-03).
+                    self.mark_scheduled_run_unknown_acceptance(&thread_id);
+                    self.record_delegation_terminal_for_child(
+                        &thread_id,
+                        DelegationPhase::Failed,
+                        Some(&reason),
+                        now,
+                    );
+                    self.on_target_thread_terminal(
+                        &thread_id,
+                        WatchTerminalOutcome::Interrupted,
+                        Some(&reason),
+                        now,
+                    );
+                }
             }
         }
     }
@@ -1738,6 +1928,7 @@ impl CoreWorker {
         else {
             return;
         };
+        let _ = self.reconcile_pending_unknown_receipt_for_thread(&thread_id, false, now);
         let Some(thread) = self
             .db
             .get_thread_metadata(&thread_id, now)
@@ -1763,10 +1954,39 @@ impl CoreWorker {
             now,
         );
 
+        let retry_prompt = check.display_prompt();
+        match thread.harness {
+            HarnessKind::Pi => {
+                self.dispatch_pi_prompt(
+                    &thread,
+                    &retry_prompt,
+                    check.images,
+                    check.model_id,
+                    check.thinking_level,
+                    Instant::now(),
+                    None,
+                );
+                return;
+            }
+            HarnessKind::Agy => {
+                self.dispatch_agy_prompt(
+                    &thread,
+                    &retry_prompt,
+                    check.images,
+                    check.model_id,
+                    check.thinking_level,
+                    Instant::now(),
+                    None,
+                );
+                return;
+            }
+            HarnessKind::Codex => {}
+        }
+
         let queued_prompt = QueuedCodexPrompt {
             prediction: None,
             thread: thread.clone(),
-            content: check.display_prompt(),
+            content: retry_prompt,
             images: check.images,
             model_id: check.model_id,
             thinking_level: check.thinking_level,
@@ -1811,7 +2031,8 @@ impl CoreWorker {
 
     pub(super) fn handle_dismiss_disconnect_retry(&mut self, thread_id: String, now: i64) {
         let had_pending = self.pending_disconnect_checks.remove(&thread_id).is_some()
-            | self.pending_disconnect_retries.remove(&thread_id).is_some();
+            | self.pending_disconnect_retries.remove(&thread_id).is_some()
+            | self.reconcile_pending_unknown_receipt_for_thread(&thread_id, false, now);
         if !had_pending {
             return;
         }
@@ -1826,6 +2047,7 @@ impl CoreWorker {
             accepted_by_native: false,
             message: "已放弃重试发送".to_string(),
         });
+        self.mark_scheduled_run_unknown_acceptance(&thread_id);
         self.record_delegation_terminal_for_child(
             &thread_id,
             DelegationPhase::Cancelled,
@@ -1835,7 +2057,13 @@ impl CoreWorker {
         self.settle_target_watches_unconditionally(
             &thread_id,
             WatchTerminalOutcome::Interrupted,
-            Some("Codex 断连后已放弃重试"),
+            Some("断连后已放弃重试"),
+            now,
+        );
+        self.settle_scheduled_task_run_for_thread(
+            &thread_id,
+            WatchTerminalOutcome::Cancelled,
+            Some("已放弃断连重试"),
             now,
         );
     }

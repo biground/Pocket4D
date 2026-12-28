@@ -2608,3 +2608,591 @@ fn wo160_r1_p1_1_2_4_p2_7_reverse_disconnect_role_routing_and_turn_reject_unchec
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// GPT R-1 P1-08, P1-09, P1-10 production-call-chain regressions:
+/// - P1-08: cross-project review ownership 403, non-execute route 400, omitted workspace inherits
+///   execution project, conflicting workspace 400, and pre-dispatch `cwd != execution_cwd` hard block;
+/// - P1-09: `try_codex_role_for_thread` fail-closed on missing/unreadable thread, atomic review
+///   thread creation + verification binding rollback on error, atomic fork `readonly_review` lock;
+/// - P1-10: active cancel (`StopTurn`) and `finalize_local_preflight_failure` both irreversibly
+///   finalize pending verification as `unchecked`.
+#[test]
+fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unchecked() {
+    // --- P1-08 (tool layer): cross-project review authorization, route check, workspace inheritance ---
+    {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now = 1_700_000_000_000i64;
+        let ws_a = db.open_or_create_project("C:/tmp/wo160-p1-08-a", now).unwrap();
+        let ws_b = db.open_or_create_project("C:/tmp/wo160-p1-08-b", now + 1).unwrap();
+        let parent_a = db
+            .create_thread(&ws_a.id, "parent-a", HarnessKind::Codex, None, None, None, now + 2)
+            .unwrap();
+        let other_a = db
+            .create_thread(&ws_a.id, "other-a", HarnessKind::Codex, None, None, None, now + 2)
+            .unwrap();
+        let exec_child_b = db
+            .create_thread(&ws_b.id, "exec-b", HarnessKind::Codex, None, None, None, now + 3)
+            .unwrap();
+
+        let owner_caller = VerifiedToolCaller {
+            thread_id: parent_a.id.clone(),
+            workspace_id: ws_a.id.clone(),
+            harness: HarnessKind::Codex,
+            caller_principal: format!("codex:{}", parent_a.id),
+            capability_profile: CapabilityProfile::Standard,
+        };
+        let stranger_caller = VerifiedToolCaller {
+            thread_id: other_a.id.clone(),
+            workspace_id: ws_a.id.clone(),
+            harness: HarnessKind::Codex,
+            caller_principal: format!("codex:{}", other_a.id),
+            capability_profile: CapabilityProfile::Standard,
+        };
+
+        // Start & settle an Execute delegation in Project B owned by `owner_caller` (in Project A).
+        let exec_resp = execute_dynamic_tool_call(
+            &mut db,
+            &owner_caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-p1-08-exec-b",
+                "workspace_id": ws_b.id,
+                "prompt": "build project B",
+                "harness": "codex"
+            }),
+            now + 10,
+        );
+        assert!(exec_resp.success);
+        let exec_del_id = parse_tool_body(&exec_resp)["delegation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        mark_dispatching(&mut db, &exec_del_id, Some(&exec_child_b.id), now + 11).unwrap();
+        mark_accepted(
+            &mut db,
+            &exec_del_id,
+            Some(&exec_child_b.id),
+            &NativeAcceptanceEvidence::Codex {
+                native_thread_id: "nt-b".into(),
+                turn_id: "t-b".into(),
+                connection_generation: Some(1),
+            },
+            now + 12,
+        )
+        .unwrap();
+        mark_terminal_with_settled_result(
+            &mut db,
+            &exec_del_id,
+            DelegationPhase::Succeeded,
+            Some(1),
+            Some("item-b"),
+            Some("sha-b"),
+            Some("t-b"),
+            Some("gpt-5.4"),
+            None,
+            now + 13,
+        )
+        .unwrap();
+
+        // 1. Unrelated caller MUST be rejected with 403 forbidden!
+        let r_forbid = execute_dynamic_tool_call(
+            &mut db,
+            &stranger_caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-p1-08-stranger",
+                "route": "review",
+                "execution_delegation_id": exec_del_id,
+                "prompt": "steal review"
+            }),
+            now + 14,
+        );
+        assert!(!r_forbid.success);
+        assert_eq!(parse_tool_body(&r_forbid)["status_code"], 403);
+        assert_eq!(parse_tool_body(&r_forbid)["error"], "forbidden");
+
+        // 2. Explicit conflicting workspace_id (Project A != Project B) MUST be rejected 400!
+        let r_mismatch = execute_dynamic_tool_call(
+            &mut db,
+            &owner_caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-p1-08-mismatch",
+                "route": "review",
+                "execution_delegation_id": exec_del_id,
+                "workspace_id": ws_a.id,
+                "prompt": "wrong workspace review"
+            }),
+            now + 15,
+        );
+        assert!(!r_mismatch.success);
+        assert_eq!(parse_tool_body(&r_mismatch)["status_code"], 400);
+        assert_eq!(parse_tool_body(&r_mismatch)["error"], "review_workspace_mismatch");
+
+        // 3. Omitting `workspace_id` MUST automatically inherit `exec_del.workspace_id` (Project B)!
+        let r_inherit = execute_dynamic_tool_call(
+            &mut db,
+            &owner_caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-p1-08-inherit",
+                "route": "review",
+                "execution_delegation_id": exec_del_id,
+                "prompt": "review project B"
+            }),
+            now + 16,
+        );
+        assert!(r_inherit.success, "omitted workspace_id review must succeed");
+        let inherit_body = parse_tool_body(&r_inherit);
+        assert_eq!(
+            inherit_body["workspace_id"].as_str(),
+            Some(ws_b.id.as_str()),
+            "P1-08: review delegation omitting workspace_id must inherit execution workspace_id"
+        );
+        let rev_del_id = inherit_body["delegation_id"].as_str().unwrap().to_string();
+
+        // 4. Targeting a non-execute (Review) delegation as `execution_delegation_id` MUST fail 400!
+        let r_bad_route = execute_dynamic_tool_call(
+            &mut db,
+            &owner_caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-p1-08-bad-route",
+                "route": "review",
+                "execution_delegation_id": rev_del_id,
+                "prompt": "review a review"
+            }),
+            now + 17,
+        );
+        assert!(!r_bad_route.success);
+        assert_eq!(parse_tool_body(&r_bad_route)["status_code"], 400);
+        assert_eq!(
+            parse_tool_body(&r_bad_route)["error"],
+            "invalid_execution_delegation_route"
+        );
+    }
+
+    // --- P1-09: Atomic review child thread creation & atomic fork role lock + fail-closed role ---
+    {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now = 1_700_000_000_000i64;
+        let ws = db.open_or_create_project("C:/tmp/wo160-p1-09", now).unwrap();
+        let exec_thr = db
+            .create_thread(&ws.id, "exec", HarnessKind::Codex, None, None, None, now + 1)
+            .unwrap();
+        let exec_del = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:p".into(),
+                request_id: "req-p1-09-exec".into(),
+                payload_hash: "h-1".into(),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 1,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        let ver = db
+            .create_delegation_verification_baseline(
+                &CreateVerificationBaselineParams {
+                    execution_delegation_id: exec_del.id,
+                    execution_thread_id: exec_thr.id,
+                    execution_cwd: "C:/tmp/wo160-p1-09".into(),
+                    execution_worktree_branch: None,
+                    execution_result_cursor_seq: 1,
+                    execution_result_item_id: "i-1".into(),
+                    execution_result_sha256: "s-1".into(),
+                    execution_turn_ref: None,
+                    requirements_revision: 0,
+                    brief_id: None,
+                    brief_digest: None,
+                    workspace_content_fingerprint: "fp".into(),
+                    actual_execution_model: None,
+                    require_distinct_model: false,
+                },
+                now + 2,
+            )
+            .unwrap();
+
+        // Failing verification bind MUST roll back the entire review child thread creation!
+        let threads_before = db.list_threads_for_workspace(&ws.id).unwrap().len();
+        let origin = SubmitOrigin::Delegation {
+            request_id: "del-rev-fail".into(),
+            parent_thread_id: "parent-x".into(),
+        };
+        let atomic_err = db.create_readonly_review_child_thread_atomic(
+            &ws.id,
+            "verify work",
+            HarnessKind::Codex,
+            Some("gpt-5.4"),
+            None,
+            &origin,
+            None,
+            Some("ver-nonexistent"),
+            "del-rev-fail",
+            None,
+            now + 3,
+        );
+        assert!(
+            atomic_err.is_err(),
+            "P1-09: missing verification_id must abort & roll back atomic review thread creation"
+        );
+        assert_eq!(
+            db.list_threads_for_workspace(&ws.id).unwrap().len(),
+            threads_before,
+            "P1-09: rolled-back atomic review creation must leave ZERO exposed threads"
+        );
+
+        // Valid verification bind succeeds atomically with `readonly_review` + strict mode + binding!
+        let (rev_thr, _, _) = db
+            .create_readonly_review_child_thread_atomic(
+                &ws.id,
+                "verify work",
+                HarnessKind::Codex,
+                Some("gpt-5.4"),
+                None,
+                &origin,
+                None,
+                Some(&ver.verification_id),
+                "del-rev-ok",
+                None,
+                now + 5,
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_thread_capability_profile(&rev_thr.id).unwrap(),
+            Some(CapabilityProfile::ReadOnlyReview)
+        );
+        assert_eq!(
+            rev_thr.permission_mode.as_deref(),
+            Some(CODEX_MODE_READ_ONLY_STRICT)
+        );
+        let ver_after = db
+            .get_delegation_verification(&ver.verification_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ver_after.review_thread_id.as_deref(), Some(rev_thr.id.as_str()));
+
+        // Atomic fork inherits `readonly_review` + strict permission mode in one tx!
+        let forked = db
+            .create_forked_thread_atomic(
+                &rev_thr,
+                &crate::model::ThreadForkInfo {
+                    forked_from_thread_id: Some(rev_thr.id.clone()),
+                    forked_from_item_seq: Some(1),
+                    forked_from_title: rev_thr.title.clone(),
+                    fork_mode: crate::model::ForkMode::Excerpt,
+                },
+                None,
+                None,
+                None,
+                Some("excerpt"),
+                1,
+                false,
+                now + 6,
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_thread_capability_profile(&forked.id).unwrap(),
+            Some(CapabilityProfile::ReadOnlyReview),
+            "P1-09: forked thread from readonly_review MUST atomically lock readonly_review"
+        );
+        assert_eq!(
+            forked.permission_mode.as_deref(),
+            Some(CODEX_MODE_READ_ONLY_STRICT)
+        );
+
+        // Forking from a missing source thread rolls back completely (zero threads created)!
+        let count_before_bad_fork = db.list_threads_for_workspace(&ws.id).unwrap().len();
+        let mut phantom_source = rev_thr.clone();
+        phantom_source.id = "thr-does-not-exist".into();
+        let bad_fork = db.create_forked_thread_atomic(
+            &phantom_source,
+            &crate::model::ThreadForkInfo {
+                forked_from_thread_id: Some(phantom_source.id.clone()),
+                forked_from_item_seq: Some(1),
+                forked_from_title: "phantom".into(),
+                fork_mode: crate::model::ForkMode::Excerpt,
+            },
+            None,
+            None,
+            None,
+            None,
+            1,
+            false,
+            now + 7,
+        );
+        assert!(bad_fork.is_err(), "P1-09: missing source profile must fail fork atomically");
+        assert_eq!(
+            db.list_threads_for_workspace(&ws.id).unwrap().len(),
+            count_before_bad_fork
+        );
+
+        // `try_codex_role_for_thread` MUST fail closed on missing thread!
+        let (worker, _, _) = super::agy::agy_worker_with_active_turn();
+        assert!(
+            worker.try_codex_role_for_thread("thr-missing-profile").is_err(),
+            "P1-09: try_codex_role_for_thread must fail closed when thread profile cannot be read"
+        );
+    }
+
+    // --- P1-08 (pre-dispatch cwd == execution_cwd) & P1-10 (StopTurn & preflight unchecked) ---
+    {
+        let dir = temp_p3_dir("p1-08-10-cwd-and-cancel");
+        let ws_a_dir = dir.join("ws-a");
+        let ws_b_dir = dir.join("ws-b");
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let now = 1_700_000_000_000i64;
+
+        let ws_a_id: String;
+        let rev_mismatch_tid: String;
+        let ver_mismatch_id: String;
+        let rev_cancel_tid: String;
+        let ver_cancel_id: String;
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let ws_a = db
+                .open_or_create_project(&ws_a_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_a_id = ws_a.id.clone();
+            let exec_thr = db
+                .create_thread(&ws_a.id, "exec", HarnessKind::Codex, None, None, None, now + 1)
+                .unwrap();
+            let exec_del = register_delegation(
+                &mut db,
+                &RegisterDelegationRequest {
+                    caller_principal: "codex:p".into(),
+                    request_id: "req-p1-08-10-exec".into(),
+                    payload_hash: "h-e".into(),
+                    parent_thread_id: None,
+                    target_host_id: None,
+                    workspace_id: ws_a.id.clone(),
+                    harness: HarnessKind::Codex,
+                    worktree_branch: None,
+                    worktree_base_ref: None,
+                },
+                now + 1,
+            )
+            .unwrap()
+            .record()
+            .clone();
+
+            // Verification 1: `execution_cwd` points to `ws_b_dir` while review thread runs in `ws_a_dir`!
+            let ver1 = db
+                .create_delegation_verification_baseline(
+                    &CreateVerificationBaselineParams {
+                        execution_delegation_id: exec_del.id.clone(),
+                        execution_thread_id: exec_thr.id.clone(),
+                        execution_cwd: ws_b_dir.to_string_lossy().into_owned(),
+                        execution_worktree_branch: None,
+                        execution_result_cursor_seq: 1,
+                        execution_result_item_id: "i-1".into(),
+                        execution_result_sha256: "s-1".into(),
+                        execution_turn_ref: None,
+                        requirements_revision: 0,
+                        brief_id: None,
+                        brief_digest: None,
+                        workspace_content_fingerprint: "fp1".into(),
+                        actual_execution_model: None,
+                        require_distinct_model: false,
+                    },
+                    now + 2,
+                )
+                .unwrap();
+            let (rev1, _, _) = db
+                .create_readonly_review_child_thread_atomic(
+                    &ws_a.id,
+                    "cwd mismatch review",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    &SubmitOrigin::Delegation {
+                        request_id: "del-rev-mismatch".into(),
+                        parent_thread_id: exec_thr.id.clone(),
+                    },
+                    None,
+                    Some(&ver1.verification_id),
+                    "del-rev-mismatch",
+                    None,
+                    now + 3,
+                )
+                .unwrap();
+            rev_mismatch_tid = rev1.id;
+            ver_mismatch_id = ver1.verification_id;
+
+            // Verification 2: active cancel (`StopTurn`) before `CodexThreadPrepared` finishes!
+            let ver2 = db
+                .create_delegation_verification_baseline(
+                    &CreateVerificationBaselineParams {
+                        execution_delegation_id: exec_del.id,
+                        execution_thread_id: exec_thr.id.clone(),
+                        execution_cwd: ws_a_dir.to_string_lossy().into_owned(),
+                        execution_worktree_branch: None,
+                        execution_result_cursor_seq: 1,
+                        execution_result_item_id: "i-1".into(),
+                        execution_result_sha256: "s-1".into(),
+                        execution_turn_ref: None,
+                        requirements_revision: 0,
+                        brief_id: None,
+                        brief_digest: None,
+                        workspace_content_fingerprint: "fp2".into(),
+                        actual_execution_model: None,
+                        require_distinct_model: false,
+                    },
+                    now + 4,
+                )
+                .unwrap();
+            let (rev2, _, _) = db
+                .create_readonly_review_child_thread_atomic(
+                    &ws_a.id,
+                    "cancel me review",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    &SubmitOrigin::Delegation {
+                        request_id: "del-rev-cancel".into(),
+                        parent_thread_id: exec_thr.id,
+                    },
+                    None,
+                    Some(&ver2.verification_id),
+                    "del-rev-cancel",
+                    None,
+                    now + 5,
+                )
+                .unwrap();
+            rev_cancel_tid = rev2.id;
+            ver_cancel_id = ver2.verification_id;
+        }
+
+        // Mock review Codex server tracking whether ANY `thread/start` or `turn/start` was sent!
+        let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+        let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+        let saw_dispatch_rpc = Arc::new(AtomicBool::new(false));
+        let saw_dispatch_rpc_srv = Arc::clone(&saw_dispatch_rpc);
+        let srv_handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_r);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: Value = serde_json::from_str(trimmed).unwrap();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "thread/start" || method == "turn/start" {
+                    saw_dispatch_rpc_srv.store(true, Ordering::SeqCst);
+                }
+                if let Some(id_val) = msg.get("id").cloned() {
+                    let result = match method {
+                        "initialize" => json!({}),
+                        "mcpServerStatus/list" => json!({ "data": [] }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({"jsonrpc": "2.0", "id": id_val, "result": result});
+                    let _ = writeln!(s2c_w, "{resp}");
+                    let _ = s2c_w.flush();
+                }
+                line.clear();
+            }
+        });
+
+        let rev_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("rev client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        // 1. P1-08 + P1-10: Dispatching `rev_mismatch_tid` (cwd != execution_cwd) fails closed
+        //    BEFORE sending any `thread/start`/`turn/start` AND finalizes verification `unchecked`!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_a_id,
+                thread_id: Some(rev_mismatch_tid),
+                content: "run review".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl1 = Instant::now() + Duration::from_secs(5);
+        let mut saw_cwd_err = false;
+        while Instant::now() < dl1 {
+            if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+                && operation == "CodexSubmitPrompt"
+                && message.contains("review_cwd_mismatch")
+            {
+                saw_cwd_err = true;
+                break;
+            }
+        }
+        assert!(saw_cwd_err, "P1-08: mismatched cwd must emit review_cwd_mismatch error");
+        assert!(
+            !saw_dispatch_rpc.load(Ordering::SeqCst),
+            "P1-08: mismatched cwd MUST block BEFORE thread/start or turn/start"
+        );
+
+        // 2. P1-10: Active cancel (`UiCommand::StopTurn`) on `rev_cancel_tid` immediately settles
+        //    its pending verification as `unchecked`!
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: rev_cancel_tid.clone(),
+            })
+            .unwrap();
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        let mut saw_cancel_settled = false;
+        while Instant::now() < dl2 {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TurnStopped { thread_id, .. }
+                | CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Idle,
+                    ..
+                } if thread_id == rev_cancel_tid => {
+                    saw_cancel_settled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cancel_settled, "P1-10: StopTurn must settle review thread");
+        handle.shutdown_sync();
+        let _ = srv_handle.join();
+
+        let db_check = WorkbenchDb::open(&db_path).unwrap();
+        let v1 = db_check
+            .get_delegation_verification(&ver_mismatch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v1.verdict_status, "unchecked",
+            "P1-10: finalize_local_preflight_failure must finalize pending verification to unchecked"
+        );
+        let v2 = db_check
+            .get_delegation_verification(&ver_cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v2.verdict_status, "unchecked",
+            "P1-10: StopTurn active cancellation must finalize pending verification to unchecked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

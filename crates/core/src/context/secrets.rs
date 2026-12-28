@@ -9,12 +9,64 @@
 //!   surfaced as a 3-action guard in the Composer.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
 use crate::control::pipe::{
     ENV_P4D_SESSION_TOKEN, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_SESSION_TOKEN,
 };
+
+/// One matched byte span for a live in-memory host session token (`WO-160` P1-11).
+/// Carries only byte offsets and a redacted preview — raw token strings NEVER leave the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveHostTokenMatch {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub preview_redacted: String,
+}
+
+/// Process-local matcher closure registered by an active `SessionCredentialRegistry` (`P1-11`).
+pub type LiveHostTokenMatcher = dyn Fn(&str) -> Vec<LiveHostTokenMatch> + Send + Sync;
+
+static LIVE_HOST_TOKEN_MATCHERS: OnceLock<Mutex<Vec<Weak<LiveHostTokenMatcher>>>> =
+    OnceLock::new();
+
+/// Registers a weak live-token matcher owned by an active `SessionCredentialRegistry` (`P1-11`).
+/// Automatically pruned once all clones of the owning registry drop; never exports raw tokens.
+pub(crate) fn register_live_host_token_matcher(matcher: Weak<LiveHostTokenMatcher>) {
+    let list = LIVE_HOST_TOKEN_MATCHERS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = list.lock().unwrap_or_else(|p| p.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(matcher);
+}
+
+fn collect_registered_live_host_token_matches(text: &str) -> Vec<LiveHostTokenMatch> {
+    if text.len() < 16 {
+        return Vec::new();
+    }
+    let Some(list) = LIVE_HOST_TOKEN_MATCHERS.get() else {
+        return Vec::new();
+    };
+    let strongs: Vec<Arc<LiveHostTokenMatcher>> = {
+        let mut guard = list.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(guard.len());
+        guard.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                out.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        out
+    };
+    let mut matches = Vec::new();
+    for matcher in strongs {
+        matches.extend(matcher(text));
+    }
+    matches
+}
 
 /// Severity/category of a detected secret pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,6 +255,10 @@ fn redact_token(raw: &str) -> String {
     format!("{head}…{tail}")
 }
 
+pub(crate) fn redact_secret_preview(raw: &str) -> String {
+    redact_token(raw)
+}
+
 fn push_unique_finding(findings: &mut Vec<SecretFinding>, finding: SecretFinding) {
     if !findings
         .iter()
@@ -228,7 +284,7 @@ pub fn scan_for_suspected_secrets_with_live_tokens(
         return SecretScanResult { findings };
     }
 
-    // 1. Live active in-memory session tokens (exact substring match).
+    // 1. Live active in-memory session tokens (caller-supplied + registered credential registries, P1-11).
     for &tok in live_tokens {
         let trimmed = tok.trim();
         if trimmed.len() >= 16 && text.contains(trimmed) {
@@ -242,6 +298,17 @@ pub fn scan_for_suspected_secrets_with_live_tokens(
                 },
             );
         }
+    }
+    for m in collect_registered_live_host_token_matches(text) {
+        push_unique_finding(
+            &mut findings,
+            SecretFinding {
+                kind: SecretKind::HostSessionControlToken,
+                rule_id: "host_live_session_token".to_string(),
+                label: "P4D_SESSION_TOKEN（活跃令牌）".to_string(),
+                preview_redacted: m.preview_redacted,
+            },
+        );
     }
 
     // 2. Process-inherited host control token env values (exact substring match when set).
@@ -613,7 +680,7 @@ pub fn sanitize_diagnostic_log_text(text: &str) -> String {
 
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
 
-    // 1. Live/env host session control tokens.
+    // 1. Live/env & registry-issued host session control tokens (`P1-11`).
     for &tok in &token_refs {
         let trimmed = tok.trim();
         if trimmed.len() >= 16 {
@@ -621,6 +688,9 @@ pub fn sanitize_diagnostic_log_text(text: &str) -> String {
                 spans.push((start, start + trimmed.len(), "host_env_session_token_value"));
             }
         }
+    }
+    for m in collect_registered_live_host_token_matches(text) {
+        spans.push((m.byte_start, m.byte_end, "host_live_session_token"));
     }
 
     // 2. Literal host token assignments (`P4D_SESSION_TOKEN=<val>`).
@@ -662,20 +732,33 @@ pub fn sanitize_diagnostic_log_text(text: &str) -> String {
         }
     }
 
-    // 3. PEM private key markers (bounded to marker line if no end marker present).
-    for marker in [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN DSA PRIVATE KEY-----",
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-    ] {
+    // 3. Full PEM private key blocks (`WO-160` P1-12): redacts the ENTIRE block including
+    //    multiline Base64 bodies, JSON-escaped `\n` blocks, and unclosed/truncated blocks
+    //    (stopping before an unescaped `"` when embedded in JSON so JSON stays valid).
+    const PEM_BLOCK_PAIRS: &[(&str, &str)] = &[
+        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+        ("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"),
+        ("-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----"),
+        ("-----BEGIN OPENSSH PRIVATE KEY-----", "-----END OPENSSH PRIVATE KEY-----"),
+        ("-----BEGIN DSA PRIVATE KEY-----", "-----END DSA PRIVATE KEY-----"),
+        ("-----BEGIN ENCRYPTED PRIVATE KEY-----", "-----END ENCRYPTED PRIVATE KEY-----"),
+        ("-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----"),
+    ];
+    for &(begin_marker, end_marker) in PEM_BLOCK_PAIRS {
         let mut offset = 0usize;
-        while let Some(rel) = upper[offset..].find(marker) {
+        while let Some(rel) = upper[offset..].find(begin_marker) {
             let start = offset + rel;
-            let end = start + marker.len();
+            let after_begin = start + begin_marker.len();
+            let end = if let Some(end_rel) = upper[after_begin..].find(end_marker) {
+                after_begin + end_rel + end_marker.len()
+            } else if let Some(generic_end_rel) = upper[after_begin..].find("-----END ")
+                && let Some(close_dashes) =
+                    upper[after_begin + generic_end_rel + 9..].find("-----")
+            {
+                after_begin + generic_end_rel + 9 + close_dashes + 5
+            } else {
+                find_unescaped_quote(text, after_begin).unwrap_or(text.len())
+            };
             spans.push((start, end, "pem_private_key"));
             offset = end;
         }
@@ -758,4 +841,26 @@ pub fn sanitize_diagnostic_log_text(text: &str) -> String {
         out.replace_range(start..end, &format!("[REDACTED:{rule}]"));
     }
     out
+}
+
+/// Finds the byte offset of the first unescaped `"` at or after `from`, used to bound unclosed
+/// PEM blocks inside JSON strings without breaking surrounding JSON syntax (`WO-160` P1-12).
+fn find_unescaped_quote(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut backslashes = 0usize;
+            let mut k = i;
+            while k > from && bytes[k - 1] == b'\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }

@@ -62,12 +62,13 @@ pub use routes::{
     WORKSPACE_FINGERPRINT_TIMEOUT, compute_workspace_content_fingerprint, resolve_delegation_route,
 };
 pub use secrets::{
-    ComposerPasteDecision, SecretBlockError, SecretFinding, SecretKind, SecretPatternScanner,
-    SecretScanResult, SecretSurface, classify_composer_paste, ensure_no_host_session_token,
-    ensure_no_managed_secret, ensure_no_managed_secret_with_live_tokens,
-    sanitize_diagnostic_log_text, scan_for_suspected_secrets,
-    scan_for_suspected_secrets_with_live_tokens,
+    ComposerPasteDecision, LiveHostTokenMatch, LiveHostTokenMatcher, SecretBlockError,
+    SecretFinding, SecretKind, SecretPatternScanner, SecretScanResult, SecretSurface,
+    classify_composer_paste, ensure_no_host_session_token, ensure_no_managed_secret,
+    ensure_no_managed_secret_with_live_tokens, sanitize_diagnostic_log_text,
+    scan_for_suspected_secrets, scan_for_suspected_secrets_with_live_tokens,
 };
+pub(crate) use secrets::{redact_secret_preview, register_live_host_token_matcher};
 pub use skill::{
     MANAGED_DELEGATION_SKILL_MD, MANAGED_DELEGATION_SKILL_NAME, PREVIOUS_MANAGED_DIGESTS,
     SkillInstallStatus, current_skill_sha256, default_managed_skill_root,

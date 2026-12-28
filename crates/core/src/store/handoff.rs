@@ -1001,6 +1001,116 @@ impl WorkbenchDb {
                         resume_tid,
                     ],
                 )?;
+                // WO-160 (P1-05): Synchronize latest active thread-scoped pinned facts and
+                // revocations from current chain head (`source_thread_id`) into `resume_tid`
+                // inside this transaction while preserving `resume_tid`'s existing native SID,
+                // `native_epoch`, `agy_billing_provenance`, and `capability_profile`.
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_context_states (
+                        thread_id, native_epoch, compaction_generation,
+                        thread_facts_revision, delivered_facts_revision,
+                        delivered_project_facts_revision, delivered_project_profile_revision,
+                        delivery_status, updated_at_ms
+                     ) VALUES (?1, 1, 0, 0, 0, 0, 0, 'pending', ?2)",
+                    params![resume_tid, now_ms],
+                )?;
+                let source_active_facts: Vec<(String, String, i64, Option<String>, Option<i64>)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT fact_kind, content, byte_len, source_item_id, source_item_seq
+                         FROM pinned_facts
+                         WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
+                         ORDER BY created_at_ms ASC, fact_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![&p.source_thread_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let resume_active_facts: Vec<(String, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT fact_id, fact_kind, content
+                         FROM pinned_facts
+                         WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'",
+                    )?;
+                    let rows = stmt.query_map(params![resume_tid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let source_keys: std::collections::HashSet<(String, String)> = source_active_facts
+                    .iter()
+                    .map(|(k, c, _, _, _)| (k.clone(), c.clone()))
+                    .collect();
+                let mut resume_keys: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut synced_fact_changes = 0usize;
+                for (fact_id, kind, content) in resume_active_facts {
+                    if source_keys.contains(&(kind.clone(), content.clone())) {
+                        resume_keys.insert((kind, content));
+                    } else {
+                        tx.execute(
+                            "UPDATE pinned_facts
+                             SET status = 'revoked', updated_at_ms = ?1
+                             WHERE fact_id = ?2 AND status = 'active'",
+                            params![now_ms, fact_id],
+                        )?;
+                        synced_fact_changes += 1;
+                    }
+                }
+                for (kind, content, byte_len, src_item_id, src_item_seq) in source_active_facts {
+                    if resume_keys.insert((kind.clone(), content.clone())) {
+                        let new_fact_id = next_unique_id("fact", now_ms);
+                        tx.execute(
+                            "INSERT INTO pinned_facts (
+                                fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                                content, byte_len, source_item_id, source_item_seq,
+                                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                             ) VALUES (?1, 'thread', ?2, NULL, 1, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?8)",
+                            params![
+                                new_fact_id,
+                                resume_tid,
+                                kind,
+                                content,
+                                byte_len,
+                                src_item_id,
+                                src_item_seq,
+                                now_ms,
+                            ],
+                        )?;
+                        synced_fact_changes += 1;
+                    }
+                }
+                let source_facts_rev: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(thread_facts_revision, 0)
+                         FROM thread_context_states
+                         WHERE thread_id = ?1",
+                        params![&p.source_thread_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                if synced_fact_changes > 0 || source_facts_rev > 0 {
+                    tx.execute(
+                        "UPDATE thread_context_states
+                         SET thread_facts_revision = thread_facts_revision + 1,
+                             sidecar_synced_digest = NULL,
+                             delivery_status = 'pending',
+                             updated_at_ms = ?1
+                         WHERE thread_id = ?2",
+                        params![now_ms, resume_tid],
+                    )?;
+                }
                 (resume_tid.to_string(), HandoffMode::ResumeExisting)
             }
             HandoffMode::FreshThread => {

@@ -919,8 +919,13 @@ impl CoreWorker {
                     now,
                 )
                 .map_err(|reason| (HarnessError::new(reason), false))?;
-            let final_pi_images = if let Some(ref rec_imgs) = prepared_wire.recovered_images {
-                encode_validated_images_base64(self.db.attachments_dir(), rec_imgs)
+            let final_pi_images = if let Some(rec_imgs) = prepared_wire.recovered_images {
+                let merged = merge_recovered_images(Some(rec_imgs), images);
+                if !merged.is_empty() {
+                    validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                        .map_err(|err| (err, false))?;
+                }
+                encode_validated_images_base64(self.db.attachments_dir(), &merged)
                     .map_err(|err| (err, false))?
                     .into_iter()
                     .map(|(mime_type, data_base64)| PiImageContent {
@@ -938,7 +943,8 @@ impl CoreWorker {
                 None,
                 None,
                 now,
-            );
+            )
+            .map_err(|reason| (HarnessError::new(reason), false))?;
             let client = self
                 .pi_clients
                 .get(&thread.id)
@@ -1076,7 +1082,10 @@ impl CoreWorker {
                     return;
                 }
                 if !attempted
-                    && (message.contains("超出") || message.contains("已拦截") || message.contains("已硬阻断"))
+                    && (message.contains("超出")
+                        || message.contains("已拦截")
+                        || message.contains("已硬阻断")
+                        || message.contains("已阻止"))
                 {
                     self.suppress_scheduled_run_fallback_for_config_error(&thread.id);
                 }

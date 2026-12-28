@@ -539,6 +539,10 @@ impl WorkbenchDb {
         sync_error: Option<&str>,
         synced_at_ms: i64,
     ) -> Result<bool, StoreError> {
+        let clean_sync_error = sync_error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::context::sanitize_diagnostic_log_text);
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET os_scheduler_backend = ?1,
@@ -551,7 +555,7 @@ impl WorkbenchDb {
                 backend.code(),
                 os_task_id,
                 sync_state.code(),
-                sync_error,
+                clean_sync_error.as_deref(),
                 synced_at_ms,
                 task_id,
             ],
@@ -673,14 +677,16 @@ impl WorkbenchDb {
             return Ok(task.map(|t| (t, run)));
         }
 
+        // WO-160 (P1-12): Sanitize persisted scheduled run error & result summaries through the
+        // unified secret/PEM/live-token redaction pipeline before SQLite persistence.
         let clean_err = error_summary
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(crate::context::sanitize_diagnostic_log_text);
         let clean_res = result_summary
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(crate::context::sanitize_diagnostic_log_text);
 
         let tx = self.conn.transaction()?;
         tx.execute(

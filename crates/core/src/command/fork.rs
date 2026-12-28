@@ -678,21 +678,10 @@ impl CoreWorker {
             None
         };
 
-        let new_thread = self
-            .db
-            .create_forked_thread(
-                &source,
-                &fork_info,
-                native_session_id.as_deref(),
-                native_session_file.as_deref(),
-                inherited_worktree.as_ref(),
-                excerpt_draft_text.as_deref(),
-                now,
-            )
-            .map_err(|e| format!("持久化分叉会话失败：{e}"))?;
-
-        // WO-160 (T-12): Inherit active pinned facts <= cutoff_seq, latest revocations,
-        // capability_profile (locking readonly_review across fork), and Agy provenance.
+        // WO-160 (T-12, P1-09): Atomically create the forked thread together with its inherited
+        // `capability_profile` (locking `readonly_review` + strict permission mode), active pinned
+        // facts <= cutoff_seq, and Agy provenance inside ONE `IMMEDIATE` transaction so a failure
+        // NEVER exposes a half-created `standard` thread.
         let source_agy_legacy = source.harness == HarnessKind::Agy
             && fork_mode == ForkMode::Native
             && self
@@ -704,13 +693,20 @@ impl CoreWorker {
                     st.agy_billing_provenance
                         == crate::store::AgyBillingProvenance::LegacyCustomPromptUnknown
                 });
-        let _ = self.db.inherit_pinned_facts_for_fork(
-            &source.id,
-            &new_thread.id,
-            resolved_seq.unwrap_or(i64::MAX),
-            source_agy_legacy,
-            now,
-        );
+        let new_thread = self
+            .db
+            .create_forked_thread_atomic(
+                &source,
+                &fork_info,
+                native_session_id.as_deref(),
+                native_session_file.as_deref(),
+                inherited_worktree.as_ref(),
+                excerpt_draft_text.as_deref(),
+                resolved_seq.unwrap_or(i64::MAX),
+                source_agy_legacy,
+                now,
+            )
+            .map_err(|e| format!("原子持久化分叉会话与角色/事实继承失败：{e}"))?;
 
         let journal_payload = serde_json::json!({
             "source_thread_id": source.id,
@@ -754,7 +750,12 @@ impl CoreWorker {
                 reason: "源 Codex 会话尚未建立原生会话 ID，已降级为摘录新建".to_string(),
             };
         };
-        let role = self.codex_role_for_thread(&source.id);
+        let role = match self.try_codex_role_for_thread(&source.id) {
+            Ok(r) => r,
+            Err(reason) => {
+                return NativeForkAttempt::Fallback { reason };
+            }
+        };
         if !self.has_codex_factory_for_role(role) {
             return NativeForkAttempt::Fallback {
                 reason: "Codex 适配器未启用，已降级为摘录新建".to_string(),

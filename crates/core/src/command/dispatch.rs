@@ -66,53 +66,82 @@ impl CoreWorker {
             .filter(|m| !m.is_empty())
             .or_else(|| submitted_thread.model_id.clone());
         let effective_thinking_level = thinking_level.or(submitted_thread.thinking_level);
-        let codex_role = self.codex_role_for_thread(&submitted_thread.id);
-        if effective_harness == HarnessKind::Codex && self.has_codex_factory_for_role(codex_role) {
-            let queued_prompt = QueuedCodexPrompt {
-                thread: submitted_thread.clone(),
-                content: harness_prompt,
-                prediction,
-                images,
-                model_id: effective_model_id,
-                thinking_level: effective_thinking_level,
-                submitted_at: Instant::now(),
-            };
-            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
-                PromptEnqueueAction::DispatchNow(prompt) => {
-                    self.dispatch_codex_prompt(
-                        &prompt.thread,
-                        &prompt.content,
-                        prompt.images,
-                        prompt.model_id,
-                        prompt.thinking_level,
-                        prompt.submitted_at,
-                        prompt.prediction,
-                    );
-                }
-                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                    let waiting_state = ThreadRunState::Running {
-                        action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
-                    };
-                    let metrics = submitted_thread.turn_metrics.clone();
-                    let _ = self.db.update_thread_state_and_metrics(
-                        &submitted_thread.id,
-                        &waiting_state,
-                        &metrics,
+        if effective_harness == HarnessKind::Codex {
+            let codex_role = match self.try_codex_role_for_thread(&submitted_thread.id) {
+                Ok(role) => role,
+                Err(reason) => {
+                    self.finalize_local_preflight_failure(
+                        &submitted_thread,
+                        None,
+                        "CodexSubmitPrompt",
+                        &reason,
+                        true,
                         now,
                     );
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: submitted_thread.id,
-                        state: waiting_state,
-                        turn_metrics: metrics,
-                    });
-                    self.emit_reclaim_report(
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        format!(
-                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
-                        ),
-                    );
+                    return;
                 }
+            };
+            if self.has_codex_factory_for_role(codex_role) {
+                let queued_prompt = QueuedCodexPrompt {
+                    thread: submitted_thread.clone(),
+                    content: harness_prompt,
+                    prediction,
+                    images,
+                    model_id: effective_model_id,
+                    thinking_level: effective_thinking_level,
+                    submitted_at: Instant::now(),
+                };
+                match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+                    PromptEnqueueAction::DispatchNow(prompt) => {
+                        self.dispatch_codex_prompt(
+                            &prompt.thread,
+                            &prompt.content,
+                            prompt.images,
+                            prompt.model_id,
+                            prompt.thinking_level,
+                            prompt.submitted_at,
+                            prompt.prediction,
+                        );
+                    }
+                    PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                        let waiting_state = ThreadRunState::Running {
+                            action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
+                        };
+                        let metrics = submitted_thread.turn_metrics.clone();
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &submitted_thread.id,
+                            &waiting_state,
+                            &metrics,
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: submitted_thread.id,
+                            state: waiting_state,
+                            turn_metrics: metrics,
+                        });
+                        self.emit_reclaim_report(
+                            ReclaimPhase::Reclaiming,
+                            Vec::new(),
+                            format!(
+                                "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+            if codex_role == CodexClientRole::ReadOnlyReview {
+                let reason =
+                    "readonly_isolation_unverified: 独立只读验收 Codex 客户端未配置（禁止回落普通客户端）";
+                self.finalize_local_preflight_failure(
+                    &submitted_thread,
+                    None,
+                    "CodexSubmitPrompt",
+                    reason,
+                    true,
+                    now,
+                );
+                return;
             }
         } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
             let queued_prompt = QueuedPiPrompt {
@@ -433,7 +462,7 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         request_next_prompts: bool,
         now: i64,
-    ) {
+    ) -> bool {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
@@ -460,7 +489,7 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message: "已归档会话仅支持查看，请先取消归档再继续对话".to_string(),
             });
-            return;
+            return false;
         }
 
         // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
@@ -474,7 +503,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: reason,
                 });
-                return;
+                return false;
             }
             let existing_meta = thread_id
                 .as_deref()
@@ -547,7 +576,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: err.message,
                 });
-                return;
+                return false;
             }
         }
 
@@ -601,7 +630,7 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message: reason,
             });
-            return;
+            return false;
         }
         match self.db.submit_prompt_with_attachments(
             &workspace_id,
@@ -684,11 +713,15 @@ impl CoreWorker {
                     prediction,
                     now,
                 );
+                true
             }
-            Err(err) => self.emit(CoreEvent::Error {
-                operation: op.to_string(),
-                message: err.to_string(),
-            }),
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: op.to_string(),
+                    message: err.to_string(),
+                });
+                false
+            }
         }
     }
 
@@ -1367,14 +1400,24 @@ impl CoreWorker {
                     });
                     return;
                 }
-                if self.codex_role_for_thread(&thread.id) == CodexClientRole::ReadOnlyReview
-                    && normalized_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT
-                {
-                    self.emit(CoreEvent::Error {
-                        operation: op.to_string(),
-                        message: "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式".to_string(),
-                    });
-                    return;
+                match self.try_codex_role_for_thread(&thread.id) {
+                    Ok(CodexClientRole::ReadOnlyReview)
+                        if normalized_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
+                    {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式".to_string(),
+                        });
+                        return;
+                    }
+                    Err(reason) => {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: reason,
+                        });
+                        return;
+                    }
+                    Ok(_) => {}
                 }
                 if let Err(err) = self.db.update_thread_permission_mode(
                     &thread.id,
@@ -3332,6 +3375,15 @@ impl CoreWorker {
             .filter(|s| !s.is_empty())
             .unwrap_or("目标会话已主动中止");
         self.thread_mailbox.pause_pending(thread_id);
+        // WO-160 (P1-10): Active cancellation of a review thread (even before `CodexThreadPrepared`
+        // completes!) MUST immediately finalize its pending verification as `unchecked`.
+        let _ = self
+            .db
+            .finalize_pending_verification_unchecked_for_review_thread(
+                thread_id,
+                &format!("验收回合被主动取消（{effective_reason}），终裁 unchecked"),
+                now,
+            );
         self.record_delegation_terminal_for_child(
             thread_id,
             DelegationPhase::Cancelled,

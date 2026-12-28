@@ -394,12 +394,77 @@ fn handle_delegate_start(
         },
     };
 
-    let workspace_id = non_empty_str_arg(arguments, "workspace_id")
-        .or_else(|| non_empty_str_arg(arguments, "shared_workspace_id"))
-        .unwrap_or_else(|| caller.workspace_id.clone());
+    let explicit_workspace_id = non_empty_str_arg(arguments, "workspace_id")
+        .or_else(|| non_empty_str_arg(arguments, "shared_workspace_id"));
     let target_host_id = non_empty_str_arg(arguments, "target_host_id")
         .or_else(|| non_empty_str_arg(arguments, "host_id"))
         .filter(|h| !h.eq_ignore_ascii_case("local"));
+
+    // WO-160 (P1-08): For local `route=review` referencing an `execution_delegation_id`,
+    // validate execution delegation ownership (403), `Execute` route (400), and workspace
+    // consistency (inherit execution project when omitted; reject explicit mismatch with 400)
+    // strictly BEFORE intent hashing, brief authorization, and route resolution.
+    let workspace_id = if route == crate::context::DelegationRouteKind::Review
+        && target_host_id.is_none()
+        && let Some(ref exec_id) = execution_delegation_id
+    {
+        let Ok(Some(exec_del)) = get_delegation(db, exec_id) else {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "execution_delegation_not_found",
+                "message": format!("执行委派 '{exec_id}' 不存在"),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        };
+        let owned = exec_del.caller_principal == caller.caller_principal
+            || exec_del.parent_thread_id.as_deref() == Some(caller.thread_id.as_str());
+        if !owned {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 403,
+                "error": "forbidden",
+                "message": format!("无权验收不属于当前调用方的执行委派 '{exec_id}'"),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        }
+        if !exec_del
+            .route_kind
+            .eq_ignore_ascii_case(crate::context::DelegationRouteKind::Execute.code())
+        {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 400,
+                "error": "invalid_execution_delegation_route",
+                "message": format!(
+                    "执行委派 '{exec_id}' 属于 '{}' 路线，验收委派仅允许指向 execute 路线",
+                    exec_del.route_kind
+                ),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        }
+        if let Some(ref explicit_ws) = explicit_workspace_id
+            && explicit_ws != &exec_del.workspace_id
+        {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 400,
+                "error": "review_workspace_mismatch",
+                "message": format!(
+                    "验收委派显式指定的项目 '{explicit_ws}' 与执行委派所属项目 '{}' 不一致，已拒绝跨项目错绑",
+                    exec_del.workspace_id
+                ),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        }
+        exec_del.workspace_id
+    } else {
+        explicit_workspace_id.unwrap_or_else(|| caller.workspace_id.clone())
+    };
 
     let (explicit_model_id, explicit_thinking_level) = match parse_delegate_model_and_thinking(arguments) {
         Ok(pair) => pair,

@@ -3836,6 +3836,8 @@ impl WorkbenchDb {
     /// - Strictly sets `parent_thread_id = NULL` and `delegation_request_id = NULL` (never impersonates delegation);
     /// - Keeps `transcript_items` empty (only post-fork messages are persisted; zero FTS5 duplication);
     /// - Never inherits `pending_interactions`, Watch subscriptions, or `payload_blobs`;
+    /// - Atomically inherits `capability_profile` (locking `readonly_review` + strict read-only
+    ///   permission mode directly inside the INSERT transaction, `P1-09`);
     /// - Persists `forked_from_*`, `fork_mode`, optional `native_session_id` / `native_session_file`,
     ///   optional inherited `worktree`, and optional degraded `excerpt_draft_text`.
     #[allow(clippy::too_many_arguments)]
@@ -3847,6 +3849,58 @@ impl WorkbenchDb {
         native_session_file: Option<&str>,
         inherited_worktree: Option<&ThreadWorktreeInfo>,
         excerpt_draft_text: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        self.create_forked_thread_inner(
+            source,
+            fork_info,
+            native_session_id,
+            native_session_file,
+            inherited_worktree,
+            excerpt_draft_text,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Atomically creates a forked thread AND inherits `capability_profile`, active pinned facts
+    /// `<= cutoff_seq`, and Agy billing provenance inside ONE `IMMEDIATE` transaction (`P1-09`).
+    /// Any failure rolls back the entire fork so a `standard`-role thread is never exposed!
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_forked_thread_atomic(
+        &mut self,
+        source: &ThreadSummary,
+        fork_info: &ThreadForkInfo,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        inherited_worktree: Option<&ThreadWorktreeInfo>,
+        excerpt_draft_text: Option<&str>,
+        cutoff_seq: i64,
+        is_native_agy_fork_from_legacy: bool,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        self.create_forked_thread_inner(
+            source,
+            fork_info,
+            native_session_id,
+            native_session_file,
+            inherited_worktree,
+            excerpt_draft_text,
+            Some((cutoff_seq, is_native_agy_fork_from_legacy)),
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_forked_thread_inner(
+        &mut self,
+        source: &ThreadSummary,
+        fork_info: &ThreadForkInfo,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        inherited_worktree: Option<&ThreadWorktreeInfo>,
+        excerpt_draft_text: Option<&str>,
+        context_inheritance: Option<(i64, bool)>,
         now_ms: i64,
     ) -> Result<ThreadSummary, StoreError> {
         let new_id = next_unique_id("thr", now_ms);
@@ -3861,7 +3915,34 @@ impl WorkbenchDb {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let src_profile_raw: String = tx
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![&source.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "source thread '{}' not found for fork capability inheritance",
+                    source.id
+                ))
+            })?;
+        let src_profile = crate::context::CapabilityProfile::from_code(&src_profile_raw)
+            .ok_or_else(|| {
+                StoreError::InvalidInput(format!(
+                    "source thread '{}' has invalid capability_profile '{src_profile_raw}'",
+                    source.id
+                ))
+            })?;
+        let effective_permission_mode: Option<String> = if src_profile.is_readonly_review() {
+            Some(crate::model::CODEX_MODE_READ_ONLY_STRICT.to_string())
+        } else {
+            source.permission_mode.clone()
+        };
         tx.execute(
             "INSERT INTO threads (
                 id, project_id, title, harness, native_session_id,
@@ -3874,7 +3955,7 @@ impl WorkbenchDb {
                 parent_thread_id, delegation_request_id,
                 worktree_path, worktree_branch, worktree_base_ref,
                 forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode,
-                permission_mode, creation_origin
+                permission_mode, creation_origin, capability_profile
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, 'idle', NULL,
@@ -3886,7 +3967,7 @@ impl WorkbenchDb {
                 NULL, NULL,
                 ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17, 'user_fork'
+                ?17, 'user_fork', ?18
              )",
             params![
                 new_id,
@@ -3905,7 +3986,8 @@ impl WorkbenchDb {
                 fork_info.forked_from_item_seq,
                 fork_info.forked_from_title.as_str(),
                 fork_info.fork_mode.code(),
-                source.permission_mode.as_deref(),
+                effective_permission_mode.as_deref(),
+                src_profile.code(),
             ],
         )?;
         if let Some(draft_text) = excerpt_draft_text.filter(|s| !s.trim().is_empty()) {
@@ -3923,6 +4005,16 @@ impl WorkbenchDb {
             "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
             params![now_ms, source.workspace_id],
         )?;
+        if let Some((cutoff_seq, is_native_agy_fork_from_legacy)) = context_inheritance {
+            context::inherit_pinned_facts_for_fork_in_tx(
+                &tx,
+                &source.id,
+                &new_id,
+                cutoff_seq,
+                is_native_agy_fork_from_legacy,
+                now_ms,
+            )?;
+        }
         tx.commit()?;
 
         Ok(ThreadSummary {
@@ -3951,8 +4043,198 @@ impl WorkbenchDb {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
-            permission_mode: source.permission_mode.clone(),
+            permission_mode: effective_permission_mode,
         })
+    }
+
+    /// Atomically creates a `readonly_review` child thread with strict read-only permission mode,
+    /// initial prompt transcript item, optional locked worktree, verification binding, and
+    /// optional brief attachment inside a SINGLE `IMMEDIATE` transaction (`WO-160` P1-09).
+    ///
+    /// Any failure rolls back the entire transaction so a half-created `standard` thread or
+    /// unbound review thread can NEVER exist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_readonly_review_child_thread_atomic(
+        &mut self,
+        workspace_id: &str,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
+        locked_worktree: Option<(&str, &str)>,
+        verification_id: Option<&str>,
+        delegation_id: &str,
+        brief_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        let content = raw_content.trim();
+        if content.is_empty() {
+            return Err(StoreError::InvalidInput("prompt must not be empty".into()));
+        }
+        let (parent_thread_id, delegation_request_id) = match origin.delegation_lineage() {
+            Some((parent_id, req_id)) => (
+                (!parent_id.trim().is_empty()).then_some(parent_id),
+                (!req_id.trim().is_empty()).then_some(req_id),
+            ),
+            None => (None, None),
+        };
+        let explicit_model = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let defaults = if explicit_model.is_none() || thinking_level.is_none() {
+            self.get_harness_default_config(harness)?
+        } else {
+            HarnessDefaultConfig::default()
+        };
+        let effective_model_id = explicit_model.or(defaults.model_id);
+        let effective_thinking_level = thinking_level.or(defaults.thinking_level);
+        let target_thread_id = next_unique_id("thr", now_ms);
+        let title = derive_thread_title(content);
+        let status_summary = format!("已创建只读验收会话，准备派发给 {}…", harness.label());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ws_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        if !ws_exists {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{workspace_id}' not found"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms,
+                parent_thread_id, delegation_request_id,
+                worktree_path, worktree_branch, worktree_base_ref,
+                permission_mode, creation_origin, capability_profile
+             ) VALUES (
+                ?1, ?2, ?3, ?4, NULL,
+                ?5, ?6, 'running', ?7,
+                '[]', 0,
+                0, NULL, NULL,
+                ?8, ?8,
+                ?9, ?10,
+                ?11, ?12, NULL,
+                ?13, 'delegated', ?14
+             )",
+            params![
+                target_thread_id,
+                workspace_id,
+                title,
+                harness.code(),
+                effective_model_id.as_deref(),
+                effective_thinking_level.map(ThinkingLevel::code),
+                status_summary,
+                now_ms,
+                parent_thread_id,
+                delegation_request_id,
+                locked_worktree.map(|(p, _)| p),
+                locked_worktree.map(|(_, b)| b),
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+                crate::context::CapabilityProfile::ReadOnlyReview.code(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO thread_context_states (
+                thread_id, native_epoch, compaction_generation,
+                thread_facts_revision, delivered_facts_revision,
+                delivered_project_facts_revision, delivered_project_profile_revision,
+                delivery_status, updated_at_ms
+             ) VALUES (?1, 1, 0, 0, 0, 0, 0, 'pending', ?2)",
+            params![target_thread_id, now_ms],
+        )?;
+
+        let msg_id = next_unique_id("msg-u", now_ms);
+        let ts = format_transcript_timestamp_label(now_ms, now_ms);
+        let user_item = TranscriptItem::user_with_media(
+            msg_id,
+            content,
+            ts,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
+        let journal_payload = serde_json::json!({
+            "item_id": user_item.id(),
+            "item_seq": item_seq,
+            "created_new_thread": true,
+            "origin": origin,
+            "capability_profile": crate::context::CapabilityProfile::ReadOnlyReview.code(),
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'prompt.submitted', ?2, ?3)",
+            params![target_thread_id, journal_payload, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, workspace_id],
+        )?;
+
+        if let Some(ver_id) = verification_id {
+            let bound = tx.execute(
+                "UPDATE delegation_verifications
+                 SET review_delegation_id = ?1,
+                     review_thread_id = ?2,
+                     actual_review_model = COALESCE(?3, actual_review_model),
+                     updated_at_ms = ?4
+                 WHERE verification_id = ?5
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![
+                    delegation_id,
+                    target_thread_id,
+                    effective_model_id.as_deref(),
+                    now_ms,
+                    ver_id,
+                ],
+            )?;
+            if bound != 1 {
+                return Err(StoreError::InvalidInput(format!(
+                    "原子绑定验收记录 '{ver_id}' 失败（记录不存在或已终裁），已回滚只读验收子线程创建"
+                )));
+            }
+        }
+        if let Some(bid) = brief_id {
+            let attached = tx.execute(
+                "UPDATE delegation_briefs
+                 SET delegation_id = ?1,
+                     child_thread_id = ?2,
+                     updated_at_ms = ?3
+                 WHERE brief_id = ?4",
+                params![delegation_id, target_thread_id, now_ms, bid],
+            )?;
+            if attached != 1 {
+                return Err(StoreError::NotFound(format!(
+                    "delegation brief '{bid}' not found during atomic review thread creation"
+                )));
+            }
+        }
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(&target_thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(target_thread_id.clone()))?;
+        Ok((
+            updated_thread,
+            SequencedTranscriptItem {
+                item_seq,
+                item: user_item,
+            },
+            true,
+        ))
     }
 
     /// Persists a harness-native `native_message_id` (e.g. `agy` ACP `messageId`) onto an existing
@@ -8942,6 +9224,14 @@ fn strip_windows_verbatim_for_policy(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// Returns `true` when two local directory paths refer to the same normalized location
+/// (case-insensitive on Windows, slash- & verbatim-prefix-normalized, `WO-160` P1-08).
+pub fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
+    let ca = normalize_path_components_for_policy(a);
+    let cb = normalize_path_components_for_policy(b);
+    !ca.is_empty() && ca == cb
 }
 
 fn normalize_path_components_for_policy(raw: &str) -> Vec<String> {
