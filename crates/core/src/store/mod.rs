@@ -9,12 +9,20 @@
 //! - `event_journal` for incremental event persistence
 //! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
 
+pub mod context;
 pub mod handoff;
 pub mod peer_grants;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod scratchpad;
 pub mod search;
+
+pub use context::{
+    AgyBillingProvenance, ConfirmFactReceiptParams, ContextDeliveryStatus,
+    ContextObservabilityMode, DelegationBriefRecord, DelegationVerificationRecord,
+    FactDeliveryReceiptRecord, FactReceiptState, ProjectContextProfileRecord,
+    ReceiptConfirmOutcome, StageFactReceiptParams, ThreadContextStateRecord,
+};
 
 pub use handoff::{
     CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend, TurnRateLimitEvidence,
@@ -90,6 +98,10 @@ pub const PREF_TELEMETRY_AGY_QUOTA_JSON: &str = "telemetry_last_agy_quota_json";
 pub const PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON: &str = "telemetry_last_codex_rate_limits_json";
 /// Preference key in `app_preferences` storing the last sampled quota window back-calculation cache (`WO-152`).
 pub const PREF_TELEMETRY_QUOTA_BACKCALC_JSON: &str = "telemetry_last_quota_backcalc_json";
+/// Preference key in `app_preferences` storing global delegation routing settings (`WO-160`).
+pub const PREF_DELEGATION_ROUTES_JSON: &str = "delegation_routes_json";
+/// Environment variable overriding Pocket4D's default local data directory (`WO-160`).
+pub const ENV_P4D_DATA_DIR: &str = "P4D_DATA_DIR";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct PersistedQuotaBackcalcEntry {
@@ -144,6 +156,7 @@ pub enum StoreError {
     InvalidInput(String),
     NotFound(String),
     AlreadyExists(String),
+    LegacyInstanceRunning(String),
 }
 
 impl fmt::Display for StoreError {
@@ -155,6 +168,7 @@ impl fmt::Display for StoreError {
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
+            Self::LegacyInstanceRunning(msg) => write!(f, "legacy instance running: {msg}"),
         }
     }
 }
@@ -539,7 +553,19 @@ const MIGRATABLE_PREF_FILES: &[&str] = &[
     "workspace-harness-preferences.txt",
 ];
 
-fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
+/// Pure candidate resolver honoring an explicit `P4D_DATA_DIR` override (`WO-160`).
+/// When `P4D_DATA_DIR` is non-empty and valid, returns `(override_dir, [])` so isolated
+/// environments (such as `codex_review_client`) never fall back to the host user's legacy data dir.
+pub fn resolve_default_data_dir_candidates_with_override(
+    p4d_data_dir_override: Option<&std::ffi::OsStr>,
+) -> (PathBuf, Vec<PathBuf>) {
+    if let Some(raw) = p4d_data_dir_override {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return (PathBuf::from(trimmed), Vec::new());
+        }
+    }
     #[cfg(windows)]
     {
         let root = std::env::var_os("LOCALAPPDATA")
@@ -580,6 +606,11 @@ fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
             None => (PathBuf::new(), Vec::new()),
         }
     }
+}
+
+fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
+    let override_dir = std::env::var_os(ENV_P4D_DATA_DIR);
+    resolve_default_data_dir_candidates_with_override(override_dir.as_deref())
 }
 
 fn dir_has_migratable_state(dir: &Path) -> bool {
@@ -1094,6 +1125,241 @@ struct PromptAnchorCache {
     anchors: Vec<ThreadPromptAnchor>,
 }
 
+struct DbMigrationLockGuard {
+    lock_key: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for DbMigrationLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        if let Some(state) = IN_PROCESS_MIGRATION_LOCKS.get() {
+            let (lock, cvar) = &**state;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&self.lock_key);
+            cvar.notify_all();
+        }
+    }
+}
+
+static IN_PROCESS_MIGRATION_LOCKS: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<std::collections::HashSet<PathBuf>>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+
+fn migration_lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".migrate.lock");
+    PathBuf::from(os)
+}
+
+fn acquire_db_migration_lock(db_path: &Path) -> Result<DbMigrationLockGuard, StoreError> {
+    let lock_path = migration_lock_path_for(db_path);
+    let lock_key = std::fs::canonicalize(
+        lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+    .map(|dir| dir.join(lock_path.file_name().unwrap_or_default()))
+    .unwrap_or_else(|_| lock_path.clone());
+
+    let state = IN_PROCESS_MIGRATION_LOCKS.get_or_init(|| {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::HashSet::new()),
+            std::sync::Condvar::new(),
+        ))
+    });
+    {
+        let (lock, cvar) = &**state;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while active.contains(&lock_key) {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        active.insert(lock_key.clone());
+    }
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let (lock, cvar) = &**state;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&lock_key);
+            cvar.notify_all();
+            return Err(StoreError::Io(err));
+        }
+    };
+    if let Err(err) = file.lock() {
+        let (lock, cvar) = &**state;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&lock_key);
+        cvar.notify_all();
+        return Err(StoreError::Io(err));
+    }
+
+    Ok(DbMigrationLockGuard { lock_key, file })
+}
+
+fn is_brand_new_empty_db(conn: &Connection) -> rusqlite::Result<bool> {
+    let has_migrations: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_migrations {
+        return Ok(false);
+    }
+    let has_core_tables: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'threads'))",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_core_tables)
+}
+
+fn read_current_schema_version_if_present(conn: &Connection) -> rusqlite::Result<i64> {
+    let has_migrations: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_migrations {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn ensure_no_legacy_desktop_instance_running(db_path: &Path) -> Result<(), StoreError> {
+    let ep_path = crate::schedule::schedule_endpoint_path_for_db(db_path);
+    if let Some(ep) = crate::schedule::read_live_schedule_endpoint_file(&ep_path)
+        && ep.schema_version.unwrap_or(22) < schema::CURRENT_SCHEMA_VERSION
+    {
+        return Err(StoreError::LegacyInstanceRunning(format!(
+            "检测到旧版 Pocket4D 实例正在运行（pid={}, schema_version={:?} < v{}），已中止升级数据库 '{}'",
+            ep.pid,
+            ep.schema_version,
+            schema::CURRENT_SCHEMA_VERSION,
+            db_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_verified_pre_migration_backup(
+    src_conn: &Connection,
+    db_path: &Path,
+    from_version: i64,
+    now_ms: i64,
+) -> Result<PathBuf, StoreError> {
+    use std::io::Write as _;
+
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = db_path.as_os_str().to_os_string();
+    tmp_os.push(format!(
+        ".pre-v{}.{now_ms}.{}.{seq}.bak.tmp",
+        schema::CURRENT_SCHEMA_VERSION,
+        std::process::id()
+    ));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let backup_result = (|| -> Result<PathBuf, StoreError> {
+        {
+            let mut dst_conn = Connection::open(&tmp_path)?;
+            let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)?;
+            backup.run_to_completion(64, std::time::Duration::from_millis(5), None)?;
+        }
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_path)?;
+            f.sync_all()?;
+        }
+
+        // Read-only integrity & schema version verification before activating backup.
+        {
+            let verify_conn = Connection::open_with_flags(
+                &tmp_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let quick_check: String =
+                verify_conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if !quick_check.eq_ignore_ascii_case("ok") {
+                return Err(StoreError::InvalidInput(format!(
+                    "pre-migration backup quick_check failed: {quick_check}"
+                )));
+            }
+            let backup_ver = read_current_schema_version_if_present(&verify_conn)?;
+            if backup_ver != from_version {
+                return Err(StoreError::InvalidInput(format!(
+                    "pre-migration backup schema version mismatch: expected v{from_version}, got v{backup_ver}"
+                )));
+            }
+        }
+
+        let backup_bytes = std::fs::read(&tmp_path)?;
+        let full_sha256 = sha256_hex(&backup_bytes);
+        let sha8 = &full_sha256[..8.min(full_sha256.len())];
+
+        let mut final_os = db_path.as_os_str().to_os_string();
+        final_os.push(format!(
+            ".pre-v{}.{now_ms}.{sha8}.bak",
+            schema::CURRENT_SCHEMA_VERSION
+        ));
+        let mut final_path = PathBuf::from(final_os);
+        if final_path.exists() {
+            let mut disambig = db_path.as_os_str().to_os_string();
+            disambig.push(format!(
+                ".pre-v{}.{now_ms}.{sha8}.{seq}.bak",
+                schema::CURRENT_SCHEMA_VERSION
+            ));
+            final_path = PathBuf::from(disambig);
+        }
+
+        std::fs::rename(&tmp_path, &final_path)?;
+
+        let mut meta_os = final_path.as_os_str().to_os_string();
+        meta_os.push(".meta.json");
+        let meta_path = PathBuf::from(meta_os);
+        let mut meta_tmp_os = meta_path.as_os_str().to_os_string();
+        meta_tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let meta_tmp = PathBuf::from(meta_tmp_os);
+        let meta_json = serde_json::to_vec_pretty(&serde_json::json!({
+            "source_db": db_path.to_string_lossy(),
+            "from_version": from_version,
+            "to_version": schema::CURRENT_SCHEMA_VERSION,
+            "created_at_ms": now_ms,
+            "sha256": full_sha256,
+            "byte_len": backup_bytes.len(),
+        }))?;
+        {
+            let mut mf = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&meta_tmp)?;
+            mf.write_all(&meta_json)?;
+            mf.sync_all()?;
+        }
+        std::fs::rename(&meta_tmp, &meta_path)?;
+        Ok(final_path)
+    })();
+
+    if backup_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    backup_result
+}
+
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
 pub struct WorkbenchDb {
     conn: Connection,
@@ -1140,6 +1406,15 @@ impl WorkbenchDb {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        if schema_version > schema::CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+                Some(format!(
+                    "database schema version v{schema_version} is newer than this Pocket4D binary (supports up to v{})",
+                    schema::CURRENT_SCHEMA_VERSION
+                )),
+            )));
+        }
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
@@ -1151,7 +1426,8 @@ impl WorkbenchDb {
     }
 
     /// Opens (or creates) a file-backed SQLite database, creating parent directories if missing,
-    /// enabling WAL mode + foreign keys, and applying pending schema migrations.
+    /// enabling WAL mode + foreign keys, and applying pending schema migrations under a shared
+    /// cross-process `.migrate.lock` with legacy-instance rejection and verified batch backups (`WO-160`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -1159,10 +1435,35 @@ impl WorkbenchDb {
         {
             std::fs::create_dir_all(parent)?;
         }
+
+        let _migrate_lock = acquire_db_migration_lock(path)?;
         let mut conn = Connection::open(path)?;
         let journal_mode = schema::apply_pragmas(&conn)?;
-        let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        let now_ms = unix_epoch_ms();
+
+        let schema_version = if is_brand_new_empty_db(&conn)? {
+            // Brand-new empty DB: skip legacy-instance gate & pre-upgrade backup.
+            schema::migrate(&mut conn, now_ms)?
+        } else {
+            let current = read_current_schema_version_if_present(&conn)?;
+            if current > schema::CURRENT_SCHEMA_VERSION {
+                // Triggers forward version guard (SQLITE_MISMATCH).
+                schema::migrate(&mut conn, now_ms)?
+            } else if current == schema::CURRENT_SCHEMA_VERSION {
+                current
+            } else {
+                // Existing legacy DB (`current < CURRENT_SCHEMA_VERSION`):
+                // 1. Shared legacy-instance gate across Desktop, headless CLI, and offline tools.
+                ensure_no_legacy_desktop_instance_running(path)?;
+                // 2. Batch verified backup via `rusqlite::backup::Backup` before mutating schema.
+                create_verified_pre_migration_backup(&conn, path, current, now_ms)?;
+                // 3. Apply pending migrations transactionally.
+                schema::migrate(&mut conn, now_ms)?
+            }
+        };
+
         init_draft_guard(&conn)?;
+        drop(_migrate_lock);
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
@@ -1645,14 +1946,16 @@ impl WorkbenchDb {
         Ok(matched)
     }
 
-    /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
+    /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`),
+    /// bumping `project_context_profiles.worktree_policy_revision` (`WO-160`).
     pub fn set_project_worktree_policy(
         &mut self,
         project_id: &str,
         policy: WorktreePolicy,
         now_ms: i64,
     ) -> Result<WorkspaceProject, StoreError> {
-        let changed = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE projects SET worktree_policy = ?1 WHERE id = ?2",
             params![policy.code(), project_id],
         )?;
@@ -1661,6 +1964,27 @@ impl WorkbenchDb {
                 "project '{project_id}' not found"
             )));
         }
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO project_context_profiles (project_id, updated_at_ms)
+             VALUES (?1, ?2)",
+            params![project_id, now_ms],
+        );
+        let _ = tx.execute(
+            "UPDATE project_context_profiles
+             SET worktree_policy_revision = worktree_policy_revision + 1,
+                 updated_at_ms = ?1
+             WHERE project_id = ?2",
+            params![now_ms, project_id],
+        );
+        let _ = tx.execute(
+            "UPDATE thread_context_states
+             SET sidecar_synced_digest = NULL,
+                 delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                 updated_at_ms = ?1
+             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+            params![now_ms, project_id],
+        );
+        tx.commit()?;
         self.get_project(project_id, now_ms)?
             .ok_or_else(|| StoreError::NotFound(format!("project '{project_id}' not found")))
     }
@@ -2481,6 +2805,9 @@ impl WorkbenchDb {
     }
 
     /// Persists or clears a thread's execution/permission mode (`Schema v14`, `WO-026`).
+    ///
+    /// Security invariant (`WO-160`): threads locked to `capability_profile = 'readonly_review'`
+    /// strictly reject any permission mode other than `CODEX_MODE_READ_ONLY_STRICT`.
     pub fn update_thread_permission_mode(
         &self,
         thread_id: &str,
@@ -2491,6 +2818,23 @@ impl WorkbenchDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(crate::model::AgyModeOption::normalize_mode_id);
+        let cap_profile: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if cap_profile
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("readonly_review"))
+            && normalized.as_deref() != Some(crate::model::CODEX_MODE_READ_ONLY_STRICT)
+        {
+            return Err(StoreError::InvalidInput(
+                "只读验收会话已锁定严格只读权限，禁止切换或提权至其他权限模式".into(),
+            ));
+        }
         let rows = self.conn.execute(
             "UPDATE threads
              SET permission_mode = ?1,

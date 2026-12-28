@@ -1983,22 +1983,41 @@ impl AgyClient {
         })
     }
 
-    /// Creates a new ACP session (`session/new`).
+    /// Hard protocol guard preventing any custom system prompt injection on Agy ACP session
+    /// open/load/fork RPCs (`WO-160` P0: sending `_meta.antigravity.systemPrompt` or top-level
+    /// `systemPrompt` triggers 4x custom agent quota billing).
+    pub fn assert_agy_open_params_free_of_custom_system_prompt(
+        method: &str,
+        params: &serde_json::Map<String, Value>,
+    ) -> Result<(), HarnessError> {
+        if params.contains_key("systemPrompt") || params.contains_key("system_prompt") {
+            return Err(HarnessError::new(format!(
+                "WO-160 hard guard: agy '{method}' params MUST NOT contain top-level systemPrompt"
+            )));
+        }
+        if let Some(meta) = params.get("_meta").and_then(Value::as_object) {
+            if meta.contains_key("systemPrompt") || meta.contains_key("system_prompt") {
+                return Err(HarnessError::new(format!(
+                    "WO-160 hard guard: agy '{method}' _meta MUST NOT contain systemPrompt"
+                )));
+            }
+            if let Some(ag) = meta.get("antigravity").and_then(Value::as_object)
+                && (ag.contains_key("systemPrompt") || ag.contains_key("system_prompt"))
+            {
+                return Err(HarnessError::new(format!(
+                    "WO-160 hard guard: agy '{method}' _meta.antigravity MUST NOT contain systemPrompt (triggers 4x custom agent quota)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a new ACP session (`session/new`) strictly without custom system prompt fields
+    /// so Agy stays on default 1x agent billing (`WO-160`).
     pub fn session_new(
         &self,
         cwd: &str,
         additional_directories: &[String],
-    ) -> Result<AgySessionOpenResult, HarnessError> {
-        self.session_new_with_system_prompt(cwd, additional_directories, None)
-    }
-
-    /// Creates a new ACP session (`session/new`), optionally appending native system instructions
-    /// via `_meta.antigravity.systemPrompt.append` (`WO-031`) without polluting user prompts.
-    pub fn session_new_with_system_prompt(
-        &self,
-        cwd: &str,
-        additional_directories: &[String],
-        system_prompt_append: Option<&str>,
     ) -> Result<AgySessionOpenResult, HarnessError> {
         let mut params = serde_json::Map::new();
         params.insert("cwd".to_string(), Value::String(cwd.to_string()));
@@ -2015,42 +2034,20 @@ impl AgyClient {
                 ),
             );
         }
-        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
-            params.insert(
-                "_meta".to_string(),
-                json!({
-                    "antigravity": {
-                        "systemPrompt": {
-                            "append": prompt,
-                        }
-                    }
-                }),
-            );
-        }
+        Self::assert_agy_open_params_free_of_custom_system_prompt("session/new", &params)?;
         let value = self.request("session/new", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         let parsed = parse_session_open_result(value, None)?;
         self.record_acp_open_state(&parsed);
         Ok(parsed)
     }
 
-    /// Cold-resumes an existing ACP session (`session/load`) using its persisted `session_id`.
+    /// Cold-resumes an existing ACP session (`session/load`) using its persisted `session_id`
+    /// strictly without custom system prompt fields (`WO-160`).
     pub fn session_load(
         &self,
         session_id: &str,
         cwd: &str,
         additional_directories: &[String],
-    ) -> Result<AgySessionOpenResult, HarnessError> {
-        self.session_load_with_system_prompt(session_id, cwd, additional_directories, None)
-    }
-
-    /// Cold-resumes an existing ACP session (`session/load`), optionally appending native system
-    /// instructions via `_meta.antigravity.systemPrompt.append` (`WO-031`).
-    pub fn session_load_with_system_prompt(
-        &self,
-        session_id: &str,
-        cwd: &str,
-        additional_directories: &[String],
-        system_prompt_append: Option<&str>,
     ) -> Result<AgySessionOpenResult, HarnessError> {
         let trimmed_sid = session_id.trim();
         if trimmed_sid.is_empty() {
@@ -2075,18 +2072,7 @@ impl AgyClient {
                 ),
             );
         }
-        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
-            params.insert(
-                "_meta".to_string(),
-                json!({
-                    "antigravity": {
-                        "systemPrompt": {
-                            "append": prompt,
-                        }
-                    }
-                }),
-            );
-        }
+        Self::assert_agy_open_params_free_of_custom_system_prompt("session/load", &params)?;
         let (value, retained_events) =
             self.request_session_load(Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         let mut parsed = parse_session_open_result(value, Some(trimmed_sid))?;
@@ -2096,14 +2082,13 @@ impl AgyClient {
     }
 
     /// Forks an existing ACP session (`session/fork`, `V3-19`), optionally branching at a persisted
-    /// native `messageId` and appending native Workbench system instructions.
+    /// native `messageId` strictly without custom system prompt fields (`WO-160`).
     pub fn session_fork(
         &self,
         session_id: &str,
         cwd: &str,
         message_id: Option<&str>,
         additional_directories: &[String],
-        system_prompt_append: Option<&str>,
     ) -> Result<AgySessionOpenResult, HarnessError> {
         let trimmed_sid = session_id.trim();
         if trimmed_sid.is_empty() {
@@ -2131,18 +2116,7 @@ impl AgyClient {
                 ),
             );
         }
-        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
-            params.insert(
-                "_meta".to_string(),
-                json!({
-                    "antigravity": {
-                        "systemPrompt": {
-                            "append": prompt,
-                        }
-                    }
-                }),
-            );
-        }
+        Self::assert_agy_open_params_free_of_custom_system_prompt("session/fork", &params)?;
         let value = self.request("session/fork", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         parse_session_open_result(value, None)
     }
@@ -5786,12 +5760,12 @@ mod tests {
         assert_eq!(init.supports_fork_session, Some(true));
 
         let forked = client
-            .session_fork("agy-src-1", "D:\\repo", Some("acp-msg-101"), &[], None)
+            .session_fork("agy-src-1", "D:\\repo", Some("acp-msg-101"), &[])
             .expect("session/fork succeeds");
         assert_eq!(forked.session_id, "agy-forked-88");
 
         let err = client
-            .session_fork("agy-unsupported", "D:\\repo", None, &[], None)
+            .session_fork("agy-unsupported", "D:\\repo", None, &[])
             .expect_err("method not found");
         assert!(is_agy_fork_unsupported_error(&err));
 

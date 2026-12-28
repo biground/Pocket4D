@@ -1288,7 +1288,6 @@ impl CoreWorker {
             &cwd_str,
             native_message_id.as_deref(),
             &[],
-            Some(workbench_cli_system_instructions()),
         );
         let _ = client.shutdown(Duration::from_secs(2));
 

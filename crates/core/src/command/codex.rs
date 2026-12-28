@@ -336,8 +336,6 @@ impl CoreWorker {
                 );
                 return;
             }
-            let effective_content =
-                self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
             let local_images =
                 match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                     Ok(paths) => paths,
@@ -346,7 +344,7 @@ impl CoreWorker {
                         return;
                     }
                 };
-            let input_items = match build_codex_turn_input_items(&effective_content, &local_images) {
+            let input_items = match build_codex_turn_input_items(content, &local_images) {
                 Ok(items) => items,
                 Err(err) => {
                     self.handle_codex_steer_error(thread, err, now);
@@ -466,8 +464,7 @@ impl CoreWorker {
             .as_ref()
             .is_some_and(|id| self.attached_native_threads.contains(id));
 
-        let effective_content =
-            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+        let effective_content = content.to_string();
 
         if already_attached && let Some(native_tid) = existing_native {
             self.spawn_codex_turn_start(

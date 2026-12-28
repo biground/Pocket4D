@@ -1381,6 +1381,8 @@ pub const AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS: &str = "dangerously-skip-permis
 pub const CODEX_MODE_ASK: &str = "codex-ask";
 pub const CODEX_MODE_AUTO: &str = "codex-auto";
 pub const CODEX_MODE_FULL_ACCESS: &str = "codex-full-access";
+/// Strict non-escalatable read-only mode reserved for independent Codex review sessions (`WO-160`).
+pub const CODEX_MODE_READ_ONLY_STRICT: &str = "codex-read-only-strict";
 
 /// Explicit Codex JSON-RPC permission parameters mapped from a normalized Codex permission mode (`WO-088`, `C-01`).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1461,6 +1463,7 @@ pub fn normalize_codex_permission_mode(raw: &str) -> Option<String> {
         "codexask" | "ask" => Some(CODEX_MODE_ASK.to_string()),
         "codexauto" => Some(CODEX_MODE_AUTO.to_string()),
         "codexfullaccess" | "fullaccess" => Some(CODEX_MODE_FULL_ACCESS.to_string()),
+        "codexreadonlystrict" | "readonlystrict" => Some(CODEX_MODE_READ_ONLY_STRICT.to_string()),
         _ => None,
     }
 }
@@ -1496,6 +1499,12 @@ pub fn codex_permission_policy(mode: Option<&str>) -> CodexPermissionPolicy {
             approvals_reviewer: None,
             sandbox_start: Some("danger-full-access"),
             turn_sandbox_policy: Some(serde_json::json!({ "type": "dangerFullAccess" })),
+        },
+        CODEX_MODE_READ_ONLY_STRICT => CodexPermissionPolicy {
+            approval_policy: Some("never"),
+            approvals_reviewer: None,
+            sandbox_start: Some("read-only"),
+            turn_sandbox_policy: Some(serde_json::json!({ "type": "readOnly", "networkAccess": false })),
         },
         _ => CodexPermissionPolicy::default(),
     }

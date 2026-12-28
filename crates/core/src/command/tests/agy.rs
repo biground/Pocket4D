@@ -4647,19 +4647,22 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
     let child_path_str = crate::model::normalize_local_workspace_path(&child_ws.to_string_lossy());
     let escaped_child = child_path_str.replace('\\', "\\\\");
     let agy_wire = std::fs::read_to_string(&agy_log).unwrap();
+    // WO-160 Phase 1: per-turn `[WORKTREE POLICY FORBID]` prompt prefixes are eliminated across all
+    // 3 engines; Pi still carries baseline instructions at startup while Phase 2 introduces frozen
+    // prefix & dynamic policy channels for Codex / Pi / Agy.
     assert!(
-        agy_wire.contains("[WORKTREE POLICY FORBID]") && agy_wire.contains(&escaped_child),
-        "agy must receive worktree forbid instructions with {child_path_str}"
+        !agy_wire.contains("[WORKTREE POLICY FORBID]"),
+        "agy must no longer repeat per-turn [WORKTREE POLICY FORBID] or send systemPrompt.append"
     );
     let pi_wire = std::fs::read_to_string(&pi_log).unwrap();
     assert!(
-        pi_wire.contains("[WORKTREE POLICY FORBID]") && pi_wire.contains(&escaped_child),
-        "Pi must receive worktree forbid instructions with {child_path_str}"
+        pi_wire.contains(&escaped_child),
+        "Pi startup instructions must still reference forbidden dir {child_path_str}"
     );
     let codex_prompts = codex_seen_prompts.lock().unwrap().join("\n");
     assert!(
-        codex_prompts.contains("[WORKTREE POLICY FORBID]") && codex_prompts.contains(&child_path_str),
-        "Codex turn/start input must receive worktree forbid instructions with {child_path_str}, got: {codex_prompts}"
+        !codex_prompts.contains("[WORKTREE POLICY FORBID]"),
+        "Codex turn/start input must no longer repeat per-turn [WORKTREE POLICY FORBID], got: {codex_prompts}"
     );
 
     let db_for_cmd = WorkbenchDb::open(&db_path).unwrap();

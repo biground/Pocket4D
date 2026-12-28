@@ -328,19 +328,6 @@ impl CoreWorker {
         }
     }
 
-    pub(super) fn apply_worktree_forbid_prompt_prefix(
-        &self,
-        local_tid: &str,
-        workspace_id: &str,
-        content: &str,
-    ) -> String {
-        let forbid_dirs = self.effective_worktree_forbid_dirs(local_tid, workspace_id);
-        match crate::delegation::format_worktree_forbid_instructions(&forbid_dirs) {
-            Some(block) => format!("{block}\n\n{content}"),
-            None => content.to_string(),
-        }
-    }
-
     pub(super) fn trigger_agy_quota_refresh(&mut self, force: bool) {
         const QUOTA_COOLDOWN_MS: u64 = 300_000;
         const QUOTA_MAX_BACKOFF_MS: u64 = 3_600_000;
@@ -970,16 +957,10 @@ impl CoreWorker {
             .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
         let is_cold_resume = saved_native_session_id.is_some();
-        let workbench_instructions_owned =
-            self.build_session_instructions_for_thread(local_tid, workspace_id);
-        let workbench_instructions = Some(workbench_instructions_owned.as_str());
+        // WO-160 P0: NEVER send `_meta.antigravity.systemPrompt.append` on Agy session/load or
+        // session/new (triggers 4x custom agent quota billing).
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
-            match client.session_load_with_system_prompt(
-                saved_sid,
-                &cwd_str,
-                &[],
-                workbench_instructions,
-            ) {
+            match client.session_load(saved_sid, &cwd_str, &[]) {
                 Ok(res) => {
                     if res.session_id.trim() != saved_sid {
                         let got = res.session_id.clone();
@@ -1000,7 +981,7 @@ impl CoreWorker {
                 }
             }
         } else {
-            match client.session_new_with_system_prompt(&cwd_str, &[], workbench_instructions) {
+            match client.session_new(&cwd_str, &[]) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
@@ -1554,8 +1535,8 @@ impl CoreWorker {
 
         // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
         // while an earlier prompt is still active on the same session.
-        let effective_content =
-            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+        // WO-160: Never inject per-turn `[WORKTREE POLICY FORBID]` prefixes or steering envelopes.
+        let effective_content = content.to_string();
         if self.active_agy_turns.contains_key(&thread.id)
             && let (Some(client), Some(sid)) = (
                 self.agy_clients.get(&thread.id),

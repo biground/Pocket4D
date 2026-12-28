@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub const CURRENT_SCHEMA_VERSION: i64 = 23;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -409,6 +409,15 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         |row| row.get(0),
     )?;
 
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+            Some(format!(
+                "database schema version v{current} is newer than this Pocket4D binary (supports up to v{CURRENT_SCHEMA_VERSION}); please upgrade both Desktop and p4d-cli"
+            )),
+        ));
+    }
+
     if current < 1 {
         let tx = conn.transaction()?;
         tx.execute_batch(MIGRATION_001_SQL)?;
@@ -716,6 +725,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 22;
     }
 
+    if current < 23 {
+        let tx = conn.transaction()?;
+        apply_migration_023_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                23_i64,
+                "023_context_rewrite_facts_routes_and_verifications",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 23;
+    }
+
     Ok(current)
 }
 
@@ -795,6 +819,328 @@ pub fn apply_migration_022_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+pub const MIGRATION_023_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_prompt_prefixes (
+    prefix_hash      TEXT PRIMARY KEY,
+    harness          TEXT NOT NULL,
+    template_version INTEGER NOT NULL,
+    content          TEXT NOT NULL,
+    byte_len         INTEGER NOT NULL,
+    created_at_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_context_states (
+    thread_id                            TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    native_session_id                    TEXT,
+    native_epoch                         INTEGER NOT NULL DEFAULT 1,
+    frozen_prefix_hash                   TEXT REFERENCES session_prompt_prefixes(prefix_hash) ON DELETE SET NULL,
+    template_version                     INTEGER NOT NULL DEFAULT 1,
+    compaction_generation                INTEGER NOT NULL DEFAULT 0,
+    max_observed_agy_compaction_step     INTEGER,
+    agy_bootstrap_delivered_epoch        INTEGER,
+    agy_bootstrap_delivered_generation   INTEGER,
+    agy_billing_provenance               TEXT NOT NULL DEFAULT 'default_agent_clean',
+    observability_mode                   TEXT NOT NULL DEFAULT 'native_event',
+    thread_facts_revision                INTEGER NOT NULL DEFAULT 0,
+    delivered_facts_revision             INTEGER NOT NULL DEFAULT 0,
+    delivered_project_facts_revision     INTEGER NOT NULL DEFAULT 0,
+    delivered_project_profile_revision   INTEGER NOT NULL DEFAULT 0,
+    delivered_effective_digest           TEXT,
+    sidecar_synced_epoch                 INTEGER,
+    sidecar_synced_native_session_id     TEXT,
+    sidecar_synced_digest                TEXT,
+    pi_last_leaf_id                      TEXT,
+    native_prefix_invalidated_reason     TEXT,
+    delivery_status                      TEXT NOT NULL DEFAULT 'pending',
+    pending_relay_excerpt                TEXT,
+    pending_relay_epoch                  INTEGER,
+    updated_at_ms                        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_context_states_native
+    ON thread_context_states (native_session_id)
+    WHERE native_session_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS thread_compaction_events (
+    thread_id             TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    native_epoch          INTEGER NOT NULL,
+    event_key             TEXT NOT NULL,
+    source_kind           TEXT NOT NULL,
+    native_turn_id        TEXT,
+    native_item_id        TEXT,
+    native_notified_id    TEXT,
+    paired_dual_source    INTEGER NOT NULL DEFAULT 0,
+    is_baseline_watermark INTEGER NOT NULL DEFAULT 0,
+    native_step_index     INTEGER,
+    window_start_ms       INTEGER,
+    window_end_ms         INTEGER,
+    compaction_generation INTEGER NOT NULL,
+    created_at_ms         INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, native_epoch, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_compaction_events_lookup
+    ON thread_compaction_events (thread_id, native_epoch, compaction_generation DESC);
+CREATE INDEX IF NOT EXISTS idx_thread_compaction_events_turn_pair
+    ON thread_compaction_events (thread_id, native_epoch, native_turn_id, paired_dual_source)
+    WHERE native_turn_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_compaction_events_native_item
+    ON thread_compaction_events (thread_id, native_epoch, native_item_id)
+    WHERE native_item_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_compaction_events_notified_id
+    ON thread_compaction_events (thread_id, native_epoch, native_notified_id)
+    WHERE native_notified_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pinned_facts (
+    fact_id               TEXT PRIMARY KEY,
+    scope_kind            TEXT NOT NULL CHECK (scope_kind IN ('thread', 'project')),
+    thread_id             TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    project_id            TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    revision              INTEGER NOT NULL DEFAULT 1,
+    fact_kind             TEXT NOT NULL,
+    content               TEXT NOT NULL,
+    byte_len              INTEGER NOT NULL,
+    source_item_id        TEXT,
+    source_item_seq       INTEGER,
+    status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'revoked')),
+    superseded_by_fact_id TEXT,
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    CHECK (
+        (scope_kind = 'thread'  AND thread_id  IS NOT NULL AND project_id IS NULL)
+        OR
+        (scope_kind = 'project' AND project_id IS NOT NULL AND thread_id  IS NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_pinned_facts_thread_status
+    ON pinned_facts (thread_id, status, updated_at_ms ASC)
+    WHERE thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pinned_facts_project_status
+    ON pinned_facts (project_id, status, updated_at_ms ASC)
+    WHERE project_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS fact_delivery_receipts (
+    receipt_id               TEXT PRIMARY KEY,
+    thread_id                TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    native_epoch             INTEGER NOT NULL,
+    native_session_id        TEXT,
+    attempt_id               TEXT NOT NULL,
+    connection_generation    INTEGER,
+    compaction_generation    INTEGER NOT NULL,
+    thread_facts_revision    INTEGER NOT NULL,
+    project_facts_revision   INTEGER NOT NULL DEFAULT 0,
+    project_profile_revision INTEGER NOT NULL DEFAULT 0,
+    effective_digest         TEXT NOT NULL,
+    fact_ids_json            TEXT NOT NULL,
+    payload_sha256           TEXT NOT NULL,
+    payload_bytes            INTEGER NOT NULL,
+    channel                  TEXT NOT NULL,
+    request_ref              TEXT,
+    native_message_id        TEXT,
+    state                    TEXT NOT NULL CHECK (state IN ('staged', 'dispatched', 'accepted', 'accepted_stale', 'unknown', 'failed', 'superseded')),
+    created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fact_delivery_receipts_thread_epoch
+    ON fact_delivery_receipts (thread_id, native_epoch DESC, compaction_generation DESC, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS project_context_profiles (
+    project_id                 TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    conventions_text           TEXT NOT NULL DEFAULT '',
+    conventions_revision       INTEGER NOT NULL DEFAULT 0,
+    project_facts_revision     INTEGER NOT NULL DEFAULT 0,
+    guides_revision            INTEGER NOT NULL DEFAULT 0,
+    worktree_policy_revision   INTEGER NOT NULL DEFAULT 0,
+    override_delegation_routes INTEGER NOT NULL DEFAULT 0,
+    execute_route_json         TEXT,
+    review_route_json          TEXT,
+    updated_at_ms              INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_credential_guides (
+    guide_id             TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    alias                TEXT NOT NULL,
+    purpose              TEXT NOT NULL,
+    allowed_actions_json TEXT NOT NULL DEFAULT '[]',
+    usage_hint           TEXT NOT NULL DEFAULT '',
+    require_approval     INTEGER NOT NULL DEFAULT 1,
+    revoked_at_ms        INTEGER,
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL,
+    UNIQUE (project_id, alias)
+);
+CREATE INDEX IF NOT EXISTS idx_project_credential_guides_project
+    ON project_credential_guides (project_id, revoked_at_ms, alias ASC);
+
+CREATE TABLE IF NOT EXISTS delegation_briefs (
+    brief_id                 TEXT PRIMARY KEY,
+    workspace_id             TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    owner_thread_id          TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    bound_delegation_id      TEXT REFERENCES delegation_requests(id) ON DELETE SET NULL,
+    child_thread_id          TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    route_kind               TEXT NOT NULL,
+    revision                 INTEGER NOT NULL DEFAULT 1,
+    title                    TEXT NOT NULL,
+    content                  TEXT NOT NULL,
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    content_sha256           TEXT NOT NULL,
+    revoked_at_ms            INTEGER,
+    created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_briefs_owner
+    ON delegation_briefs (owner_thread_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_delegation_briefs_child
+    ON delegation_briefs (child_thread_id);
+
+CREATE TABLE IF NOT EXISTS delegation_verifications (
+    verification_id                 TEXT PRIMARY KEY,
+    execution_delegation_id         TEXT NOT NULL REFERENCES delegation_requests(id) ON DELETE CASCADE,
+    execution_thread_id             TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    execution_cwd                   TEXT NOT NULL,
+    execution_worktree_branch       TEXT,
+    execution_result_cursor_seq     INTEGER NOT NULL,
+    execution_result_item_id        TEXT NOT NULL,
+    execution_result_sha256         TEXT NOT NULL,
+    execution_turn_ref              TEXT,
+    requirements_revision           INTEGER NOT NULL,
+    brief_id                        TEXT REFERENCES delegation_briefs(brief_id) ON DELETE SET NULL,
+    brief_digest                    TEXT,
+    workspace_content_fingerprint   TEXT NOT NULL,
+    review_delegation_id            TEXT REFERENCES delegation_requests(id) ON DELETE SET NULL,
+    review_thread_id                TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    actual_execution_model          TEXT,
+    actual_review_model             TEXT,
+    require_distinct_model          INTEGER NOT NULL DEFAULT 0,
+    candidate_verdict_status        TEXT CHECK (candidate_verdict_status IN ('passed', 'failed')),
+    candidate_verdict_summary       TEXT,
+    candidate_verdict_evidence_json TEXT,
+    candidate_submitted_by          TEXT,
+    candidate_submitted_at_ms       INTEGER,
+    candidate_review_turn_id        TEXT,
+    candidate_review_connection_gen INTEGER,
+    candidate_frozen_at_ms          INTEGER,
+    tripwire_reason                 TEXT,
+    verdict_status                  TEXT NOT NULL DEFAULT 'pending'
+                                    CHECK (verdict_status IN ('pending', 'passed', 'failed', 'stale', 'unchecked')),
+    verdict_summary                 TEXT,
+    verdict_evidence_json           TEXT,
+    verdict_submitted_by            TEXT,
+    verdict_finalized_at_ms         INTEGER,
+    created_at_ms                   INTEGER NOT NULL,
+    updated_at_ms                   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_verifications_exec
+    ON delegation_verifications (execution_delegation_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_delegation_verifications_review
+    ON delegation_verifications (review_delegation_id);
+"#;
+
+/// Applies Schema v23 context-rewrite tables, additive columns, and conservative Agy provenance
+/// backfill idempotently inside `tx` (`WO-160`).
+pub fn apply_migration_023_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(MIGRATION_023_TABLES_SQL)?;
+
+    // 1. `threads` additive column.
+    if !table_has_column(tx, "threads", "capability_profile")? {
+        tx.execute_batch(
+            "ALTER TABLE threads ADD COLUMN capability_profile TEXT NOT NULL DEFAULT 'standard';",
+        )?;
+    }
+
+    // 2. `delegation_requests` additive columns (13 columns).
+    for (col, ddl) in [
+        ("intent_hash", "ALTER TABLE delegation_requests ADD COLUMN intent_hash TEXT;"),
+        (
+            "resolved_execution_snapshot_json",
+            "ALTER TABLE delegation_requests ADD COLUMN resolved_execution_snapshot_json TEXT;",
+        ),
+        (
+            "route_kind",
+            "ALTER TABLE delegation_requests ADD COLUMN route_kind TEXT NOT NULL DEFAULT 'execute';",
+        ),
+        (
+            "resolved_source",
+            "ALTER TABLE delegation_requests ADD COLUMN resolved_source TEXT;",
+        ),
+        (
+            "requested_model_id",
+            "ALTER TABLE delegation_requests ADD COLUMN requested_model_id TEXT;",
+        ),
+        (
+            "requested_thinking_level",
+            "ALTER TABLE delegation_requests ADD COLUMN requested_thinking_level TEXT;",
+        ),
+        (
+            "actual_model_id",
+            "ALTER TABLE delegation_requests ADD COLUMN actual_model_id TEXT;",
+        ),
+        (
+            "read_only_requested",
+            "ALTER TABLE delegation_requests ADD COLUMN read_only_requested INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "read_only_enforced",
+            "ALTER TABLE delegation_requests ADD COLUMN read_only_enforced INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "brief_id",
+            "ALTER TABLE delegation_requests ADD COLUMN brief_id TEXT;",
+        ),
+        (
+            "settled_result_item_id",
+            "ALTER TABLE delegation_requests ADD COLUMN settled_result_item_id TEXT;",
+        ),
+        (
+            "settled_result_sha256",
+            "ALTER TABLE delegation_requests ADD COLUMN settled_result_sha256 TEXT;",
+        ),
+        (
+            "settled_turn_ref",
+            "ALTER TABLE delegation_requests ADD COLUMN settled_turn_ref TEXT;",
+        ),
+    ] {
+        if !table_has_column(tx, "delegation_requests", col)? {
+            tx.execute_batch(ddl)?;
+        }
+    }
+
+    // 3. `thread_handoffs` additive columns (non-fact body + target window + RateLimitRetry input).
+    for (col, ddl) in [
+        (
+            "pending_non_fact_body",
+            "ALTER TABLE thread_handoffs ADD COLUMN pending_non_fact_body TEXT;",
+        ),
+        (
+            "pending_target_window_tokens",
+            "ALTER TABLE thread_handoffs ADD COLUMN pending_target_window_tokens INTEGER;",
+        ),
+        (
+            "pending_replay_user_input_json",
+            "ALTER TABLE thread_handoffs ADD COLUMN pending_replay_user_input_json TEXT;",
+        ),
+    ] {
+        if !table_has_column(tx, "thread_handoffs", col)? {
+            tx.execute_batch(ddl)?;
+        }
+    }
+
+    // 4. Conservative backfill of pre-existing Agy threads with a persisted native_session_id.
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO thread_context_states (
+            thread_id, native_session_id, native_epoch, template_version, compaction_generation,
+            agy_billing_provenance, observability_mode, delivery_status, updated_at_ms
+         )
+         SELECT
+            id, native_session_id, 1, 0, 0,
+            'legacy_custom_prompt_unknown', 'manual_only', 'unknown', updated_at_ms
+         FROM threads
+         WHERE LOWER(harness) = 'agy'
+           AND TRIM(COALESCE(native_session_id, '')) != '';",
+    )?;
+
     Ok(())
 }
 

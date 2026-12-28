@@ -381,6 +381,9 @@ pub struct PipeControlRequest {
     pub request_id: Option<String>,
     #[serde(default = "default_empty_object")]
     pub args: Value,
+    /// Client binary's SQLite schema version for bidirectional version negotiation (`WO-160`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_schema_version: Option<i64>,
 }
 
 fn default_empty_object() -> Value {
@@ -876,6 +879,22 @@ pub fn handle_pipe_request_line(
             );
         }
     };
+
+    let expected_schema = crate::store::schema::CURRENT_SCHEMA_VERSION;
+    if req.client_schema_version != Some(expected_schema) {
+        return PipeControlResponse::err(
+            426,
+            "schema_version_mismatch",
+            format!(
+                "client schema version {:?} does not match server schema version v{expected_schema}; please upgrade both Desktop and p4d-cli",
+                req.client_schema_version
+            ),
+            Some(json!({
+                "server_schema_version": expected_schema,
+                "client_schema_version": req.client_schema_version,
+            })),
+        );
+    }
 
     let now_ms = unix_epoch_ms();
     let cred = match credentials.verify(&req.token, now_ms) {
@@ -1699,6 +1718,7 @@ mod tests {
             command: SessionControlCommand::ThreadStatus,
             request_id: None,
             args: json!({"caller_thread_id": "spoof"}),
+            client_schema_version: Some(crate::store::schema::CURRENT_SCHEMA_VERSION),
         };
         let worker = thread::spawn(move || {
             let call = rx.recv_timeout(Duration::from_secs(3)).unwrap();

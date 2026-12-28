@@ -1461,7 +1461,7 @@ mod tests {
         {
             let mut db = WorkbenchDb::open(&db_path).expect("migrate v21 -> v22");
             assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-            assert_eq!(CURRENT_SCHEMA_VERSION, 22);
+            assert!(CURRENT_SCHEMA_VERSION >= 22);
 
             // Legacy v21 row & run must be 100% preserved with default v22 fallback fields.
             let legacy = db

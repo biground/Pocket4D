@@ -1361,30 +1361,30 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
         .filter_map(|v| v.get("msg").cloned())
         .collect();
 
-    let session_new_append = agy_frames
+    // WO-160 P0: agy session/new and session/load MUST NOT send `_meta.antigravity.systemPrompt`
+    // or top-level `systemPrompt` (avoids 4x custom agent quota billing).
+    let session_new_frame = agy_frames
         .iter()
         .find(|m| m.get("method").and_then(|x| x.as_str()) == Some("session/new"))
-        .and_then(|m| {
-            m.pointer("/params/_meta/antigravity/systemPrompt/append")
-                .and_then(|s| s.as_str())
-        });
-    assert_eq!(
-        session_new_append,
-        Some(expected_instructions),
-        "agy session/new must inject native workbench instructions via _meta.antigravity.systemPrompt.append"
+        .expect("agy session/new frame recorded");
+    assert!(
+        session_new_frame
+            .pointer("/params/_meta/antigravity/systemPrompt")
+            .is_none()
+            && session_new_frame.pointer("/params/systemPrompt").is_none(),
+        "agy session/new MUST NOT carry custom systemPrompt fields, got: {session_new_frame}"
     );
 
-    let session_load_append = agy_frames
+    let session_load_frame = agy_frames
         .iter()
         .find(|m| m.get("method").and_then(|x| x.as_str()) == Some("session/load"))
-        .and_then(|m| {
-            m.pointer("/params/_meta/antigravity/systemPrompt/append")
-                .and_then(|s| s.as_str())
-        });
-    assert_eq!(
-        session_load_append,
-        Some(expected_instructions),
-        "agy session/load must inject native workbench instructions via _meta.antigravity.systemPrompt.append"
+        .expect("agy session/load frame recorded");
+    assert!(
+        session_load_frame
+            .pointer("/params/_meta/antigravity/systemPrompt")
+            .is_none()
+            && session_load_frame.pointer("/params/systemPrompt").is_none(),
+        "agy session/load MUST NOT carry custom systemPrompt fields, got: {session_load_frame}"
     );
 
     let agy_prompt_texts: Vec<String> = agy_frames

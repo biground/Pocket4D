@@ -296,6 +296,7 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
                 "parent_thread_id": other_agy_tid,
                 "prompt": "attempt caller spoof",
             }),
+            client_schema_version: Some(workbench_core::store::schema::CURRENT_SCHEMA_VERSION),
         },
         Duration::from_secs(3),
     )

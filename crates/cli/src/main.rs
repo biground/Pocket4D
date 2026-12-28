@@ -156,6 +156,7 @@ struct PipeRequestFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
     args: Value,
+    client_schema_version: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -275,6 +276,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
                 command: command_name,
                 request_id,
                 args: Value::Object(args),
+                client_schema_version: workbench_core::store::schema::CURRENT_SCHEMA_VERSION,
             };
             let encoded = serde_json::to_string(&req)
                 .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize request: {err}")))?;
@@ -324,10 +326,26 @@ fn emit_json_value(payload: &Value, format: OutputFormat) -> Result<(), CliError
     Ok(())
 }
 
+/// Resolves a live online desktop schedule endpoint and enforces bidirectional schema version
+/// pre-checking (`WO-160`, `R3-P1-06`, `R4-P1-05`).
+///
+/// Distinguishes:
+/// - `Ok(None)`: no live desktop endpoint detected (safe to run offline / headless).
+/// - `Ok(Some((pipe, token)))`: live compatible v23 desktop endpoint verified.
+/// - `Err(CliError)`: incompatible legacy/future desktop instance detected -> MUST abort
+///   immediately without sending business writes or falling back to offline/headless execution.
 fn resolve_online_schedule_endpoint(
     pipe_override: Option<&str>,
     token_override: Option<&str>,
-) -> Option<(String, String)> {
+    db_path_override: Option<&std::path::Path>,
+) -> Result<Option<(String, String)>, CliError> {
+    let expected_schema = workbench_core::store::schema::CURRENT_SCHEMA_VERSION;
+    let check_db = db_path_override
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(workbench_core::store::default_workbench_db_path);
+    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&check_db);
+    let live_ep = workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path);
+
     let pipe = pipe_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -350,24 +368,51 @@ fn resolve_online_schedule_endpoint(
                 LEGACY_ENV_SESSION_TOKEN,
             )
         });
+
+    // If an explicit pipe matches a live sibling schedule-endpoint.json whose schema_version is
+    // missing (legacy v22) or mismatched, reject before sending any business request.
     if let (Some(p), Some(t)) = (pipe, token) {
-        return Some((p, t));
+        if let Some(ref ep) = live_ep
+            && ep.pipe_name == p
+            && ep.schema_version != Some(expected_schema)
+        {
+            return Err(CliError::runtime(
+                EXIT_ERROR,
+                format!(
+                    "schema_version_mismatch: live Pocket4D desktop (pid {}) reports schema_version {:?}, expected v{expected_schema}; refusing online write or offline fallback",
+                    ep.pid, ep.schema_version
+                ),
+            ));
+        }
+        return Ok(Some((p, t)));
     }
-    let default_db = workbench_core::store::default_workbench_db_path();
-    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&default_db);
-    workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path)
-        .map(|ep| (ep.pipe_name, ep.token))
+
+    let Some(ep) = live_ep else {
+        return Ok(None);
+    };
+    if ep.schema_version != Some(expected_schema) {
+        return Err(CliError::runtime(
+            EXIT_ERROR,
+            format!(
+                "schema_version_mismatch: live Pocket4D desktop (pid {}) reports schema_version {:?}, expected v{expected_schema}; please upgrade Desktop before running p4d-cli (refusing offline fallback)",
+                ep.pid, ep.schema_version
+            ),
+        ));
+    }
+    Ok(Some((ep.pipe_name, ep.token)))
 }
 
 fn try_send_online_schedule_command(
     pipe_override: Option<&str>,
     token_override: Option<&str>,
+    db_path_override: Option<&std::path::Path>,
     command: &'static str,
     args: Value,
     format: OutputFormat,
     connect_timeout_ms: u64,
 ) -> Result<Option<u8>, CliError> {
-    let Some((pipe_name, token)) = resolve_online_schedule_endpoint(pipe_override, token_override)
+    let Some((pipe_name, token)) =
+        resolve_online_schedule_endpoint(pipe_override, token_override, db_path_override)?
     else {
         return Ok(None);
     };
@@ -376,12 +421,14 @@ fn try_send_online_schedule_command(
         command,
         request_id: None,
         args,
+        client_schema_version: workbench_core::store::schema::CURRENT_SCHEMA_VERSION,
     };
     let encoded = serde_json::to_string(&req)
         .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize control request: {err}")))?;
     // R-223 Obs-5: Only fall back to offline SQLite when connecting to the desktop control pipe
     // fails (e.g. desktop app is not running). Once connected / sent, any write/read/timeout or
-    // malformed response MUST surface as an error to avoid duplicate offline execution.
+    // malformed response (or HTTP 426 schema mismatch) MUST surface as an error to avoid duplicate
+    // or mismatched offline execution.
     let raw_reply = match send_pipe_line_classified(
         &pipe_name,
         &encoded,
@@ -397,6 +444,14 @@ fn try_send_online_schedule_command(
             format!("invalid JSON response from online control pipe '{pipe_name}': {err}"),
         )
     })?;
+    if resp.status_code == 426 {
+        emit_response(&resp, format)?;
+        return Err(CliError::runtime(
+            EXIT_ERROR,
+            resp.message
+                .unwrap_or_else(|| "schema_version_mismatch (HTTP 426)".to_string()),
+        ));
+    }
     emit_response(&resp, format)?;
     Ok(Some(if resp.ok {
         EXIT_OK
@@ -515,6 +570,7 @@ fn set_schedule_enabled_action(
         && let Some(code) = try_send_online_schedule_command(
             pipe_override,
             token_override,
+            None,
             if enable {
                 "schedule_enable"
             } else {
@@ -846,8 +902,7 @@ fn run_schedule_action(
     use workbench_core::schedule::{
         NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver, ScheduleSpec,
         ScheduledTaskDraft, SystemOsSchedulerDriver, derive_scheduled_task_name_from_prompt,
-        local_tz_offset_minutes_at, read_live_schedule_endpoint_file,
-        reconcile_os_scheduler_bidirectional, schedule_endpoint_path_for_db,
+        local_tz_offset_minutes_at, reconcile_os_scheduler_bidirectional,
         validate_schedule_spec_for_save,
     };
     use workbench_core::store::{StoreError, WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
@@ -919,6 +974,7 @@ fn run_schedule_action(
                 if let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_create",
                     Value::Object(payload),
                     format,
@@ -1116,6 +1172,7 @@ fn run_schedule_action(
                 if let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_update",
                     Value::Object(payload),
                     format,
@@ -1278,6 +1335,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_delete",
                     json!({ "task_id": task_id }),
                     format,
@@ -1338,6 +1396,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_run",
                     json!({ "task_id": task_id, "run_id": run_id }),
                     format,
@@ -1363,6 +1422,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_list",
                     json!({}),
                     format,
@@ -1389,6 +1449,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_status",
                     json!({ "task_id": task_id }),
                     format,
@@ -1432,6 +1493,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_sync",
                     json!({}),
                     format,
@@ -1481,56 +1543,20 @@ fn run_schedule_action(
             });
 
             // Tier 1: If the desktop `p4d` instance is running, dispatch live over its control pipe.
-            if !headless_only {
-                let endpoint_pair = if let (Some(p), Some(t)) =
-                    (pipe_override.clone(), token_override.clone())
-                {
-                    Some((p, t))
-                } else {
-                    let ep_path = schedule_endpoint_path_for_db(&db_path);
-                    read_live_schedule_endpoint_file(&ep_path).map(|ep| (ep.pipe_name, ep.token))
-                };
-
-                if let Some((pipe_name, token)) = endpoint_pair {
-                    let req = PipeRequestFrame {
-                        token,
-                        command: "schedule_trigger",
-                        request_id: None,
-                        args: trigger_args,
-                    };
-                    let encoded = serde_json::to_string(&req).map_err(|err| {
-                        CliError::runtime(EXIT_ERROR, format!("serialize trigger request: {err}"))
-                    })?;
-                    // R-223 Obs-5: Fall back to headless execution ONLY if connecting to the
-                    // desktop pipe fails (desktop not running). If the request was already sent
-                    // over an established pipe and reading/parsing the reply fails, surface the
-                    // error instead of double-dispatching offline!
-                    match send_pipe_line_classified(
-                        &pipe_name,
-                        &encoded,
-                        Duration::from_millis(connect_timeout_ms.min(2_000)),
-                    ) {
-                        Ok(raw_reply) => {
-                            let resp: PipeResponseFrame =
-                                serde_json::from_str(raw_reply.trim()).map_err(|err| {
-                                    CliError::runtime(
-                                        EXIT_ERROR,
-                                        format!(
-                                            "invalid JSON response from online control pipe '{pipe_name}': {err}"
-                                        ),
-                                    )
-                                })?;
-                            emit_response(&resp, format)?;
-                            return Ok(if resp.ok {
-                                EXIT_OK
-                            } else {
-                                exit_code_for_status(resp.status_code)
-                            });
-                        }
-                        Err(PipeRoundtripError::ConnectFailed(_)) => {}
-                        Err(PipeRoundtripError::AfterConnect(err)) => return Err(err),
-                    }
-                }
+            // Unified pre-check via `resolve_online_schedule_endpoint` rejects mismatched desktop
+            // versions immediately without falling back to Tier 2 headless execution (`WO-160`).
+            if !headless_only
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    Some(&db_path),
+                    "schedule_trigger",
+                    trigger_args,
+                    format,
+                    connect_timeout_ms.min(2_000),
+                )?
+            {
+                return Ok(code);
             }
 
             // Tier 2: Desktop app is closed or unreachable — run standalone headless CoreRuntime
@@ -4718,5 +4744,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wo160_t01_online_schedule_endpoint_rejects_legacy_v22_schema_version_for_all_commands() {
+        use workbench_core::schedule::{
+            ScheduleEndpointFile, schedule_endpoint_path_for_db, write_schedule_endpoint_file,
+        };
+        use workbench_core::store::schema::CURRENT_SCHEMA_VERSION;
+        use workbench_core::store::unix_epoch_ms;
+
+        let dir = std::env::temp_dir().join(format!(
+            "p4d-cli-wo160-ver-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let ep_path = schedule_endpoint_path_for_db(&db_path);
+
+        // 1. Live legacy v22 desktop endpoint (schema_version: None) -> hard error (NO offline fallback).
+        write_schedule_endpoint_file(
+            &ep_path,
+            &ScheduleEndpointFile {
+                pid: std::process::id(),
+                pipe_name: r"\\.\pipe\legacy-v22-test".to_string(),
+                token: "b".repeat(64),
+                db_path: db_path.to_string_lossy().into_owned(),
+                started_at_ms: unix_epoch_ms(),
+                schema_version: None,
+            },
+        )
+        .unwrap();
+
+        let err = resolve_online_schedule_endpoint(None, None, Some(&db_path))
+            .expect_err("legacy v22 desktop endpoint must fail pre-check");
+        assert!(
+            err.message.contains("schema_version_mismatch"),
+            "expected schema_version_mismatch, got: {}",
+            err.message
+        );
+        // Explicit --pipe matching the same legacy endpoint is also rejected before sending writes.
+        let err_explicit = resolve_online_schedule_endpoint(
+            Some(r"\\.\pipe\legacy-v22-test"),
+            Some(&"b".repeat(64)),
+            Some(&db_path),
+        )
+        .expect_err("explicit pipe matching legacy endpoint must fail pre-check");
+        assert!(err_explicit.message.contains("schema_version_mismatch"));
+
+        // 2. Compatible v23 desktop endpoint -> resolves cleanly to Ok(Some((pipe, token))).
+        write_schedule_endpoint_file(
+            &ep_path,
+            &ScheduleEndpointFile {
+                pid: std::process::id(),
+                pipe_name: r"\\.\pipe\v23-desktop-test".to_string(),
+                token: "c".repeat(64),
+                db_path: db_path.to_string_lossy().into_owned(),
+                started_at_ms: unix_epoch_ms(),
+                schema_version: Some(CURRENT_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        let resolved = resolve_online_schedule_endpoint(None, None, Some(&db_path))
+            .expect("compatible v23 endpoint resolves")
+            .expect("endpoint present");
+        assert_eq!(resolved.0, r"\\.\pipe\v23-desktop-test");
+
+        // 3. No live endpoint -> Ok(None) (safe to run offline / headless).
+        std::fs::remove_file(&ep_path).unwrap();
+        assert_eq!(
+            resolve_online_schedule_endpoint(None, None, Some(&db_path)).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

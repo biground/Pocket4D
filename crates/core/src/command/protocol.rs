@@ -182,6 +182,15 @@ pub struct CoreRuntimeConfig {
     /// MUST stay `false` for short-lived headless `p4d-cli` workers so concurrent offline triggers
     /// never attach to or terminate each other (`WO-159` P1-3).
     pub publish_schedule_endpoint: bool,
+    /// When `true`, `CoreRuntime` installs/syncs the single-directory managed `p4d-delegation`
+    /// skill under `~/.agents/skills/p4d-delegation/SKILL.md` (or `managed_skill_root`).
+    /// Defaults to `false` so unit/integration tests never mutate the developer's home directory (`WO-160`).
+    pub enable_managed_skill_sync: bool,
+    /// When `true`, `CoreRuntime` enables the zero-IPC Pi context sidecar guard extension (`WO-160`).
+    /// Defaults to `false` in tests unless explicitly enabled.
+    pub enable_managed_pi_extension: bool,
+    /// Optional isolated root directory overriding `~/.agents/skills` for managed skill installation.
+    pub managed_skill_root: Option<PathBuf>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -212,6 +221,9 @@ impl Default for CoreRuntimeConfig {
             peer_disable_direct_for_test: false,
             enable_os_scheduler_sync: false,
             publish_schedule_endpoint: false,
+            enable_managed_skill_sync: false,
+            enable_managed_pi_extension: false,
+            managed_skill_root: None,
         }
     }
 }
@@ -333,6 +345,21 @@ impl CoreRuntimeConfig {
 
     pub fn with_publish_schedule_endpoint(mut self, enabled: bool) -> Self {
         self.publish_schedule_endpoint = enabled;
+        self
+    }
+
+    pub fn with_managed_skill_sync(mut self, enabled: bool) -> Self {
+        self.enable_managed_skill_sync = enabled;
+        self
+    }
+
+    pub fn with_managed_pi_extension(mut self, enabled: bool) -> Self {
+        self.enable_managed_pi_extension = enabled;
+        self
+    }
+
+    pub fn with_managed_skill_root(mut self, root: Option<PathBuf>) -> Self {
+        self.managed_skill_root = root;
         self
     }
 }

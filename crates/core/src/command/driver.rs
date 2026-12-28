@@ -1224,6 +1224,7 @@ pub(super) fn run_worker_loop(
             token: cred.token,
             db_path: db_path.to_string_lossy().into_owned(),
             started_at_ms: boot_now,
+            schema_version: Some(crate::store::schema::CURRENT_SCHEMA_VERSION),
         };
         if crate::schedule::write_schedule_endpoint_file(&ep_path, &endpoint).is_ok() {
             Some(ep_path)

@@ -682,8 +682,7 @@ impl CoreWorker {
             return;
         }
 
-        let effective_content =
-            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+        let effective_content = content.to_string();
 
         // If Pi already has an active turn on this thread, inject via `steer`.
         if self.active_pi_turns.contains_key(&thread.id)
