@@ -423,7 +423,10 @@ fn is_ascii_math_ws(b: u8) -> bool {
 /// `$P4D_CLI_PATH`, `$HOME/$USER`) and currency ranges (`$100-$200`, `$50 - $80`) that
 /// could otherwise form an accidental pair of `$` signs on the same line.
 fn looks_like_currency_or_env_var(inner: &str, after_close: Option<char>) -> bool {
-    let lower_prefix_env = inner.len() >= 4 && inner[..4].eq_ignore_ascii_case("env:");
+    let lower_prefix_env = inner
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"env:"));
     if lower_prefix_env {
         return true;
     }
@@ -1863,6 +1866,7 @@ mod tests {
             "单价 $100 起",
             "预算在 $50 - $80 之间",
             "区间 $100-$200 和 $300–$400 都不应触发公式",
+            "全角破折号 $12—$34、中文标点 $12，$34 与表情 $12🚀$34 均不触发且不 panic",
             "价格 100$ - 200$ 也不应触发",
             "空格定界 $ x + y $ 不符合 Pandoc 规则",
         ];
