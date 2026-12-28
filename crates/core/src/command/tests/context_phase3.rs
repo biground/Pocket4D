@@ -2808,7 +2808,7 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             .create_delegation_verification_baseline(
                 &CreateVerificationBaselineParams {
                     execution_delegation_id: exec_del.id,
-                    execution_thread_id: exec_thr.id,
+                    execution_thread_id: exec_thr.id.clone(),
                     execution_cwd: "C:/tmp/wo160-p1-09".into(),
                     execution_worktree_branch: None,
                     execution_result_cursor_seq: 1,
@@ -2856,6 +2856,28 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
         );
 
         // Valid verification bind succeeds atomically with `readonly_review` + strict mode + binding!
+        let rev_del_ok = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: "codex:p".into(),
+                request_id: "req-p1-09-rev-ok".into(),
+                payload_hash: "h-rev-ok".into(),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            now + 4,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        let origin_ok = SubmitOrigin::Delegation {
+            request_id: rev_del_ok.id.clone(),
+            parent_thread_id: exec_thr.id.clone(),
+        };
         let (rev_thr, _, _) = db
             .create_readonly_review_child_thread_atomic(
                 &ws.id,
@@ -2863,10 +2885,10 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                 HarnessKind::Codex,
                 Some("gpt-5.4"),
                 None,
-                &origin,
+                &origin_ok,
                 None,
                 Some(&ver.verification_id),
-                "del-rev-ok",
+                &rev_del_ok.id,
                 None,
                 now + 5,
             )
@@ -3015,6 +3037,24 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     now + 2,
                 )
                 .unwrap();
+            let rev_del_mismatch = register_delegation(
+                &mut db,
+                &RegisterDelegationRequest {
+                    caller_principal: "codex:p".into(),
+                    request_id: "req-p1-08-10-rev-mismatch".into(),
+                    payload_hash: "h-rev-mismatch".into(),
+                    parent_thread_id: Some(exec_thr.id.clone()),
+                    target_host_id: None,
+                    workspace_id: ws_a.id.clone(),
+                    harness: HarnessKind::Codex,
+                    worktree_branch: None,
+                    worktree_base_ref: None,
+                },
+                now + 2,
+            )
+            .unwrap()
+            .record()
+            .clone();
             let (rev1, _, _) = db
                 .create_readonly_review_child_thread_atomic(
                     &ws_a.id,
@@ -3023,12 +3063,12 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     None,
                     None,
                     &SubmitOrigin::Delegation {
-                        request_id: "del-rev-mismatch".into(),
+                        request_id: rev_del_mismatch.id.clone(),
                         parent_thread_id: exec_thr.id.clone(),
                     },
                     None,
                     Some(&ver1.verification_id),
-                    "del-rev-mismatch",
+                    &rev_del_mismatch.id,
                     None,
                     now + 3,
                 )
@@ -3058,6 +3098,24 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     now + 4,
                 )
                 .unwrap();
+            let rev_del_cancel = register_delegation(
+                &mut db,
+                &RegisterDelegationRequest {
+                    caller_principal: "codex:p".into(),
+                    request_id: "req-p1-08-10-rev-cancel".into(),
+                    payload_hash: "h-rev-cancel".into(),
+                    parent_thread_id: Some(exec_thr.id.clone()),
+                    target_host_id: None,
+                    workspace_id: ws_a.id.clone(),
+                    harness: HarnessKind::Codex,
+                    worktree_branch: None,
+                    worktree_base_ref: None,
+                },
+                now + 4,
+            )
+            .unwrap()
+            .record()
+            .clone();
             let (rev2, _, _) = db
                 .create_readonly_review_child_thread_atomic(
                     &ws_a.id,
@@ -3066,12 +3124,12 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     None,
                     None,
                     &SubmitOrigin::Delegation {
-                        request_id: "del-rev-cancel".into(),
+                        request_id: rev_del_cancel.id.clone(),
                         parent_thread_id: exec_thr.id,
                     },
                     None,
                     Some(&ver2.verification_id),
-                    "del-rev-cancel",
+                    &rev_del_cancel.id,
                     None,
                     now + 5,
                 )
