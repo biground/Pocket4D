@@ -451,11 +451,13 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
                     HarnessKind::Codex,
                     None,
                     None,
-                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    None,
                     now,
                 )
                 .unwrap();
             db.set_thread_capability_profile(&thr.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&thr.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
                 .unwrap();
             tid = thr.id;
         }
@@ -620,11 +622,13 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
                     HarnessKind::Codex,
                     None,
                     None,
-                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    None,
                     now,
                 )
                 .unwrap();
             db.set_thread_capability_profile(&thr.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&thr.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
                 .unwrap();
             tid = thr.id;
         }
@@ -857,11 +861,13 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
                     HarnessKind::Codex,
                     None,
                     None,
-                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    None,
                     now,
                 )
                 .unwrap();
             db.set_thread_capability_profile(&t_rev.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            db.update_thread_permission_mode(&t_rev.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
                 .unwrap();
             std_tid = t_std.id;
             rev_tid = t_rev.id;
@@ -990,37 +996,25 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
         .create_thread(&proj.id, "Exec", HarnessKind::Codex, None, None, None, now)
         .unwrap();
     let rev_thr_1 = db
-        .create_thread(
-            &proj.id,
-            "Review 1",
-            HarnessKind::Codex,
-            None,
-            None,
-            Some(CODEX_MODE_READ_ONLY_STRICT),
-            now,
-        )
+        .create_thread(&proj.id, "Review 1", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    db.set_thread_capability_profile(&rev_thr_1.id, CapabilityProfile::ReadOnlyReview, now)
+        .unwrap();
+    db.update_thread_permission_mode(&rev_thr_1.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
         .unwrap();
     let rev_thr_2 = db
-        .create_thread(
-            &proj.id,
-            "Review 2",
-            HarnessKind::Codex,
-            None,
-            None,
-            Some(CODEX_MODE_READ_ONLY_STRICT),
-            now,
-        )
+        .create_thread(&proj.id, "Review 2", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    db.set_thread_capability_profile(&rev_thr_2.id, CapabilityProfile::ReadOnlyReview, now)
+        .unwrap();
+    db.update_thread_permission_mode(&rev_thr_2.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
         .unwrap();
     let rev_thr_3 = db
-        .create_thread(
-            &proj.id,
-            "Review 3",
-            HarnessKind::Codex,
-            None,
-            None,
-            Some(CODEX_MODE_READ_ONLY_STRICT),
-            now,
-        )
+        .create_thread(&proj.id, "Review 3", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    db.set_thread_capability_profile(&rev_thr_3.id, CapabilityProfile::ReadOnlyReview, now)
+        .unwrap();
+    db.update_thread_permission_mode(&rev_thr_3.id, Some(CODEX_MODE_READ_ONLY_STRICT), now)
         .unwrap();
 
     let exec_del = register_delegation(
