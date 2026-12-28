@@ -40,6 +40,23 @@ pub(super) struct PendingHandoffCarrier {
     pub initial_effective_digest: Option<String>,
 }
 
+/// Failure/cancellation classification for settling an in-flight fact delivery receipt
+/// (`WO-160` P1-02, R2-P1-03, R3-P1-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InFlightReceiptSettlementKind {
+    /// Engine explicitly rejected the prompt before acceptance -> mark receipt `failed` and
+    /// atomically restage a fresh `staged` `handoff_bundle` receipt so retries & crash recovery
+    /// preserve `non_fact_body` and `replay_user_input`.
+    ExplicitRejection,
+    /// User/host explicitly cancelled the turn (`StopTurn` / `stop_reason == "cancelled"` /
+    /// aborted prompt) -> mark receipt `failed`, clear persisted `thread_handoffs` pending
+    /// carrier & memory carrier, and NEVER restage a new `staged` receipt.
+    ExplicitCancel,
+    /// Transport/timeout error with unknown server-side acceptance -> mark receipt `unknown` and
+    /// drop `pending_handoff_carriers` (forbidding automatic resend).
+    UnknownAcceptance,
+}
+
 /// Active fact delivery receipt tracked between final send-point staging and engine confirmation.
 #[derive(Debug, Clone)]
 pub(super) struct InFlightFactReceipt {
@@ -1223,20 +1240,22 @@ impl CoreWorker {
     }
 
     /// Settles an in-flight Agy receipt on `PromptCompleted` error/cancel strictly when
-    /// `(live_client_instance_id, request_id)` matches the initial staged prompt (`WO-160` P1-02).
+    /// `(live_client_instance_id, request_id)` matches the initial staged prompt (`WO-160` P1-02,
+    /// R2-P1-03, R3-P1-01).
     ///
-    /// - Explicit ACP rejection (`!is_unknown_acceptance`): marks receipt `failed` while
-    ///   **preserving** `pending_handoff_carriers` (resetting `initial_receipt_id = None` so retry
-    ///   stages a fresh receipt) and preserving persisted `pending_non_fact_body` /
-    ///   `pending_relay_excerpt`!
-    /// - Unknown transport error (`is_unknown_acceptance`): marks receipt `unknown` and drops
-    ///   `pending_handoff_carriers` so no blind auto-resend can occur.
+    /// - `ExplicitRejection`: marks receipt `failed` and atomically restages a fresh `staged`
+    ///   `handoff_bundle` receipt so retries & crash recovery preserve `non_fact_body` and
+    ///   `replay_user_input`.
+    /// - `ExplicitCancel`: marks receipt `failed`, clears persisted `thread_handoffs` pending
+    ///   carrier & memory carrier, and NEVER creates a new `staged` receipt.
+    /// - `UnknownAcceptance`: marks receipt `unknown` and drops `pending_handoff_carriers` so no
+    ///   blind auto-resend can occur.
     pub(super) fn settle_agy_in_flight_receipt_on_prompt_error(
         &mut self,
         thread_id: &str,
         live_client_instance_id: Option<&str>,
         request_id: i64,
-        is_unknown_acceptance: bool,
+        kind: InFlightReceiptSettlementKind,
         now: i64,
     ) -> bool {
         let matches = self
@@ -1254,7 +1273,7 @@ impl CoreWorker {
         if !matches {
             return false;
         }
-        self.settle_in_flight_receipt_on_error(thread_id, is_unknown_acceptance, now);
+        self.settle_in_flight_receipt_with_kind(thread_id, kind, now);
         true
     }
 
@@ -1507,9 +1526,12 @@ impl CoreWorker {
                     return false;
                 };
                 let native_status = self.agy_native_reader.read_conversation_status(&sid);
-                let Some(parsed_outcome) =
-                    parse_agy_jsonl_turn_outcome(&raw, &rec.receipt_id, native_status)
-                else {
+                let Some(parsed_outcome) = parse_agy_jsonl_turn_outcome(
+                    &raw,
+                    &rec.receipt_id,
+                    Some(&sid),
+                    native_status,
+                ) else {
                     return false;
                 };
                 let prompt_rpc_id = rec
@@ -1665,47 +1687,91 @@ impl CoreWorker {
         }
     }
 
-    /// Marks the active in-flight receipt for `thread_id` as `failed` or `unknown`.
-    ///
-    /// - When `is_unknown_acceptance == true`: transitions to `unknown` and drops the in-memory
-    ///   handoff carrier so no blind automatic resend can occur.
-    /// - When `is_unknown_acceptance == false` (explicit rejection): atomically transitions the
-    ///   rejected receipt to `failed` and, when bound to a persisted handoff edge, stages a fresh
-    ///   `staged` `handoff_bundle` receipt bound to `edge_id` (`WO-160` R2-P1-03).
-    pub(super) fn settle_in_flight_receipt_on_error(
+    /// Marks the active in-flight receipt for `thread_id` as `failed` or `unknown` according to
+    /// `kind` (`WO-160` P1-02, R2-P1-03, R3-P1-01).
+    pub(super) fn settle_in_flight_receipt_with_kind(
         &mut self,
         thread_id: &str,
-        is_unknown_acceptance: bool,
+        kind: InFlightReceiptSettlementKind,
         now: i64,
     ) {
-        let Some(rec) = self.context_runtime.in_flight_receipts.remove(thread_id) else {
-            return;
-        };
-        if is_unknown_acceptance {
-            let _ = self
-                .db
-                .mark_fact_delivery_receipt_unknown(&rec.receipt_id, now);
-            self.context_runtime
-                .pending_handoff_carriers
-                .remove(thread_id);
-        } else if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
-            match self.db.fail_receipt_and_restage_handoff_carrier(
-                &rec.receipt_id,
-                thread_id,
-                edge_id,
-                now,
-            ) {
-                Ok(Some((new_rid, new_digest))) => {
-                    if let Some(carrier) = self
-                        .context_runtime
-                        .pending_handoff_carriers
-                        .get_mut(thread_id)
-                    {
-                        carrier.initial_receipt_id = Some(new_rid);
-                        carrier.initial_effective_digest = Some(new_digest);
+        match kind {
+            InFlightReceiptSettlementKind::ExplicitCancel => {
+                if let Some(rec) = self.context_runtime.in_flight_receipts.remove(thread_id) {
+                    let _ = self
+                        .db
+                        .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+                    if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
+                        let _ = self.db.clear_thread_handoff_pending_carrier(edge_id);
                     }
                 }
-                _ => {
+                if let Some(carrier) = self
+                    .context_runtime
+                    .pending_handoff_carriers
+                    .remove(thread_id)
+                {
+                    let _ = self
+                        .db
+                        .clear_thread_handoff_pending_carrier(&carrier.edge_id);
+                    if let Some(init_rid) = carrier.initial_receipt_id.as_deref() {
+                        let _ = self.db.mark_fact_delivery_receipt_failed(init_rid, now);
+                    }
+                }
+                if let Ok(Some(persisted)) = self.db.get_pending_staged_handoff_carrier(thread_id) {
+                    let _ = self
+                        .db
+                        .mark_fact_delivery_receipt_failed(&persisted.staged_receipt_id, now);
+                    let _ = self
+                        .db
+                        .clear_thread_handoff_pending_carrier(&persisted.edge_id);
+                }
+            }
+            InFlightReceiptSettlementKind::UnknownAcceptance => {
+                let Some(rec) = self.context_runtime.in_flight_receipts.remove(thread_id) else {
+                    return;
+                };
+                let _ = self
+                    .db
+                    .mark_fact_delivery_receipt_unknown(&rec.receipt_id, now);
+                self.context_runtime
+                    .pending_handoff_carriers
+                    .remove(thread_id);
+            }
+            InFlightReceiptSettlementKind::ExplicitRejection => {
+                let Some(rec) = self.context_runtime.in_flight_receipts.remove(thread_id) else {
+                    return;
+                };
+                if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
+                    match self.db.fail_receipt_and_restage_handoff_carrier(
+                        &rec.receipt_id,
+                        thread_id,
+                        edge_id,
+                        now,
+                    ) {
+                        Ok(Some((new_rid, new_digest))) => {
+                            if let Some(carrier) = self
+                                .context_runtime
+                                .pending_handoff_carriers
+                                .get_mut(thread_id)
+                            {
+                                carrier.initial_receipt_id = Some(new_rid);
+                                carrier.initial_effective_digest = Some(new_digest);
+                            }
+                        }
+                        _ => {
+                            let _ = self
+                                .db
+                                .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+                            if let Some(carrier) = self
+                                .context_runtime
+                                .pending_handoff_carriers
+                                .get_mut(thread_id)
+                            {
+                                carrier.initial_receipt_id = None;
+                            }
+                        }
+                    }
+                } else {
                     let _ = self
                         .db
                         .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
@@ -1718,18 +1784,23 @@ impl CoreWorker {
                     }
                 }
             }
-        } else {
-            let _ = self
-                .db
-                .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
-            if let Some(carrier) = self
-                .context_runtime
-                .pending_handoff_carriers
-                .get_mut(thread_id)
-            {
-                carrier.initial_receipt_id = None;
-            }
         }
+    }
+
+    /// Marks the active in-flight receipt for `thread_id` as `failed` (explicit rejection) or
+    /// `unknown` (transport unknown acceptance).
+    pub(super) fn settle_in_flight_receipt_on_error(
+        &mut self,
+        thread_id: &str,
+        is_unknown_acceptance: bool,
+        now: i64,
+    ) {
+        let kind = if is_unknown_acceptance {
+            InFlightReceiptSettlementKind::UnknownAcceptance
+        } else {
+            InFlightReceiptSettlementKind::ExplicitRejection
+        };
+        self.settle_in_flight_receipt_with_kind(thread_id, kind, now);
     }
 
     /// Category 1 failure handler (`R3-P1-03`, `R4-P1-02`): strictly for confirmed pre-wire
@@ -1994,9 +2065,12 @@ fn parse_pi_jsonl_turn_outcome(raw: &str, receipt_id: &str) -> Option<NativeTurn
 
 /// Structurally parses an Agy `transcript[_full].jsonl` file to determine whether `receipt_id`
 /// was accepted as a `USER_INPUT` AND strictly verifies its within-turn terminal outcome
-/// (`WO-160` R2-P1-05).
+/// (`WO-160` R2-P1-05, R3-P1-02).
 ///
-/// - Stops strictly at the next `USER_INPUT` (turn boundary).
+/// - Stops strictly at the next `USER_INPUT` OR autonomous-wake / server-restart `SYSTEM_MESSAGE`
+///   boundary (matching `agy_background::is_system_message_turn_boundary`).
+/// - Never allows a later `PLANNER_RESPONSE` to overwrite an already-reached terminal `Failed` or
+///   `Cancelled` outcome back into `Succeeded`.
 /// - Treats `ERROR_MESSAGE`, error/cancelled `PLANNER_RESPONSE`, thinking-only `PLANNER_RESPONSE`
 ///   (empty visible `content`), tool-calling `PLANNER_RESPONSE` (including `truncated_fields`
 ///   containing `tool_calls`), or trailing tool steps as non-success (`Failed` / `Cancelled` /
@@ -2004,11 +2078,12 @@ fn parse_pi_jsonl_turn_outcome(raw: &str, receipt_id: &str) -> Option<NativeTurn
 fn parse_agy_jsonl_turn_outcome(
     raw: &str,
     receipt_id: &str,
+    native_session_id: Option<&str>,
     native_status: AgyNativeStatus,
 ) -> Option<NativeTurnReconcileOutcome> {
     let needle_quoted = format!("receipt={receipt_id}");
     let mut in_target_turn = false;
-    let mut saw_later_user_turn = false;
+    let mut saw_later_boundary = false;
     let mut outcome = NativeTurnReconcileOutcome::AcceptedIncomplete;
 
     for line in raw.lines() {
@@ -2042,11 +2117,23 @@ fn parse_agy_jsonl_turn_outcome(
         }
 
         if is_user_entry {
-            saw_later_user_turn = true;
+            saw_later_boundary = true;
             break;
         }
 
         match entry_type {
+            Some("SYSTEM_MESSAGE") => {
+                // WO-160 (R3-P1-02): An autonomous wake or server-restart `SYSTEM_MESSAGE` ends
+                // the primary user turn boundary so subsequent autonomous wake `PLANNER_RESPONSE`
+                // entries can NEVER overwrite a failed/cancelled/incomplete primary turn.
+                if crate::harness::agy_background::is_system_message_turn_boundary(
+                    &val,
+                    native_session_id,
+                ) {
+                    saw_later_boundary = true;
+                    break;
+                }
+            }
             Some("ERROR_MESSAGE") => {
                 let err_raw = val
                     .get("error")
@@ -2063,6 +2150,15 @@ fn parse_agy_jsonl_turn_outcome(
                 outcome = NativeTurnReconcileOutcome::Failed(err_msg);
             }
             Some("PLANNER_RESPONSE") => {
+                // Once the turn has already recorded an explicit terminal failure or cancellation,
+                // never allow any trailing response to overwrite it back to `Succeeded`.
+                if matches!(
+                    outcome,
+                    NativeTurnReconcileOutcome::Failed(_)
+                        | NativeTurnReconcileOutcome::Cancelled(_)
+                ) {
+                    continue;
+                }
                 let status = val
                     .get("status")
                     .and_then(serde_json::Value::as_str)
@@ -2168,7 +2264,7 @@ fn parse_agy_jsonl_turn_outcome(
     }
 
     if in_target_turn
-        && !saw_later_user_turn
+        && !saw_later_boundary
         && native_status == AgyNativeStatus::Running
         && outcome == NativeTurnReconcileOutcome::Succeeded
     {

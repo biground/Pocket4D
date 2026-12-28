@@ -808,6 +808,27 @@ fn is_server_restart_notice(entry: &Value) -> bool {
             .is_some_and(|c| c.to_ascii_lowercase().contains(RESTART_NOTICE_MARKER_LOWER))
 }
 
+/// Returns `true` when an Agy native transcript `SYSTEM_MESSAGE` entry marks a turn boundary
+/// for the preceding user turn — either a server restart notice or an autonomous wake trigger
+/// (using the exact same predicate as `parse_native_transcript`: empty parsed settlements or at
+/// least one `Finished` settlement, `WO-160` R3-P1-02).
+pub fn is_system_message_turn_boundary(
+    entry: &Value,
+    expected_session_id: Option<&str>,
+) -> bool {
+    if entry.get("type").and_then(Value::as_str) != Some("SYSTEM_MESSAGE") {
+        return false;
+    }
+    if is_server_restart_notice(entry) {
+        return true;
+    }
+    let (parsed_settlements, _) = parse_background_task_system_message(entry, expected_session_id);
+    parsed_settlements.is_empty()
+        || parsed_settlements
+            .iter()
+            .any(|s| s.kind == BackgroundTaskSettlementKind::Finished)
+}
+
 /// Parses an entire `transcript.jsonl` string into deduplicated step order, extracting both
 /// background task settlements and autonomous wake assistant replies (those `PLANNER_RESPONSE`
 /// steps occurring after a `SYSTEM_MESSAGE` wake trigger and before the next `USER_INPUT`).

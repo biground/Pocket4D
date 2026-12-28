@@ -3599,6 +3599,18 @@ impl CoreWorker {
             || active_agy_turn.is_some()
             || !settled.is_empty()
             || removed_queued > 0;
+        if force_stop || self.context_runtime.in_flight_receipts.contains_key(thread_id) {
+            // WO-160 (R3-P1-01): Active StopTurn permanently cancels any in-flight receipt and
+            // pending handoff carrier (clearing persisted `pending_non_fact_body` /
+            // `pending_replay_user_input_json` without creating a new `staged` receipt) while
+            // preserving Watch wake recovery back to retryable `PendingDelivery`.
+            self.settle_in_flight_receipt_with_kind(
+                thread_id,
+                context_sync::InFlightReceiptSettlementKind::ExplicitCancel,
+                now,
+            );
+            let _ = self.revert_in_flight_watch_wake_to_pending(thread_id, effective_reason, now);
+        }
         self.finish_stopped_turn(thread_id, force_stop, None, now);
         // WO-B: Deliver a real Cancelled terminal settlement to any watching parent(s)
         // instead of silently dropping armed watches when a target thread is explicitly stopped.

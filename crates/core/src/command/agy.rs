@@ -3699,7 +3699,7 @@ impl CoreWorker {
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
-                        false,
+                        context_sync::InFlightReceiptSettlementKind::ExplicitCancel,
                         now,
                     );
                     if settled_initial {
@@ -3717,19 +3717,24 @@ impl CoreWorker {
                 {
                     return;
                 }
-                // WO-160 (P1-02, R2-P1-02): Settle the staged Agy receipt strictly on real ACP
-                // response for the owning `(client_instance_id, initial_request_id)` BEFORE
-                // intermediate steer early returns; also release/recover any deferred parent
-                // Watch wake so an explicit ACP rejection never leaves `in_flight_watch_wakes`
-                // stuck busy, and an unknown transport error transitions it to `Undeliverable`.
+                // WO-160 (P1-02, R2-P1-02, R3-P1-01): Settle the staged Agy receipt strictly on
+                // real ACP response for the owning `(client_instance_id, initial_request_id)`
+                // BEFORE intermediate steer early returns; distinguish explicit cancel from
+                // explicit rejection so cancelled handoffs are cleared permanently without
+                // restaging, while preserving Watch recovery for both paths.
                 let mut initial_unknown_acceptance = false;
                 if let Some(ref err) = error {
                     let is_unknown = is_unknown_acceptance_transport_error(err);
+                    let kind = if is_unknown {
+                        context_sync::InFlightReceiptSettlementKind::UnknownAcceptance
+                    } else {
+                        context_sync::InFlightReceiptSettlementKind::ExplicitRejection
+                    };
                     let settled_initial = self.settle_agy_in_flight_receipt_on_prompt_error(
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
-                        is_unknown,
+                        kind,
                         now,
                     );
                     if settled_initial {
@@ -3755,7 +3760,7 @@ impl CoreWorker {
                         &local_tid,
                         live_instance_id.as_deref(),
                         request_id,
-                        false,
+                        context_sync::InFlightReceiptSettlementKind::ExplicitCancel,
                         now,
                     );
                     if settled_initial {

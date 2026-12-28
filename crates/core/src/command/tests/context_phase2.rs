@@ -4301,5 +4301,448 @@ fn wo160_gpt_r2_p1_05_pi_and_agy_structured_native_reconciliation_outcomes() {
         now + 800,
     );
 
+    // Agy Case 5 (R3-P1-02): ERROR_MESSAGE followed by autonomous wake SYSTEM_MESSAGE + DONE
+    // PLANNER_RESPONSE MUST keep primary turn Failed (NEVER overwritten to Succeeded)!
+    run_agy_case(
+        &mut worker,
+        "error-then-system-wake",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-error-then-system-wake task"}"#.into(),
+            r#"{"step_index":1,"type":"ERROR_MESSAGE","error":"primary turn failed before wake"}"#.into(),
+            r#"{"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] agy-sid-error-then-system-wake/task-1 finished\nexit code: 0"}"#.into(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Autonomous wake summary completed."}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 900,
+    );
+
+    // Agy Case 6 (R3-P1-02): Incomplete primary turn (tool call) followed by autonomous wake
+    // SYSTEM_MESSAGE + DONE PLANNER_RESPONSE MUST stay Failed/Incomplete (NEVER Succeeded)!
+    run_agy_case(
+        &mut worker,
+        "incomplete-then-system-wake",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-incomplete-then-system-wake task"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"launching bg task","tool_calls":[{"name":"run_command"}]}"#.into(),
+            r#"{"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Background task finished wake"}"#.into(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Autonomous wake reply."}"#.into(),
+        ],
+        DelegationPhase::Failed,
+        now + 1000,
+    );
+
+    // Agy Case 7 (R3-P1-02): Clean primary DONE before autonomous wake SYSTEM_MESSAGE preserves Succeeded!
+    run_agy_case(
+        &mut worker,
+        "done-then-system-wake",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","content":"receipt=fdr-agy-done-then-system-wake task"}"#.into(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Primary answer finished cleanly."}"#.into(),
+            r#"{"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Background task finished wake"}"#.into(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Autonomous wake reply."}"#.into(),
+        ],
+        DelegationPhase::Succeeded,
+        now + 1100,
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GPT R-3 P1-01: Active cancellation (`StopTurn` and ACP `stop_reason == "cancelled"`) of an
+/// in-flight Agy `RateLimitRetry` handoff clears persisted `pending_non_fact_body` /
+/// `pending_replay_user_input_json` and memory carrier WITHOUT creating a new `staged` receipt,
+/// preserves parent Watch wake recovery, and guarantees that subsequent unrelated prompts after
+/// clearing memory (simulated restart) NEVER replay the cancelled handoff task or attachments.
+#[test]
+fn wo160_gpt_r3_p1_01_active_stop_turn_cancels_agy_handoff_without_restage() {
+    // Path 1: Handoff dispatched -> StopTurn before first token -> delayed cancel reply ->
+    // clear memory (simulated restart) -> unrelated prompt must NOT replay cancelled task/image!
+    {
+        let (mut worker, src_thr, now) = agy::agy_worker_with_active_turn();
+        std::fs::create_dir_all(worker.db.attachments_dir()).unwrap();
+        let img_rel = "r3-p1-01-cancelled.png";
+        std::fs::write(worker.db.attachments_dir().join(img_rel), b"png-r3-p1-01").unwrap();
+        let replay_img = ImageAttachment {
+            id: "img-r3-p1-01".into(),
+            rel_path: img_rel.into(),
+            mime_type: "image/png".into(),
+            byte_len: 12,
+            width: 1,
+            height: 1,
+            sha256: sha256_hex(b"png-r3-p1-01"),
+            file_name: Some("cancelled.png".into()),
+        };
+        let replay_input = PendingHandoffReplayInput {
+            user_content: "已主动取消的旧接力任务".into(),
+            user_content_sha256: sha256_hex("已主动取消的旧接力任务".as_bytes()),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![replay_img],
+            source_user_item_id: Some("u-r3-p1-01".into()),
+        };
+        let committed = worker
+            .db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: src_thr.id.clone(),
+                    target_harness: HarnessKind::Agy,
+                    target_model_id: Some("gemini-4-neon-high".into()),
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::RateLimitRetry,
+                    handoff_mode: crate::model::HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: Some("u-r3-p1-01".into()),
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 96,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("旧接力摘要".into()),
+                    append_user_message: None,
+                    pending_non_fact_body: Some("已主动取消的非事实交接正文".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: Some(replay_input),
+                },
+                now + 10,
+            )
+            .unwrap();
+        let tgt = committed.new_head_thread.clone();
+        let tgt_id = tgt.id.clone();
+
+        // Also seed a deferred parent Watch wake to verify Watch recovery stays intact!
+        let watch_target = worker
+            .db
+            .create_thread(
+                &tgt.workspace_id,
+                "r3-p1-01-watch-target",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 11,
+            )
+            .unwrap();
+        let w = register_watch(
+            &mut worker.db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: watch_target.id.clone(),
+                target_host_id: None,
+                notify_thread_id: tgt_id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            now + 12,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        worker
+            .db
+            .conn()
+            .execute(
+                "UPDATE delegation_watches SET state = 'delivering', updated_at_ms = ?1 WHERE id = ?2",
+                rusqlite::params![now + 13, &w.id],
+            )
+            .unwrap();
+        worker.in_flight_watch_wakes.insert(
+            tgt_id.clone(),
+            InFlightWatchWake {
+                watch_ids: vec![w.id.clone()],
+                harness: HarnessKind::Agy,
+                codex_launch_id: None,
+                dispatch_attempted: true,
+                wake_digest: Some("digest-r3-p1-01".into()),
+            },
+        );
+
+        let (pipe_r, pipe_w) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(pipe_r, std::io::sink());
+        let inst_id = client.client_instance_id().to_string();
+        worker.agy_clients.insert(tgt_id.clone(), client);
+        worker
+            .agy_session_ids
+            .insert(tgt_id.clone(), "native-agy-r3-cancel".into());
+        let mut p1_ids = HashSet::new();
+        p1_ids.insert(1);
+        worker.active_agy_turns.insert(
+            tgt_id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: p1_ids,
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now(),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 0,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+
+        // Dispatch initial handoff prompt (cold-recovered from DB).
+        worker.context_runtime.pending_handoff_carriers.clear();
+        let prep1 = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "",
+                Some("native-agy-r3-cancel"),
+                None,
+                now + 15,
+            )
+            .unwrap();
+        assert!(prep1.wire_content.contains("已主动取消的非事实交接正文"));
+        assert!(prep1.wire_content.contains("已主动取消的旧接力任务"));
+        assert_eq!(prep1.recovered_images.as_ref().map(Vec::len), Some(1));
+        let rec1 = prep1.staged_receipt.expect("initial handoff stages receipt");
+        let rid1 = rec1.receipt_id.clone();
+
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tgt_id,
+                Some(rec1),
+                Some("native-agy-r3-cancel"),
+                None,
+                None,
+                now + 16,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&tgt_id, &inst_id, 1, now + 17);
+
+        // User actively invokes StopTurn BEFORE first ACP token arrives!
+        worker.stop_thread_turn_with_reason(&tgt_id, Some("用户主动停止"), now + 18);
+
+        // Delayed ACP cancel reply arrives matching `agy_aborted_prompt_ids`.
+        worker.handle_agy_event(
+            tgt_id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-r3-cancel".into(),
+                stop_reason: "cancelled".into(),
+                usage: None,
+                message_id: None,
+                error: None,
+            },
+        );
+
+        assert_eq!(
+            worker
+                .db
+                .get_fact_delivery_receipt(&rid1)
+                .unwrap()
+                .unwrap()
+                .state,
+            FactReceiptState::Failed,
+            "R3-P1-01: cancelled handoff receipt must settle to Failed"
+        );
+        assert!(
+            !worker
+                .context_runtime
+                .pending_handoff_carriers
+                .contains_key(&tgt_id),
+            "R3-P1-01: active StopTurn must drop memory handoff carrier"
+        );
+        assert!(
+            worker
+                .db
+                .get_pending_staged_handoff_carrier(&tgt_id)
+                .unwrap()
+                .is_none(),
+            "R3-P1-01: active StopTurn MUST NOT restage a new staged handoff receipt"
+        );
+        let staged_count: i64 = worker
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM fact_delivery_receipts WHERE thread_id = ?1 AND state = 'staged'",
+                rusqlite::params![&tgt_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            staged_count, 0,
+            "R3-P1-01: zero staged receipts may remain after active StopTurn"
+        );
+        assert!(
+            !worker.in_flight_watch_wakes.contains_key(&tgt_id),
+            "R3-P1-01: Watch wake must be released on StopTurn"
+        );
+        assert_eq!(
+            crate::watch::get_watch(&worker.db, &w.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            WatchState::PendingDelivery,
+            "R3-P1-01: Watch wake recovery to PendingDelivery must stay intact on StopTurn"
+        );
+
+        // Clear memory to simulate host restart, then send a brand-new unrelated prompt!
+        worker.context_runtime.pending_handoff_carriers.clear();
+        let prep_unrelated = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "帮我查一下今天的日志",
+                Some("native-agy-r3-cancel"),
+                None,
+                now + 25,
+            )
+            .unwrap();
+        assert!(
+            !prep_unrelated.wire_content.contains("已主动取消的非事实交接正文"),
+            "R3-P1-01: unrelated prompt MUST NOT replay cancelled handoff non-fact body"
+        );
+        assert!(
+            !prep_unrelated.wire_content.contains("已主动取消的旧接力任务"),
+            "R3-P1-01: unrelated prompt MUST NOT replay cancelled RateLimitRetry user prompt"
+        );
+        assert!(
+            prep_unrelated.wire_content.contains("帮我查一下今天的日志"),
+            "R3-P1-01: unrelated prompt text must be preserved"
+        );
+        assert!(
+            prep_unrelated.recovered_images.is_none(),
+            "R3-P1-01: unrelated prompt MUST NOT replay cancelled RateLimitRetry image attachments"
+        );
+        drop(pipe_w);
+    }
+
+    // Path 2: Direct ACP `stop_reason == "cancelled"` (without prior StopTurn) also clears
+    // persisted handoff carrier without restaging AND reverts deferred Watch wake!
+    {
+        let (mut worker, src_thr, now) = agy::agy_worker_with_active_turn();
+        let committed = worker
+            .db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: src_thr.id.clone(),
+                    target_harness: HarnessKind::Agy,
+                    target_model_id: Some("gemini-4-neon-high".into()),
+                    target_thinking_level: None,
+                    trigger_kind: HandoffTriggerKind::ManualSwitch,
+                    handoff_mode: crate::model::HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: None,
+                    from_cwd: None,
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 64,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("直返取消摘要".into()),
+                    append_user_message: None,
+                    pending_non_fact_body: Some("直返取消非事实正文".into()),
+                    pending_target_window_tokens: Some(128_000),
+                    pending_replay_user_input: None,
+                },
+                now + 30,
+            )
+            .unwrap();
+        let tgt = committed.new_head_thread.clone();
+        let tgt_id = tgt.id.clone();
+
+        let (pipe_r, pipe_w) = std::io::pipe().unwrap();
+        let client = AgyClient::from_io(pipe_r, std::io::sink());
+        let inst_id = client.client_instance_id().to_string();
+        worker.agy_clients.insert(tgt_id.clone(), client);
+        worker
+            .agy_session_ids
+            .insert(tgt_id.clone(), "native-agy-r3-direct-cancel".into());
+        let mut p1_ids = HashSet::new();
+        p1_ids.insert(1);
+        worker.active_agy_turns.insert(
+            tgt_id.clone(),
+            ActiveAgyTurn {
+                in_flight_prompt_ids: p1_ids,
+                executed_model_id: Some("gemini-4-neon-high".into()),
+                started_at: Instant::now(),
+                first_output_at: None,
+                stream_meter: StreamGenerationMeter::new(),
+                last_elapsed_secs: 0,
+                last_action_summary: String::new(),
+                turn_metrics: TurnMetrics::empty(),
+                active_text_item_id: None,
+                active_text_message_id: None,
+                last_persisted_text_item_id: None,
+                prediction: Default::default(),
+                unfinished_frames: Vec::new(),
+                deferred_steers: None,
+                active_thought_item_id: None,
+                in_flight_thought: Default::default(),
+                tools_by_wire_id: HashMap::new(),
+                completed_tool_file: None,
+                confirmed_file_changes: Vec::new(),
+                prompt_is_compact: false,
+                emitted_assistant_text: false,
+            },
+        );
+        let prep = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "原始任务",
+                Some("native-agy-r3-direct-cancel"),
+                None,
+                now + 35,
+            )
+            .unwrap();
+        let rec = prep.staged_receipt.unwrap();
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tgt_id,
+                Some(rec),
+                Some("native-agy-r3-direct-cancel"),
+                None,
+                None,
+                now + 36,
+            )
+            .unwrap();
+        worker.bind_in_flight_agy_prompt_identity(&tgt_id, &inst_id, 1, now + 37);
+
+        worker.handle_agy_event(
+            tgt_id.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 1,
+                session_id: "native-agy-r3-direct-cancel".into(),
+                stop_reason: "cancelled".into(),
+                usage: None,
+                message_id: None,
+                error: None,
+            },
+        );
+        assert!(
+            worker
+                .db
+                .get_pending_staged_handoff_carrier(&tgt_id)
+                .unwrap()
+                .is_none(),
+            "R3-P1-01: ACP stop_reason=cancelled MUST NOT restage handoff carrier"
+        );
+        worker.context_runtime.pending_handoff_carriers.clear();
+        let prep_after = worker
+            .prepare_final_wire_payload_and_stage_receipt(
+                &tgt,
+                "全新普通消息",
+                Some("native-agy-r3-direct-cancel"),
+                None,
+                now + 40,
+            )
+            .unwrap();
+        assert!(
+            !prep_after.wire_content.contains("直返取消非事实正文"),
+            "R3-P1-01: subsequent prompt after ACP cancelled must not replay handoff body"
+        );
+        drop(pipe_w);
+    }
 }
