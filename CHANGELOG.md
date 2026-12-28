@@ -2,6 +2,17 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [v0.1.13] - 2026-12-28
+
+| 简体中文 | English |
+| --- | --- |
+| **定时任务核心升级与完整 CLI CRUD（WO-223）** — 升级至 SQLite Schema v22，新增定时任务多引擎回退链（Fallback Chain），支持按触发条件自动切换备用引擎、模型与思考档位，并引入 Upsert 幂等回执归因与冲突检测；新增完整的 `p4d-cli schedule` 命令行 CRUD（`create` / `update` / `delete` / `list` / `status` / `trigger` / `sync` 等），加固管道边界、创建原子 `INSERT` 与 `--fallback-on` / 重置标志处理。 | **Scheduled tasks core upgrade & full CLI CRUD (WO-223)** — Upgraded to SQLite Schema v22 with multi-engine fallback chains that automatically switch to backup harnesses, models, and thinking levels on configured triggers, plus idempotent upsert receipt attribution and conflict detection. Added full `p4d-cli schedule` CRUD commands (`create`, `update`, `delete`, `list`, `status`, `trigger`, `sync`, etc.) with hardened pipe boundaries, atomic `INSERT` on create, and `--fallback-on` / reset flag handling. |
+| **定时任务弹窗重塑与自适应布局（WO-224）** — 按极简风格全面重构定时任务创建与编辑弹窗，适配小视口自适应布局与 `flex_shrink_0` 保护；加固保存确认页防误操作守卫、回执归因、派发回滚以及编辑时回退触发器规则保留。 | **Minimalist scheduled task modal & adaptive layout (WO-224)** — Rebuilt the scheduled task create/edit modal in a minimalist style with adaptive small-viewport layout and `flex_shrink_0` protection. Hardened confirm-sheet save guards, receipt attribution, dispatch rollback, and preservation of fallback trigger rules across edits. |
+| **思考档位全量按模型展示与透传** — 按所选模型的实际能力动态展示并完整透传 Pi 与 Antigravity（`agy`）支持的全部思考档位（含 `xhigh`、`max`、`ultra` 等），切换模型或引擎时自动钳位至合法档位。 | **Full per-model thinking levels & pass-through** — Dynamically displays and passes through all thinking levels supported by each Pi and Antigravity (`agy`) model (including `xhigh`, `max`, `ultra`, etc.), clamping to valid levels when switching models or harnesses. |
+| **修复 Antigravity 新会话首轮权限模式提前生效** — 在 Turn 1 进程启动前即预置新会话初始权限模式，避免首轮权限模式滞后生效。 | **Stage Antigravity initial permission mode before Turn 1** — Stages the initial permission mode for new Antigravity (`agy`) sessions before the Turn 1 process launches so the selected permission policy takes effect immediately on the first turn. |
+
+[v0.1.13]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13
+
 ## [v0.1.12] - 2026-12-27
 
 | 简体中文 | English |

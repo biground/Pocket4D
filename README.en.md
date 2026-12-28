@@ -9,10 +9,10 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses (formerly SchrodingerBox).<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12"><img alt="Latest Release · v0.1.12" src="https://img.shields.io/badge/Release-v0.1.12-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.12/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.12/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.12/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13"><img alt="Latest Release · v0.1.13" src="https://img.shields.io/badge/Release-v0.1.13-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.13/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.13/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.13/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -49,10 +49,10 @@ Pocket4D (`p4d`) is a desktop workbench that schedules coding agents through eac
 
 - **In-place cross-engine handoff** — Retry rate-limited turns with a single click on a fallback harness, or switch in place between Codex, Pi, and Antigravity mid-conversation while preserving prior native sessions so you can switch back anytime. The sidebar keeps each handoff chain on one row and top tabs update their harness badge in place.
 - **Parallel delegation & lifecycle-bound Watch** — Child sessions can delegate further, the sidebar shows the full hierarchy, and Git worktrees isolate concurrent edits. Persistent [Watch](./crates/core/src/watch) removes wall-clock timeouts and settles all abnormal terminal states across all three harnesses, with a dedicated **Watching** status in the sidebar for supervising sessions. **Fork from here** uses a unified truncation boundary across Codex, Pi, and Antigravity with no trailing message leaks.
-- **System-level scheduled tasks** — Integrates with Windows Task Scheduler, macOS `launchd`, and Linux `systemd`/`crontab` ([`crates/core/src/schedule`](./crates/core/src/schedule)) so jobs trigger independently even after the app closes or the machine reboots. A dedicated **Scheduled Tasks** sidebar section stays silent on healthy runs and highlights failures clearly.
+- **System-level scheduled tasks, multi-engine fallback & CLI CRUD** — Integrates with Windows Task Scheduler, macOS `launchd`, and Linux `systemd`/`crontab` ([`crates/core/src/schedule`](./crates/core/src/schedule)) so jobs trigger independently even after the app closes or the machine reboots. Supports multi-engine fallback chains (automatically switching to backup harnesses, models, and thinking levels on configured triggers), a minimalist adaptive create/edit modal with confirm-sheet save guards and receipt attribution, and full `p4d-cli schedule` CRUD (`create`, `update`, `delete`, `list`, `status`, `trigger`, `sync`). A dedicated **Scheduled Tasks** sidebar section stays silent on healthy runs and highlights failures clearly.
 - **Native desktop todo notifications & deep links** — Sends OS-native notifications when unfocused, displays pending todo counts on the taskbar badge, and jumps directly to the target host, session, or approval card when clicking `p4d-notify://` notifications.
 - **Desktop layout & pinned session order** — The resizable settings window opens at 1200×800 by default. Pinned main sessions keep a fixed order without jumping on selection or activity and support persistent drag-and-drop reordering. The sidebar limits running summaries and hover tooltip lines to one line while tool cards retain the full command.
-- **Unified composer** — Switch models, edit queued messages, or drag in another session to reference its context. Press `Enter` to submit a draft containing only annotations. Use `Ctrl+Enter` (`Cmd+Enter` on macOS) to bypass the queue and send the draft immediately or steer a running turn.
+- **Unified composer & full thinking levels** — Switch harnesses and models with per-model thinking levels displayed and passed through in full for Pi and Antigravity (`agy`, including `xhigh`, `max`, `ultra`, etc.), with new Antigravity session permission modes staged before Turn 1 launch. Edit queued messages or drag in another session to reference its context, press `Enter` to submit drafts containing only annotations, and use `Ctrl+Enter` (`Cmd+Enter` on macOS) to bypass the queue and send immediately or steer a running turn.
 - **[Composer predictions](#composer-predictions)** — Type a prefix to match frequent phrases from your history or the names of changed files. Local completions use no model tokens. Opt into predictions from the main model to see suggested follow-ups even when the composer is empty.
 - **Right panel & global scratchpad** — Four tabs stay visible in the right panel. **Review**, **Files**, and **Session** follow the current session. **Scratchpad** saves text and attachments for reuse across sessions. If the composer already contains a draft, you can save it before replacing it.
 - **File links in chat** — Click a local path or `file:///` link to reveal and highlight the target in **Files** without launching the system’s default app. This also works for build artifacts such as `.apk` files in Git-ignored directories like `dist/`. Files outside the workspace require an explicit action to locate or open.
@@ -107,7 +107,7 @@ flowchart LR
     class More future
 ```
 
-Managed sessions talk to the local control pipe through [`p4d-cli`](./crates/cli) to delegate child sessions, read state, and register watches.
+Managed sessions talk to the local control pipe through [`p4d-cli`](./crates/cli) to delegate child sessions, read state, register watches, and manage scheduled tasks.
 
 Paired devices can connect directly over a LAN, Tailscale, or a custom public address, or use a self-hosted [`p4d-relay`](./crates/relay) (see [Self-Hosted Relay Guide](./docs/selfhost-relay.md)). Initial pairing uses the `sb-pair/1` handshake. Subsequent connections use mutual TLS 1.3 (mTLS). The relay forwards only encrypted frames over WSS.
 
@@ -115,17 +115,17 @@ The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [
 
 ## Install
 
-> `v0.1.12` is the inaugural official release of Pocket4D (`p4d`). Upgrading in place from legacy SchrodingerBox (`v0.1.11` and earlier) automatically preserves and migrates your local SQLite database (`~/.sb` → `~/.p4d`), Ed25519 peer identity, paired hosts, and preferences on both desktop and Android.
+> **What's new in v0.1.13:** Multi-engine fallback chains for scheduled tasks (Schema v22) with full `p4d-cli schedule` CLI CRUD, a rebuilt minimalist adaptive scheduled task modal, full per-model thinking levels for Pi and Antigravity, and Turn 1 permission-mode staging for new Antigravity sessions. Upgrading in place from legacy SchrodingerBox (`v0.1.11` and earlier) continues to preserve and migrate your local SQLite database (`~/.sb` → `~/.p4d`), Ed25519 peer identity, paired hosts, and preferences on both desktop and Android.
 
-| Platform | [v0.1.12 prebuilt downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12) | Installation |
+| Platform | [v0.1.13 prebuilt downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-windows-x64-v0.1.12-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-windows-x64-v0.1.12.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d_0.1.12_amd64.deb) | `sudo apt install ./p4d_0.1.12_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-linux-x64-v0.1.12.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-macos-arm64-v0.1.12.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/p4d-macos-arm64-v0.1.12.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
-| Android · ARM64 | [v0.1.12 Release page](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12) | Download the APK from the release page when attached, or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1) (preserves legacy `applicationId` for in-place upgrades). |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-windows-x64-v0.1.13-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-windows-x64-v0.1.13.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d_0.1.13_amd64.deb) | `sudo apt install ./p4d_0.1.13_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-linux-x64-v0.1.13.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-macos-arm64-v0.1.13.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-macos-arm64-v0.1.13.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Android · ARM64 | [v0.1.13 Release page](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13) | Download the APK from the release page when attached, or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1) (preserves legacy `applicationId` for in-place upgrades). |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.12/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
