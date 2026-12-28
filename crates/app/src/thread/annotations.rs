@@ -22,6 +22,7 @@ use workbench_core::model::{
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+use crate::thread::math::{self, NormalizedMathMarkdown};
 
 use crate::right_panel::files::{GitGroup, git_base, git_patch};
 
@@ -1040,32 +1041,107 @@ pub struct CachedMessageTextView {
     pub raw_content: String,
     pub linkified: AnchorLinkifiedMarkdown,
     pub user_markdown: Option<UserMessageMarkdown>,
+    pub math_normalized: Option<NormalizedMathMarkdown>,
     pub is_streaming: bool,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
 }
 
 impl CachedMessageTextView {
-    pub fn display_text(&self) -> &str {
+    fn base_display_text(&self) -> &str {
         match &self.user_markdown {
             Some(user_md) => &user_md.display,
             None => &self.linkified.display,
         }
     }
 
+    pub fn display_text(&self) -> &str {
+        match &self.math_normalized {
+            Some(math_md) => &math_md.display,
+            None => self.base_display_text(),
+        }
+    }
+
     pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
-        match &self.user_markdown {
+        let base_range = match &self.user_markdown {
             Some(user_md) => user_md.raw_to_display_range(raw_range),
             None => self.linkified.raw_to_display_range(raw_range),
+        };
+        match &self.math_normalized {
+            Some(math_md) => math_md.raw_to_display_range(base_range),
+            None => base_range,
         }
     }
 
     pub fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        let base_range = match &self.math_normalized {
+            Some(math_md) => {
+                math_md.display_to_raw_range(display_range, self.base_display_text().len())
+            }
+            None => display_range,
+        };
         match &self.user_markdown {
-            Some(user_md) => user_md.display_to_raw_range(display_range, self.raw_content.len()),
+            Some(user_md) => user_md.display_to_raw_range(base_range, self.raw_content.len()),
             None => self
                 .linkified
-                .display_to_raw_range(display_range, self.raw_content.len()),
+                .display_to_raw_range(base_range, self.raw_content.len()),
         }
+    }
+}
+
+/// Applies an incremental streaming delta onto a cached assistant `TextViewState`.
+///
+/// Keeps the zero-rebuild `TextViewState::push_str` hot path for ordinary prose and standard
+/// `$...$` formulas while upgrading cleanly to a full reparse whenever a streaming GFM table
+/// receives a newline (`WO-015`) or a streaming LaTeX delimiter (`\(...\)`, `\[...\]`, `$$...$$`,
+/// or stray currency `$` before a formula) alters normalized Markdown (`WO-161`).
+fn apply_streaming_delta_to_entry(
+    entry: &mut CachedMessageTextView,
+    delta: &str,
+    cx: &mut App,
+) {
+    entry.raw_content.push_str(delta);
+    entry.linkified.display.push_str(delta);
+    entry.is_streaming = true;
+
+    let reparse_table = should_reparse_streaming_markdown_table(&entry.linkified.display, delta);
+    let check_math = math::may_contain_latex_math(&entry.linkified.display)
+        && math::delta_may_affect_latex_math(delta);
+
+    if check_math {
+        let next_math = math::normalize_latex_markdown(&entry.linkified.display);
+        let next_display = match next_math.as_ref() {
+            Some(m) => m.display.as_str(),
+            None => entry.linkified.display.as_str(),
+        };
+        let prev_plus_delta_matches = match entry.math_normalized.as_ref() {
+            Some(prev) => {
+                next_display.len() == prev.display.len() + delta.len()
+                    && next_display.starts_with(prev.display.as_str())
+                    && next_display.ends_with(delta)
+            }
+            None => next_math.is_none(),
+        };
+        entry.math_normalized = next_math;
+        if reparse_table || !prev_plus_delta_matches {
+            let owned = entry.display_text().to_string();
+            entry.state.update(cx, |tv, cx| {
+                force_full_reparse_text_view(tv, &owned, cx);
+            });
+            return;
+        }
+    } else if let Some(math_md) = entry.math_normalized.as_mut() {
+        math_md.display.push_str(delta);
+    }
+
+    if reparse_table {
+        let owned = entry.display_text().to_string();
+        entry.state.update(cx, |tv, cx| {
+            force_full_reparse_text_view(tv, &owned, cx);
+        });
+    } else {
+        entry.state.update(cx, |tv, cx| {
+            tv.push_str(delta, cx);
+        });
     }
 }
 
@@ -1459,22 +1535,10 @@ impl TranscriptTextViewCache {
         if entry.user_markdown.is_some() {
             return false;
         }
-        entry.raw_content.push_str(delta);
-        entry.linkified.display.push_str(delta);
-        entry.is_streaming = true;
         if !self.protected_items.contains(item_id) {
             self.protected_items.insert(item_id.to_owned());
         }
-        if should_reparse_streaming_markdown_table(&entry.linkified.display, delta) {
-            let next_display = entry.linkified.display.clone();
-            entry.state.update(cx, |tv, cx| {
-                force_full_reparse_text_view(tv, &next_display, cx);
-            });
-        } else {
-            entry.state.update(cx, |tv, cx| {
-                tv.push_str(delta, cx);
-            });
-        }
+        apply_streaming_delta_to_entry(entry, delta, cx);
         true
     }
 
@@ -1495,12 +1559,17 @@ impl TranscriptTextViewCache {
                 return entry.state.clone();
             }
             let next_user_md = format_user_message_markdown(raw_content);
-            let display_changed = next_user_md.display != entry.display_text();
-            let next_display = next_user_md.display.clone();
+            let next_math = math::normalize_latex_markdown(&next_user_md.display);
+            let next_display = match next_math.as_ref() {
+                Some(m) => m.display.clone(),
+                None => next_user_md.display.clone(),
+            };
+            let display_changed = next_display != entry.display_text();
             entry.raw_content = raw_content.to_string();
             entry.is_streaming = false;
             entry.linkified = AnchorLinkifiedMarkdown::unchanged("");
             entry.user_markdown = Some(next_user_md);
+            entry.math_normalized = next_math;
             if display_changed {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1511,7 +1580,11 @@ impl TranscriptTextViewCache {
         }
 
         let user_md = format_user_message_markdown(raw_content);
-        let initial_display = user_md.display.clone();
+        let math_normalized = math::normalize_latex_markdown(&user_md.display);
+        let initial_display = match math_normalized.as_ref() {
+            Some(m) => m.display.clone(),
+            None => user_md.display.clone(),
+        };
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1525,6 +1598,7 @@ impl TranscriptTextViewCache {
                 raw_content: raw_content.to_string(),
                 linkified: AnchorLinkifiedMarkdown::unchanged(""),
                 user_markdown: Some(user_md),
+                math_normalized,
                 is_streaming: false,
                 applied_highlight_sig: Vec::new(),
             },
@@ -1580,8 +1654,9 @@ impl TranscriptTextViewCache {
                     return entry.state.clone();
                 }
                 entry.linkified = expected;
+                entry.math_normalized = math::normalize_latex_markdown(&entry.linkified.display);
                 entry.applied_highlight_sig.clear();
-                let next_display = entry.linkified.display.clone();
+                let next_display = entry.display_text().to_string();
                 entry.state.update(cx, |tv, cx| {
                     tv.set_text(&next_display, cx);
                 });
@@ -1589,48 +1664,44 @@ impl TranscriptTextViewCache {
             }
 
             // Streaming append fast path: extend incrementally via `push_str`, except when a
-            // streaming GFM table receives a newline delta (`WO-015`).
+            // streaming GFM table receives a newline delta (`WO-015`) or a streaming LaTeX
+            // delimiter alters normalized Markdown (`WO-161`).
             if is_streaming
                 && entry.user_markdown.is_none()
                 && entry.linkified.edits.is_empty()
                 && !entry.raw_content.is_empty()
                 && let Some(delta) = raw_content.strip_prefix(entry.raw_content.as_str())
             {
-                entry.raw_content.push_str(delta);
-                entry.linkified.display.push_str(delta);
-                entry.is_streaming = true;
-                if should_reparse_streaming_markdown_table(&entry.linkified.display, delta) {
-                    let next_display = entry.linkified.display.clone();
-                    entry.state.update(cx, |tv, cx| {
-                        force_full_reparse_text_view(tv, &next_display, cx);
-                    });
-                } else {
-                    entry.state.update(cx, |tv, cx| {
-                        tv.push_str(delta, cx);
-                    });
-                }
+                apply_streaming_delta_to_entry(entry, delta, cx);
                 return entry.state.clone();
             }
 
             // Full update (e.g., stream finished and anchors became eligible, or text replaced).
-            // When finalizing a streamed message that may contain a Markdown table (`WO-015`),
-            // force one authoritative full reparse even if `display_changed == false`.
+            // When finalizing a streamed message that may contain a Markdown table (`WO-015`) or
+            // LaTeX math (`WO-161`), force one authoritative full reparse even if
+            // `display_changed == false`.
             let was_streaming = entry.is_streaming;
             let next_linkified =
                 linkify_annotation_anchors_markdown(raw_content, item_id, effective_anchor_max);
-            let display_changed = next_linkified.display != entry.display_text();
-            let force_table_reparse = was_streaming
+            let next_math = math::normalize_latex_markdown(&next_linkified.display);
+            let next_display = match next_math.as_ref() {
+                Some(m) => m.display.clone(),
+                None => next_linkified.display.clone(),
+            };
+            let display_changed = next_display != entry.display_text();
+            let force_reparse = was_streaming
                 && !is_streaming
-                && may_contain_markdown_table(&next_linkified.display);
+                && (may_contain_markdown_table(&next_display)
+                    || math::may_contain_latex_math(&next_display));
             entry.raw_content = raw_content.to_string();
             entry.is_streaming = is_streaming;
             entry.user_markdown = None;
             entry.linkified = next_linkified;
-            if display_changed || force_table_reparse {
+            entry.math_normalized = next_math;
+            if display_changed || force_reparse {
                 entry.applied_highlight_sig.clear();
-                let next_display = entry.linkified.display.clone();
                 entry.state.update(cx, |tv, cx| {
-                    if force_table_reparse {
+                    if force_reparse {
                         force_full_reparse_text_view(tv, &next_display, cx);
                     } else {
                         tv.set_text(&next_display, cx);
@@ -1642,7 +1713,11 @@ impl TranscriptTextViewCache {
 
         let linkified =
             linkify_annotation_anchors_markdown(raw_content, item_id, effective_anchor_max);
-        let initial_display = linkified.display.clone();
+        let math_normalized = math::normalize_latex_markdown(&linkified.display);
+        let initial_display = match math_normalized.as_ref() {
+            Some(m) => m.display.clone(),
+            None => linkified.display.clone(),
+        };
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1656,6 +1731,7 @@ impl TranscriptTextViewCache {
                 raw_content: raw_content.to_string(),
                 linkified,
                 user_markdown: None,
+                math_normalized,
                 is_streaming,
                 applied_highlight_sig: Vec::new(),
             },
@@ -1768,13 +1844,18 @@ impl TranscriptTextViewCache {
             let desired = desired.expect("non-empty signature implies desired list");
             let linkified = &entry.linkified;
             let user_markdown = entry.user_markdown.as_ref();
+            let math_normalized = entry.math_normalized.as_ref();
             let applied = entry.state.update(cx, |tv, cx| {
                 let rendered = tv.rendered_text();
                 let mut highlights = Vec::with_capacity(desired.len());
                 for (raw_range, _kind, color) in desired {
-                    let display_range = match user_markdown {
+                    let base_range = match user_markdown {
                         Some(umd) => umd.raw_to_display_range(raw_range.clone()),
                         None => linkified.raw_to_display_range(raw_range.clone()),
+                    };
+                    let display_range = match math_normalized {
+                        Some(mmd) => mmd.raw_to_display_range(base_range),
+                        None => base_range,
                     };
                     if let Some(rendered_range) = rendered.range_for_source(display_range) {
                         highlights.push(RangeHighlight::new(rendered_range, *color));
