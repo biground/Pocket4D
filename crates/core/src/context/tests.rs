@@ -619,8 +619,9 @@ fn wo160_pinned_facts_final_rendered_budget_overflow_and_revocation_never_blocke
         other => panic!("expected Rendered within 4096 B, got {other:?}"),
     }
 
-    // Adding a 3rd fact pushing final rendered bytes > 4096 B returns Overflow (never silently truncates).
-    let f3 = db
+    // P1-06: Adding a 3rd fact pushing final rendered bytes > 4096 B is rejected at write time
+    // inside `add_pinned_fact` transaction (rolling back cleanly without truncating).
+    let f3_err = db
         .add_pinned_fact(
             FactScopeKind::Thread,
             Some(&thread.id),
@@ -630,6 +631,25 @@ fn wo160_pinned_facts_final_rendered_budget_overflow_and_revocation_never_blocke
             None,
             None,
             now + 3,
+        )
+        .expect_err("write-time 4096 B budget gate must reject overflowing add_pinned_fact");
+    assert!(
+        f3_err.to_string().contains("超出上限"),
+        "unexpected write-time overflow error: {f3_err}"
+    );
+
+    // Seed a legacy/direct-SQL overflowing fact row to verify the renderer returns Overflow
+    // (never silently truncates) and that `revoke_pinned_fact` is NEVER blocked by budget!
+    let f3_id = "fact-legacy-overflow-3".to_string();
+    let f3_body = "C".repeat(600);
+    db.conn()
+        .execute(
+            "INSERT INTO pinned_facts (
+                fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, 'thread', ?2, NULL, 1, 'acceptance_criteria', ?3, ?4, NULL, NULL, 'active', NULL, ?5, ?5)",
+            rusqlite::params![&f3_id, &thread.id, &f3_body, f3_body.len() as i64, now + 3],
         )
         .unwrap();
     let set_over = db
@@ -649,7 +669,7 @@ fn wo160_pinned_facts_final_rendered_budget_overflow_and_revocation_never_blocke
     }
 
     // Revoking f3 succeeds even when set was over/at budget and brings rendered set back within 4096 B!
-    db.revoke_pinned_fact(&f3.fact_id, now + 4)
+    db.revoke_pinned_fact(&f3_id, now + 4)
         .expect("revocation must never fail due to budget");
     let set_after_revoke = db
         .compute_effective_context_set_for_thread(&thread.id, Vec::new())

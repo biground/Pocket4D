@@ -2653,7 +2653,7 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             now + 10,
         );
         assert!(exec_resp.success);
-        let exec_del_id = parse_tool_body(&exec_resp)["delegation_id"]
+        let exec_del_id = parse_tool_body(&exec_resp)["delegation"]["id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -2735,11 +2735,14 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
         assert!(r_inherit.success, "omitted workspace_id review must succeed");
         let inherit_body = parse_tool_body(&r_inherit);
         assert_eq!(
-            inherit_body["workspace_id"].as_str(),
+            inherit_body["delegation"]["workspace_id"].as_str(),
             Some(ws_b.id.as_str()),
             "P1-08: review delegation omitting workspace_id must inherit execution workspace_id"
         );
-        let rev_del_id = inherit_body["delegation_id"].as_str().unwrap().to_string();
+        let rev_del_id = inherit_body["delegation"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // 4. Targeting a non-execute (Review) delegation as `execution_delegation_id` MUST fail 400!
         let r_bad_route = execute_dynamic_tool_call(
@@ -3064,11 +3067,15 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             ver_cancel_id = ver2.verification_id;
         }
 
-        // Mock review Codex server tracking whether ANY `thread/start` or `turn/start` was sent!
+        // Mock review Codex server tracking whether ANY `thread/start` or `turn/start` was sent
+        // and holding `thread/start` briefly during Test 2 so `StopTurn` lands strictly BEFORE
+        // `CodexThreadPrepared` completes!
         let (c2s_r, c2s_w) = std::io::pipe().unwrap();
         let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
         let saw_dispatch_rpc = Arc::new(AtomicBool::new(false));
         let saw_dispatch_rpc_srv = Arc::clone(&saw_dispatch_rpc);
+        let release_thread_start = Arc::new(AtomicBool::new(false));
+        let release_thread_start_srv = Arc::clone(&release_thread_start);
         let srv_handle = std::thread::spawn(move || {
             let mut reader = BufReader::new(c2s_r);
             let mut line = String::new();
@@ -3084,14 +3091,30 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     saw_dispatch_rpc_srv.store(true, Ordering::SeqCst);
                 }
                 if let Some(id_val) = msg.get("id").cloned() {
-                    let result = match method {
-                        "initialize" => json!({}),
-                        "mcpServerStatus/list" => json!({ "data": [] }),
-                        _ => json!({}),
-                    };
-                    let resp = json!({"jsonrpc": "2.0", "id": id_val, "result": result});
-                    let _ = writeln!(s2c_w, "{resp}");
-                    let _ = s2c_w.flush();
+                    if method == "thread/start" {
+                        let hold_dl = Instant::now() + Duration::from_secs(2);
+                        while !release_thread_start_srv.load(Ordering::SeqCst)
+                            && Instant::now() < hold_dl
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": { "code": -32000, "message": "aborted by test" }
+                        });
+                        let _ = writeln!(s2c_w, "{resp}");
+                        let _ = s2c_w.flush();
+                    } else {
+                        let result = match method {
+                            "initialize" => json!({}),
+                            "mcpServerStatus/list" => json!({ "data": [] }),
+                            _ => json!({}),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id_val, "result": result});
+                        let _ = writeln!(s2c_w, "{resp}");
+                        let _ = s2c_w.flush();
+                    }
                 }
                 line.clear();
             }
@@ -3114,7 +3137,7 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
         handle
             .try_send(UiCommand::SubmitPrompt {
                 request_next_prompts: false,
-                workspace_id: ws_a_id,
+                workspace_id: ws_a_id.clone(),
                 thread_id: Some(rev_mismatch_tid),
                 content: "run review".into(),
                 harness: HarnessKind::Codex,
@@ -3141,8 +3164,34 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             "P1-08: mismatched cwd MUST block BEFORE thread/start or turn/start"
         );
 
-        // 2. P1-10: Active cancel (`UiCommand::StopTurn`) on `rev_cancel_tid` immediately settles
-        //    its pending verification as `unchecked`!
+        // 2. P1-10: Submit `rev_cancel_tid` so it enters `Running` with `pending_turn_launches`
+        //    in flight (BEFORE `CodexThreadPrepared` completes!), then send `UiCommand::StopTurn`
+        //    and verify `TurnStopped` immediately settles `ver_cancel_id` to `unchecked`!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_a_id,
+                thread_id: Some(rev_cancel_tid.clone()),
+                content: "start review then cancel".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl_sub = Instant::now() + Duration::from_secs(5);
+        let mut saw_cancel_submitted = false;
+        while Instant::now() < dl_sub {
+            if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event
+                && thread.id == rev_cancel_tid
+            {
+                saw_cancel_submitted = true;
+                break;
+            }
+        }
+        assert!(saw_cancel_submitted, "P1-10: rev_cancel_tid must enter Running via SubmitPrompt");
+
         handle
             .try_send(UiCommand::StopTurn {
                 thread_id: rev_cancel_tid.clone(),
@@ -3170,6 +3219,19 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             }
         }
         assert!(saw_cancel_settled, "P1-10: StopTurn must settle review thread");
+        // Verify `ver_cancel_id` was already finalized by `StopTurn` BEFORE releasing `thread/start`!
+        {
+            let db_mid = WorkbenchDb::open(&db_path).unwrap();
+            let v2_mid = db_mid
+                .get_delegation_verification(&ver_cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                v2_mid.verdict_status, "unchecked",
+                "P1-10: StopTurn must finalize pending verification to unchecked BEFORE CodexThreadPrepared returns"
+            );
+        }
+        release_thread_start.store(true, Ordering::SeqCst);
         handle.shutdown_sync();
         let _ = srv_handle.join();
 

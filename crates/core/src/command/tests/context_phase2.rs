@@ -1957,7 +1957,7 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
     {
         let (mut worker, thread, now) = agy::agy_worker_with_active_turn();
         let tid = thread.id.clone();
-        let (pipe_r, _pipe_w) = std::io::pipe().unwrap();
+        let (pipe_r, pipe_w) = std::io::pipe().unwrap();
         let client = AgyClient::from_io(pipe_r, std::io::sink());
         let instance_id = client.client_instance_id().to_string();
         worker.agy_clients.insert(tid.clone(), client);
@@ -2120,7 +2120,10 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
         );
 
         // Pre-accept disconnect on a fresh staged receipt -> `unknown` + delegation `UnknownDispatch`!
-        let (pipe_r2, _pipe_w2) = std::io::pipe().unwrap();
+        // Close `pipe_w` BEFORE replacing `client` in `agy_clients` so `AgyClient::drop`'s
+        // `reader_thread.join()` receives immediate EOF instead of blocking indefinitely!
+        drop(pipe_w);
+        let (pipe_r2, pipe_w2) = std::io::pipe().unwrap();
         let client2 = AgyClient::from_io(pipe_r2, std::io::sink());
         let inst2 = client2.client_instance_id().to_string();
         worker.agy_clients.insert(tid.clone(), client2);
@@ -2168,6 +2171,9 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
             )
             .unwrap();
         worker.bind_in_flight_agy_prompt_identity(&tid, &inst2, 5, now + 14);
+        // Close `pipe_w2` BEFORE `handle_agy_disconnect` invokes `client2.shutdown()` so
+        // `reader_thread.join()` observes immediate EOF and never deadlocks.
+        drop(pipe_w2);
         worker.handle_agy_disconnect(tid.clone(), "stdio eof".into(), Vec::new(), now + 15);
 
         let unk_rec = worker
@@ -3007,9 +3013,11 @@ fn wo160_gpt_r1_p1_03_startup_unknown_receipt_real_reconciliation() {
         FactReceiptState::Failed,
         "P1-03: dismissed Pi unknown receipt must transition to Failed"
     );
+    // By Delegation state-machine contract (`M4-02` / `WO-B`), `UnknownDispatch` without native
+    // acceptance evidence remains `UnknownDispatch` for auditability (never silently overwritten).
     assert_eq!(
         get_delegation(&db_check, &pi_del_id).unwrap().unwrap().phase,
-        DelegationPhase::Cancelled
+        DelegationPhase::UnknownDispatch
     );
     let pi_run_status: String = db_check
         .conn()
