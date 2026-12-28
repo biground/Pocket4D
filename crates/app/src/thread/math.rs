@@ -737,9 +737,10 @@ pub fn parse_latex_segments(text: &str) -> Vec<MathSegment> {
     out
 }
 
-/// Strips leading blockquote markers (`>`) and horizontal whitespace from a line.
-fn strip_blockquote_and_ws(line: &str) -> &str {
-    let mut rest = line.trim_end_matches([' ', '\t', '\r']);
+/// Strips leading blockquote markers (`>`) and leading horizontal whitespace while preserving
+/// trailing spaces (needed when checking list markers such as `"- "` right before a formula).
+fn strip_leading_blockquote_and_ws(line: &str) -> &str {
+    let mut rest = line;
     loop {
         let trimmed = rest.trim_start_matches([' ', '\t']);
         if let Some(after_gt) = trimmed.strip_prefix('>') {
@@ -748,6 +749,11 @@ fn strip_blockquote_and_ws(line: &str) -> &str {
             return trimmed;
         }
     }
+}
+
+/// Strips leading blockquote markers (`>`) and surrounding horizontal whitespace from a line.
+fn strip_blockquote_and_ws(line: &str) -> &str {
+    strip_leading_blockquote_and_ws(line).trim_end_matches([' ', '\t', '\r'])
 }
 
 /// Strips at most `max_depth` leading blockquote `>` prefixes from a continuation line without
@@ -866,7 +872,7 @@ fn is_inline_container_display_math(raw: &str, span: &MathSpan) -> bool {
         return true;
     }
 
-    let trimmed_prefix = strip_blockquote_and_ws(prefix_before_span);
+    let trimmed_prefix = strip_leading_blockquote_and_ws(prefix_before_span);
     starts_with_list_item_marker(trimmed_prefix)
 }
 
