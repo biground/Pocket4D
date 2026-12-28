@@ -756,7 +756,7 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
         .unwrap();
     assert!(matches!(
         crate::context::render_dynamic_context_block(&eff, MAX_PINNED_FACTS_BYTES),
-        crate::context::FactBlockRenderOutcome::Rendered(_)
+        crate::context::FactBlockRenderOutcome::Rendered { .. }
     ));
     // Separately verify the renderer itself reports exact `Overflow` metrics for an oversized set.
     let mut synthetic_eff = eff.clone();
@@ -2368,7 +2368,7 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
                     target_harness: HarnessKind::Agy,
                     target_model_id: None,
                     target_thinking_level: None,
-                    trigger_kind: HandoffTriggerKind::Manual,
+                    trigger_kind: HandoffTriggerKind::ManualSwitch,
                     handoff_mode: crate::model::HandoffMode::ResumeExisting,
                     resume_target_thread_id: Some(tid_a.clone()),
                     source_user_item_id: None,
@@ -2504,7 +2504,7 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
             let st = worker.long_session_states.entry(ctid.clone()).or_default();
             st.auto_compacting = true;
             st.phase = LongSessionPhase::Compacting {
-                usage_permille: Some(900),
+                usage_permille: 900,
             };
         }
         worker.compacting_threads.insert(ctid.clone());
@@ -2552,7 +2552,7 @@ fn wo160_gpt_r1_p1_01_02_04_05_06_07_production_chain_regressions() {
             let st = worker.long_session_states.entry(ctid.clone()).or_default();
             st.auto_compacting = true;
             st.phase = LongSessionPhase::Compacting {
-                usage_permille: Some(910),
+                usage_permille: 910,
             };
         }
         worker.compacting_threads.insert(ctid.clone());

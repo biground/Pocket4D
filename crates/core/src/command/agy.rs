@@ -1622,7 +1622,7 @@ impl CoreWorker {
             return;
         }
 
-        let setup_res: Result<(String, i64, Option<String>), (HarnessError, bool)> = (|| {
+        let setup_res: Result<(String, i64, String, Option<String>), (HarnessError, bool)> = (|| {
             let ensure = self
                 .ensure_agy_client_for_thread(
                     &thread.id,

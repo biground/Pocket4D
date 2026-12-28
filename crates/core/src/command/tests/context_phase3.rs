@@ -2634,20 +2634,10 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
             .create_thread(&ws_b.id, "exec-b", HarnessKind::Codex, None, None, None, now + 3)
             .unwrap();
 
-        let owner_caller = VerifiedToolCaller {
-            thread_id: parent_a.id.clone(),
-            workspace_id: ws_a.id.clone(),
-            harness: HarnessKind::Codex,
-            caller_principal: format!("codex:{}", parent_a.id),
-            capability_profile: CapabilityProfile::Standard,
-        };
-        let stranger_caller = VerifiedToolCaller {
-            thread_id: other_a.id.clone(),
-            workspace_id: ws_a.id.clone(),
-            harness: HarnessKind::Codex,
-            caller_principal: format!("codex:{}", other_a.id),
-            capability_profile: CapabilityProfile::Standard,
-        };
+        let owner_caller =
+            VerifiedToolCaller::for_codex(&parent_a.id, "nt-parent-a", &ws_a.id);
+        let stranger_caller =
+            VerifiedToolCaller::for_codex(&other_a.id, "nt-other-a", &ws_a.id);
 
         // Start & settle an Execute delegation in Project B owned by `owner_caller` (in Project A).
         let exec_resp = execute_dynamic_tool_call(
@@ -2887,7 +2877,8 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                     forked_from_thread_id: Some(rev_thr.id.clone()),
                     forked_from_item_seq: Some(1),
                     forked_from_title: rev_thr.title.clone(),
-                    fork_mode: crate::model::ForkMode::Excerpt,
+                    fork_mode: crate::model::ForkMode::ExcerptFallback,
+                    fallback_reason: None,
                 },
                 None,
                 None,
@@ -2918,7 +2909,8 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
                 forked_from_thread_id: Some(phantom_source.id.clone()),
                 forked_from_item_seq: Some(1),
                 forked_from_title: "phantom".into(),
-                fork_mode: crate::model::ForkMode::Excerpt,
+                fork_mode: crate::model::ForkMode::ExcerptFallback,
+                fallback_reason: None,
             },
             None,
             None,
@@ -3160,8 +3152,13 @@ fn wo160_gpt_r1_p1_08_09_10_cross_project_review_atomic_isolation_and_cancel_unc
         let mut saw_cancel_settled = false;
         while Instant::now() < dl2 {
             match wait_event(&handle, &mut guard).event {
-                CoreEvent::TurnStopped { thread_id, .. }
-                | CoreEvent::ThreadStateUpdated {
+                CoreEvent::TurnStopped { updated_thread, .. }
+                    if updated_thread.id == rev_cancel_tid =>
+                {
+                    saw_cancel_settled = true;
+                    break;
+                }
+                CoreEvent::ThreadStateUpdated {
                     thread_id,
                     state: ThreadRunState::Idle,
                     ..

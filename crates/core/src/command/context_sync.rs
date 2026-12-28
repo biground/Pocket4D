@@ -1476,6 +1476,7 @@ impl CoreWorker {
                     NativeAcceptanceEvidence::Pi {
                         session_id: sid,
                         session_file,
+                        rpc_command_id: rec.request_ref.clone(),
                     },
                 )
             }

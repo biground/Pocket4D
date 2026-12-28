@@ -3253,15 +3253,6 @@ impl WorkbenchDb {
         Ok(updated)
     }
 
-    /// Reads the active `pending` verification contract owned by `review_thread_id`, if any
-    /// (`WO-160` P1-08 pre-dispatch `cwd == execution_cwd` enforcement).
-    pub fn get_pending_verification_for_review_thread(
-        &self,
-        review_thread_id: &str,
-    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
-        find_pending_verification_for_review_thread_in_conn(&self.conn, review_thread_id)
-    }
-
     /// Finalizes a specific `pending` verification row by `verification_id` as `unchecked` (used
     /// when atomic review child thread creation fails before `review_thread_id` is bound, `P1-09`).
     pub fn finalize_verification_unchecked_by_id(
@@ -4020,7 +4011,7 @@ fn list_project_credential_guides_in_conn(
 /// Computes the live [`EffectiveContextSet`] for `thread_id` on an arbitrary connection or open
 /// transaction (`WO-160`, `T-18`, `P2-4`).
 pub(crate) fn inherit_pinned_facts_for_fork_in_tx(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     source_thread_id: &str,
     target_thread_id: &str,
     cutoff_seq: i64,
