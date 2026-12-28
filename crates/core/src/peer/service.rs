@@ -5,6 +5,7 @@
 //! and M7 cloud Relay WSS tunnels reuse this exact service and client without modification.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -32,6 +33,8 @@ use super::mtls::{
 };
 use super::policy::audit_remote_json_value;
 use super::relay_client::{RelayTlsConfig, open_relay_dial_stream_with_token};
+use super::runtime::classify_endpoint_transport;
+use crate::model::PeerTransportKind;
 use super::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
@@ -427,6 +430,156 @@ where
     }
 }
 
+/// Structured failure classification for single-shot `sb-pair/1` invite redemption (`WO-162`).
+///
+/// Strictly separates failures occurring *before* the redemption request begins transmitting over
+/// TLS (safe to fall back to the next direct endpoint or Relay) from failures *after* transmission
+/// starts (remote commit outcome is uncertain: MUST NOT blindly retry on another transport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerInviteRedeemError {
+    /// Local input or encoding failure before any network I/O.
+    InvalidInput(String),
+    /// TLS certificate pinning failure or Relay HTTP 401 auth rejection: fail fast, never fall back.
+    TrustRejected(String),
+    /// Transport or handshake failure BEFORE transmitting the redemption request frame:
+    /// safe to try the next endpoint or Relay tunnel.
+    PreSendTransport(String),
+    /// Transport/read/parse/timeout failure AFTER starting transmission of the redemption request:
+    /// remote host may have already redeemed the single-use invite; MUST NOT automatically retry.
+    PostSendUnknown(String),
+}
+
+impl fmt::Display for PeerInviteRedeemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid invite redeem input: {msg}"),
+            Self::TrustRejected(msg) => write!(f, "invite redeem trust rejected: {msg}"),
+            Self::PreSendTransport(msg) => write!(f, "invite redeem pre-send transport error: {msg}"),
+            Self::PostSendUnknown(msg) => write!(f, "invite redeem post-send unknown outcome: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PeerInviteRedeemError {}
+
+impl From<PeerInviteRedeemError> for PeerError {
+    fn from(value: PeerInviteRedeemError) -> Self {
+        match value {
+            PeerInviteRedeemError::InvalidInput(msg) => PeerError::InvalidInput(msg),
+            PeerInviteRedeemError::TrustRejected(msg) => PeerError::TrustRejected(msg),
+            PeerInviteRedeemError::PreSendTransport(msg)
+            | PeerInviteRedeemError::PostSendUnknown(msg) => PeerError::Io(msg),
+        }
+    }
+}
+
+/// Redeems a decoded `p4dpair2:` invite over an already-connected raw async stream `S`
+/// while explicitly distinguishing pre-send vs post-send failures and updating `request_sent`
+/// immediately before writing the redemption frame (`WO-162`).
+pub async fn redeem_peer_invite_over_stream_detailed<S>(
+    identity: &HostIdentity,
+    invite: &PairingV2Payload,
+    device_name: &str,
+    raw_stream: S,
+    request_sent: Option<&AtomicBool>,
+) -> Result<PeerInviteRedeemResponse, PeerInviteRedeemError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let display_name = device_name.trim();
+    if display_name.is_empty() {
+        return Err(PeerInviteRedeemError::InvalidInput(
+            "device_name must not be empty".into(),
+        ));
+    }
+    let config = Arc::new(
+        build_pair_enrollment_client_config(identity, &invite.issuer_host_id, &invite.issuer_fp)
+            .map_err(|err| PeerInviteRedeemError::InvalidInput(err.to_string()))?,
+    );
+    let connector = TlsConnector::from(config);
+    let server_name = peer_server_name(&invite.issuer_host_id)
+        .map_err(|err| PeerInviteRedeemError::InvalidInput(err.to_string()))?;
+    let secret_b64 = encode_pairing_secret_b64(&invite.secret)
+        .map_err(|err| PeerInviteRedeemError::InvalidInput(err.to_string()))?;
+
+    let req = PeerInviteRedeemRequest {
+        invite_id: invite.invite_id.clone(),
+        secret_b64,
+        peer_display_name: display_name.to_string(),
+    };
+    let req_bytes = serde_json::to_vec(&req).map_err(|err| {
+        PeerInviteRedeemError::InvalidInput(format!("encode enrollment JSON frame: {err}"))
+    })?;
+    if req_bytes.is_empty() || req_bytes.len() > PAIR_ENROLLMENT_MAX_FRAME_BYTES {
+        return Err(PeerInviteRedeemError::InvalidInput(format!(
+            "enrollment request frame length {} out of bounds (1..={PAIR_ENROLLMENT_MAX_FRAME_BYTES})",
+            req_bytes.len()
+        )));
+    }
+    let req_len_buf = (req_bytes.len() as u32).to_be_bytes();
+
+    // Phase 1: TLS 1.3 handshake (`sb-pair/1`). Failures here occur strictly BEFORE sending the
+    // single-use invite secret.
+    let mut tls = tokio::time::timeout(PAIR_ENROLLMENT_TIMEOUT, connector.connect(server_name, raw_stream))
+        .await
+        .map_err(|_| {
+            PeerInviteRedeemError::PreSendTransport("sb-pair/1 TLS handshake timed out".into())
+        })?
+        .map_err(|err| {
+            let is_tls_error = err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some();
+            if is_tls_error {
+                PeerInviteRedeemError::TrustRejected(format!(
+                    "sb-pair/1 TLS handshake failed: {err}"
+                ))
+            } else {
+                PeerInviteRedeemError::PreSendTransport(format!(
+                    "sb-pair/1 transport failed during handshake: {err}"
+                ))
+            }
+        })?;
+
+    // Phase 2: Mark request as transmitted immediately before writing bytes onto the TLS stream.
+    // Any I/O, timeout, or decode failure from this point onward has uncertain remote commit state.
+    if let Some(flag) = request_sent {
+        flag.store(true, Ordering::Release);
+    }
+
+    tokio::time::timeout(PAIR_ENROLLMENT_TIMEOUT, async {
+        tls.write_all(&req_len_buf).await.map_err(|err| {
+            PeerInviteRedeemError::PostSendUnknown(format!(
+                "write enrollment frame length failed: {err}"
+            ))
+        })?;
+        tls.write_all(&req_bytes).await.map_err(|err| {
+            PeerInviteRedeemError::PostSendUnknown(format!(
+                "write enrollment frame body failed: {err}"
+            ))
+        })?;
+        tls.flush().await.map_err(|err| {
+            PeerInviteRedeemError::PostSendUnknown(format!("flush enrollment frame failed: {err}"))
+        })?;
+        let resp: PeerInviteRedeemResponse =
+            read_bounded_json_frame(&mut tls, PAIR_ENROLLMENT_MAX_FRAME_BYTES)
+                .await
+                .map_err(|err| {
+                    PeerInviteRedeemError::PostSendUnknown(format!(
+                        "reading enrollment response after send failed: {err}"
+                    ))
+                })?;
+        let _ = tls.shutdown().await;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| {
+        PeerInviteRedeemError::PostSendUnknown(
+            "sb-pair/1 enrollment response timed out after request send".into(),
+        )
+    })?
+}
+
 /// Redeems a decoded `p4dpair2:` invite over an already-connected raw async stream `S`
 /// (direct TCP or WSS `p4d-relay` `WsOpaqueStream`) using the `sb-pair/1` TLS 1.3 handshake (`WO-130`).
 pub async fn redeem_peer_invite_over_stream<S>(
@@ -438,47 +591,111 @@ pub async fn redeem_peer_invite_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let display_name = device_name.trim();
-    if display_name.is_empty() {
-        return Err(PeerError::InvalidInput(
-            "device_name must not be empty".into(),
-        ));
-    }
-    let config = Arc::new(build_pair_enrollment_client_config(
-        identity,
-        &invite.issuer_host_id,
-        &invite.issuer_fp,
-    )?);
-    let connector = TlsConnector::from(config);
-    let server_name = peer_server_name(&invite.issuer_host_id)?;
-    let secret_b64 = encode_pairing_secret_b64(&invite.secret)?;
+    redeem_peer_invite_over_stream_detailed(identity, invite, device_name, raw_stream, None)
+        .await
+        .map_err(PeerError::from)
+}
 
-    tokio::time::timeout(PAIR_ENROLLMENT_TIMEOUT, async {
-        let mut tls = connector.connect(server_name, raw_stream).await.map_err(|err| {
-            let is_tls_error = err
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                .is_some();
-            if is_tls_error {
-                PeerError::TrustRejected(format!("sb-pair/1 TLS handshake failed: {err}"))
-            } else {
-                PeerError::Io(format!("sb-pair/1 transport failed during handshake: {err}"))
+/// Redeems a decoded `p4dpair2:` invite over TLS (`sb-pair/1`), trying direct TCP endpoints first
+/// (unless `disable_direct == true`) and falling back to `invite.relay_url` ONLY on pre-send
+/// transport failures (`WO-162`).
+///
+/// Never retries across channels after `TrustRejected` or `PostSendUnknown`.
+pub async fn redeem_peer_invite_over_tls_detailed(
+    identity: &HostIdentity,
+    invite: &PairingV2Payload,
+    device_name: &str,
+    relay_tls: &RelayTlsConfig,
+    relay_auth_token: Option<&str>,
+    disable_direct: bool,
+    request_sent: Option<&AtomicBool>,
+) -> Result<(PeerInviteRedeemResponse, PeerTransportKind), PeerInviteRedeemError> {
+    let mut last_direct_err: Option<PeerInviteRedeemError> = None;
+
+    if !disable_direct {
+        for ep in &invite.endpoints {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        })?;
+            let tcp = match tokio::time::timeout(
+                PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT,
+                TcpStream::connect(trimmed),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    last_direct_err = Some(PeerInviteRedeemError::PreSendTransport(format!(
+                        "connect to invite endpoint '{trimmed}' failed: {err}"
+                    )));
+                    continue;
+                }
+                Err(_) => {
+                    last_direct_err = Some(PeerInviteRedeemError::PreSendTransport(format!(
+                        "connect to invite endpoint '{trimmed}' timed out"
+                    )));
+                    continue;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            match redeem_peer_invite_over_stream_detailed(
+                identity,
+                invite,
+                device_name,
+                tcp,
+                request_sent,
+            )
+            .await
+            {
+                Ok(resp) => return Ok((resp, classify_endpoint_transport(trimmed))),
+                Err(err @ PeerInviteRedeemError::TrustRejected(_))
+                | Err(err @ PeerInviteRedeemError::PostSendUnknown(_))
+                | Err(err @ PeerInviteRedeemError::InvalidInput(_)) => return Err(err),
+                Err(err @ PeerInviteRedeemError::PreSendTransport(_)) => {
+                    last_direct_err = Some(err);
+                }
+            }
+        }
+    }
 
-        let req = PeerInviteRedeemRequest {
-            invite_id: invite.invite_id.clone(),
-            secret_b64,
-            peer_display_name: display_name.to_string(),
-        };
-        write_bounded_json_frame(&mut tls, &req, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;
-        let resp: PeerInviteRedeemResponse =
-            read_bounded_json_frame(&mut tls, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;
-        let _ = tls.shutdown().await;
-        Ok(resp)
-    })
-    .await
-    .map_err(|_| PeerError::Io("sb-pair/1 enrollment request timed out".into()))?
+    if let Some(relay_url) = invite
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let stream = open_relay_dial_stream_with_token(
+            relay_url,
+            &invite.issuer_host_id,
+            relay_tls,
+            relay_auth_token,
+        )
+        .await
+        .map_err(|err| match err {
+            PeerError::TrustRejected(msg) => PeerInviteRedeemError::TrustRejected(msg),
+            PeerError::InvalidInput(msg) => PeerInviteRedeemError::InvalidInput(msg),
+            other => PeerInviteRedeemError::PreSendTransport(other.to_string()),
+        })?;
+        let resp = redeem_peer_invite_over_stream_detailed(
+            identity,
+            invite,
+            device_name,
+            stream,
+            request_sent,
+        )
+        .await?;
+        return Ok((resp, PeerTransportKind::Relay));
+    }
+
+    if let Some(err) = last_direct_err {
+        return Err(err);
+    }
+
+    Err(PeerInviteRedeemError::PreSendTransport(format!(
+        "invite '{}' has no reachable endpoints or relay_url",
+        invite.invite_id
+    )))
 }
 
 /// Redeems a decoded `p4dpair2:` invite over TLS (`sb-pair/1`), trying direct TCP endpoints first
@@ -503,65 +720,18 @@ pub async fn redeem_peer_invite_over_tls_with_relay_token(
     relay_tls: &RelayTlsConfig,
     relay_auth_token: Option<&str>,
 ) -> Result<PeerInviteRedeemResponse, PeerError> {
-    let mut last_direct_err: Option<PeerError> = None;
-
-    for ep in &invite.endpoints {
-        let trimmed = ep.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let tcp = match tokio::time::timeout(
-            PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT,
-            TcpStream::connect(trimmed),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                last_direct_err = Some(PeerError::Io(format!(
-                    "connect to invite endpoint '{trimmed}' failed: {err}"
-                )));
-                continue;
-            }
-            Err(_) => {
-                last_direct_err = Some(PeerError::Io(format!(
-                    "connect to invite endpoint '{trimmed}' timed out"
-                )));
-                continue;
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        match redeem_peer_invite_over_stream(identity, invite, device_name, tcp).await {
-            Ok(resp) => return Ok(resp),
-            Err(err @ PeerError::TrustRejected(_)) => return Err(err),
-            Err(err) => last_direct_err = Some(err),
-        }
-    }
-
-    if let Some(relay_url) = invite
-        .relay_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let stream = open_relay_dial_stream_with_token(
-            relay_url,
-            &invite.issuer_host_id,
-            relay_tls,
-            relay_auth_token,
-        )
-        .await?;
-        return redeem_peer_invite_over_stream(identity, invite, device_name, stream).await;
-    }
-
-    if let Some(err) = last_direct_err {
-        return Err(err);
-    }
-
-    Err(PeerError::Io(format!(
-        "invite '{}' has no reachable endpoints or relay_url",
-        invite.invite_id
-    )))
+    let (resp, _) = redeem_peer_invite_over_tls_detailed(
+        identity,
+        invite,
+        device_name,
+        relay_tls,
+        relay_auth_token,
+        false,
+        None,
+    )
+    .await
+    .map_err(PeerError::from)?;
+    Ok(resp)
 }
 
 /// Performs an ALPN-routed TLS 1.3 server handshake over any generic async stream `S`

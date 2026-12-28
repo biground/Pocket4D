@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit_assets::IconName;
-use workbench_core::command::CoreEvent;
+use workbench_core::command::{CoreEvent, PermissionedPairingOutcome};
 use workbench_core::context::{
     CredentialGuideSummary, GlobalDelegationRoutes, PinnedFact,
 };
@@ -15,7 +15,8 @@ use workbench_core::model::{
 };
 use workbench_core::peer::grant::{PeerPermissionGrant, decode_pairing_v2_code};
 use workbench_core::peer::{
-    HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
+    HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RemoteCapabilitiesResponse,
+    SharedWorkspaceRecord, sha256_hex,
 };
 use workbench_core::store::ProjectContextProfileRecord;
 use workbench_core::theme::ThemeMode;
@@ -436,6 +437,161 @@ pub struct PeerHostStatusSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Active outbound `p4dpair2:` enrollment attempt tracked by Settings (`WO-162`).
+///
+/// Stores only a SHA-256 hash of the submitted pairing code so neither the raw code nor its
+/// embedded secret ever appears in state structs or `Debug` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairingAttempt {
+    pub request_id: String,
+    pub submitted_code_hash: String,
+    pub issuer_host_id: String,
+    pub issuer_display_name: String,
+}
+
+/// Pure UI effects produced when a [`CoreEvent::PermissionedPairingFinished`] arrives (`WO-162`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingFinishedUiEffect {
+    /// `false` when `request_id` belongs to a stale/superseded attempt and must be ignored.
+    pub matched: bool,
+    /// `true` ONLY on success when the input box still holds the exact submitted pairing code.
+    pub should_clear_input: bool,
+    /// `(is_error, user_message)` for inline feedback and Toast when `matched == true`.
+    pub feedback: Option<(bool, String)>,
+}
+
+/// Pure state machine governing the Settings "连接远程主机" `p4dpair2:` consume flow (`WO-162`).
+///
+/// Guarantees:
+/// - Duplicate button clicks and Enter presses are rejected while an attempt is in flight.
+/// - Late results carrying an older `request_id` never clear newer user input or overwrite state.
+/// - On success, input is cleared only if the user has not already pasted a newer code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairingConsumeController {
+    next_seq: u64,
+    active: Option<PendingPairingAttempt>,
+    last_error: Option<String>,
+}
+
+impl PairingConsumeController {
+    pub fn active(&self) -> Option<&PendingPairingAttempt> {
+        self.active.as_ref()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn clear_error_on_edit(&mut self) {
+        self.last_error = None;
+    }
+
+    pub fn set_preflight_error(&mut self, message: String) {
+        self.last_error = Some(message);
+    }
+
+    pub fn begin_v2_attempt(
+        &mut self,
+        raw_code: &str,
+        issuer_host_id: String,
+        issuer_display_name: String,
+    ) -> Option<String> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let request_id = format!("settings-pairv2-{}", self.next_seq);
+        self.active = Some(PendingPairingAttempt {
+            request_id: request_id.clone(),
+            submitted_code_hash: sha256_hex(raw_code.trim().as_bytes()),
+            issuer_host_id,
+            issuer_display_name,
+        });
+        self.last_error = None;
+        Some(request_id)
+    }
+
+    pub fn on_dispatch_failed(&mut self, request_id: &str, message: String) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|attempt| attempt.request_id == request_id)
+        {
+            self.active = None;
+            self.last_error = Some(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_finished(
+        &mut self,
+        request_id: &str,
+        outcome: &PermissionedPairingOutcome,
+        current_input_raw: &str,
+    ) -> PairingFinishedUiEffect {
+        let matches_active = self
+            .active
+            .as_ref()
+            .is_some_and(|attempt| attempt.request_id == request_id);
+        if !matches_active {
+            return PairingFinishedUiEffect {
+                matched: false,
+                should_clear_input: false,
+                feedback: None,
+            };
+        }
+
+        let attempt = self.active.take().expect("checked active match");
+        match outcome {
+            PermissionedPairingOutcome::Succeeded { peer, .. } => {
+                let current_hash = sha256_hex(current_input_raw.trim().as_bytes());
+                let should_clear_input = current_hash == attempt.submitted_code_hash;
+                self.last_error = None;
+                PairingFinishedUiEffect {
+                    matched: true,
+                    should_clear_input,
+                    feedback: Some((
+                        false,
+                        format!(
+                            "已配对远程主机「{}」，正在建立加密连接并探测在线状态…",
+                            peer.display_name
+                        ),
+                    )),
+                }
+            }
+            PermissionedPairingOutcome::Cancelled {
+                request_already_sent,
+                message,
+            } => {
+                self.last_error = if *request_already_sent {
+                    Some(message.clone())
+                } else {
+                    None
+                };
+                PairingFinishedUiEffect {
+                    matched: true,
+                    should_clear_input: false,
+                    feedback: Some((*request_already_sent, message.clone())),
+                }
+            }
+            PermissionedPairingOutcome::Failed { message, .. } => {
+                self.last_error = Some(message.clone());
+                PairingFinishedUiEffect {
+                    matched: true,
+                    should_clear_input: false,
+                    feedback: Some((true, message.clone())),
+                }
+            }
+        }
+    }
+}
+
 pub const WORKSPACE_HARNESS_PREFS_FILE: &str = "workspace-harness-preferences.txt";
 
 /// Resolves the sidecar preference file storing per-workspace default Harness overrides alongside `db_path`.
@@ -612,6 +768,7 @@ pub struct SettingsSnapshot {
     pub local_host_identity: Option<HostIdentitySummary>,
     pub paired_peers: Vec<PairedPeerRecord>,
     pub peer_grants: Vec<PeerPermissionGrant>,
+    pub remote_capabilities: BTreeMap<String, RemoteCapabilitiesResponse>,
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub peer_statuses: BTreeMap<String, PeerHostStatusSnapshot>,
     pub peer_relay_url: Option<String>,
@@ -649,6 +806,7 @@ impl SettingsSnapshot {
             local_host_identity: None,
             paired_peers: Vec::new(),
             peer_grants: Vec::new(),
+            remote_capabilities: BTreeMap::new(),
             generated_permissioned_invite: None,
             peer_statuses: BTreeMap::new(),
             peer_relay_url: None,
@@ -679,6 +837,7 @@ impl SettingsSnapshot {
                 .or_insert_with(|| store.process_reclaim_for(harness));
         }
         let mut peer_statuses = BTreeMap::new();
+        let mut remote_capabilities = BTreeMap::new();
         for peer in &store.paired_peers {
             let last_error = store
                 .remote_host_states
@@ -692,6 +851,19 @@ impl SettingsSnapshot {
                     last_error,
                 },
             );
+            if let Some(caps) = store
+                .remote_capabilities_cache
+                .get(&(peer.host_id.clone(), String::new()))
+                .or_else(|| {
+                    store
+                        .remote_capabilities_cache
+                        .iter()
+                        .find(|((h, _), _)| h == &peer.host_id)
+                        .map(|(_, c)| c)
+                })
+            {
+                remote_capabilities.insert(peer.host_id.clone(), caps.clone());
+            }
         }
         let available_models = store.available_models.clone();
         let models_by_harness = group_models_by_harness(&available_models);
@@ -708,6 +880,7 @@ impl SettingsSnapshot {
             local_host_identity: store.local_host_identity.clone(),
             paired_peers: store.paired_peers.clone(),
             peer_grants: Vec::new(),
+            remote_capabilities,
             generated_permissioned_invite: None,
             peer_statuses,
             peer_relay_url: store.peer_relay_url.clone(),
@@ -732,6 +905,10 @@ impl SettingsSnapshot {
 
     pub fn peer_grant_for(&self, peer_id: &str) -> Option<&PeerPermissionGrant> {
         self.peer_grants.iter().find(|g| g.peer_id == peer_id)
+    }
+
+    pub fn remote_capabilities_for(&self, host_id: &str) -> Option<&RemoteCapabilitiesResponse> {
+        self.remote_capabilities.get(host_id)
     }
 
     pub fn models_for_harness(&self, harness: HarnessKind) -> Vec<ModelOption> {
@@ -903,6 +1080,8 @@ impl SettingsSnapshot {
             } => {
                 self.peer_statuses
                     .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
+                self.remote_capabilities
+                    .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
                 self.paired_peers = peers;
                 // Keep any unredeemed local v2 invite intact (an outbound v1 pairing also emits
                 // `PeerPaired`); matching v2 redemption is cleared in `PeerGrantUpdated` (`P1-R5-01`).
@@ -910,8 +1089,25 @@ impl SettingsSnapshot {
                 out.lock_feedback_keys.push(peer_host_id);
                 out.changed = true;
             }
+            SettingsEvent::PermissionedPairingFinished {
+                request_id,
+                outcome,
+            } => {
+                out.permissioned_pairing_finished = Some((request_id, outcome));
+                out.changed = true;
+            }
+            SettingsEvent::RemoteCapabilitiesLoaded(caps) => {
+                if caps.shared_workspace_id.is_none()
+                    || !self.remote_capabilities.contains_key(&caps.host_id)
+                {
+                    self.remote_capabilities.insert(caps.host_id.clone(), caps);
+                    out.changed = true;
+                }
+            }
             SettingsEvent::PairedPeersUpdated(peers) => {
                 self.peer_statuses
+                    .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
+                self.remote_capabilities
                     .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
                 self.paired_peers = peers;
                 out.changed = true;
@@ -1120,6 +1316,7 @@ pub struct SettingsEventApplyResult {
     pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub cancelled_invite_id: Option<String>,
     pub peer_paired_host_id: Option<String>,
+    pub permissioned_pairing_finished: Option<(String, PermissionedPairingOutcome)>,
     pub peer_grants_loaded: bool,
     pub updated_peer_grant: Option<PeerPermissionGrant>,
     pub revoked_peer_grant_id: Option<String>,
@@ -1164,6 +1361,11 @@ pub enum SettingsEvent {
         peer_host_id: String,
         peers: Vec<PairedPeerRecord>,
     },
+    PermissionedPairingFinished {
+        request_id: String,
+        outcome: PermissionedPairingOutcome,
+    },
+    RemoteCapabilitiesLoaded(RemoteCapabilitiesResponse),
     PairedPeersUpdated(Vec<PairedPeerRecord>),
     PeerHostStatusUpdated {
         host_id: String,
@@ -1242,6 +1444,9 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::PeerGrantUpdated { .. }
         | CoreEvent::PeerGrantRevoked { .. }
         | CoreEvent::PeerPaired { .. }
+        | CoreEvent::PermissionedPairingFinished { .. }
+        | CoreEvent::PeerHostStatusUpdated { .. }
+        | CoreEvent::RemoteCapabilitiesLoaded(_)
         | CoreEvent::PairedPeersLoaded(_)
         | CoreEvent::PairedPeerRevocationUpdated { .. }
         | CoreEvent::PairedPeerRemoved { .. }
@@ -1279,6 +1484,9 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "RevokePeerGrant"
                     | "ListPeerGrants"
                     | "ConsumePairingCode"
+                    | "ConsumePermissionedPairingCode"
+                    | "CancelPairingAttempt"
+                    | "ProbePairedPeer"
                     | "SetPairedPeerRevoked"
                     | "RemovePairedPeer"
                     | "SetSharedWorkspaceEnabled"
@@ -1391,6 +1599,26 @@ pub fn filter_core_event_for_settings(
             peer_host_id: peer.host_id.clone(),
             peers: peers.clone(),
         }),
+        CoreEvent::PermissionedPairingFinished {
+            request_id,
+            outcome,
+            ..
+        } => Some(SettingsEvent::PermissionedPairingFinished {
+            request_id: request_id.clone(),
+            outcome: outcome.clone(),
+        }),
+        CoreEvent::PeerHostStatusUpdated {
+            host_id,
+            status,
+            last_error,
+        } => Some(SettingsEvent::PeerHostStatusUpdated {
+            host_id: host_id.clone(),
+            status: *status,
+            last_error: last_error.clone(),
+        }),
+        CoreEvent::RemoteCapabilitiesLoaded(caps) => {
+            Some(SettingsEvent::RemoteCapabilitiesLoaded(caps.clone()))
+        }
         CoreEvent::PairedPeersLoaded(peers)
         | CoreEvent::PairedPeerRevocationUpdated { peers, .. }
         | CoreEvent::PairedPeerRemoved { peers, .. } => {
@@ -2769,5 +2997,190 @@ mod tests {
             .expect("SetPeerRelayConfig error must forward");
         let err_outcome = snap.apply_event(settings_err);
         assert!(err_outcome.failed_relay_submit);
+    }
+
+    #[test]
+    fn wo162_pairing_consume_controller_dedup_request_id_and_input_clear_guard() {
+        let mut ctrl = PairingConsumeController::default();
+        assert!(!ctrl.is_pending());
+
+        let code_v2_a = "p4dpair2:secret_payload_alpha_should_never_leak";
+        let code_v2_b = "p4dpair2:secret_payload_beta_newer_paste";
+
+        // 1. Starting a v2 attempt marks pending, blocks duplicates, and never stores raw secret.
+        let req1 = ctrl
+            .begin_v2_attempt(code_v2_a, "wb-host-a".into(), "Host Alpha".into())
+            .expect("first attempt starts");
+        assert!(ctrl.is_pending());
+        assert!(
+            ctrl.begin_v2_attempt(code_v2_a, "wb-host-a".into(), "Host Alpha".into())
+                .is_none(),
+            "duplicate click/Enter while pending must be rejected"
+        );
+        let debug_repr = format!("{ctrl:?}");
+        assert!(
+            !debug_repr.contains("secret_payload_alpha"),
+            "PairingConsumeController Debug must never leak raw pairing code"
+        );
+
+        let peer = PairedPeerRecord {
+            host_id: "wb-host-a".into(),
+            display_name: "Host Alpha".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            paired_at_ms: 100,
+            revoked: false,
+            updated_at_ms: 100,
+        };
+        let ok_outcome = PermissionedPairingOutcome::Succeeded {
+            peer: peer.clone(),
+            grant_version: 1,
+            transport: PeerTransportKind::Direct,
+        };
+
+        // 2. Late result with mismatched request_id MUST be ignored and keep active state intact.
+        let stale = ctrl.on_finished("settings-pairv2-stale-999", &ok_outcome, code_v2_a);
+        assert!(!stale.matched);
+        assert!(!stale.should_clear_input);
+        assert!(stale.feedback.is_none());
+        assert!(ctrl.is_pending());
+
+        // 3. Matching success when user has already pasted a newer code MUST NOT wipe the newer code.
+        let eff_keep = ctrl.on_finished(&req1, &ok_outcome, code_v2_b);
+        assert!(eff_keep.matched);
+        assert!(!eff_keep.should_clear_input);
+        assert!(!ctrl.is_pending());
+        assert!(ctrl.last_error().is_none());
+
+        // 4. Matching success when input still equals the submitted code clears the input cleanly.
+        let req2 = ctrl
+            .begin_v2_attempt(code_v2_b, "wb-host-a".into(), "Host Alpha".into())
+            .expect("second attempt starts");
+        let eff_clear = ctrl.on_finished(&req2, &ok_outcome, &format!("  {code_v2_b}  "));
+        assert!(eff_clear.matched);
+        assert!(eff_clear.should_clear_input);
+        assert!(matches!(eff_clear.feedback, Some((false, _))));
+
+        // 5. Failed attempt restores interactivity, sets inline error, and user edit clears it.
+        let req3 = ctrl
+            .begin_v2_attempt(code_v2_a, "wb-host-a".into(), "Host Alpha".into())
+            .expect("third attempt starts");
+        let fail_outcome = PermissionedPairingOutcome::Failed {
+            error_code: "invite_already_redeemed".into(),
+            message: "邀请已失效或已兑换，请向对方重新生成".into(),
+            outcome_uncertain: false,
+        };
+        let eff_fail = ctrl.on_finished(&req3, &fail_outcome, code_v2_a);
+        assert!(eff_fail.matched);
+        assert!(!eff_fail.should_clear_input);
+        assert!(!ctrl.is_pending());
+        assert_eq!(
+            ctrl.last_error(),
+            Some("邀请已失效或已兑换，请向对方重新生成")
+        );
+        ctrl.clear_error_on_edit();
+        assert!(ctrl.last_error().is_none());
+
+        // 6. Cancellation distinguishes pre-send clean cancel vs post-send warning.
+        let req4 = ctrl
+            .begin_v2_attempt(code_v2_a, "wb-host-a".into(), "Host Alpha".into())
+            .expect("fourth attempt starts");
+        let cancel_post = PermissionedPairingOutcome::Cancelled {
+            request_already_sent: true,
+            message: "兑换请求已发送，取消等待不会回滚对方已提交的配对".into(),
+        };
+        let eff_cancel = ctrl.on_finished(&req4, &cancel_post, code_v2_a);
+        assert!(eff_cancel.matched);
+        assert!(matches!(eff_cancel.feedback, Some((true, _))));
+        assert!(ctrl.last_error().is_some());
+    }
+
+    #[test]
+    fn wo162_settings_event_forwarding_online_without_list_threads_and_store_roundtrip() {
+        use workbench_core::peer::PeerCapabilities;
+
+        let mut store = WorkbenchStore::empty_for_persistence();
+        let peer = PairedPeerRecord {
+            host_id: "wb-remote-nolt".into(),
+            display_name: "Studio Host".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.0.22:41234".into()],
+            relay_url: Some("wss://relay.example.com".into()),
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        };
+
+        // 1. PermissionedPairingFinished, PeerHostStatusUpdated, and RemoteCapabilitiesLoaded all forward.
+        let finish_ev = CoreEvent::PermissionedPairingFinished {
+            request_id: "settings-pairv2-1".into(),
+            invite_id: Some("inv-1".into()),
+            issuer_host_id: Some(peer.host_id.clone()),
+            outcome: PermissionedPairingOutcome::Succeeded {
+                peer: peer.clone(),
+                grant_version: 1,
+                transport: PeerTransportKind::Relay,
+            },
+        };
+        assert!(should_forward_core_event(&finish_ev));
+        let mapped_finish = filter_core_event_for_settings(&finish_ev, &store, ThemeMode::Dark)
+            .expect("PermissionedPairingFinished forwards");
+
+        let mut caps_no_lt = PeerCapabilities::none();
+        caps_no_lt.allow_read_files = true;
+        let caps_resp = RemoteCapabilitiesResponse {
+            host_id: peer.host_id.clone(),
+            shared_workspace_id: None,
+            harnesses: vec![HarnessKind::Codex],
+            models_by_harness: BTreeMap::from([(HarnessKind::Codex, vec!["gpt-5.4".into()])]),
+            capabilities: caps_no_lt,
+            features: Vec::new(),
+        };
+        let caps_ev = CoreEvent::RemoteCapabilitiesLoaded(caps_resp.clone());
+        assert!(should_forward_core_event(&caps_ev));
+        let mapped_caps = filter_core_event_for_settings(&caps_ev, &store, ThemeMode::Dark)
+            .expect("RemoteCapabilitiesLoaded forwards");
+
+        let status_ev = CoreEvent::PeerHostStatusUpdated {
+            host_id: peer.host_id.clone(),
+            status: PeerConnectionStatus::Online,
+            last_error: None,
+        };
+        assert!(should_forward_core_event(&status_ev));
+        let mapped_status = filter_core_event_for_settings(&status_ev, &store, ThemeMode::Dark)
+            .expect("PeerHostStatusUpdated forwards");
+
+        // 2. Apply events to both SettingsSnapshot and WorkbenchStore and verify Online without ListThreads.
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        let _ = snap.apply_event(SettingsEvent::PeerPaired {
+            peer_host_id: peer.host_id.clone(),
+            peers: vec![peer.clone()],
+        });
+        let finish_out = snap.apply_event(mapped_finish);
+        assert!(finish_out.permissioned_pairing_finished.is_some());
+        let caps_out = snap.apply_event(mapped_caps);
+        assert!(caps_out.changed);
+        let status_out = snap.apply_event(mapped_status);
+        assert!(status_out.changed);
+        assert_eq!(snap.peer_status_for(&peer), PeerConnectionStatus::Online);
+        assert_eq!(snap.peer_last_error_for(&peer.host_id), None);
+        assert!(
+            snap.remote_capabilities_for(&peer.host_id)
+                .is_some_and(|c| !c.capabilities.allow_list_threads && c.capabilities.allow_read_files)
+        );
+
+        // 3. Main window store round-trip: closing & reopening Settings preserves Online + capabilities.
+        store.set_paired_peers(vec![peer.clone()]);
+        store.apply_remote_capabilities_loaded(caps_resp);
+        store.apply_peer_host_status_updated(&peer.host_id, PeerConnectionStatus::Online, None);
+        let reopened = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert_eq!(reopened.peer_status_for(&peer), PeerConnectionStatus::Online);
+        assert_eq!(reopened.peer_last_error_for(&peer.host_id), None);
+        assert!(
+            reopened
+                .remote_capabilities_for(&peer.host_id)
+                .is_some_and(|c| !c.capabilities.allow_list_threads)
+        );
     }
 }

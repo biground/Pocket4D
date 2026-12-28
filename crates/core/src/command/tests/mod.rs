@@ -12,6 +12,7 @@ mod prediction;
 mod runtime;
 mod stall_check;
 mod v3_19_fork;
+mod wo162_p4dpair2;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

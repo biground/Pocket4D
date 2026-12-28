@@ -2,6 +2,7 @@
 //! for [`super::CoreRuntime`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +33,8 @@ use crate::model::{
     InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
     LocalSessionScanRoots, LocalSessionScanSummary, LongSessionPhase, LongSessionPolicyConfig,
     ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
-    PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer,
+    PeerConnectionStatus, PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate,
+    QuestionPromptAnswer,
     QuotaRecoveredBannerState, QuotaWindowUsageSample, RateLimitNoticeState,
     SequencedTranscriptItem, SessionUsageSnapshot, SlashPromptTemplate, StitchedEpisodeData,
     StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadHandoffEdge,
@@ -47,6 +49,65 @@ use crate::peer::{
     RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
+
+/// Opaque wrapper around a raw pairing code string (`p4dpair2:...`) whose `Debug`
+/// implementation strictly redacts the embedded one-time secret (`WO-162`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedPairingCode(String);
+
+impl RedactedPairingCode {
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(code.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedPairingCode {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RedactedPairingCode {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl fmt::Debug for RedactedPairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedPairingCode(<redacted>)")
+    }
+}
+
+/// Terminal outcome of an asynchronous desktop `p4dpair2:` invite redemption (`WO-162`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionedPairingOutcome {
+    /// Remote redemption, strict response verification, SQLite persistence, and live trust-store
+    /// sync all succeeded; an independent online probe is dispatched immediately afterward.
+    Succeeded {
+        peer: PairedPeerRecord,
+        grant_version: i64,
+        transport: PeerTransportKind,
+    },
+    /// User cancelled waiting for an in-flight pairing attempt. When `request_already_sent` is
+    /// `true`, the remote host may have already redeemed the single-use invite.
+    Cancelled {
+        request_already_sent: bool,
+        message: String,
+    },
+    /// Pairing failed with a sanitized user-facing error (never containing secret/code/token).
+    Failed {
+        error_code: String,
+        message: String,
+        /// `true` when failure happened after transmitting the redemption request or after remote
+        /// acceptance (do NOT blindly retry the same one-time invite).
+        outcome_uncertain: bool,
+    },
+}
 
 /// Factory used by [`CoreRuntime`] to lazily create a [`CodexClient`] on first demand.
 pub type CodexClientFactory = Arc<dyn Fn() -> Result<CodexClient, HarnessError> + Send + Sync>;
@@ -736,9 +797,27 @@ pub enum UiCommand {
     },
     /// Lists all persisted inbound peer permission grants (`WO-119A-1`).
     ListPeerGrants,
-    /// Validates and consumes a remote peer's pairing code into SQLite `paired_peers` (`M6-01`).
+    /// Validates and consumes a remote peer's v1 pairing code into SQLite `paired_peers` (`M6-01`).
     ConsumePairingCode {
         code: String,
+    },
+    /// Asynchronously redeems a `p4dpair2:` (or legacy `sbpair2:`/`wbpair2:`) permissioned pairing
+    /// code over `sb-pair/1` TLS 1.3 (direct-first with Relay fallback), validates the response,
+    /// persists trust, and dispatches an independent online probe (`WO-162`).
+    ConsumePermissionedPairingCode {
+        request_id: String,
+        code: RedactedPairingCode,
+    },
+    /// Cancels an in-flight desktop outbound `p4dpair2:` pairing attempt (`WO-162`).
+    /// Distinct from [`UiCommand::CancelPeerInvite`], which cancels an invite issued by this host.
+    CancelPairingAttempt {
+        request_id: String,
+    },
+    /// Performs an independent mTLS reachability & capability probe (`list_shared_workspaces` ->
+    /// `get_capabilities` -> conditional `list_threads`) so peers without `ListThreads` still
+    /// report Online cleanly (`WO-162`).
+    ProbePairedPeer {
+        host_id: String,
     },
     /// Lists persisted paired remote hosts (`M6-01`).
     ListPairedPeers {
@@ -1132,6 +1211,9 @@ impl UiCommand {
             Self::RevokePeerGrant { .. } => "RevokePeerGrant",
             Self::ListPeerGrants => "ListPeerGrants",
             Self::ConsumePairingCode { .. } => "ConsumePairingCode",
+            Self::ConsumePermissionedPairingCode { .. } => "ConsumePermissionedPairingCode",
+            Self::CancelPairingAttempt { .. } => "CancelPairingAttempt",
+            Self::ProbePairedPeer { .. } => "ProbePairedPeer",
             Self::ListPairedPeers { .. } => "ListPairedPeers",
             Self::SetPairedPeerRevoked { .. } => "SetPairedPeerRevoked",
             Self::RemovePairedPeer { .. } => "RemovePairedPeer",
@@ -1557,6 +1639,20 @@ pub enum CoreEvent {
     PeerPaired {
         peer: PairedPeerRecord,
         peers: Vec<PairedPeerRecord>,
+    },
+    /// Correlated terminal result for an asynchronous [`UiCommand::ConsumePermissionedPairingCode`]
+    /// or [`UiCommand::CancelPairingAttempt`] (`WO-162`).
+    PermissionedPairingFinished {
+        request_id: String,
+        invite_id: Option<String>,
+        issuer_host_id: Option<String>,
+        outcome: PermissionedPairingOutcome,
+    },
+    /// Independent live reachability status update for a paired remote host (`WO-162`).
+    PeerHostStatusUpdated {
+        host_id: String,
+        status: PeerConnectionStatus,
+        last_error: Option<String>,
     },
     /// Snapshot of persisted paired remote hosts (`M6-01`).
     PairedPeersLoaded(Vec<PairedPeerRecord>),

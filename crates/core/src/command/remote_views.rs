@@ -27,7 +27,6 @@ impl CoreWorker {
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
-        let peer_shared = Arc::clone(&self.peer_shared);
         let search_text = search.clone().unwrap_or_default();
         let sw_clone = shared_workspace_id.clone();
         let is_append = cursor.as_deref().is_some_and(|c| !c.trim().is_empty());
@@ -40,54 +39,109 @@ impl CoreWorker {
         };
         let rt = self.peer_net.handle();
         rt.spawn(async move {
-            let (result, shared_workspaces) = match async {
-                let client = connect_peer_and_report_transport(
-                    &connector,
-                    &dial_target,
-                    &peer_shared,
-                    &tx,
-                )
-                .await?;
-                let threads_resp = client.list_threads(&params).await?;
-                // On head refreshes (`!is_append`), also fetch the peer's authorized shared
-                // workspace list over the same mTLS session so 0-thread empty shared workspaces
-                // appear in the sidebar (`WO-018`).
-                let shared_workspaces = if !is_append {
-                    client
-                        .list_shared_workspaces()
-                        .await
-                        .ok()
-                        .map(|ws_resp| ws_resp.workspaces)
-                } else {
-                    None
-                };
-                Ok::<_, PeerRpcError>((threads_resp, shared_workspaces))
-            }
-            .await
-            {
-                Ok((threads_resp, shared_workspaces)) => (Ok(threads_resp), shared_workspaces),
-                Err(err) => (Err(err), None),
+            let connected = match connect_peer_with_fallback(&connector, &dial_target).await {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(WorkerAsyncResult::RemoteHostThreadsLoaded {
+                        host_id: host,
+                        shared_workspace_id: sw_clone,
+                        search: search_text,
+                        is_append,
+                        shared_workspaces: None,
+                        result: Err(err),
+                    });
+                    return;
+                }
             };
-            let pending_sync = result.as_ref().ok().map(|resp| {
-                (resp.host_id.clone(), resp.pending_interactions.clone())
+            let transport = connected.transport;
+            let _ = tx.send(WorkerAsyncResult::PeerTransportObserved {
+                host_id: dial_target.host_id.clone(),
+                transport,
             });
+            let client = connected.client;
+            let threads_resp = match client.list_threads(&params).await {
+                Ok(resp) => resp,
+                Err(err)
+                    if err.status_code == 403
+                        && err.code == "permission_denied"
+                        && err
+                            .message
+                            .contains(crate::peer::PeerCapabilityKind::ListThreads.code()) =>
+                {
+                    // Connected mTLS host has an active grant that intentionally disables
+                    // `allow_list_threads`: verify reachability via `list_shared_workspaces` +
+                    // `get_capabilities` instead of misreporting it as Offline (`WO-162`).
+                    if let Ok(ws_resp) = client.list_shared_workspaces().await
+                        && ws_resp.host_id.trim() == host
+                        && let Ok(capabilities) = client
+                            .get_capabilities(&RemoteGetCapabilitiesParams {
+                                shared_workspace_id: None,
+                            })
+                            .await
+                    {
+                        let _ = tx.send(WorkerAsyncResult::PeerHostProbed {
+                            host_id: host,
+                            result: Ok(PeerHostProbeSuccess {
+                                transport,
+                                shared_workspaces: ws_resp.workspaces,
+                                capabilities,
+                                threads_page: None,
+                            }),
+                        });
+                        return;
+                    }
+                    let _ = tx.send(WorkerAsyncResult::RemoteHostThreadsLoaded {
+                        host_id: host,
+                        shared_workspace_id: sw_clone,
+                        search: search_text,
+                        is_append,
+                        shared_workspaces: None,
+                        result: Err(err),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerAsyncResult::RemoteHostThreadsLoaded {
+                        host_id: host,
+                        shared_workspace_id: sw_clone,
+                        search: search_text,
+                        is_append,
+                        shared_workspaces: None,
+                        result: Err(err),
+                    });
+                    return;
+                }
+            };
+
+            // On head refreshes (`!is_append`), also fetch the peer's authorized shared
+            // workspace list over the same mTLS session so 0-thread empty shared workspaces
+            // appear in the sidebar (`WO-018`).
+            let shared_workspaces = if !is_append {
+                client
+                    .list_shared_workspaces()
+                    .await
+                    .ok()
+                    .map(|ws_resp| ws_resp.workspaces)
+            } else {
+                None
+            };
+            let resp_host_id = threads_resp.host_id.clone();
+            let pending_interactions = threads_resp.pending_interactions.clone();
             let _ = tx.send(WorkerAsyncResult::RemoteHostThreadsLoaded {
                 host_id: host,
                 shared_workspace_id: sw_clone,
                 search: search_text,
                 is_append,
                 shared_workspaces,
-                result,
+                result: Ok(threads_resp),
             });
-            if let Some((resp_host_id, pending_interactions)) = pending_sync {
-                let _ = tx.send(WorkerAsyncResult::RemoteViewStream(
-                    RemoteViewStreamSignal::HostPendingInteractionsSynced {
-                        host_id: resp_host_id,
-                        is_append,
-                        pending_interactions,
-                    },
-                ));
-            }
+            let _ = tx.send(WorkerAsyncResult::RemoteViewStream(
+                RemoteViewStreamSignal::HostPendingInteractionsSynced {
+                    host_id: resp_host_id,
+                    is_append,
+                    pending_interactions,
+                },
+            ));
         });
     }
 

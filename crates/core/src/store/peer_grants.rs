@@ -631,15 +631,16 @@ impl WorkbenchDb {
         }
 
         // Strict identity binding checks: never overwrite a different fingerprint and never
-        // revive a revoked peer.
-        let existing_by_id: Option<(String, i64)> = tx
+        // revive a revoked peer. Also load existing dial addresses so mutual desktop-to-desktop
+        // invite redemption preserves previously saved reverse endpoints/relay_url (`WO-162`).
+        let existing_by_id: Option<(String, i64, String, Option<String>)> = tx
             .query_row(
-                "SELECT cert_sha256, revoked FROM paired_peers WHERE host_id = ?1",
+                "SELECT cert_sha256, revoked, endpoints_json, relay_url FROM paired_peers WHERE host_id = ?1",
                 params![peer_host_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((existing_fp, revoked)) = existing_by_id.as_ref() {
+        if let Some((existing_fp, revoked, _, _)) = existing_by_id.as_ref() {
             if *revoked != 0 {
                 return Err(StoreError::InvalidInput(format!(
                     "peer_revoked: cannot revive revoked peer '{peer_host_id}'"
@@ -694,7 +695,13 @@ impl WorkbenchDb {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        if existing_by_id.is_some() {
+        if let Some((_, _, existing_endpoints_json, existing_relay_url)) = existing_by_id {
+            let effective_endpoints_json = if req.peer_endpoints.is_empty() {
+                existing_endpoints_json
+            } else {
+                endpoints_json
+            };
+            let effective_relay_url = relay_url.or(existing_relay_url);
             tx.execute(
                 "UPDATE paired_peers
                  SET display_name = ?1,
@@ -704,8 +711,8 @@ impl WorkbenchDb {
                  WHERE host_id = ?5 AND cert_sha256 = ?6 AND revoked = 0",
                 params![
                     peer_display_name,
-                    endpoints_json,
-                    relay_url,
+                    effective_endpoints_json,
+                    effective_relay_url,
                     now_ms,
                     peer_host_id,
                     peer_fp

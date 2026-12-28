@@ -5888,6 +5888,22 @@ impl WorkbenchStore {
         entry.last_error = Some(error);
     }
 
+    /// Applies an independent online/offline/reconnecting peer status update (`WO-162`).
+    pub fn apply_peer_host_status_updated(
+        &mut self,
+        host_id: &str,
+        status: PeerConnectionStatus,
+        last_error: Option<String>,
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        entry.loading = status == PeerConnectionStatus::Reconnecting;
+        entry.status = status;
+        entry.last_error = last_error;
+    }
+
     pub fn apply_remote_host_threads_loaded(&mut self, page: RemoteHostThreadsPage) {
         let host_id = page.host_id.clone();
         for thread in &page.threads {

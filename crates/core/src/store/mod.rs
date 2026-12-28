@@ -68,8 +68,8 @@ use crate::model::{
     validate_image_attachments_batch,
 };
 use crate::peer::{
-    AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
-    sha256_hex,
+    AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, constant_time_eq_ascii,
+    normalize_sha256_hex, sha256_hex,
 };
 
 /// Maximum inline byte budget for tool command output / text / diff previews inside `transcript_items`.
@@ -7319,6 +7319,182 @@ impl WorkbenchDb {
         )?;
 
         self.get_paired_peer(host_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("paired peer '{host_id}'")))
+    }
+
+    /// Read-only preflight trust check before dialing a remote host for outbound `p4dpair2:`
+    /// enrollment (`WO-162`). Mirrors the exact invariants enforced atomically by
+    /// [`Self::upsert_enrolled_peer`].
+    pub fn check_outbound_enrollment_trust(
+        &self,
+        local_host_id: &str,
+        local_cert_sha256: &str,
+        target_host_id: &str,
+        target_cert_sha256: &str,
+    ) -> Result<(), StoreError> {
+        let local_id = local_host_id.trim();
+        let local_fp = normalize_sha256_hex(local_cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let target_id = crate::peer::identity::validate_host_id(target_host_id)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let target_fp = normalize_sha256_hex(target_cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+
+        if target_id == local_id || constant_time_eq_ascii(&target_fp, &local_fp) {
+            return Err(StoreError::InvalidInput(
+                "self_pairing_forbidden: cannot pair a host with itself".into(),
+            ));
+        }
+
+        if let Some(existing) = self.get_paired_peer(&target_id)? {
+            if existing.revoked {
+                return Err(StoreError::InvalidInput(format!(
+                    "peer_revoked: cannot revive revoked peer '{target_id}'"
+                )));
+            }
+            if !constant_time_eq_ascii(&existing.cert_sha256, &target_fp) {
+                return Err(StoreError::InvalidInput(format!(
+                    "peer_fingerprint_mismatch: peer '{target_id}' is already bound to a different certificate fingerprint"
+                )));
+            }
+        }
+
+        if let Some(bound) = self.get_paired_peer_by_fingerprint(&target_fp)?
+            && bound.host_id != target_id
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "peer_fingerprint_conflict: certificate fingerprint is already bound to host '{}'",
+                bound.host_id
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Atomically persists an outbound enrolled peer (`p4dpair2:`) inside an `IMMEDIATE` SQLite
+    /// transaction (`WO-162`).
+    ///
+    /// Security invariants:
+    /// - Rejects self-pairing (`host_id` or `cert_sha256` matching the local host).
+    /// - Rejects overwriting an existing `host_id` pinned to a different `cert_sha256`.
+    /// - Rejects binding a `cert_sha256` already pinned to a different `host_id`.
+    /// - Rejects auto-reviving a peer that was locally revoked (including revoked mid-handshake).
+    /// - For an existing active peer with matching fingerprint, updates `display_name`,
+    ///   `endpoints_json`, `relay_url`, and `updated_at_ms` while preserving original `paired_at_ms`.
+    pub fn upsert_enrolled_peer(
+        &mut self,
+        local_host_id: &str,
+        local_cert_sha256: &str,
+        peer: &PairedPeerRecord,
+    ) -> Result<PairedPeerRecord, StoreError> {
+        let local_id = local_host_id.trim();
+        let local_fp = normalize_sha256_hex(local_cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let host_id = crate::peer::identity::validate_host_id(&peer.host_id)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let display_name = peer.display_name.trim().to_string();
+        if display_name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "display_name must not be empty".into(),
+            ));
+        }
+        let cert_sha256 = normalize_sha256_hex(&peer.cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        if host_id == local_id || constant_time_eq_ascii(&cert_sha256, &local_fp) {
+            return Err(StoreError::InvalidInput(
+                "self_pairing_forbidden: cannot pair a host with itself".into(),
+            ));
+        }
+
+        let endpoints_json = serde_json::to_string(&peer.endpoints)?;
+        let relay_url = peer
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing_by_id: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT cert_sha256, revoked FROM paired_peers WHERE host_id = ?1",
+                params![host_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_fp, revoked)) = existing_by_id.as_ref() {
+            if *revoked != 0 {
+                return Err(StoreError::InvalidInput(format!(
+                    "peer_revoked: cannot revive revoked peer '{host_id}'"
+                )));
+            }
+            if !constant_time_eq_ascii(existing_fp, &cert_sha256) {
+                return Err(StoreError::InvalidInput(format!(
+                    "peer_fingerprint_mismatch: peer '{host_id}' is already bound to a different certificate fingerprint"
+                )));
+            }
+        }
+
+        let existing_by_fp: Option<String> = tx
+            .query_row(
+                "SELECT host_id FROM paired_peers WHERE cert_sha256 = ?1",
+                params![cert_sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bound_host_id) = existing_by_fp
+            && bound_host_id != host_id
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "peer_fingerprint_conflict: certificate fingerprint is already bound to host '{bound_host_id}'"
+            )));
+        }
+
+        if existing_by_id.is_some() {
+            let updated = tx.execute(
+                "UPDATE paired_peers
+                 SET display_name = ?1,
+                     endpoints_json = ?2,
+                     relay_url = ?3,
+                     updated_at_ms = ?4
+                 WHERE host_id = ?5 AND cert_sha256 = ?6 AND revoked = 0",
+                params![
+                    display_name,
+                    endpoints_json,
+                    relay_url,
+                    peer.updated_at_ms,
+                    host_id,
+                    cert_sha256
+                ],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::InvalidInput(format!(
+                    "peer_trust_changed: failed to update active peer '{host_id}'"
+                )));
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO paired_peers (
+                    host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                    paired_at_ms, revoked, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![
+                    host_id,
+                    display_name,
+                    cert_sha256,
+                    endpoints_json,
+                    relay_url,
+                    peer.paired_at_ms,
+                    peer.updated_at_ms
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        self.get_paired_peer(&host_id)?
             .ok_or_else(|| StoreError::NotFound(format!("paired peer '{host_id}'")))
     }
 

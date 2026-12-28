@@ -1695,6 +1695,8 @@ mod tests {
             child_turn_last_activity_at: HashMap::new(),
             host_identity: HostIdentity::generate_ephemeral().expect("ephemeral host identity"),
             pairing_nonces: PairingNonceRegistry::new(),
+            active_pairing_attempts: HashMap::new(),
+            active_pairing_dedup_keys: HashMap::new(),
             peer_trust_store: LivePeerTrustStore::new(),
             peer_shared: Arc::new(PeerRuntimeShared::new()),
             peer_net: Arc::new(PeerNetworkRuntime::new()),

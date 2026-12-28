@@ -777,6 +777,204 @@ impl PeerInviteRedeemResponse {
     }
 }
 
+/// Strictly validated enrollment confirmation produced after verifying a host's `sb-pair/1`
+/// [`PeerInviteRedeemResponse`] against the decoded invite and local [`HostIdentity`] (`WO-162`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedPeerInviteRedeem {
+    pub invite_id: String,
+    pub issuer_host_id: String,
+    pub issuer_name: String,
+    /// Pinned issuer certificate DER SHA-256 fingerprint from `invite.issuer_fp` (never `resp.peer_cert_fp`).
+    pub issuer_fp: String,
+    pub peer_host_id: String,
+    pub peer_cert_fp: String,
+    pub grant_version: i64,
+    pub grant_digest: String,
+}
+
+/// Structured rejection reasons from [`validate_peer_invite_redeem_response`] (`WO-162`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerInviteRedeemValidationError {
+    RemoteRejected {
+        error_code: String,
+        message: String,
+    },
+    GrantDigestMismatch,
+    InvalidGrantVersion,
+    IdentityMismatch(String),
+}
+
+impl fmt::Display for PeerInviteRedeemValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RemoteRejected {
+                error_code,
+                message,
+            } => write!(f, "remote host rejected invite ({error_code}): {message}"),
+            Self::GrantDigestMismatch => {
+                f.write_str("remote grant_digest does not match pairing code")
+            }
+            Self::InvalidGrantVersion => {
+                f.write_str("remote grant_version missing or non-positive")
+            }
+            Self::IdentityMismatch(detail) => {
+                write!(f, "remote enrollment identity mismatch: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeerInviteRedeemValidationError {}
+
+/// Strictly validates a host's `sb-pair/1` [`PeerInviteRedeemResponse`] before persisting trust
+/// on a desktop consumer (`WO-162`).
+///
+/// Security invariants:
+/// - Rejects `ok != true`, missing/mismatched `invite_id`, `issuer_host_id`, `peer_host_id`,
+///   `peer_cert_fp`, `grant_digest`, or non-positive `grant_version`.
+/// - Compares normalized SHA-256 hex fingerprints and grant digests using constant-time ASCII
+///   comparison.
+/// - Always outputs `issuer_fp` from `invite.issuer_fp` (already pinned during TLS 1.3 handshake)
+///   rather than `resp.peer_cert_fp` (which echoes the consumer's own certificate fingerprint).
+pub fn validate_peer_invite_redeem_response(
+    invite: &PairingV2Payload,
+    resp: &PeerInviteRedeemResponse,
+    local_host_id: &str,
+    local_cert_fp: &str,
+) -> Result<ValidatedPeerInviteRedeem, PeerInviteRedeemValidationError> {
+    if !resp.ok {
+        let error_code = resp
+            .error_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("redeem_rejected")
+            .to_string();
+        let message = resp
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("remote host rejected pairing invite")
+            .to_string();
+        return Err(PeerInviteRedeemValidationError::RemoteRejected {
+            error_code,
+            message,
+        });
+    }
+
+    let expected_invite_id = invite.invite_id.trim();
+    let resp_invite_id = resp
+        .invite_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PeerInviteRedeemValidationError::IdentityMismatch("missing invite_id".into())
+        })?;
+    if resp_invite_id != expected_invite_id {
+        return Err(PeerInviteRedeemValidationError::IdentityMismatch(
+            "invite_id mismatch".into(),
+        ));
+    }
+
+    let expected_issuer_id = invite.issuer_host_id.trim();
+    let resp_issuer_id = resp
+        .issuer_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PeerInviteRedeemValidationError::IdentityMismatch("missing issuer_host_id".into())
+        })?;
+    if resp_issuer_id != expected_issuer_id {
+        return Err(PeerInviteRedeemValidationError::IdentityMismatch(
+            "issuer_host_id mismatch".into(),
+        ));
+    }
+
+    let expected_local_id = local_host_id.trim();
+    let resp_peer_id = resp
+        .peer_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PeerInviteRedeemValidationError::IdentityMismatch("missing peer_host_id".into())
+        })?;
+    if resp_peer_id != expected_local_id {
+        return Err(PeerInviteRedeemValidationError::IdentityMismatch(
+            "peer_host_id does not match local host".into(),
+        ));
+    }
+
+    let norm_local_fp = normalize_sha256_hex(local_cert_fp).map_err(|_| {
+        PeerInviteRedeemValidationError::IdentityMismatch("invalid local certificate fp".into())
+    })?;
+    let resp_peer_fp_raw = resp
+        .peer_cert_fp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PeerInviteRedeemValidationError::IdentityMismatch("missing peer_cert_fp".into())
+        })?;
+    let norm_resp_peer_fp = normalize_sha256_hex(resp_peer_fp_raw).map_err(|_| {
+        PeerInviteRedeemValidationError::IdentityMismatch("invalid peer_cert_fp format".into())
+    })?;
+    if !constant_time_eq_ascii(&norm_local_fp, &norm_resp_peer_fp) {
+        return Err(PeerInviteRedeemValidationError::IdentityMismatch(
+            "peer_cert_fp does not match local certificate".into(),
+        ));
+    }
+
+    let norm_invite_digest = normalize_sha256_hex(&invite.grant_digest)
+        .map_err(|_| PeerInviteRedeemValidationError::GrantDigestMismatch)?;
+    let resp_digest_raw = resp
+        .grant_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(PeerInviteRedeemValidationError::GrantDigestMismatch)?;
+    let norm_resp_digest = normalize_sha256_hex(resp_digest_raw)
+        .map_err(|_| PeerInviteRedeemValidationError::GrantDigestMismatch)?;
+    if !constant_time_eq_ascii(&norm_invite_digest, &norm_resp_digest) {
+        return Err(PeerInviteRedeemValidationError::GrantDigestMismatch);
+    }
+
+    let grant_version = match resp.grant_version {
+        Some(v) if v > 0 => v,
+        _ => return Err(PeerInviteRedeemValidationError::InvalidGrantVersion),
+    };
+
+    let issuer_fp = normalize_sha256_hex(&invite.issuer_fp).map_err(|_| {
+        PeerInviteRedeemValidationError::IdentityMismatch("invalid invite issuer_fp".into())
+    })?;
+    let issuer_name = resp
+        .issuer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| invite.issuer_display_name.trim())
+        .to_string();
+    if issuer_name.is_empty() {
+        return Err(PeerInviteRedeemValidationError::IdentityMismatch(
+            "issuer_name is empty".into(),
+        ));
+    }
+
+    Ok(ValidatedPeerInviteRedeem {
+        invite_id: expected_invite_id.to_string(),
+        issuer_host_id: expected_issuer_id.to_string(),
+        issuer_name,
+        issuer_fp,
+        peer_host_id: expected_local_id.to_string(),
+        peer_cert_fp: norm_local_fp,
+        grant_version,
+        grant_digest: norm_invite_digest,
+    })
+}
+
 /// Encodes a validated [`PairingV2Payload`] into a `p4dpair2:<base64url>` pairing code.
 pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, PeerError> {
     let mut normalized = payload.clone();

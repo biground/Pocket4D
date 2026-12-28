@@ -2521,7 +2521,7 @@ fn render_pairing_qr_core(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
-                                        .child("· p4dpair2 · 一次性 · 带权限签名"),
+                                        .child("· p4dpair2 · 一次性 · 含授权摘要"),
                                 ),
                         )
                         .child(
@@ -3683,6 +3683,7 @@ fn render_remote_tab(
         .gap(px(16.))
         .child(render_compact_consume_pairing_card(
             theme,
+            window_view,
             pairing_input,
             &raw_pairing_input,
             cx,
@@ -3692,17 +3693,31 @@ fn render_remote_tab(
 
 fn render_compact_consume_pairing_card(
     theme: &GpuiTheme,
+    window_view: &SettingsWindow,
     pairing_input: &gpui::Entity<gpui_component::input::InputState>,
     raw_input: &str,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let now_ms = unix_epoch_ms();
     let preview = parse_pairing_code_preview(raw_input, now_ms);
-    let can_submit = matches!(
-        preview,
-        PairingCodePreview::ValidV1 { expired: false, .. }
-            | PairingCodePreview::ValidV2 { expired: false, .. }
-    );
+    let is_pending = window_view.is_pairing_consume_pending();
+    let active_attempt = window_view.pairing_consume_active();
+    let pairing_error = window_view.pairing_consume_error();
+    let has_reachable_addr = match &preview {
+        PairingCodePreview::ValidV2 {
+            has_relay,
+            endpoint_count,
+            ..
+        } => *has_relay || *endpoint_count > 0,
+        _ => true,
+    };
+    let can_submit = !is_pending
+        && has_reachable_addr
+        && matches!(
+            preview,
+            PairingCodePreview::ValidV1 { expired: false, .. }
+                | PairingCodePreview::ValidV2 { expired: false, .. }
+        );
 
     let mut card = div()
         .w_full()
@@ -3730,7 +3745,7 @@ fn render_compact_consume_pairing_card(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("粘贴 p4dpair1: 建立桌面配对，或粘贴 p4dpair2: 预览权限（实时核验指纹与授权摘要，不暴露明文密钥）"),
+                        .child("粘贴对方配对码，核对主机与权限范围后确认连接"),
                 ),
         )
         .child(
@@ -3775,10 +3790,74 @@ fn render_compact_consume_pairing_card(
                                 } else {
                                     theme.text_ghost
                                 })
-                                .child("确认配对"),
+                                .child(if is_pending { "正在配对…" } else { "确认配对" }),
                         ),
-                ),
+                )
+                .when(is_pending, |row| {
+                    row.child(
+                        div()
+                            .id("settings-btn-cancel-pairing-code")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_pairing_attempt(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("取消"),
+                            ),
+                    )
+                }),
         );
+
+    if let Some(active) = active_attempt {
+        let pending_sig = theme.signal(SignalPriority::Pending);
+        card = card.child(
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_control)
+                .bg(pending_sig.bg)
+                .border_1()
+                .border_color(pending_sig.border)
+                .text_size(px(theme.typo.caption_size))
+                .text_color(pending_sig.ink)
+                .child(format!(
+                    "正在与「{}」（{}）完成加密握手与邀请兑换，请稍候…",
+                    active.issuer_display_name, active.issuer_host_id
+                )),
+        );
+    } else if let Some(err) = pairing_error
+        && !matches!(preview, PairingCodePreview::Invalid { .. })
+    {
+        let err_sig = theme.signal(SignalPriority::Error);
+        card = card.child(
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_control)
+                .bg(err_sig.bg)
+                .border_1()
+                .border_color(err_sig.border)
+                .text_size(px(theme.typo.caption_size))
+                .text_color(err_sig.ink)
+                .child(err.to_string()),
+        );
+    }
 
     match preview {
         PairingCodePreview::Empty => {}
@@ -3812,7 +3891,7 @@ fn render_compact_consume_pairing_card(
             has_relay,
             endpoint_count,
         } => {
-            let sig = theme.signal(if expired {
+            let sig = theme.signal(if expired || (!has_relay && endpoint_count == 0) {
                 SignalPriority::Error
             } else {
                 SignalPriority::Success
@@ -3858,8 +3937,10 @@ fn render_compact_consume_pairing_card(
                                             .text_color(sig.ink)
                                             .child(if expired {
                                                 "p4dpair2 权限预览（已过期）"
+                                            } else if !has_relay && endpoint_count == 0 {
+                                                "p4dpair2 权限预览（缺少可用地址）"
                                             } else {
-                                                "p4dpair2 权限预览（核验通过）"
+                                                "p4dpair2 权限预览（格式有效，待远端核验）"
                                             }),
                                     ),
                             )
@@ -3912,7 +3993,7 @@ fn render_compact_consume_pairing_card(
             has_relay,
             endpoint_count,
         } => {
-            let sig = theme.signal(if expired {
+            let sig = theme.signal(if expired || (!has_relay && endpoint_count == 0) {
                 SignalPriority::Error
             } else {
                 SignalPriority::Success
@@ -4005,7 +4086,7 @@ fn render_peer_permission_summary_tag(
         (SignalPriority::Error, "已吊销".to_string())
     } else {
         match grant {
-            None => (SignalPriority::Idle, "零授权".to_string()),
+            None => (SignalPriority::Idle, "本机未向对方授权".to_string()),
             Some(g) if g.revoked_at_ms.is_some() => (SignalPriority::Error, "已吊销".to_string()),
             Some(g) if g.expires_at_ms.is_some_and(|exp| now_ms >= exp) => {
                 (SignalPriority::Error, format!("已过期 v{}", g.version))
@@ -4055,6 +4136,39 @@ fn render_peer_permission_summary_tag(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(sig.ink)
                 .child(badge_label),
+        )
+}
+
+fn render_remote_outbound_capability_tag(
+    theme: &GpuiTheme,
+    caps: &workbench_core::peer::RemoteCapabilitiesResponse,
+) -> impl IntoElement {
+    let tags = caps.capabilities.summary_tags();
+    let label = if tags.is_empty() {
+        "对方开放：仅握手".to_string()
+    } else {
+        format!("对方开放：{}", format_capability_tags(&tags))
+    };
+    let sig = theme.signal(SignalPriority::Success);
+
+    div()
+        .h(px(24.))
+        .px(px(8.))
+        .rounded_full()
+        .bg(sig.bg)
+        .border_1()
+        .border_color(sig.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(sig.dot))
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(sig.ink)
+                .child(label),
         )
 }
 
@@ -4110,6 +4224,7 @@ fn render_paired_peers_card(
             }
         });
         let last_error = snap.peer_last_error_for(&peer.host_id);
+        let remote_caps = snap.remote_capabilities_for(&peer.host_id);
         let short_fp = format_short_fingerprint(&peer.cert_sha256);
         let grant = snap.peer_grant_for(&peer.host_id);
         let has_active_grant = grant.is_some_and(|g| g.revoked_at_ms.is_none());
@@ -4131,7 +4246,7 @@ fn render_paired_peers_card(
         let has_error_state = matches!(
             status,
             PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked
-        ) || last_error.is_some();
+        ) || (status != PeerConnectionStatus::Online && last_error.is_some());
         let lock_progress = window_view.peer_lock_progress(&peer.host_id);
 
         let mut peer_row = div()
@@ -4224,6 +4339,14 @@ fn render_paired_peers_card(
                                                 snap,
                                                 now_ms,
                                             ))
+                                            .when_some(
+                                                remote_caps.filter(|_| !peer.revoked),
+                                                |row, caps| {
+                                                    row.child(render_remote_outbound_capability_tag(
+                                                        theme, caps,
+                                                    ))
+                                                },
+                                            )
                                             .child(render_transport_badge(theme, transport))
                                             .child(render_fixed_peer_status_badge(
                                                 theme,
@@ -4419,13 +4542,35 @@ fn render_paired_peers_card(
                             ),
                     ),
             )
+            .when(
+                !peer.revoked
+                    && status == PeerConnectionStatus::Online
+                    && remote_caps.is_some_and(|c| !c.capabilities.allow_list_threads),
+                |col| {
+                    col.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child("已连接，对方未开放线程列表"),
+                    )
+                },
+            )
             .when_some(last_error.map(str::to_string), |col, err| {
                 col.child(
                     div()
                         .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.signal_error_ink)
+                        .text_color(if status == PeerConnectionStatus::Online {
+                            theme.text_muted
+                        } else {
+                            theme.signal_error_ink
+                        })
                         .truncate()
-                        .child(format!("连接异常：{err}")),
+                        .child(if status == PeerConnectionStatus::Online {
+                            err
+                        } else {
+                            format!("连接异常：{err}")
+                        }),
                 )
             });
 
@@ -7952,6 +8097,82 @@ mod tests {
                 workbench_core::peer::parse_relay_connection_link(non_ascii).is_err(),
                 "non-ASCII input `{non_ascii}` must fail gracefully without panicking"
             );
+        }
+    }
+
+    #[test]
+    fn wo162_peers_page_copy_honesty_and_wo_003_font_floor() {
+        fn prod_only(raw: &str) -> String {
+            let lines: Vec<&str> = raw.lines().collect();
+            let mut out = String::with_capacity(raw.len());
+            for (idx, line) in lines.iter().enumerate() {
+                if line.trim() == "#[cfg(test)]"
+                    && lines[idx + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty())
+                        .is_some_and(|next| next.starts_with("mod ") && next.contains('{'))
+                {
+                    break;
+                }
+                if !line.trim_start().starts_with("//") {
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+            out
+        }
+
+        let peers_prod = prod_only(include_str!("peers.rs"));
+        let settings_mod_prod = prod_only(include_str!("../mod.rs"));
+
+        // Misleading legacy copy removed from production code.
+        assert!(
+            !peers_prod.contains("带权限签名"),
+            "p4dpair2 badge must not claim cryptographic signature that does not exist"
+        );
+        assert!(
+            !peers_prod.contains("p4dpair2 权限预览（核验通过）"),
+            "offline preview must state 待远端核验 rather than 核验通过"
+        );
+        assert!(
+            !peers_prod.contains("\"零授权\""),
+            "empty local inbound grant must clearly say 本机未向对方授权"
+        );
+        assert!(
+            !settings_mod_prod.contains("桌面消费框当前仅用于"),
+            "SettingsWindow::submit_pairing_code must execute real p4dpair2 enrollment"
+        );
+
+        // Honest WO-162 copy present in production code.
+        assert!(peers_prod.contains("含授权摘要"));
+        assert!(peers_prod.contains("待远端核验"));
+        assert!(peers_prod.contains("本机未向对方授权"));
+        assert!(peers_prod.contains("已连接，对方未开放线程列表"));
+        assert!(peers_prod.contains("正在配对…"));
+        assert!(settings_mod_prod.contains("ConsumePermissionedPairingCode"));
+        assert!(settings_mod_prod.contains("CancelPairingAttempt"));
+        assert!(settings_mod_prod.contains("ProbePairedPeer"));
+
+        // Static wo_003 font floor check on peers.rs production code.
+        assert!(
+            !peers_prod.contains(".text_xs()") && !peers_prod.contains(".text_sm()"),
+            "peers.rs must never use sub-15px .text_xs()/.text_sm()"
+        );
+        let mut cursor = peers_prod.as_str();
+        while let Some(idx) = cursor.find(".text_size(px(") {
+            let after = &cursor[idx + ".text_size(px(".len()..];
+            if let Some(end) = after.find(')') {
+                let expr = after[..end].trim();
+                let cleaned = expr.trim_end_matches("f32").trim_end_matches('.');
+                if let Ok(val) = cleaned.parse::<f32>() {
+                    assert!(
+                        val >= 15.0,
+                        "WO-162 violates wo_003: found .text_size(px({expr})) in peers.rs"
+                    );
+                }
+            }
+            cursor = after;
         }
     }
 }

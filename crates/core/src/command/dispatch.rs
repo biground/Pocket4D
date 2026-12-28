@@ -2257,6 +2257,18 @@ impl CoreWorker {
                 Ok(Some(CoreEvent::PeerPaired { peer, peers }))
             })
             .map_err(|e| e.to_string()),
+            UiCommand::ConsumePermissionedPairingCode { request_id, code } => {
+                self.dispatch_consume_permissioned_pairing_code(request_id, code, now);
+                Ok(None)
+            }
+            UiCommand::CancelPairingAttempt { request_id } => {
+                self.handle_cancel_pairing_attempt(&request_id);
+                Ok(None)
+            }
+            UiCommand::ProbePairedPeer { host_id } => {
+                self.dispatch_probe_enrolled_peer(&host_id);
+                Ok(None)
+            }
             UiCommand::ListPairedPeers { include_revoked } => self
                 .db
                 .list_paired_peers(include_revoked)

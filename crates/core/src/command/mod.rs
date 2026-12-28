@@ -107,7 +107,8 @@ use crate::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE,
     DraftPayload, ForkMode, HarnessKind, ImageAttachment, LongSessionPhase,
     LongSessionPolicyConfig, MAX_INITIAL_USER_BACKFILL_ITEMS, MAX_MANUAL_EXCERPT_BYTES,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind, QuotaBucket, QuotaPeriodKind,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerConnectionStatus, PeerTransportKind, QuotaBucket,
+    QuotaPeriodKind,
     QuotaWindowUsageSample, REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem,
     StreamGenerationMeter, SubmitOrigin, ThinkingLevel,
     ThreadCreationOrigin, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
@@ -128,8 +129,10 @@ use crate::peer::{
     METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES,
     METHOD_READ_THREAD, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
     METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
-    METHOD_WATCH_TERMINAL_CALLBACK, PairingNonceRegistry, PeerDialTarget, PeerError,
-    PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime, PeerRpcBackend, PeerRpcClient,
+    METHOD_WATCH_TERMINAL_CALLBACK, PairedPeerRecord, PairingNonceRegistry, PairingV2Payload,
+    PeerDialTarget, PeerError, PeerInviteRedeemError, PeerInviteRedeemResponse,
+    PeerInviteRedeemValidationError, PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime,
+    PeerRpcBackend, PeerRpcClient,
     PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams,
     RelayRegistrationState, RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary,
     RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteDelegateReconcileParams,
@@ -1615,6 +1618,17 @@ enum WorkerAsyncResult {
         host_id: String,
         transport: PeerTransportKind,
     },
+    /// Completed background `sb-pair/1` remote enrollment redemption (`WO-162`).
+    PeerInviteRedeemed {
+        request_id: String,
+        invite: PairingV2Payload,
+        result: Result<(PeerInviteRedeemResponse, PeerTransportKind), PeerInviteRedeemError>,
+    },
+    /// Completed background everyday mTLS reachability & capability probe (`WO-162`).
+    PeerHostProbed {
+        host_id: String,
+        result: Result<PeerHostProbeSuccess, PeerRpcError>,
+    },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
     PeerRelayStateChanged(RelayRegistrationState),
     /// Completed background read-only scan of local external Harness sessions (`WO-006`).
@@ -1655,6 +1669,22 @@ enum LocalSessionPreparedItem {
     Ready(crate::model::LocalSessionImportItem, Vec<TranscriptItem>),
     Duplicate,
     Failed(String),
+}
+
+struct ActivePairingAttempt {
+    request_id: String,
+    issuer_host_id: String,
+    invite_id: String,
+    dedup_key: (String, String),
+    request_sent: Arc<AtomicBool>,
+    task_handle: tokio::task::JoinHandle<()>,
+}
+
+struct PeerHostProbeSuccess {
+    transport: PeerTransportKind,
+    shared_workspaces: Vec<RemoteSharedWorkspaceInfo>,
+    capabilities: RemoteCapabilitiesResponse,
+    threads_page: Option<ListRemoteThreadsResponse>,
 }
 
 struct LocalImportBatchState {
@@ -1840,6 +1870,10 @@ struct CoreWorker {
     host_identity: HostIdentity,
     /// Single-use pairing nonce registry preventing replay/expired pairing consumption (`M6-01`).
     pairing_nonces: PairingNonceRegistry,
+    /// In-flight outbound `p4dpair2:` enrollment attempts keyed by `request_id` (`WO-162`).
+    active_pairing_attempts: HashMap<String, ActivePairingAttempt>,
+    /// Concurrent dedup index `(issuer_host_id, invite_id) -> request_id` (`WO-162`).
+    active_pairing_dedup_keys: HashMap<(String, String), String>,
     /// Live mTLS trust store synchronized with SQLite `paired_peers` (`M6-02`).
     peer_trust_store: LivePeerTrustStore,
     /// Shared peer state readable from `CoreHandle` (`M6-04`/`M6-05`).

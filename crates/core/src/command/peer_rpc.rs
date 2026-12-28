@@ -3045,7 +3045,6 @@ impl CoreWorker {
         let rt = self.peer_net.handle();
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
-        let peer_shared = Arc::clone(&self.peer_shared);
         for sub in subs {
             let Ok(dial_target) = self.peer_dial_target_for_host(&sub.caller_host_id) else {
                 continue;
@@ -3060,12 +3059,10 @@ impl CoreWorker {
             };
             let conn = connector.clone();
             let tx_c = tx.clone();
-            let shared_c = Arc::clone(&peer_shared);
             let host_id = dial_target.host_id.clone();
             rt.spawn(async move {
                 if let Ok(transport) =
                     send_watch_terminal_callback(conn, dial_target, callback).await
-                    && shared_c.set_peer_active_transport(&host_id, transport)
                 {
                     let _ = tx_c.send(WorkerAsyncResult::PeerTransportObserved { host_id, transport });
                 }
@@ -3310,15 +3307,668 @@ fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(
 pub(super) async fn connect_peer_and_report_transport(
     connector: &PeerMtlsConnector,
     target: &PeerDialTarget,
-    peer_shared: &Arc<PeerRuntimeShared>,
+    _peer_shared: &Arc<PeerRuntimeShared>,
     async_result_tx: &Sender<WorkerAsyncResult>,
 ) -> Result<PeerRpcClient, PeerRpcError> {
     let connected = connect_peer_with_fallback(connector, target).await?;
-    if peer_shared.set_peer_active_transport(&target.host_id, connected.transport) {
-        let _ = async_result_tx.send(WorkerAsyncResult::PeerTransportObserved {
-            host_id: target.host_id.clone(),
-            transport: connected.transport,
+    let _ = async_result_tx.send(WorkerAsyncResult::PeerTransportObserved {
+        host_id: target.host_id.clone(),
+        transport: connected.transport,
+    });
+    Ok(connected.client)
+}
+
+const PAIR_ENROLLMENT_OVERALL_TIMEOUT: Duration = Duration::from_secs(60);
+const PEER_ONLINE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn classify_outbound_trust_store_error(err: &StoreError) -> (&'static str, String) {
+    let raw = err.to_string();
+    if raw.contains("self_pairing_forbidden") {
+        (
+            "self_pairing_forbidden",
+            "不能使用本机生成的配对码连接自己".to_string(),
+        )
+    } else if raw.contains("peer_fingerprint_mismatch") || raw.contains("peer_fingerprint_conflict")
+    {
+        (
+            "peer_fingerprint_conflict",
+            "对方证书与已保存的信任记录不一致，已拒绝覆盖原信任".to_string(),
+        )
+    } else if raw.contains("peer_revoked") {
+        (
+            "peer_revoked",
+            "该远程主机已被本机吊销，请先在已配对设备列表中恢复信任后再配对".to_string(),
+        )
+    } else {
+        ("store_error", format!("本地信任校验失败：{raw}"))
+    }
+}
+
+pub(super) fn classify_peer_invite_redeem_error(
+    err: &PeerInviteRedeemError,
+) -> (&'static str, String, bool) {
+    match err {
+        PeerInviteRedeemError::InvalidInput(msg) => (
+            "invalid_input",
+            format!("配对请求参数无效：{msg}"),
+            false,
+        ),
+        PeerInviteRedeemError::TrustRejected(msg) => {
+            if msg.contains("401") || msg.contains("中继鉴权失败") {
+                (
+                    "relay_auth_failed",
+                    "中继鉴权失败，请导入对应的 Relay 连接链接或检查 Token".to_string(),
+                    false,
+                )
+            } else {
+                (
+                    "cert_fingerprint_mismatch",
+                    "对方证书指纹与配对码不一致，已终止连接".to_string(),
+                    false,
+                )
+            }
+        }
+        PeerInviteRedeemError::PreSendTransport(msg) => {
+            if msg.contains("sb-pair/1 transport failed during handshake") {
+                (
+                    "handshake_rejected_or_unreachable",
+                    "无法完成配对握手：邀请可能已失效、已取消，或对方主机暂不可达，请确认后重试"
+                        .to_string(),
+                    false,
+                )
+            } else {
+                (
+                    "host_unreachable",
+                    "无法连接对方主机，请检查对方设备访问、网络连通性与中继状态".to_string(),
+                    false,
+                )
+            }
+        }
+        PeerInviteRedeemError::PostSendUnknown(_) => (
+            "redeem_outcome_uncertain",
+            "兑换请求已发送但未收到对方确认，对方可能已接受本次配对。为避免重复消费已停止重试，请确认对方设备列表或重新生成配对码"
+                .to_string(),
+            true,
+        ),
+    }
+}
+
+pub(super) fn classify_redeem_validation_error(
+    err: &PeerInviteRedeemValidationError,
+) -> (String, String) {
+    match err {
+        PeerInviteRedeemValidationError::GrantDigestMismatch => (
+            "grant_digest_mismatch".to_string(),
+            "对方返回的授权摘要与配对码不一致，已停止配对；如对方已消耗本次邀请，请让对方重新签发"
+                .to_string(),
+        ),
+        PeerInviteRedeemValidationError::InvalidGrantVersion => (
+            "invalid_grant_version".to_string(),
+            "对方返回的授权版本无效，已拒绝写入本地信任".to_string(),
+        ),
+        PeerInviteRedeemValidationError::IdentityMismatch(detail) => (
+            "response_identity_mismatch".to_string(),
+            format!("对方返回的配对身份校验失败（{detail}），已拒绝写入本地信任"),
+        ),
+        PeerInviteRedeemValidationError::RemoteRejected {
+            error_code,
+            message,
+        } => {
+            let friendly = match error_code.as_str() {
+                "invite_expired" => "配对码已过期，请向对方重新获取".to_string(),
+                "invite_cancelled" | "invite_already_redeemed" | "invite_not_found" => {
+                    "邀请已失效或已兑换，请向对方重新生成".to_string()
+                }
+                "secret_mismatch" => {
+                    "配对码校验失败，请确认粘贴完整后重试".to_string()
+                }
+                "self_pairing_forbidden" => "不能使用本机生成的配对码连接自己".to_string(),
+                "peer_revoked" => {
+                    "对方主机已吊销本机信任，请联系对方恢复后再配对".to_string()
+                }
+                "peer_fingerprint_mismatch" | "peer_fingerprint_conflict" => {
+                    "对方证书与已保存的信任记录不一致".to_string()
+                }
+                "grant_digest_mismatch" => {
+                    "对方返回的授权摘要与配对码不一致，已停止配对".to_string()
+                }
+                "workspace_not_shared" => {
+                    "对方已关闭部分授权工作区共享，请让对方重新生成配对码".to_string()
+                }
+                _ => format!("对方主机拒绝了本次配对（{error_code}）：{message}"),
+            };
+            (error_code.clone(), friendly)
+        }
+    }
+}
+
+fn format_probe_offline_error(err: &PeerRpcError) -> String {
+    if err.message.contains("401") || err.message.contains("中继鉴权失败") {
+        "中继鉴权失败，请导入对应的 Relay 连接链接或检查 Token".to_string()
+    } else if err.code == "probe_timeout" {
+        "配对已保存，暂时无法连接（探测超时），可点击刷新重试".to_string()
+    } else {
+        format!("配对已保存，暂时无法连接（{}），可点击刷新重试", err.message)
+    }
+}
+
+impl CoreWorker {
+    pub(super) fn abort_active_pairing_attempts(&mut self) {
+        self.active_pairing_dedup_keys.clear();
+        for (_, attempt) in self.active_pairing_attempts.drain() {
+            attempt.task_handle.abort();
+        }
+    }
+
+    pub(super) fn dispatch_consume_permissioned_pairing_code(
+        &mut self,
+        request_id: String,
+        code: RedactedPairingCode,
+        now: i64,
+    ) {
+        let request_id = {
+            let trimmed = request_id.trim();
+            if trimmed.is_empty() {
+                self.next_notice_id("pairv2")
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        if self.active_pairing_attempts.contains_key(&request_id) {
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: None,
+                issuer_host_id: None,
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: "duplicate_request".to_string(),
+                    message: "该配对请求正在进行中，请勿重复提交".to_string(),
+                    outcome_uncertain: false,
+                },
+            });
+            return;
+        }
+
+        let invite = match crate::peer::decode_pairing_v2_code(code.as_str()) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.emit(CoreEvent::PermissionedPairingFinished {
+                    request_id,
+                    invite_id: None,
+                    issuer_host_id: None,
+                    outcome: PermissionedPairingOutcome::Failed {
+                        error_code: "invalid_pairing_code".to_string(),
+                        message: format!("配对码格式无效：{err}"),
+                        outcome_uncertain: false,
+                    },
+                });
+                return;
+            }
+        };
+
+        if now >= invite.expires_at_ms {
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: Some(invite.invite_id),
+                issuer_host_id: Some(invite.issuer_host_id),
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: "invite_expired".to_string(),
+                    message: "配对码已过期，请向对方重新获取".to_string(),
+                    outcome_uncertain: false,
+                },
+            });
+            return;
+        }
+
+        let has_direct = !self.peer_disable_direct_for_test
+            && invite.endpoints.iter().any(|e| !e.trim().is_empty());
+        let has_relay = invite
+            .relay_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if !has_direct && !has_relay {
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: Some(invite.invite_id),
+                issuer_host_id: Some(invite.issuer_host_id),
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: "no_reachable_address".to_string(),
+                    message: "配对码缺少可用连接地址（直连端点或中继地址），请让对方检查共享配置后重新生成"
+                        .to_string(),
+                    outcome_uncertain: false,
+                },
+            });
+            return;
+        }
+
+        if let Err(err) = self.db.check_outbound_enrollment_trust(
+            self.host_identity.host_id(),
+            self.host_identity.cert_sha256(),
+            &invite.issuer_host_id,
+            &invite.issuer_fp,
+        ) {
+            let (error_code, message) = classify_outbound_trust_store_error(&err);
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: Some(invite.invite_id),
+                issuer_host_id: Some(invite.issuer_host_id),
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: error_code.to_string(),
+                    message,
+                    outcome_uncertain: false,
+                },
+            });
+            return;
+        }
+
+        let dedup_key = (invite.issuer_host_id.clone(), invite.invite_id.clone());
+        if self.active_pairing_dedup_keys.contains_key(&dedup_key) {
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: Some(invite.invite_id),
+                issuer_host_id: Some(invite.issuer_host_id),
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: "duplicate_in_flight".to_string(),
+                    message: "该邀请码正在配对中，请等待当前连接完成".to_string(),
+                    outcome_uncertain: false,
+                },
+            });
+            return;
+        }
+
+        let device_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.host_identity.host_id().to_string());
+
+        let relay_token = crate::peer::relay_token_for_target_url(
+            self.peer_relay_url.as_deref(),
+            self.peer_relay_token.as_deref(),
+            invite.relay_url.as_deref(),
+        );
+
+        let request_sent = Arc::new(AtomicBool::new(false));
+        let request_sent_task = Arc::clone(&request_sent);
+        let identity = self.host_identity.clone();
+        let invite_for_task = invite.clone();
+        let relay_tls = self.peer_relay_tls.clone();
+        let disable_direct = self.peer_disable_direct_for_test;
+        let tx = self.async_result_tx.clone();
+        let req_id_for_task = request_id.clone();
+
+        let task_handle = self.peer_net.handle().spawn(async move {
+            let result = match tokio::time::timeout(
+                PAIR_ENROLLMENT_OVERALL_TIMEOUT,
+                crate::peer::redeem_peer_invite_over_tls_detailed(
+                    &identity,
+                    &invite_for_task,
+                    &device_name,
+                    &relay_tls,
+                    relay_token.as_deref(),
+                    disable_direct,
+                    Some(request_sent_task.as_ref()),
+                ),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => {
+                    if request_sent_task.load(Ordering::Acquire) {
+                        Err(PeerInviteRedeemError::PostSendUnknown(
+                            "overall enrollment timeout elapsed after request send".into(),
+                        ))
+                    } else {
+                        Err(PeerInviteRedeemError::PreSendTransport(
+                            "overall enrollment timeout elapsed before request send".into(),
+                        ))
+                    }
+                }
+            };
+            let _ = tx.send(WorkerAsyncResult::PeerInviteRedeemed {
+                request_id: req_id_for_task,
+                invite: invite_for_task,
+                result,
+            });
+        });
+
+        self.active_pairing_dedup_keys
+            .insert(dedup_key.clone(), request_id.clone());
+        self.active_pairing_attempts.insert(
+            request_id.clone(),
+            ActivePairingAttempt {
+                request_id,
+                issuer_host_id: invite.issuer_host_id,
+                invite_id: invite.invite_id,
+                dedup_key,
+                request_sent,
+                task_handle,
+            },
+        );
+    }
+
+    pub(super) fn handle_cancel_pairing_attempt(&mut self, request_id: &str) {
+        let trimmed = request_id.trim();
+        let Some(attempt) = self.active_pairing_attempts.remove(trimmed) else {
+            return;
+        };
+        self.active_pairing_dedup_keys.remove(&attempt.dedup_key);
+        let already_sent = attempt.request_sent.load(Ordering::Acquire);
+        attempt.task_handle.abort();
+
+        let message = if already_sent {
+            "兑换请求已发送，取消等待不会回滚对方已提交的配对；如对方已接受，请刷新设备状态或向对方重新获取配对码"
+                .to_string()
+        } else {
+            "已取消本次配对连接".to_string()
+        };
+
+        self.emit(CoreEvent::PermissionedPairingFinished {
+            request_id: attempt.request_id,
+            invite_id: Some(attempt.invite_id),
+            issuer_host_id: Some(attempt.issuer_host_id),
+            outcome: PermissionedPairingOutcome::Cancelled {
+                request_already_sent: already_sent,
+                message,
+            },
         });
     }
-    Ok(connected.client)
+
+    pub(super) fn finish_peer_invite_redeemed(
+        &mut self,
+        request_id: String,
+        invite: PairingV2Payload,
+        result: Result<(PeerInviteRedeemResponse, PeerTransportKind), PeerInviteRedeemError>,
+        now: i64,
+    ) {
+        let Some(attempt) = self.active_pairing_attempts.remove(&request_id) else {
+            // Cancelled or already finalized; discard late completion.
+            return;
+        };
+        self.active_pairing_dedup_keys.remove(&attempt.dedup_key);
+
+        let (resp, transport) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                let (error_code, message, outcome_uncertain) =
+                    classify_peer_invite_redeem_error(&err);
+                self.emit(CoreEvent::PermissionedPairingFinished {
+                    request_id,
+                    invite_id: Some(invite.invite_id),
+                    issuer_host_id: Some(invite.issuer_host_id),
+                    outcome: PermissionedPairingOutcome::Failed {
+                        error_code: error_code.to_string(),
+                        message,
+                        outcome_uncertain,
+                    },
+                });
+                return;
+            }
+        };
+
+        let validated = match crate::peer::validate_peer_invite_redeem_response(
+            &invite,
+            &resp,
+            self.host_identity.host_id(),
+            self.host_identity.cert_sha256(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let (error_code, message) = classify_redeem_validation_error(&err);
+                self.emit(CoreEvent::PermissionedPairingFinished {
+                    request_id,
+                    invite_id: Some(invite.invite_id),
+                    issuer_host_id: Some(invite.issuer_host_id),
+                    outcome: PermissionedPairingOutcome::Failed {
+                        error_code,
+                        message,
+                        outcome_uncertain: false,
+                    },
+                });
+                return;
+            }
+        };
+
+        let peer_record = PairedPeerRecord {
+            host_id: validated.issuer_host_id.clone(),
+            display_name: validated.issuer_name.clone(),
+            cert_sha256: validated.issuer_fp.clone(),
+            endpoints: invite.endpoints.clone(),
+            relay_url: invite.relay_url.clone(),
+            paired_at_ms: now,
+            revoked: false,
+            updated_at_ms: now,
+        };
+
+        let saved_peer = match self.db.upsert_enrolled_peer(
+            self.host_identity.host_id(),
+            self.host_identity.cert_sha256(),
+            &peer_record,
+        ) {
+            Ok(saved) => saved,
+            Err(err) => {
+                let (error_code, detail) = classify_outbound_trust_store_error(&err);
+                self.emit(CoreEvent::PermissionedPairingFinished {
+                    request_id,
+                    invite_id: Some(validated.invite_id),
+                    issuer_host_id: Some(validated.issuer_host_id),
+                    outcome: PermissionedPairingOutcome::Failed {
+                        error_code: error_code.to_string(),
+                        message: format!(
+                            "对方已接受配对，但本机保存失败（{detail}）；请勿重复兑换同一配对码"
+                        ),
+                        outcome_uncertain: true,
+                    },
+                });
+                return;
+            }
+        };
+
+        if let Err(err) = self.peer_trust_store.sync_from_db(&self.db) {
+            self.emit(CoreEvent::PermissionedPairingFinished {
+                request_id,
+                invite_id: Some(validated.invite_id),
+                issuer_host_id: Some(saved_peer.host_id),
+                outcome: PermissionedPairingOutcome::Failed {
+                    error_code: "trust_store_sync_failed".to_string(),
+                    message: format!("对方已接受配对，但刷新本机 mTLS 信任库失败（{err}）"),
+                    outcome_uncertain: true,
+                },
+            });
+            return;
+        }
+
+        let peers = self
+            .db
+            .list_paired_peers(true)
+            .unwrap_or_else(|_| vec![saved_peer.clone()]);
+
+        self.emit(CoreEvent::PeerPaired {
+            peer: saved_peer.clone(),
+            peers,
+        });
+        if self
+            .peer_shared
+            .set_peer_active_transport(&saved_peer.host_id, transport)
+        {
+            self.emit(CoreEvent::PeerTransportUpdated {
+                host_id: saved_peer.host_id.clone(),
+                transport,
+            });
+        }
+        self.emit(CoreEvent::PermissionedPairingFinished {
+            request_id,
+            invite_id: Some(validated.invite_id),
+            issuer_host_id: Some(saved_peer.host_id.clone()),
+            outcome: PermissionedPairingOutcome::Succeeded {
+                peer: saved_peer.clone(),
+                grant_version: validated.grant_version,
+                transport,
+            },
+        });
+        self.emit(CoreEvent::PeerHostStatusUpdated {
+            host_id: saved_peer.host_id.clone(),
+            status: PeerConnectionStatus::Reconnecting,
+            last_error: None,
+        });
+
+        self.dispatch_probe_enrolled_peer(&saved_peer.host_id);
+    }
+
+    pub(super) fn dispatch_probe_enrolled_peer(&mut self, host_id: &str) {
+        let host = host_id.trim().to_string();
+        if host.is_empty() {
+            return;
+        }
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(target) => target,
+            Err(err) => {
+                self.emit(CoreEvent::PeerHostStatusUpdated {
+                    host_id: host,
+                    status: PeerConnectionStatus::Offline,
+                    last_error: Some(format_probe_offline_error(&err)),
+                });
+                return;
+            }
+        };
+
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let expected_host = host.clone();
+        self.peer_net.handle().spawn(async move {
+            let probe_res = match tokio::time::timeout(PEER_ONLINE_PROBE_TIMEOUT, async {
+                let connected = connect_peer_with_fallback(&connector, &dial_target).await?;
+                let transport = connected.transport;
+                let client = connected.client;
+
+                let ws_resp = client.list_shared_workspaces().await?;
+                if ws_resp.host_id.trim() != expected_host {
+                    return Err(PeerRpcError::new(
+                        502,
+                        "host_id_mismatch",
+                        format!(
+                            "remote host identity mismatch during probe: expected '{expected_host}', got '{}'",
+                            ws_resp.host_id
+                        ),
+                    ));
+                }
+
+                let capabilities = client
+                    .get_capabilities(&RemoteGetCapabilitiesParams {
+                        shared_workspace_id: None,
+                    })
+                    .await?;
+
+                let threads_page = if capabilities.capabilities.allow_list_threads {
+                    let params = ListRemoteThreadsParams {
+                        shared_workspace_id: None,
+                        search: None,
+                        cursor: None,
+                        limit: Some(20),
+                        top_level_only: None,
+                    };
+                    match client.list_threads(&params).await {
+                        Ok(resp) => Some(resp),
+                        Err(err) if err.status_code == 403 && err.code == "permission_denied" => {
+                            None
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+
+                Ok(PeerHostProbeSuccess {
+                    transport,
+                    shared_workspaces: ws_resp.workspaces,
+                    capabilities,
+                    threads_page,
+                })
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(PeerRpcError::new(
+                    504,
+                    "probe_timeout",
+                    "在线探测超时",
+                )),
+            };
+
+            let _ = tx.send(WorkerAsyncResult::PeerHostProbed {
+                host_id: host,
+                result: probe_res,
+            });
+        });
+    }
+
+    pub(super) fn finish_peer_host_probed(
+        &mut self,
+        host_id: String,
+        result: Result<PeerHostProbeSuccess, PeerRpcError>,
+    ) {
+        let is_active = self
+            .db
+            .get_paired_peer(&host_id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| !p.revoked);
+        if !is_active {
+            return;
+        }
+
+        match result {
+            Ok(probe) => {
+                if self
+                    .peer_shared
+                    .set_peer_active_transport(&host_id, probe.transport)
+                {
+                    self.emit(CoreEvent::PeerTransportUpdated {
+                        host_id: host_id.clone(),
+                        transport: probe.transport,
+                    });
+                }
+
+                self.emit(CoreEvent::RemoteCapabilitiesLoaded(probe.capabilities));
+
+                if let Some(threads_resp) = probe.threads_page {
+                    let resp_host_id = threads_resp.host_id;
+                    let pending_interactions = threads_resp.pending_interactions;
+                    let page = RemoteHostThreadsPage {
+                        host_id: resp_host_id.clone(),
+                        shared_workspace_id: None,
+                        search: String::new(),
+                        threads: threads_resp.threads,
+                        next_cursor: threads_resp.next_cursor,
+                        has_more: threads_resp.has_more,
+                        is_append: false,
+                        shared_workspaces: Some(probe.shared_workspaces),
+                    };
+                    self.remote_views.record_host_threads_page(page.clone());
+                    self.emit(CoreEvent::RemoteHostThreadsLoaded(page));
+                    self.emit(CoreEvent::RemoteHostPendingInteractionsSynced {
+                        host_id: resp_host_id,
+                        is_append: false,
+                        pending_interactions,
+                    });
+                } else {
+                    let _ = probe.shared_workspaces;
+                }
+
+                self.emit(CoreEvent::PeerHostStatusUpdated {
+                    host_id,
+                    status: PeerConnectionStatus::Online,
+                    last_error: None,
+                });
+            }
+            Err(err) => {
+                self.emit(CoreEvent::PeerHostStatusUpdated {
+                    host_id,
+                    status: PeerConnectionStatus::Offline,
+                    last_error: Some(format_probe_offline_error(&err)),
+                });
+            }
+        }
+    }
 }

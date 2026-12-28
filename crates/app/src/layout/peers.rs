@@ -641,7 +641,14 @@ impl WorkbenchShell {
             return;
         }
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::ConsumePairingCode { code });
+            if workbench_core::peer::is_pairing_v2_code_prefix(&code) {
+                self.dispatch_core_command(UiCommand::ConsumePermissionedPairingCode {
+                    request_id: format!("modal-pairv2-{}", unix_epoch_ms()),
+                    code: workbench_core::command::RedactedPairingCode::new(code),
+                });
+            } else {
+                self.dispatch_core_command(UiCommand::ConsumePairingCode { code });
+            }
         } else {
             self.peer_modal_feedback = Some(PeerModalFeedback::Error(
                 "回放模式未连接本地核心运行时，无法写入配对记录".into(),
