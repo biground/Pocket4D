@@ -893,9 +893,9 @@ impl WorkbenchDb {
     where
         F: Fn(u32) -> bool,
     {
-        let running_rows: Vec<(String, String, Option<u32>)> = {
+        let running_rows: Vec<(String, String, Option<u32>, Option<String>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT run_id, task_id, owner_pid
+                "SELECT run_id, task_id, owner_pid, thread_id
                  FROM scheduled_task_runs
                  WHERE status = 'running'",
             )?;
@@ -905,6 +905,7 @@ impl WorkbenchDb {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     pid_raw.and_then(|p| u32::try_from(p).ok()),
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })?;
             let mut list = Vec::new();
@@ -918,7 +919,7 @@ impl WorkbenchDb {
         }
         let tz = local_tz_offset_minutes_at(now_ms);
         let mut updated = 0usize;
-        for (run_id, task_id, owner_pid) in running_rows {
+        for (run_id, task_id, owner_pid, thread_id) in running_rows {
             // Preserve runs owned by another currently alive process (e.g. headless p4d-cli).
             if let Some(pid) = owner_pid
                 && pid != 0
@@ -926,6 +927,25 @@ impl WorkbenchDb {
                 && is_pid_alive(pid)
             {
                 continue;
+            }
+            // WO-160 (R4-P1-02): Do NOT prematurely settle scheduled runs to Failed when the
+            // execution thread has an unreconciled `dispatched`/`unknown` receipt awaiting native
+            // readback reconciliation.
+            if let Some(ref tid) = thread_id {
+                let has_unknown_receipt: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM fact_delivery_receipts
+                            WHERE thread_id = ?1 AND state IN ('dispatched', 'unknown')
+                         )",
+                        params![tid],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if has_unknown_receipt {
+                    continue;
+                }
             }
             let next_run = self
                 .get_scheduled_task(&task_id)?

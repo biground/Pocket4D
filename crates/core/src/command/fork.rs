@@ -92,14 +92,9 @@ fn codex_turns_strictly_truncated(
 }
 
 fn normalize_native_user_prompt(raw: &str) -> String {
-    let stripped = strip_prediction_instruction(raw);
-    let trimmed = stripped.trim();
-    if trimmed.starts_with("[WORKTREE POLICY FORBID]")
-        && let Some((_, rest)) = trimmed.split_once("\n\n")
-    {
-        return rest.trim().to_string();
-    }
-    trimmed.to_string()
+    let stripped_env = crate::context::strip_managed_context_envelope(raw, None).clean_text;
+    let stripped = strip_prediction_instruction(&stripped_env);
+    stripped.trim().to_string()
 }
 
 fn codex_turn_matches_target(
@@ -685,6 +680,27 @@ impl CoreWorker {
             )
             .map_err(|e| format!("持久化分叉会话失败：{e}"))?;
 
+        // WO-160 (T-12): Inherit active pinned facts <= cutoff_seq, latest revocations,
+        // capability_profile (locking readonly_review across fork), and Agy provenance.
+        let source_agy_legacy = source.harness == HarnessKind::Agy
+            && fork_mode == ForkMode::Native
+            && self
+                .db
+                .get_thread_context_state(&source.id)
+                .ok()
+                .flatten()
+                .is_some_and(|st| {
+                    st.agy_billing_provenance
+                        == crate::store::AgyBillingProvenance::LegacyCustomPromptUnknown
+                });
+        let _ = self.db.inherit_pinned_facts_for_fork(
+            &source.id,
+            &new_thread.id,
+            resolved_seq.unwrap_or(i64::MAX),
+            source_agy_legacy,
+            now,
+        );
+
         let journal_payload = serde_json::json!({
             "source_thread_id": source.id,
             "forked_from_item_seq": resolved_seq,
@@ -1018,7 +1034,9 @@ impl CoreWorker {
                 local_thread_id: temp_tid,
                 cwd: cwd.map(PathBuf::from),
                 session_file: Some(source_path),
-                append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
+                append_system_prompt: None,
+                extension_paths: Vec::new(),
+                skill_paths: Vec::new(),
                 env: Vec::new(),
             };
             let mut client = match factory(&req) {
@@ -1116,7 +1134,9 @@ impl CoreWorker {
                 local_thread_id: temp_tid,
                 cwd: cwd.map(PathBuf::from),
                 session_file: Some(source_path.clone()),
-                append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
+                append_system_prompt: None,
+                extension_paths: Vec::new(),
+                skill_paths: Vec::new(),
                 env: Vec::new(),
             };
             if let Ok(mut client) = factory(&req) {

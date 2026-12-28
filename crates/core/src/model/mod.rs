@@ -109,11 +109,12 @@ pub use handoff::{
     HarnessFailureKind, PackedHandoverContext, QuotaRecoveredBannerState, QuotaRecoverySource,
     RateLimitActionMode, RateLimitGateInput, RateLimitKind, RateLimitNoticeState,
     StitchedEpisodeData, StitchedItemOrigin, SwitchAvailabilityGate, ThreadHandoffEdge,
-    WORKSPACE_DRIFT_WARNING_CLOSE_TAG, WORKSPACE_DRIFT_WARNING_OPEN_TAG, WorkspaceDriftReport,
-    WorkspaceGitSnapshot, classify_agy_failure, classify_codex_failure, classify_pi_failure,
-    compute_chain_episodes, display_harness_name, evaluate_rate_limit_six_gates,
-    evaluate_workspace_drift, pack_cross_harness_handover, short_harness_badge,
-    stitched_prior_item_id, strip_sb1_markers,
+    PendingHandoffReplayInput, WORKSPACE_DRIFT_WARNING_CLOSE_TAG,
+    WORKSPACE_DRIFT_WARNING_OPEN_TAG, WorkspaceDriftReport, WorkspaceGitSnapshot,
+    classify_agy_failure, classify_codex_failure, classify_pi_failure,
+    combine_handoff_band0_and_non_fact_body, compute_chain_episodes, display_harness_name,
+    evaluate_rate_limit_six_gates, evaluate_workspace_drift, pack_cross_harness_handover,
+    short_harness_badge, stitched_prior_item_id, strip_sb1_markers,
 };
 pub use import::{
     DiscoveredLocalSession, LocalSessionImportItem, LocalSessionImportOutcome,

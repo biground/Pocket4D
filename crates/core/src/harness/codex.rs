@@ -431,6 +431,9 @@ pub struct ThreadStartRequest {
     pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// Static frozen developer instructions sent once on `thread/start` (`WO-160`).
+    #[serde(rename = "developerInstructions", skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
     #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_tools: Vec<CodexDynamicToolSpec>,
 }
@@ -2468,6 +2471,12 @@ pub enum CodexEvent {
         last_output_tokens: Option<u64>,
         last_reasoning_output_tokens: Option<u64>,
     },
+    /// Server-side notification that an explicit or automatic Codex thread compaction completed (`WO-160`).
+    ThreadCompacted {
+        thread_id: String,
+        turn_id: Option<String>,
+        compaction_id: Option<String>,
+    },
     ThreadStatusChanged {
         thread_id: String,
         status: CodexThreadStatus,
@@ -2707,6 +2716,19 @@ impl CodexRpcHandle {
             "thread/unarchive",
             json!({ "threadId": tid }),
             Duration::from_secs(5),
+        )
+    }
+
+    /// Triggers native Codex server-side compaction (`thread/compact/start`, `WO-160`).
+    pub fn thread_compact_start(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/compact/start 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/compact/start",
+            json!({ "threadId": tid }),
+            DEFAULT_RPC_TIMEOUT,
         )
     }
 
@@ -4152,6 +4174,18 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 thread_id,
                 request_id,
                 request_key,
+            })
+        }
+        "thread/compacted" => {
+            let thread_id = str_field(params, "threadId")?;
+            let turn_id = str_field(params, "turnId");
+            let compaction_id = str_field(params, "compactionId")
+                .or_else(|| str_field(params, "itemId"))
+                .or_else(|| str_field(params, "id"));
+            Some(CodexEvent::ThreadCompacted {
+                thread_id,
+                turn_id,
+                compaction_id,
             })
         }
         "thread/tokenUsage/updated" => {

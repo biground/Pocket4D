@@ -1181,9 +1181,10 @@ fn parse_codex_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedCode
             .filter_map(|(idx, (is_user, content, ts))| {
                 let item_id = format!("imp-codex-{}-{idx}", short_key(&session_id));
                 if is_user {
+                    let clean_env = crate::context::strip_managed_context_envelope(&content, None).clean_text;
                     Some(TranscriptItem::user(
                         item_id,
-                        strip_prediction_instruction(&content),
+                        strip_prediction_instruction(&clean_env),
                         ts,
                     ))
                 } else {
@@ -1605,7 +1606,9 @@ fn parse_agy_transcript_file(
         };
         match val["type"].as_str() {
             Some("USER_INPUT") => {
-                let content = strip_prediction_instruction(strip_user_request_tags(text));
+                let raw_text = strip_user_request_tags(text);
+                let clean_env = crate::context::strip_managed_context_envelope(raw_text, None).clean_text;
+                let content = strip_prediction_instruction(&clean_env);
                 if first_user_text.is_none() {
                     first_user_text = Some(sanitize_title(&content, ""));
                 }
@@ -2063,6 +2066,7 @@ fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSessi
                 match role {
                     "user" => {
                         let text = extract_pi_message_text(msg.get("content"));
+                        let text = crate::context::strip_managed_context_envelope(&text, None).clean_text;
                         let text = strip_prediction_instruction(&text);
                         let trimmed_text = text.trim();
                         if !trimmed_text.is_empty() {

@@ -1995,6 +1995,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
         active_scheduled_runs_by_thread: HashMap::new(),
+        context_runtime: Default::default(),
     };
 
     worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(

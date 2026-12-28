@@ -315,19 +315,6 @@ impl CoreWorker {
         dirs
     }
 
-    pub(super) fn build_session_instructions_for_thread(
-        &self,
-        local_tid: &str,
-        workspace_id: &str,
-    ) -> String {
-        let base = workbench_cli_system_instructions();
-        let forbid_dirs = self.effective_worktree_forbid_dirs(local_tid, workspace_id);
-        match crate::delegation::format_worktree_forbid_instructions(&forbid_dirs) {
-            Some(block) => format!("{base} {block}"),
-            None => base.to_string(),
-        }
-    }
-
     pub(super) fn trigger_agy_quota_refresh(&mut self, force: bool) {
         const QUOTA_COOLDOWN_MS: u64 = 300_000;
         const QUOTA_MAX_BACKOFF_MS: u64 = 3_600_000;
@@ -1643,6 +1630,48 @@ impl CoreWorker {
                 .map_err(|err| (err, false))?;
             let sid = ensure.session_id;
             let _ = (ensure.cold_resumed, ensure.resume_latency_ms);
+            if !ensure.cold_resumed {
+                let _ = self.db.bind_thread_frozen_prefix(
+                    &thread.id,
+                    None,
+                    Some(&sid),
+                    Some(crate::store::AgyBillingProvenance::DefaultAgentClean),
+                    now,
+                );
+            } else {
+                let _ = self
+                    .db
+                    .bind_thread_frozen_prefix(&thread.id, None, Some(&sid), None, now);
+            }
+
+            // WO-160: Probe read-only Agy compaction step watermark before ordinary turns;
+            // if unreadable when native_home is configured, mark `OpaqueConservative` honestly.
+            let pre_step_for_compact = match crate::harness::agy_usage::probe_agy_max_compaction_step(
+                self.agy_native_home.as_deref(),
+                &sid,
+            ) {
+                Ok(Some(step)) => {
+                    let _ = self.db.record_agy_db_compaction_step(&thread.id, step, now);
+                    Some(step)
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    if self.agy_native_home.is_some() {
+                        let _ = self.db.set_thread_observability_mode(
+                            &thread.id,
+                            crate::store::ContextObservabilityMode::OpaqueConservative,
+                            now,
+                        );
+                    }
+                    None
+                }
+            };
+            if Self::is_compact_slash_prompt(content) {
+                self.context_runtime
+                    .pending_agy_manual_compact_windows
+                    .insert(thread.id.clone(), (pre_step_for_compact, now));
+            }
+
             let refreshed_meta = self
                 .db
                 .get_thread_metadata(&thread.id, now)
@@ -1664,7 +1693,23 @@ impl CoreWorker {
             )
             .map_err(|err| (err, false))?;
 
-            let agy_images: Vec<AgyImageBlock> = if images.is_empty() {
+            // WO-160 (T-03): Final send-point envelope assembly (first-turn concise bootstrap
+            // <= 260 B + dynamic pinned facts / handoff / relay). Skips slash commands!
+            let prepared_wire = self
+                .prepare_final_wire_payload_and_stage_receipt(
+                    thread,
+                    &effective_content,
+                    Some(&sid),
+                    None,
+                    now,
+                )
+                .map_err(|reason| (HarnessError::new(reason), false))?;
+            let effective_images_ref: &[ImageAttachment] = prepared_wire
+                .recovered_images
+                .as_deref()
+                .unwrap_or(&images);
+
+            let agy_images: Vec<AgyImageBlock> = if effective_images_ref.is_empty() {
                 Vec::new()
             } else {
                 let prompt_cap = self
@@ -1689,7 +1734,7 @@ impl CoreWorker {
                     effective_model.as_deref(),
                 )
                 .map_err(|err| (err, false))?;
-                encode_validated_images_base64(self.db.attachments_dir(), &images)
+                encode_validated_images_base64(self.db.attachments_dir(), effective_images_ref)
                     .map_err(|err| (err, false))?
                     .into_iter()
                     .map(|(mime_type, data_base64)| AgyImageBlock {
@@ -1698,6 +1743,16 @@ impl CoreWorker {
                     })
                     .collect()
             };
+
+            // Write-before-wire barrier (`staged -> dispatched`) BEFORE `session/prompt`.
+            self.mark_receipt_dispatched_before_wire(
+                &thread.id,
+                prepared_wire.staged_receipt,
+                Some(&sid),
+                None,
+                None,
+                now,
+            );
 
             let client = self
                 .agy_clients
@@ -1715,11 +1770,11 @@ impl CoreWorker {
             });
             let wire_prompt = prediction
                 .as_ref()
-                .map(|req| req.wire_prompt(&effective_content));
+                .map(|req| req.wire_prompt(&prepared_wire.wire_content));
             let req_id = client
                 .session_prompt_with_images_async(
                     &sid,
-                    wire_prompt.as_deref().unwrap_or(&effective_content),
+                    wire_prompt.as_deref().unwrap_or(&prepared_wire.wire_content),
                     &agy_images,
                 )
                 .map_err(|err| (err, true))?;
@@ -1728,6 +1783,14 @@ impl CoreWorker {
 
         match setup_res {
             Ok((sid, req_id, executed_model_id)) => {
+                self.confirm_in_flight_receipt_on_accept(
+                    &thread.id,
+                    &thread.workspace_id,
+                    None,
+                    Some(&sid),
+                    Some(&req_id.to_string()),
+                    now,
+                );
                 let mut in_flight_prompt_ids = HashSet::new();
                 in_flight_prompt_ids.insert(req_id);
                 let metrics = TurnMetrics {
@@ -1791,6 +1854,9 @@ impl CoreWorker {
             }
             Err((err, attempted)) => {
                 let message = clean_diagnostic(&err.message);
+                let is_unknown_acceptance =
+                    attempted && is_unknown_acceptance_transport_error(&err);
+                self.settle_in_flight_receipt_on_error(&thread.id, is_unknown_acceptance, now);
                 self.clear_child_turn_activity(&thread.id);
                 self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
@@ -1800,14 +1866,35 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                let watch_failure_action =
-                    if attempted && is_unknown_acceptance_transport_error(&err) {
-                        self.mark_scheduled_run_unknown_acceptance(&thread.id);
-                        self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
-                        WatchWakeFailureAction::NotAWatchWake
-                    } else {
-                        self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
-                    };
+                let watch_failure_action = if is_unknown_acceptance {
+                    self.mark_scheduled_run_unknown_acceptance(&thread.id);
+                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
+                    WatchWakeFailureAction::NotAWatchWake
+                } else {
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+                };
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: idle,
+                    turn_metrics: thread.turn_metrics.clone(),
+                });
+                // WO-160 (R3-P1-03): Category 3 (unknown acceptance) MUST NOT falsely settle
+                // child delegation or target watches as `Failed`!
+                if is_unknown_acceptance {
+                    self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "agy-unknown-acceptance",
+                        format!("agy 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
+                        now,
+                    );
+                    return;
+                }
+                if !attempted
+                    && (message.contains("超出") || message.contains("已拦截") || message.contains("已硬阻断"))
+                {
+                    self.suppress_scheduled_run_fallback_for_config_error(&thread.id);
+                }
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
@@ -1820,11 +1907,6 @@ impl CoreWorker {
                     Some(&message),
                     now,
                 );
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: thread.id.clone(),
-                    state: idle,
-                    turn_metrics: thread.turn_metrics.clone(),
-                });
                 if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
                     self.persist_and_emit_notice(
                         &thread.id,
@@ -3764,6 +3846,44 @@ impl CoreWorker {
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
                 let normal_end = finished_turn.is_some() && stop_reason == "end_turn" && !had_error;
+                if stop_reason == "end_turn"
+                    && !had_error
+                    && prompt_was_compact
+                {
+                    // WO-160 (T-19): Record manual `/compact` keyed by process-unique
+                    // `client_instance_id` and bidirectionally paired with Agy DB step watermark.
+                    let (pre_step, window_start_ms) = self
+                        .context_runtime
+                        .pending_agy_manual_compact_windows
+                        .remove(&local_tid)
+                        .unwrap_or((None, now));
+                    let post_step = self
+                        .agy_session_ids
+                        .get(&local_tid)
+                        .and_then(|sid| {
+                            crate::harness::agy_usage::probe_agy_max_compaction_step(
+                                self.agy_native_home.as_deref(),
+                                sid,
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                    let instance_id = self
+                        .agy_clients
+                        .get(&local_tid)
+                        .map(|c| c.client_instance_id().to_string())
+                        .unwrap_or_else(|| "agy-detached".to_string());
+                    let _ = self.db.record_agy_manual_compaction(
+                        &local_tid,
+                        &instance_id,
+                        request_id,
+                        pre_step,
+                        post_step,
+                        window_start_ms,
+                        now,
+                        now,
+                    );
+                }
                 if stop_reason == "end_turn"
                     && !had_error
                     && finished_turn

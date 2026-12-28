@@ -558,6 +558,9 @@ impl CoreWorker {
                 annotations: annotations.clone(),
                 images: images.clone(),
             }),
+            pending_non_fact_body: Some(packed.wire_block.clone()),
+            pending_target_window_tokens: target_window,
+            pending_replay_user_input: None,
         };
 
         let committed = match self.db.commit_cross_harness_handoff(&commit_params, now) {
@@ -603,20 +606,31 @@ impl CoreWorker {
             self.emit_thread_watch_count_updated(&dispatch_thread.id);
         }
 
+        // WO-160 (T-11 / R3-P1-04): Register immutable non-fact carrier in memory (backed by
+        // `thread_handoffs.pending_non_fact_body` in SQLite) so Band 0 is combined strictly at
+        // the final send point after reclaim queues & Codex async `thread/start`.
+        let edge_id = committed.edge.id.clone();
+        self.context_runtime.pending_handoff_carriers.insert(
+            dispatch_thread.id.clone(),
+            context_sync::PendingHandoffCarrier {
+                edge_id,
+                non_fact_body: packed.wire_block,
+                target_window_tokens: target_window,
+                replay_user_input: None,
+                initial_receipt_id: committed.initial_receipt_id,
+                initial_effective_digest: committed.initial_effective_digest,
+            },
+        );
+
         let formatted_user =
             crate::delegation::tools::format_prompt_with_references_and_annotations(
                 &content,
                 &references,
                 &annotations,
             );
-        let wire_prompt = if formatted_user.trim().is_empty() {
-            packed.wire_block
-        } else {
-            format!("{}\n\n{formatted_user}", packed.wire_block)
-        };
         self.enqueue_and_dispatch_prompt_with_images(
             dispatch_thread,
-            wire_prompt,
+            formatted_user,
             images,
             model_id,
             thinking_level,
@@ -787,6 +801,18 @@ impl CoreWorker {
             ));
         }
 
+        let replay_user_input = (trigger_kind == HandoffTriggerKind::RateLimitRetry).then(|| {
+            crate::model::PendingHandoffReplayInput {
+                user_content: evidence.latest_user_content.clone(),
+                user_content_sha256: crate::peer::sha256_hex(
+                    evidence.latest_user_content.as_bytes(),
+                ),
+                references: evidence.latest_user_references.clone(),
+                annotations: evidence.latest_user_annotations.clone(),
+                images: replay_images.clone(),
+                source_user_item_id: exclude_user_id.map(str::to_string),
+            }
+        });
         let commit_params = CommitHandoffParams {
             source_thread_id: source_thread_id.clone(),
             target_harness,
@@ -804,6 +830,9 @@ impl CoreWorker {
             drift_summary,
             carried_preview: Some(packed.audit_preview),
             append_user_message: None,
+            pending_non_fact_body: Some(packed.wire_block.clone()),
+            pending_target_window_tokens: target_window,
+            pending_replay_user_input: replay_user_input.clone(),
         };
 
         let committed = match self.db.commit_cross_harness_handoff(&commit_params, now) {
@@ -856,28 +885,33 @@ impl CoreWorker {
             self.emit_thread_watch_count_updated(&dispatch_thread.id);
         }
 
-        let wire_prompt = match trigger_kind {
+        let edge_id = committed.edge.id.clone();
+        self.context_runtime.pending_handoff_carriers.insert(
+            dispatch_thread.id.clone(),
+            context_sync::PendingHandoffCarrier {
+                edge_id,
+                non_fact_body: packed.wire_block,
+                target_window_tokens: target_window,
+                replay_user_input,
+                initial_receipt_id: committed.initial_receipt_id,
+                initial_effective_digest: committed.initial_effective_digest,
+            },
+        );
+
+        let user_prompt = match trigger_kind {
             HandoffTriggerKind::RateLimitRetry => {
-                let orig = crate::delegation::tools::format_prompt_with_references_and_annotations(
+                crate::delegation::tools::format_prompt_with_references_and_annotations(
                     &evidence.latest_user_content,
                     &evidence.latest_user_references,
                     &evidence.latest_user_annotations,
-                );
-                if orig.trim().is_empty() {
-                    packed.wire_block
-                } else {
-                    format!("{}\n\n{orig}", packed.wire_block)
-                }
+                )
             }
-            _ => format!(
-                "{}\n\n请先核对当前工作区实际文件状态与上一引擎中断位置，严禁盲目重复执行非幂等外部命令，仅继续完成剩余未竟工作。",
-                packed.wire_block
-            ),
+            _ => "请先核对当前工作区实际文件状态与上一引擎中断位置，严禁盲目重复执行非幂等外部命令，仅继续完成剩余未竟工作。".to_string(),
         };
 
         self.enqueue_and_dispatch_prompt_with_images(
             dispatch_thread,
-            wire_prompt,
+            user_prompt,
             replay_images,
             model_id,
             thinking_level,

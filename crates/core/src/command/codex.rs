@@ -459,7 +459,28 @@ impl CoreWorker {
             wake.codex_launch_id = Some(launch.launch_id);
         }
 
-        let existing_native = thread.native_session_id.clone();
+        // WO-160 (R3-P1-02): If the thread's frozen native Codex prefix was invalidated (e.g.
+        // project deleted), refuse resuming the stale native thread and force a clean rotation
+        // (`native_epoch += 1` + fresh `thread/start` with clean `developerInstructions`).
+        let prefix_invalidated = self
+            .db
+            .get_thread_context_state(&thread.id)
+            .ok()
+            .flatten()
+            .and_then(|st| st.native_prefix_invalidated_reason)
+            .is_some();
+        let existing_native = if prefix_invalidated {
+            if let Some(ref old_sid) = thread.native_session_id {
+                self.attached_native_threads.remove(old_sid);
+            }
+            let _ = self.db.clear_thread_native_session_for_relay(&thread.id, now);
+            let _ = self
+                .db
+                .advance_thread_native_epoch_for_relay(&thread.id, None, now);
+            None
+        } else {
+            thread.native_session_id.clone()
+        };
         let already_attached = existing_native
             .as_ref()
             .is_some_and(|id| self.attached_native_threads.contains(id));
@@ -482,6 +503,47 @@ impl CoreWorker {
             );
             return;
         }
+
+        // Compute frozen `developerInstructions` ONLY for brand-new `thread/start` (`T-04`);
+        // `thread/resume` intentionally omits resetting `developerInstructions`.
+        let frozen_developer_instructions = if existing_native.is_none() {
+            match self.build_frozen_prefix_for_thread(
+                &thread.id,
+                &thread.workspace_id,
+                HarnessKind::Codex,
+                now,
+            ) {
+                Ok(prefix_rec) => {
+                    let _ = self.db.bind_thread_frozen_prefix(
+                        &thread.id,
+                        Some(&prefix_rec.prefix_hash),
+                        None,
+                        None,
+                        now,
+                    );
+                    Some(prefix_rec.content)
+                }
+                Err(reason) => {
+                    let live_gen = self
+                        .codex_client
+                        .as_ref()
+                        .map_or(0, CodexClient::connection_generation);
+                    self.pending_turn_launches
+                        .complete(&thread.id, launch, live_gen);
+                    self.finalize_local_preflight_failure(
+                        thread,
+                        None,
+                        "CodexSubmitPrompt",
+                        &reason,
+                        true,
+                        now,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         // Non-blocking Phase 1: run `thread/start` or `thread/resume` off the CoreWorker loop
         // so inbound `item/tool/call`, approvals, and control-plane `oneshot` calls never deadlock.
@@ -602,6 +664,7 @@ impl CoreWorker {
                             approval_policy,
                             approvals_reviewer,
                             sandbox,
+                            developer_instructions: frozen_developer_instructions,
                             dynamic_tools: default_workbench_dynamic_tools(),
                         })
                         .map(|started| CodexPreparedThread {
@@ -643,6 +706,40 @@ impl CoreWorker {
         launch: PendingTurnLaunch,
         prediction: Option<PredictionRequest>,
     ) {
+        // WO-160 (T-21 / R3-P1-03): Assemble dynamic context envelope (pinned facts / Band 0 /
+        // relay excerpt) strictly at this final send point AFTER `CodexThreadPrepared` returns,
+        // staging a `fact_delivery_receipt` and promoting `staged -> dispatched` BEFORE writing
+        // `turn/start` onto the wire!
+        let dispatch_now = unix_epoch_ms();
+        let prepared_wire = match self.prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            &content,
+            Some(&native_tid),
+            Some(launch.connection_generation as i64),
+            dispatch_now,
+        ) {
+            Ok(p) => p,
+            Err(reason) => {
+                let live_gen = self
+                    .codex_client
+                    .as_ref()
+                    .map_or(0, CodexClient::connection_generation);
+                self.pending_turn_launches
+                    .complete(&thread.id, launch, live_gen);
+                self.finalize_local_preflight_failure(
+                    &thread,
+                    None,
+                    "CodexSubmitPrompt",
+                    &reason,
+                    true,
+                    dispatch_now,
+                );
+                return;
+            }
+        };
+        let images = prepared_wire.recovered_images.unwrap_or(images);
+        let content = prepared_wire.wire_content;
+
         let local_images =
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                 Ok(paths) => paths,
@@ -653,16 +750,13 @@ impl CoreWorker {
                         .map_or(0, CodexClient::connection_generation);
                     self.pending_turn_launches
                         .complete(&thread.id, launch, live_gen);
-                    self.handle_codex_dispatch_error(
+                    self.finalize_local_preflight_failure(
                         &thread,
-                        &content,
-                        &images,
-                        effective_model,
-                        effective_thinking,
-                        Some(native_tid),
-                        false,
-                        err,
-                        unix_epoch_ms(),
+                        prepared_wire.staged_receipt.as_ref(),
+                        "CodexSubmitPrompt",
+                        &err.message,
+                        true,
+                        dispatch_now,
                     );
                     return;
                 }
@@ -674,6 +768,14 @@ impl CoreWorker {
             Some(request) => request.wire_prompt(&content),
             None => content,
         };
+        self.mark_receipt_dispatched_before_wire(
+            &thread.id,
+            prepared_wire.staged_receipt,
+            Some(&native_tid),
+            Some(launch.connection_generation as i64),
+            None,
+            dispatch_now,
+        );
         self.codex_hosted_threads.insert(thread.id.clone());
         self.interrupting_turns.remove(&thread.id);
         self.native_to_local_thread
@@ -809,77 +911,92 @@ impl CoreWorker {
             state: idle,
             turn_metrics: thread.turn_metrics.clone(),
         });
-        // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
-        // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
-        let watch_failure_action =
-            if turn_start_attempted && is_unknown_acceptance_transport_error(&err) {
-                self.mark_scheduled_run_unknown_acceptance(&thread.id);
-                self.fail_in_flight_watch_wake_undeliverable(
-                    &thread.id,
-                    &format!(
-                        "Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}",
-                        message
-                    ),
-                    now,
-                );
-                WatchWakeFailureAction::NotAWatchWake
-            } else {
-                self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
-            };
-        if turn_start_attempted
-            && is_transport_disconnect_error(&err)
-            && let Some(native_tid) = established_native_tid
-        {
-            let check = PendingDisconnectCheck {
-                thread_id: thread.id.clone(),
-                native_session_id: native_tid.clone(),
-                prompt_text: content.to_string(),
-                image_sha256s: images.iter().map(|img| img.sha256.clone()).collect(),
-                images: images.to_vec(),
-                expected_turn_id: None,
-                prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
-                model_id: effective_model,
-                thinking_level: effective_thinking,
-                disconnect_reason: message.clone(),
-            };
-            self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
-            self.pending_disconnect_checks
-                .insert(thread.id.clone(), check);
-            let _ = self.db.append_journal_event(
-                Some(&thread.id),
-                "codex.disconnect.check_pending",
-                &serde_json::json!({
-                    "native_session_id": native_tid,
-                    "expected_turn_id": serde_json::Value::Null,
-                    "reason": message,
-                })
-                .to_string(),
-                now,
-            );
-            self.persist_and_emit_notice(
+        // M1-09 + WO-160 (R3-P1-03 / R4-P1-02): Three-category failure routing.
+        // Category 3 (unknown acceptance after wire write): NEVER mark delegation/watch `Failed`
+        // and NEVER trigger automatic Schedule fallback or re-dispatch!
+        let is_unknown_acceptance =
+            turn_start_attempted && is_unknown_acceptance_transport_error(&err);
+        self.settle_in_flight_receipt_on_error(&thread.id, is_unknown_acceptance, now);
+        let watch_failure_action = if is_unknown_acceptance {
+            self.mark_scheduled_run_unknown_acceptance(&thread.id);
+            self.fail_in_flight_watch_wake_undeliverable(
                 &thread.id,
-                "codex-disconnect-check",
-                format!(
-                    "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
+                &format!(
+                    "Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}",
                     message
                 ),
                 now,
             );
-            self.emit(CoreEvent::DisconnectCheckPending {
-                thread_id: thread.id.clone(),
-                native_session_id: native_tid,
-                prompt_text: strip_prediction_instruction(content),
-                expected_turn_id: None,
-                reason: message.clone(),
-            });
-            self.shutdown_codex();
-            self.sample_and_emit_memory();
-            // WO-B: If a parent is watching this thread, automatically run read-only `thread/read`
-            // reconciliation (NEVER resending `turn/start`) so watched tasks never hang forever.
-            if self.has_any_target_watch(&thread.id) {
-                self.reconcile_codex_disconnect_for_watched_thread(
+            WatchWakeFailureAction::NotAWatchWake
+        } else {
+            self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+        };
+        if is_unknown_acceptance {
+            if is_transport_disconnect_error(&err)
+                && let Some(native_tid) = established_native_tid
+            {
+                let check = PendingDisconnectCheck {
+                    thread_id: thread.id.clone(),
+                    native_session_id: native_tid.clone(),
+                    prompt_text: content.to_string(),
+                    image_sha256s: images.iter().map(|img| img.sha256.clone()).collect(),
+                    images: images.to_vec(),
+                    expected_turn_id: None,
+                    prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
+                    model_id: effective_model,
+                    thinking_level: effective_thinking,
+                    disconnect_reason: message.clone(),
+                };
+                self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                self.pending_disconnect_checks
+                    .insert(thread.id.clone(), check);
+                let _ = self.db.append_journal_event(
+                    Some(&thread.id),
+                    "codex.disconnect.check_pending",
+                    &serde_json::json!({
+                        "native_session_id": native_tid,
+                        "expected_turn_id": serde_json::Value::Null,
+                        "reason": message,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
                     &thread.id,
-                    &message,
+                    "codex-disconnect-check",
+                    format!(
+                        "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
+                        message
+                    ),
+                    now,
+                );
+                self.emit(CoreEvent::DisconnectCheckPending {
+                    thread_id: thread.id.clone(),
+                    native_session_id: native_tid,
+                    prompt_text: strip_prediction_instruction(content),
+                    expected_turn_id: None,
+                    reason: message.clone(),
+                });
+                self.shutdown_codex();
+                self.sample_and_emit_memory();
+                if self.has_any_target_watch(&thread.id) {
+                    self.reconcile_codex_disconnect_for_watched_thread(
+                        &thread.id,
+                        &message,
+                        now,
+                    );
+                }
+            } else {
+                // Non-disconnect post-send unknown error (e.g. response timeout or missing turn.id):
+                // still record UnknownDispatch and do NOT settle delegation/watch as Failed!
+                self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "codex-unknown-acceptance",
+                    format!(
+                        "Codex 派发后受理状态未知（{}），已禁止自动重发与误结失败，请核对原生记录。",
+                        message
+                    ),
                     now,
                 );
             }

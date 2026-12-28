@@ -775,7 +775,14 @@ impl CoreWorker {
             native_session_file: None,
         });
 
-        // 6. Reset long-session compaction counters and stage one-shot handover brief.
+        // 6. Reset long-session compaction counters, persist pure relay excerpt into SQLite
+        //    `thread_context_states` (advancing `native_epoch += 1` so Band 0 combines dynamically
+        //    at final send point, `WO-160` `R2-P1-04`), and keep snapshot mirror for telemetry.
+        let _ = self.db.advance_thread_native_epoch_for_relay(
+            thread_id,
+            Some(&handover_brief),
+            now,
+        );
         {
             let st = self
                 .long_session_states
@@ -1055,31 +1062,114 @@ impl CoreWorker {
                 if !self.has_harness_factory(meta.harness) {
                     return;
                 }
-                let compacting_phase = LongSessionPhase::Compacting { usage_permille };
-                {
-                    let st = self
-                        .long_session_states
-                        .entry(thread_id.to_string())
-                        .or_default();
-                    st.auto_compacting = true;
-                    st.last_compact_at_ms = Some(now);
-                    st.phase = compacting_phase.clone();
+                // WO-160 (T-17): Real per-engine native compaction triggers (replacing the old
+                // broken `/compact` plain-text trigger for Codex & Pi, and gating Agy on ACP
+                // `available_commands` capability discovery).
+                match meta.harness {
+                    HarnessKind::Codex => {
+                        let Some(native_tid) = meta.native_session_id.clone() else {
+                            return;
+                        };
+                        let Ok(rpc) = self
+                            .ensure_codex_client()
+                            .and_then(CodexClient::rpc_handle)
+                        else {
+                            return;
+                        };
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.compacting_threads.insert(thread_id.to_string());
+                        self.context_runtime
+                            .pending_codex_compact_threads
+                            .insert(thread_id.to_string());
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        if rpc.thread_compact_start(&native_tid).is_err() {
+                            self.compacting_threads.remove(thread_id);
+                            self.context_runtime
+                                .pending_codex_compact_threads
+                                .remove(thread_id);
+                            self.on_long_session_compaction_finished(thread_id, false, now);
+                            self.drain_thread_mailbox_on_idle(thread_id, now);
+                        }
+                    }
+                    HarnessKind::Pi => {
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.pi_compacting_threads.insert(thread_id.to_string());
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        let compact_res = match self.pi_clients.get(thread_id) {
+                            Some(client) => client.compact(None),
+                            None => Err(HarnessError::new("Pi 会话进程未就绪，无法触发原生 compact RPC")),
+                        };
+                        if compact_res.is_err() {
+                            self.pi_compacting_threads.remove(thread_id);
+                            self.on_long_session_compaction_finished(thread_id, false, now);
+                            self.drain_thread_mailbox_on_idle(thread_id, now);
+                        }
+                    }
+                    HarnessKind::Agy => {
+                        let supports_compact = self
+                            .db
+                            .load_agy_workspace_commands(&meta.workspace_id)
+                            .ok()
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|cmd| cmd.name.trim().eq_ignore_ascii_case("compact"));
+                        if !supports_compact {
+                            // Never emit literal `/compact` text when ACP `available_commands`
+                            // has not declared `"compact"` (`T-17`).
+                            return;
+                        }
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        let model_id = meta.model_id.clone();
+                        let thinking_level = meta.thinking_level;
+                        self.enqueue_and_dispatch_prompt(
+                            meta,
+                            "/compact".to_string(),
+                            model_id,
+                            thinking_level,
+                            now,
+                        );
+                    }
                 }
-                self.emit(CoreEvent::LongSessionPhaseUpdated {
-                    thread_id: thread_id.to_string(),
-                    phase: compacting_phase,
-                    compaction_count,
-                });
-
-                let model_id = meta.model_id.clone();
-                let thinking_level = meta.thinking_level;
-                self.enqueue_and_dispatch_prompt(
-                    meta,
-                    "/compact".to_string(),
-                    model_id,
-                    thinking_level,
-                    now,
-                );
             }
         }
     }
@@ -1615,6 +1705,7 @@ mod tests {
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
             active_scheduled_runs_by_thread: HashMap::new(),
+            context_runtime: Default::default(),
         };
         (worker, sub)
     }
@@ -1860,7 +1951,21 @@ mod tests {
         assert!(brief.contains("<workspace_fact_snapshot>"));
         assert!(brief.contains("active_wo: WO-126"));
 
-        // One-shot consumption clears pending_fact_snapshot immediately.
+        // One-shot consumption clears pending_fact_snapshot immediately, while SQLite
+        // `thread_context_states.pending_relay_excerpt` persists crash-safely for the new epoch.
+        let ctx_state_after_relay = worker
+            .db
+            .get_thread_context_state(&thread.id)
+            .expect("query thread_context_states after relay")
+            .expect("thread_context_states row exists");
+        assert_eq!(ctx_state_after_relay.native_epoch, 1);
+        assert_eq!(ctx_state_after_relay.pending_relay_epoch, Some(1));
+        assert!(
+            ctx_state_after_relay
+                .pending_relay_excerpt
+                .as_deref()
+                .is_some_and(|s| s.contains("请推进 WO-126 无感换棒改造"))
+        );
         assert_eq!(worker.take_pending_fact_snapshot(&thread.id), Some(brief));
         assert_eq!(worker.take_pending_fact_snapshot(&thread.id), None);
 

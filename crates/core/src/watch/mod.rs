@@ -1700,6 +1700,23 @@ pub fn reconcile_watches_on_startup(
             continue;
         }
 
+        // WO-160 (R4-P1-02): If the target thread has an unreconciled `dispatched`/`unknown`
+        // fact delivery receipt awaiting native readback after a crash/restart, do NOT prematurely
+        // settle its Armed watches to `PendingDelivery(Interrupted)` before native reconciliation.
+        let has_unreconciled_unknown_receipt: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fact_delivery_receipts
+                    WHERE thread_id = ?1 AND state IN ('dispatched', 'unknown')
+                 )",
+                params![watch.target_thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_unreconciled_unknown_receipt {
+            continue;
+        }
+
         // 3f. Missing local target thread or interrupted in-flight run during crash/restart ->
         // PendingDelivery(Interrupted) so the parent is woken with the real terminal outcome (`WO-B`).
         let interrupted_reason = match (

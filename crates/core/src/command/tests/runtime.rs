@@ -1206,7 +1206,6 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
 
     let (pi_cfg, pi_wire_log) = create_fake_pi_launch_config(&pi_dir, &workspace, None, false);
     let (agy_cfg, agy_wire_log) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
-    let expected_instructions = workbench_cli_system_instructions();
 
     let runtime_cfg = CoreRuntimeConfig::default()
         .with_pi_launch(pi_cfg)
@@ -1276,9 +1275,26 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     assert_eq!(
-        pi_startup_prompts,
-        vec![expected_instructions.to_string()],
-        "Pi subprocess must receive native workbench --append-system-prompt verbatim"
+        pi_startup_prompts.len(),
+        1,
+        "Pi subprocess must receive exactly one frozen --append-system-prompt file path"
+    );
+    let pi_prefix_path = std::path::Path::new(&pi_startup_prompts[0]);
+    assert!(
+        pi_prefix_path.is_file(),
+        "Pi --append-system-prompt must reference a materialized frozen .md file, got: {}",
+        pi_startup_prompts[0]
+    );
+    let pi_prefix_content =
+        std::fs::read_to_string(pi_prefix_path).expect("read materialized Pi frozen prefix file");
+    assert!(
+        pi_prefix_content.contains(crate::context::STATIC_SOFTWARE_PREFIX),
+        "Pi frozen prefix file must carry concise STATIC_SOFTWARE_PREFIX, got: {pi_prefix_content}"
+    );
+    assert!(
+        pi_prefix_content.len() <= crate::context::MAX_STATIC_SOFTWARE_BYTES,
+        "Pi baseline frozen prefix without project conventions/worktree must stay <= 1024 B, got {} B",
+        pi_prefix_content.len()
     );
 
     // 2. agy thread: verify session/new sends _meta.antigravity.systemPrompt.append
@@ -1396,13 +1412,22 @@ fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_tran
                 .map(str::to_string)
         })
         .collect();
+    assert_eq!(agy_prompt_texts.len(), 2, "expected 2 agy session/prompt frames");
+    // Turn 1 carries the concise one-shot Agy bootstrap inside the managed `[Pocket4D:ctx ...]`
+    // envelope + clean user prompt; Turn 2 carries ONLY the clean follow-up user prompt.
+    let turn1_strip = crate::context::strip_managed_context_envelope(&agy_prompt_texts[0], None);
+    assert!(
+        turn1_strip.stripped_receipt_id.is_some(),
+        "Agy Turn 1 should deliver concise one-shot bootstrap inside managed envelope, got: {}",
+        agy_prompt_texts[0]
+    );
     assert_eq!(
-        agy_prompt_texts,
-        vec![
-            agy_user_prompt.to_string(),
-            agy_followup_prompt.to_string(),
-        ],
-        "agy session/prompt must send clean user prompt text without embedded system instructions"
+        turn1_strip.clean_text, agy_user_prompt,
+        "stripping Turn 1 managed envelope must recover exact clean user prompt"
+    );
+    assert_eq!(
+        agy_prompt_texts[1], agy_followup_prompt,
+        "Agy Turn 2 must NOT repeat bootstrap and must send clean follow-up prompt verbatim"
     );
 
     // 3. Verify SQLite transcript_items remain 100% pure for both Pi and agy.

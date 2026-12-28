@@ -1649,6 +1649,17 @@ mod tests {
             !prompt.contains("sb-cli"),
             "native instructions must use p4d-cli instead of sb-cli"
         );
+        // WO-160: verify new concise static software framing stays within 1024 B budget and
+        // materializes cleanly for Pi `--append-system-prompt <file>`.
+        assert!(
+            crate::context::STATIC_SOFTWARE_PREFIX.len() <= crate::context::MAX_STATIC_SOFTWARE_BYTES,
+            "STATIC_SOFTWARE_PREFIX must stay within MAX_STATIC_SOFTWARE_BYTES"
+        );
+        assert!(
+            !crate::context::STATIC_SOFTWARE_PREFIX
+                .to_ascii_lowercase()
+                .contains("codexhost")
+        );
         for required in [
             "Pocket4D",
             "P4D_CLI_PATH",

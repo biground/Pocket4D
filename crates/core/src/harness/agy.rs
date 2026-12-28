@@ -1537,8 +1537,12 @@ enum WriterCommand {
     Shutdown,
 }
 
+static AGY_CLIENT_INSTANCE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Non-blocking line-delimited JSON-RPC 2.0 ACP stdio client for `agy acp --stdio`.
 pub struct AgyClient {
+    client_instance_id: String,
     process: Option<ManagedProcessTree>,
     writer_tx: Option<Sender<WriterCommand>>,
     event_rx: Receiver<AgyEvent>,
@@ -1688,7 +1692,14 @@ impl AgyClient {
             })
             .expect("failed to spawn agy-acp-reader thread");
 
+        let boot_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let seq = AGY_CLIENT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let client_instance_id = format!("{boot_ms:x}-{seq}");
+
         Self {
+            client_instance_id,
             process,
             writer_tx: Some(writer_tx),
             event_rx,
@@ -1706,6 +1717,12 @@ impl AgyClient {
             writer_thread: Some(writer_thread),
             stderr_thread,
         }
+    }
+
+    /// Returns the process-unique instance identifier for this `AgyClient`, preventing
+    /// `next_id` collisions after cold-resume reconnection (`WO-160`).
+    pub fn client_instance_id(&self) -> &str {
+        &self.client_instance_id
     }
 
     /// Returns `true` if this `AgyClient` process was spawned with `--dangerously-skip-permissions`.

@@ -59,24 +59,8 @@ impl CoreWorker {
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
-        // WO-125 / WO-126: inject the one-shot post-compaction workspace fact snapshot or
-        // seamless relay handover brief into the next outgoing prompt (never into `/compact`
-        // itself), consuming it immediately on use.
-        let harness_prompt = if !Self::is_compact_slash_prompt(&harness_prompt)
-            && self.has_harness_factory(effective_harness)
-            && let Some(snapshot) = self.take_pending_fact_snapshot_for_dispatch(
-                &submitted_thread.id,
-                self.is_long_session_enabled_for_thread(&submitted_thread.id),
-            )
-        {
-            if harness_prompt.trim().is_empty() {
-                snapshot
-            } else {
-                format!("{snapshot}\n\n{harness_prompt}")
-            }
-        } else {
-            harness_prompt
-        };
+        // WO-160: Context envelope assembly, pinned facts, handoff Band 0, and relay excerpts
+        // are deferred strictly to each engine's final send point (never consumed prematurely here).
         let effective_model_id = model_id
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
@@ -1077,6 +1061,8 @@ impl CoreWorker {
                             cwd: None,
                             session_file: None,
                             append_system_prompt: None,
+                            extension_paths: Vec::new(),
+                            skill_paths: Vec::new(),
                             env: Vec::new(),
                         };
                         match factory(&req) {
@@ -1511,40 +1497,66 @@ impl CoreWorker {
                     Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
                 })
                 .map_err(|e| e.to_string()),
-            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => match self
-                .db
-                .remove_workspace_migrate_to_uncategorized(&project_id, now)
-            {
-                Err(e) => Err(e.to_string()),
-                Ok((migrated_threads, projects)) => {
-                    self.remote_watch_subscribers.retain(|tid, _| {
-                        self.db
-                            .get_thread_metadata(tid, now)
-                            .ok()
-                            .flatten()
-                            .and_then(|meta| {
-                                self.db
-                                    .resolve_authorized_shared_workspace_for_project(
-                                        &meta.workspace_id,
-                                    )
-                                    .ok()
-                                    .flatten()
-                            })
-                            .is_some()
-                    });
-                    self.db
-                        .list_shared_workspaces(false)
-                        .map(|shared_workspaces| {
-                            Some(CoreEvent::WorkspaceRemoved {
-                                project_id,
-                                migrated_threads,
-                                projects,
-                                shared_workspaces,
-                            })
-                        })
-                        .map_err(|e| e.to_string())
+            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => {
+                // WO-160 (R3-P1-02 / R4-P1-01): Step 0 BEFORE SQLite commit — invalidate disk
+                // Pi sidecars and reclaim active Pi subprocesses under `project_id`, and collect
+                // affected Codex threads so we detach stale native threads immediately after.
+                let affected_threads: Vec<(String, HarnessKind, Option<String>)> = self
+                    .db
+                    .list_threads_for_workspace(&project_id)
+                    .unwrap_or_default();
+                for (tid, harness, _) in &affected_threads {
+                    if *harness == HarnessKind::Pi {
+                        self.invalidate_active_pi_sidecar_step0(tid, &project_id, now);
+                        if self.pi_clients.contains_key(tid) {
+                            self.shutdown_pi_session_for_relay(tid, now);
+                        }
+                    }
                 }
-            },
+                match self
+                    .db
+                    .remove_workspace_migrate_to_uncategorized(&project_id, now)
+                {
+                    Err(e) => Err(e.to_string()),
+                    Ok((migrated_threads, projects)) => {
+                        let data_dir = self.context_data_dir();
+                        for (tid, harness, native_sid) in &affected_threads {
+                            let _ = crate::context::remove_pi_sidecar_files_for_thread(&data_dir, tid);
+                            if *harness == HarnessKind::Codex
+                                && let Some(ref sid) = native_sid
+                            {
+                                self.attached_native_threads.remove(sid);
+                            }
+                        }
+                        self.remote_watch_subscribers.retain(|tid, _| {
+                            self.db
+                                .get_thread_metadata(tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|meta| {
+                                    self.db
+                                        .resolve_authorized_shared_workspace_for_project(
+                                            &meta.workspace_id,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                })
+                                .is_some()
+                        });
+                        self.db
+                            .list_shared_workspaces(false)
+                            .map(|shared_workspaces| {
+                                Some(CoreEvent::WorkspaceRemoved {
+                                    project_id,
+                                    migrated_threads,
+                                    projects,
+                                    shared_workspaces,
+                                })
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                }
+            }
             UiCommand::SetProjectWorktreePolicy { project_id, policy } => self
                 .db
                 .set_project_worktree_policy(&project_id, policy, now)

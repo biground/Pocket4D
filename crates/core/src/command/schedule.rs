@@ -34,6 +34,10 @@ pub(super) struct ActiveScheduledRunFallback {
     /// disconnect or read timeout). Fallback MUST NEVER fire when acceptance is unknown so we
     /// never duplicate execution or billing (`R-223` P1-2).
     pub unknown_acceptance: bool,
+    /// Set to `true` when a local preflight configuration/budget/permission error occurred before
+    /// dispatch (`WO-160` `R3-P1-03`): suppresses model fallback while preserving WO-223
+    /// `StartupTimeout` fallback for legitimate engine startup timeouts (`R4-P1-02`).
+    pub suppress_fallback_for_config_error: bool,
 }
 
 fn format_candidate_ref(target: &ScheduledTaskFallbackTarget) -> String {
@@ -861,6 +865,7 @@ impl CoreWorker {
             current_index: start_idx,
             trail,
             unknown_acceptance: false,
+            suppress_fallback_for_config_error: false,
         };
         self.active_scheduled_runs_by_thread
             .insert(thread.id.clone(), fallback_state);
@@ -1090,6 +1095,14 @@ impl CoreWorker {
         }
     }
 
+    /// Suppresses model fallback for a confirmed local preflight config/budget/permission error
+    /// (`WO-160` Category 1) without affecting legitimate WO-223 `StartupTimeout` fallback.
+    pub(super) fn suppress_scheduled_run_fallback_for_config_error(&mut self, thread_id: &str) {
+        if let Some(fb) = self.active_scheduled_runs_by_thread.get_mut(thread_id) {
+            fb.suppress_fallback_for_config_error = true;
+        }
+    }
+
     /// Settles an active scheduled task run when its execution thread reaches a terminal state
     /// (`Succeeded` / `Failed` / `Cancelled`), seamlessly invoking model fallback when a failure
     /// matches `fallback_triggers` and remaining candidates exist (`WO-159`/`WO-223`).
@@ -1108,11 +1121,14 @@ impl CoreWorker {
         let acceptance_unknown = active_fb.as_ref().is_some_and(|fb| fb.unknown_acceptance)
             || self.pending_disconnect_checks.contains_key(thread_id)
             || self.pending_disconnect_retries.contains_key(thread_id);
+        let suppress_config = active_fb
+            .as_ref()
+            .is_some_and(|fb| fb.suppress_fallback_for_config_error);
 
         if outcome == WatchTerminalOutcome::Failed
             && let Some(ref mut fb) = active_fb
         {
-            if acceptance_unknown {
+            if acceptance_unknown || suppress_config {
                 let _ = self.db.append_journal_event(
                     Some(thread_id),
                     "schedule.fallback.skipped",
@@ -1120,7 +1136,7 @@ impl CoreWorker {
                         "task_id": fb.task_id,
                         "run_id": fb.run_id,
                         "reason": reason,
-                        "detail": "unknown_acceptance_state",
+                        "detail": if acceptance_unknown { "unknown_acceptance_state" } else { "local_preflight_config_error" },
                     })
                     .to_string(),
                     now,

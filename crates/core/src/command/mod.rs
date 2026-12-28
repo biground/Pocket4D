@@ -194,6 +194,7 @@ mod btw;
 pub use btw::{BtwPromptExcerpt, BtwPromptHistoryTurn, build_btw_explain_prompt};
 mod codex;
 mod codex_events;
+mod context_sync;
 mod dispatch;
 mod driver;
 mod fork;
@@ -938,6 +939,9 @@ impl CoreRuntime {
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let enable_os_scheduler_sync = config.enable_os_scheduler_sync;
         let publish_schedule_endpoint = config.publish_schedule_endpoint;
+        let enable_managed_skill_sync = config.enable_managed_skill_sync;
+        let enable_managed_pi_extension = config.enable_managed_pi_extension;
+        let managed_skill_root = config.managed_skill_root.clone();
         let agy_native_home = config.agy_native_home.clone();
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
@@ -1015,6 +1019,9 @@ impl CoreRuntime {
                     peer_disable_direct_for_test,
                     enable_os_scheduler_sync,
                     publish_schedule_endpoint,
+                    enable_managed_skill_sync,
+                    enable_managed_pi_extension,
+                    managed_skill_root,
                     worker_peer_shared,
                     worker_mcp_bridge_shared,
                 );
@@ -1070,6 +1077,12 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 if let Some(ref prompt) = req.append_system_prompt {
                     launch = launch.with_append_system_prompt(prompt.clone());
                 }
+                for ext in &req.extension_paths {
+                    launch = launch.with_extension(ext.clone());
+                }
+                for skill in &req.skill_paths {
+                    launch = launch.with_skill(skill.clone());
+                }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
             }))
@@ -1086,6 +1099,12 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 }
                 if let Some(ref prompt) = req.append_system_prompt {
                     launch = launch.with_append_system_prompt(prompt.clone());
+                }
+                for ext in &req.extension_paths {
+                    launch = launch.with_extension(ext.clone());
+                }
+                for skill in &req.skill_paths {
+                    launch = launch.with_skill(skill.clone());
                 }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
@@ -1818,6 +1837,8 @@ struct CoreWorker {
     schedule_endpoint_path: Option<PathBuf>,
     /// Active scheduled task run fallback state keyed by current execution `thread_id` (`WO-223`).
     active_scheduled_runs_by_thread: HashMap<String, schedule::ActiveScheduledRunFallback>,
+    /// Consolidated WO-160 context sync, receipt tracking, and handoff carrier state.
+    context_runtime: context_sync::ContextRuntimeState,
 }
 
 #[derive(Debug, Clone)]
@@ -2255,8 +2276,9 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("failed to enqueue rpc request")
 }
 
-/// Returns `true` when an error occurred after handing a WatchWake prompt to the native Harness
-/// transport and acceptance cannot be ruled out (disconnect / EOF / timeout -> `Undeliverable`).
+/// Returns `true` when an error occurred after handing a prompt / WatchWake to the native Harness
+/// transport and acceptance cannot be ruled out (disconnect / EOF / timeout / malformed post-send
+/// reply missing turn.id -> `unknown` / `Undeliverable`, `R3-P1-03` + `R4-P1-02`).
 fn is_unknown_acceptance_transport_error(err: &HarnessError) -> bool {
     if err.rpc_code.is_some() {
         return false;
@@ -2272,6 +2294,9 @@ fn is_unknown_acceptance_transport_error(err: &HarnessError) -> bool {
         || lower.contains("eof")
         || lower.contains("broken pipe")
         || lower.contains("disconnected")
+        || lower.contains("missing turn.id")
+        || lower.contains("invalid json")
+        || lower.contains("parse response")
         || err.message.contains("断开")
         || err.message.contains("超时")
         || err.message.contains("已退出")

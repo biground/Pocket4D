@@ -131,6 +131,9 @@ fn wo_154_schema_v20_fresh_handoff_worktree_inheritance_and_watch_migration() {
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 100,
         )
@@ -256,6 +259,9 @@ fn wo_154_resume_existing_round_trip_preserves_native_session_and_non_overlappin
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 100,
         )
@@ -294,6 +300,9 @@ fn wo_154_resume_existing_round_trip_preserves_native_session_and_non_overlappin
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 200,
         )
@@ -366,6 +375,9 @@ fn wo_154_chain_rename_syncs_all_members_and_cascade_archive_retires_all_segment
                 drift_summary: None,
                 carried_preview: None,
                 append_user_message: None,
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 20,
         )
@@ -447,6 +459,9 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
                 drift_summary: None,
                 carried_preview: None,
                 append_user_message: None,
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 20,
         )
@@ -573,6 +588,9 @@ fn wo_154_workbench_store_stitched_view_and_payload_target_routing() {
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 20,
         )
@@ -688,6 +706,9 @@ fn wo_154_p1_2_tail_over_40_items_older_page_inserts_after_stitched_prefix_and_m
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 100,
         )
@@ -726,6 +747,9 @@ fn wo_154_p1_2_tail_over_40_items_older_page_inserts_after_stitched_prefix_and_m
                     annotations: Vec::new(),
                     images: Vec::new(),
                 }),
+                pending_non_fact_body: None,
+                pending_target_window_tokens: None,
+                pending_replay_user_input: None,
             },
             t0 + 200,
         )

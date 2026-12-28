@@ -222,6 +222,26 @@ pub struct FactDeliveryReceiptRecord {
     pub updated_at_ms: i64,
 }
 
+/// Outcome of recording a single compaction event into `thread_compaction_events` (`R3-P1-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionRecordOutcome {
+    /// Exact replay of an already-recorded compaction event (0 generation increment).
+    Duplicate,
+    /// Dual-source event paired with its existing counterpart (e.g. Codex `contextCompaction` +
+    /// `thread/compacted`, or Agy manual `/compact` + DB step) — 0 extra generation increment.
+    PairedNoIncrement { compaction_generation: i64 },
+    /// Brand-new compaction observed; `compaction_generation` incremented by 1.
+    Incremented { new_generation: i64 },
+}
+
+/// Outcome of reconciling Pi's active-branch compaction entries root->leaf (`R3-P1-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PiCompactionReconcileOutcome {
+    pub baseline_watermarked: usize,
+    pub newly_incremented: usize,
+    pub compaction_generation: i64,
+}
+
 /// Result of two-phase conditional receipt confirmation (`R3-P1-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptConfirmOutcome {
@@ -1682,6 +1702,1056 @@ impl WorkbenchDb {
         Ok(set)
     }
 
+    /// Binds a frozen static prefix hash and native session ID onto `thread_context_states`,
+    /// optionally setting `agy_billing_provenance` for clean newly started Agy sessions (`WO-160`).
+    pub fn bind_thread_frozen_prefix(
+        &mut self,
+        thread_id: &str,
+        prefix_hash: Option<&str>,
+        native_session_id: Option<&str>,
+        agy_provenance_if_new: Option<AgyBillingProvenance>,
+        now_ms: i64,
+    ) -> Result<ThreadContextStateRecord, StoreError> {
+        let tx = self.conn.transaction()?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET frozen_prefix_hash = COALESCE(?1, frozen_prefix_hash),
+                 native_session_id = COALESCE(?2, native_session_id),
+                 agy_billing_provenance = COALESCE(?3, agy_billing_provenance),
+                 updated_at_ms = ?4
+             WHERE thread_id = ?5",
+            params![
+                prefix_hash,
+                native_session_id,
+                agy_provenance_if_new.map(AgyBillingProvenance::code),
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        tx.commit()?;
+        read_thread_context_state_in_conn(&self.conn, thread_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("thread context state '{thread_id}'")))
+    }
+
+    /// Advances `native_epoch` by 1 during a seamless session relay (or invalidated-prefix rotation),
+    /// resets `native_session_id = NULL`, clears `frozen_prefix_hash` & `native_prefix_invalidated_reason`,
+    /// and optionally persists a pure conversation excerpt (without mutable pinned facts) (`R2-P1-04`).
+    pub fn advance_thread_native_epoch_for_relay(
+        &mut self,
+        thread_id: &str,
+        pending_relay_excerpt: Option<&str>,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let current_epoch: i64 = tx.query_row(
+            "SELECT native_epoch FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        let next_epoch = current_epoch.saturating_add(1);
+        tx.execute(
+            "UPDATE thread_context_states
+             SET native_session_id = NULL,
+                 native_epoch = ?1,
+                 frozen_prefix_hash = NULL,
+                 compaction_generation = 0,
+                 max_observed_agy_compaction_step = NULL,
+                 agy_bootstrap_delivered_epoch = NULL,
+                 agy_bootstrap_delivered_generation = NULL,
+                 agy_billing_provenance = 'default_agent_clean',
+                 sidecar_synced_epoch = NULL,
+                 sidecar_synced_native_session_id = NULL,
+                 sidecar_synced_digest = NULL,
+                 pi_last_leaf_id = NULL,
+                 native_prefix_invalidated_reason = NULL,
+                 delivery_status = 'pending',
+                 pending_relay_excerpt = ?2,
+                 pending_relay_epoch = CASE WHEN ?2 IS NOT NULL THEN ?1 ELSE NULL END,
+                 updated_at_ms = ?3
+             WHERE thread_id = ?4",
+            params![next_epoch, pending_relay_excerpt, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(next_epoch)
+    }
+
+    /// Clears `pending_relay_excerpt` after the relayed turn has been accepted.
+    pub fn clear_pending_relay_excerpt(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE thread_context_states
+             SET pending_relay_excerpt = NULL,
+                 pending_relay_epoch = NULL,
+                 updated_at_ms = ?1
+             WHERE thread_id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates `observability_mode` on `thread_context_states` (e.g. `NativeDbStep` vs `OpaqueConservative`).
+    pub fn set_thread_observability_mode(
+        &mut self,
+        thread_id: &str,
+        mode: ContextObservabilityMode,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET observability_mode = ?1,
+                 delivery_status = CASE WHEN ?1 = 'opaque_conservative' THEN 'conservative_repeat' ELSE delivery_status END,
+                 updated_at_ms = ?2
+             WHERE thread_id = ?3",
+            params![mode.code(), now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears `native_prefix_invalidated_reason` once a fresh clean native session has started.
+    pub fn clear_thread_native_prefix_invalidation(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE thread_context_states
+             SET native_prefix_invalidated_reason = NULL,
+                 updated_at_ms = ?1
+             WHERE thread_id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Records the disk-synced Pi sidecar digest/epoch/SID/leaf after Step 2 completes (`R3-P1-02`).
+    pub fn record_pi_sidecar_synced(
+        &mut self,
+        thread_id: &str,
+        native_epoch: i64,
+        native_session_id: Option<&str>,
+        effective_digest: &str,
+        leaf_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET sidecar_synced_epoch = ?1,
+                 sidecar_synced_native_session_id = ?2,
+                 sidecar_synced_digest = ?3,
+                 pi_last_leaf_id = COALESCE(?4, pi_last_leaf_id),
+                 updated_at_ms = ?5
+             WHERE thread_id = ?6",
+            params![
+                native_epoch,
+                native_session_id,
+                effective_digest,
+                leaf_id,
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears `sidecar_synced_digest = NULL` in SQLite when invalidating a thread's Pi sidecar.
+    pub fn invalidate_pi_sidecar_state_in_db(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE thread_context_states
+             SET sidecar_synced_digest = NULL,
+                 sidecar_synced_native_session_id = NULL,
+                 updated_at_ms = ?1
+             WHERE thread_id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Anti-replay bidirectional Codex `contextCompaction` item recorder inside an `IMMEDIATE` tx (`R3-P1-01`).
+    ///
+    /// 1. Checks `event_key = 'codex:item:'||id OR native_item_id = id OR native_notified_id = id`
+    ///    first -> `Duplicate` (prevents double increment when `thread/compacted` arrived first,
+    ///    backfilled `native_item_id = A`, and then `item = A` replays!).
+    /// 2. Pairs ONLY with earliest unpaired `codex_notified` on the same `(thread_id, native_epoch,
+    ///    native_turn_id)` where `native_item_id IS NULL AND (native_notified_id = id OR native_notified_id IS NULL)`
+    ///    (NEVER cross-pairs across explicitly different IDs!).
+    /// 3. Otherwise inserts a new row and increments `compaction_generation += 1`.
+    pub fn record_codex_compaction_item(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        turn_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<CompactionRecordOutcome, StoreError> {
+        let clean_id = item_id.trim();
+        if clean_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "codex contextCompaction item_id must not be empty".into(),
+            ));
+        }
+        let clean_turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+        let event_key = format!("codex:item:{clean_id}");
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let (native_epoch, current_gen): (i64, i64) = tx.query_row(
+            "SELECT native_epoch, compaction_generation FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM thread_compaction_events
+                WHERE thread_id = ?1 AND native_epoch = ?2
+                  AND (event_key = ?3 OR native_item_id = ?4 OR native_notified_id = ?4)
+             )",
+            params![thread_id, native_epoch, &event_key, clean_id],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Duplicate);
+        }
+
+        // Try pairing with an unpaired `codex_notified` on the same turn (strict ID compatibility).
+        if let Some(tid) = clean_turn {
+            let pair_target: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT event_key, compaction_generation
+                     FROM thread_compaction_events
+                     WHERE thread_id = ?1 AND native_epoch = ?2
+                       AND native_turn_id = ?3
+                       AND source_kind = 'codex_notified'
+                       AND paired_dual_source = 0
+                       AND native_item_id IS NULL
+                       AND (native_notified_id = ?4 OR native_notified_id IS NULL)
+                     ORDER BY created_at_ms ASC, event_key ASC
+                     LIMIT 1",
+                    params![thread_id, native_epoch, tid, clean_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((paired_key, paired_gen)) = pair_target {
+                tx.execute(
+                    "UPDATE thread_compaction_events
+                     SET native_item_id = ?1, paired_dual_source = 1
+                     WHERE thread_id = ?2 AND native_epoch = ?3 AND event_key = ?4",
+                    params![clean_id, thread_id, native_epoch, paired_key],
+                )?;
+                tx.commit()?;
+                return Ok(CompactionRecordOutcome::PairedNoIncrement {
+                    compaction_generation: paired_gen,
+                });
+            }
+        }
+
+        let new_gen = current_gen.saturating_add(1);
+        tx.execute(
+            "INSERT INTO thread_compaction_events (
+                thread_id, native_epoch, event_key, source_kind,
+                native_turn_id, native_item_id, native_notified_id,
+                paired_dual_source, is_baseline_watermark,
+                compaction_generation, created_at_ms
+             ) VALUES (?1, ?2, ?3, 'codex_item', ?4, ?5, NULL, 0, 0, ?6, ?7)",
+            params![
+                thread_id,
+                native_epoch,
+                &event_key,
+                clean_turn,
+                clean_id,
+                new_gen,
+                now_ms,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET compaction_generation = ?1,
+                 delivery_status = 'pending',
+                 sidecar_synced_digest = NULL,
+                 updated_at_ms = ?2
+             WHERE thread_id = ?3",
+            params![new_gen, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(CompactionRecordOutcome::Incremented {
+            new_generation: new_gen,
+        })
+    }
+
+    /// Anti-replay bidirectional Codex `thread/compacted` notification recorder (`R3-P1-01`).
+    pub fn record_codex_compaction_notified(
+        &mut self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        compaction_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<CompactionRecordOutcome, StoreError> {
+        let clean_turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_cid = compaction_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let (native_epoch, current_gen): (i64, i64) = tx.query_row(
+            "SELECT native_epoch, compaction_generation FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        if let Some(cid) = clean_cid {
+            let event_key = format!("codex:notified:{cid}");
+            let duplicate: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM thread_compaction_events
+                    WHERE thread_id = ?1 AND native_epoch = ?2
+                      AND (event_key = ?3 OR native_notified_id = ?4 OR native_item_id = ?4)
+                 )",
+                params![thread_id, native_epoch, &event_key, cid],
+                |row| row.get(0),
+            )?;
+            if duplicate {
+                // If an unpaired codex_item with exact `native_item_id = cid` exists, mark it paired
+                // without incrementing!
+                let paired: Option<i64> = tx
+                    .query_row(
+                        "SELECT compaction_generation FROM thread_compaction_events
+                         WHERE thread_id = ?1 AND native_epoch = ?2
+                           AND source_kind = 'codex_item'
+                           AND native_item_id = ?3
+                           AND paired_dual_source = 0
+                         LIMIT 1",
+                        params![thread_id, native_epoch, cid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(paired_gen) = paired {
+                    tx.execute(
+                        "UPDATE thread_compaction_events
+                         SET native_notified_id = ?1, paired_dual_source = 1
+                         WHERE thread_id = ?2 AND native_epoch = ?3 AND native_item_id = ?1",
+                        params![cid, thread_id, native_epoch],
+                    )?;
+                    tx.commit()?;
+                    return Ok(CompactionRecordOutcome::PairedNoIncrement {
+                        compaction_generation: paired_gen,
+                    });
+                }
+                tx.commit()?;
+                return Ok(CompactionRecordOutcome::Duplicate);
+            }
+
+            // No duplicate and no matching `codex_item` with `native_item_id == cid`:
+            // NEVER cross-pair with a different item_id! Record independently and increment.
+            let new_gen = current_gen.saturating_add(1);
+            tx.execute(
+                "INSERT INTO thread_compaction_events (
+                    thread_id, native_epoch, event_key, source_kind,
+                    native_turn_id, native_item_id, native_notified_id,
+                    paired_dual_source, is_baseline_watermark,
+                    compaction_generation, created_at_ms
+                 ) VALUES (?1, ?2, ?3, 'codex_notified', ?4, NULL, ?5, 0, 0, ?6, ?7)",
+                params![
+                    thread_id,
+                    native_epoch,
+                    &event_key,
+                    clean_turn,
+                    cid,
+                    new_gen,
+                    now_ms,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET compaction_generation = ?1,
+                     delivery_status = 'pending',
+                     sidecar_synced_digest = NULL,
+                     updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![new_gen, now_ms, thread_id],
+            )?;
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Incremented {
+                new_generation: new_gen,
+            });
+        }
+
+        // `compaction_id == None`: pair ONLY with earliest unpaired `codex_item` on the same
+        // non-empty `turn_id` whose `native_notified_id IS NULL`.
+        if let Some(tid) = clean_turn {
+            let pair_target: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT event_key, compaction_generation
+                     FROM thread_compaction_events
+                     WHERE thread_id = ?1 AND native_epoch = ?2
+                       AND native_turn_id = ?3
+                       AND source_kind = 'codex_item'
+                       AND paired_dual_source = 0
+                       AND native_notified_id IS NULL
+                     ORDER BY created_at_ms ASC, event_key ASC
+                     LIMIT 1",
+                    params![thread_id, native_epoch, tid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((paired_key, paired_gen)) = pair_target {
+                tx.execute(
+                    "UPDATE thread_compaction_events
+                     SET paired_dual_source = 1
+                     WHERE thread_id = ?1 AND native_epoch = ?2 AND event_key = ?3",
+                    params![thread_id, native_epoch, paired_key],
+                )?;
+                tx.commit()?;
+                return Ok(CompactionRecordOutcome::PairedNoIncrement {
+                    compaction_generation: paired_gen,
+                });
+            }
+        }
+
+        let seq = super::ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let event_key = format!(
+            "codex:notified:{}:{seq}",
+            clean_turn.unwrap_or("unattributed")
+        );
+        let new_gen = current_gen.saturating_add(1);
+        tx.execute(
+            "INSERT INTO thread_compaction_events (
+                thread_id, native_epoch, event_key, source_kind,
+                native_turn_id, native_item_id, native_notified_id,
+                paired_dual_source, is_baseline_watermark,
+                compaction_generation, created_at_ms
+             ) VALUES (?1, ?2, ?3, 'codex_notified', ?4, NULL, NULL, 0, 0, ?5, ?6)",
+            params![
+                thread_id,
+                native_epoch,
+                &event_key,
+                clean_turn,
+                new_gen,
+                now_ms,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET compaction_generation = ?1,
+                 delivery_status = 'pending',
+                 sidecar_synced_digest = NULL,
+                 updated_at_ms = ?2
+             WHERE thread_id = ?3",
+            params![new_gen, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(CompactionRecordOutcome::Incremented {
+            new_generation: new_gen,
+        })
+    }
+
+    /// Reconciles ALL active-branch Pi compaction entries in root->leaf order (`R3-P1-01`).
+    ///
+    /// Catches up every unseen `pi:entry:<id>` even when multiple compaction events queued up;
+    /// on initial attach/import with no delivery baseline, records them as `is_baseline_watermark=1`
+    /// without spuriously bumping `compaction_generation`.
+    pub fn reconcile_pi_active_branch_compactions(
+        &mut self,
+        thread_id: &str,
+        active_compaction_entry_ids_root_to_leaf: &[String],
+        leaf_id: Option<&str>,
+        is_initial_attach_without_baseline: bool,
+        now_ms: i64,
+    ) -> Result<PiCompactionReconcileOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let (native_epoch, mut current_gen): (i64, i64) = tx.query_row(
+            "SELECT native_epoch, compaction_generation FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let mut baseline_watermarked = 0usize;
+        let mut newly_incremented = 0usize;
+
+        for raw_id in active_compaction_entry_ids_root_to_leaf {
+            let entry_id = raw_id.trim();
+            if entry_id.is_empty() {
+                continue;
+            }
+            let event_key = format!("pi:entry:{entry_id}");
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM thread_compaction_events
+                    WHERE thread_id = ?1 AND native_epoch = ?2 AND event_key = ?3
+                 )",
+                params![thread_id, native_epoch, &event_key],
+                |row| row.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            if is_initial_attach_without_baseline {
+                tx.execute(
+                    "INSERT INTO thread_compaction_events (
+                        thread_id, native_epoch, event_key, source_kind,
+                        paired_dual_source, is_baseline_watermark,
+                        compaction_generation, created_at_ms
+                     ) VALUES (?1, ?2, ?3, 'pi_entry', 0, 1, ?4, ?5)",
+                    params![thread_id, native_epoch, &event_key, current_gen, now_ms],
+                )?;
+                baseline_watermarked += 1;
+            } else {
+                current_gen = current_gen.saturating_add(1);
+                tx.execute(
+                    "INSERT INTO thread_compaction_events (
+                        thread_id, native_epoch, event_key, source_kind,
+                        paired_dual_source, is_baseline_watermark,
+                        compaction_generation, created_at_ms
+                     ) VALUES (?1, ?2, ?3, 'pi_entry', 0, 0, ?4, ?5)",
+                    params![thread_id, native_epoch, &event_key, current_gen, now_ms],
+                )?;
+                newly_incremented += 1;
+            }
+        }
+
+        if newly_incremented > 0 {
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET compaction_generation = ?1,
+                     pi_last_leaf_id = COALESCE(?2, pi_last_leaf_id),
+                     delivery_status = 'pending',
+                     sidecar_synced_digest = NULL,
+                     updated_at_ms = ?3
+                 WHERE thread_id = ?4",
+                params![current_gen, leaf_id, now_ms, thread_id],
+            )?;
+        } else if let Some(lid) = leaf_id {
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET pi_last_leaf_id = ?1, updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![lid, now_ms, thread_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(PiCompactionReconcileOutcome {
+            baseline_watermarked,
+            newly_incremented,
+            compaction_generation: current_gen,
+        })
+    }
+
+    /// Records a manual Agy `/compact` completion isolated by `client_instance_id` and
+    /// bidirectionally deduplicated against read-only Agy DB step watermarks (`R2-P1-03`, `T-19`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_agy_manual_compaction(
+        &mut self,
+        thread_id: &str,
+        client_instance_id: &str,
+        prompt_req_id: i64,
+        pre_step: Option<i64>,
+        observed_post_step: Option<i64>,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        now_ms: i64,
+    ) -> Result<CompactionRecordOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let (native_epoch, current_gen, max_step): (i64, i64, Option<i64>) = tx.query_row(
+            "SELECT native_epoch, compaction_generation, max_observed_agy_compaction_step
+             FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let manual_key = format!("agy:manual:{client_instance_id}:{prompt_req_id}");
+        let dup_manual: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM thread_compaction_events
+                WHERE thread_id = ?1 AND native_epoch = ?2 AND event_key = ?3
+             )",
+            params![thread_id, native_epoch, &manual_key],
+            |row| row.get(0),
+        )?;
+        if dup_manual {
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Duplicate);
+        }
+
+        // If a brand-new DB step S > pre_step was observed immediately:
+        if let Some(post_s) = observed_post_step
+            && pre_step.is_none_or(|pre| post_s > pre)
+        {
+            let step_key = format!("agy:step:{post_s}");
+            let existing_step_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT compaction_generation FROM thread_compaction_events
+                     WHERE thread_id = ?1 AND native_epoch = ?2 AND (event_key = ?3 OR native_step_index = ?4)
+                     LIMIT 1",
+                    params![thread_id, native_epoch, &step_key, post_s],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(g) = existing_step_gen {
+                // Concurrent DB probe already recorded `agy:step:<post_s>`: pair without double-incrementing.
+                tx.execute(
+                    "UPDATE thread_compaction_events
+                     SET paired_dual_source = 1,
+                         window_start_ms = COALESCE(window_start_ms, ?1),
+                         window_end_ms = COALESCE(window_end_ms, ?2)
+                     WHERE thread_id = ?3 AND native_epoch = ?4 AND (event_key = ?5 OR native_step_index = ?6)",
+                    params![
+                        window_start_ms,
+                        window_end_ms,
+                        thread_id,
+                        native_epoch,
+                        &step_key,
+                        post_s,
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(CompactionRecordOutcome::PairedNoIncrement {
+                    compaction_generation: g,
+                });
+            }
+            let new_gen = current_gen.saturating_add(1);
+            let next_max_step = max_step.map_or(post_s, |m| m.max(post_s));
+            tx.execute(
+                "INSERT INTO thread_compaction_events (
+                    thread_id, native_epoch, event_key, source_kind,
+                    paired_dual_source, is_baseline_watermark,
+                    native_step_index, window_start_ms, window_end_ms,
+                    compaction_generation, created_at_ms
+                 ) VALUES (?1, ?2, ?3, 'agy_db_step', 1, 0, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    thread_id,
+                    native_epoch,
+                    &step_key,
+                    post_s,
+                    window_start_ms,
+                    window_end_ms,
+                    new_gen,
+                    now_ms,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET compaction_generation = ?1,
+                     max_observed_agy_compaction_step = ?2,
+                     observability_mode = 'native_db_step',
+                     delivery_status = 'pending',
+                     updated_at_ms = ?3
+                 WHERE thread_id = ?4",
+                params![new_gen, next_max_step, now_ms, thread_id],
+            )?;
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Incremented {
+                new_generation: new_gen,
+            });
+        }
+
+        // DB step hasn't flushed yet -> record `agy:manual:<instance>:<req>` with window so a
+        // delayed DB step scan pairs cleanly without double-incrementing!
+        let new_gen = current_gen.saturating_add(1);
+        tx.execute(
+            "INSERT INTO thread_compaction_events (
+                thread_id, native_epoch, event_key, source_kind,
+                paired_dual_source, is_baseline_watermark,
+                native_step_index, window_start_ms, window_end_ms,
+                compaction_generation, created_at_ms
+             ) VALUES (?1, ?2, ?3, 'agy_manual', 0, 0, NULL, ?4, ?5, ?6, ?7)",
+            params![
+                thread_id,
+                native_epoch,
+                &manual_key,
+                window_start_ms,
+                window_end_ms,
+                new_gen,
+                now_ms,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET compaction_generation = ?1,
+                 delivery_status = 'pending',
+                 updated_at_ms = ?2
+             WHERE thread_id = ?3",
+            params![new_gen, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(CompactionRecordOutcome::Incremented {
+            new_generation: new_gen,
+        })
+    }
+
+    /// Records a newly observed Agy read-only DB compaction step, pairing with any unpaired
+    /// recent `agy_manual` record whose window covers `now_ms` (within ±60s slack) (`T-19`).
+    pub fn record_agy_db_compaction_step(
+        &mut self,
+        thread_id: &str,
+        step_index: i64,
+        now_ms: i64,
+    ) -> Result<CompactionRecordOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let (native_epoch, current_gen, max_step): (i64, i64, Option<i64>) = tx.query_row(
+            "SELECT native_epoch, compaction_generation, max_observed_agy_compaction_step
+             FROM thread_context_states WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        if max_step.is_some_and(|m| step_index <= m) {
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Duplicate);
+        }
+        let step_key = format!("agy:step:{step_index}");
+        let dup: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM thread_compaction_events
+                WHERE thread_id = ?1 AND native_epoch = ?2
+                  AND (event_key = ?3 OR native_step_index = ?4)
+             )",
+            params![thread_id, native_epoch, &step_key, step_index],
+            |row| row.get(0),
+        )?;
+        if dup {
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::Duplicate);
+        }
+
+        // Pair with unpaired `agy_manual` record if this delayed step belongs to that manual window.
+        let manual_pair: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT event_key, compaction_generation
+                 FROM thread_compaction_events
+                 WHERE thread_id = ?1 AND native_epoch = ?2
+                   AND source_kind = 'agy_manual'
+                   AND paired_dual_source = 0
+                   AND native_step_index IS NULL
+                   AND (window_end_ms IS NULL OR ?3 <= window_end_ms + 60000)
+                 ORDER BY created_at_ms ASC
+                 LIMIT 1",
+                params![thread_id, native_epoch, now_ms],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((mkey, mgen)) = manual_pair {
+            let next_max = max_step.map_or(step_index, |m| m.max(step_index));
+            tx.execute(
+                "UPDATE thread_compaction_events
+                 SET native_step_index = ?1, paired_dual_source = 1
+                 WHERE thread_id = ?2 AND native_epoch = ?3 AND event_key = ?4",
+                params![step_index, thread_id, native_epoch, mkey],
+            )?;
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET max_observed_agy_compaction_step = ?1,
+                     observability_mode = 'native_db_step',
+                     updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![next_max, now_ms, thread_id],
+            )?;
+            tx.commit()?;
+            return Ok(CompactionRecordOutcome::PairedNoIncrement {
+                compaction_generation: mgen,
+            });
+        }
+
+        let new_gen = current_gen.saturating_add(1);
+        let next_max = max_step.map_or(step_index, |m| m.max(step_index));
+        tx.execute(
+            "INSERT INTO thread_compaction_events (
+                thread_id, native_epoch, event_key, source_kind,
+                paired_dual_source, is_baseline_watermark,
+                native_step_index, compaction_generation, created_at_ms
+             ) VALUES (?1, ?2, ?3, 'agy_db_step', 0, 0, ?4, ?5, ?6)",
+            params![thread_id, native_epoch, &step_key, step_index, new_gen, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET compaction_generation = ?1,
+                 max_observed_agy_compaction_step = ?2,
+                 observability_mode = 'native_db_step',
+                 delivery_status = 'pending',
+                 updated_at_ms = ?3
+             WHERE thread_id = ?4",
+            params![new_gen, next_max, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(CompactionRecordOutcome::Incremented {
+            new_generation: new_gen,
+        })
+    }
+
+    /// Inherits active thread pinned facts up to `cutoff_seq` (plus `capability_profile`) onto a
+    /// newly forked branch, respecting latest revocations and starting with fresh pending receipts
+    /// (`T-12`).
+    pub fn inherit_pinned_facts_for_fork(
+        &mut self,
+        source_thread_id: &str,
+        target_thread_id: &str,
+        cutoff_seq: i64,
+        is_native_agy_fork_from_legacy: bool,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        // Inherit security capability_profile (ReadOnlyReview MUST stay locked on fork!).
+        let src_profile: String = tx
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![source_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "standard".to_string());
+        tx.execute(
+            "UPDATE threads SET capability_profile = ?1 WHERE id = ?2",
+            params![&src_profile, target_thread_id],
+        )?;
+
+        ensure_thread_context_state_in_tx(&tx, target_thread_id, now_ms)?;
+        if is_native_agy_fork_from_legacy {
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET agy_billing_provenance = 'legacy_custom_prompt_unknown',
+                     updated_at_ms = ?1
+                 WHERE thread_id = ?2",
+                params![now_ms, target_thread_id],
+            )?;
+        }
+
+        // Copy only ACTIVE facts whose `source_item_seq IS NULL OR source_item_seq <= cutoff_seq`.
+        let facts_to_copy: Vec<PinnedFact> = {
+            let mut stmt = tx.prepare(
+                "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                 FROM pinned_facts
+                 WHERE scope_kind = 'thread'
+                   AND thread_id = ?1
+                   AND status = 'active'
+                   AND (source_item_seq IS NULL OR source_item_seq <= ?2)
+                 ORDER BY created_at_ms ASC, fact_id ASC",
+            )?;
+            let rows = stmt.query_map(params![source_thread_id, cutoff_seq], read_pinned_fact_row)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut copied = 0usize;
+        for f in &facts_to_copy {
+            let new_fact_id = next_unique_id("fact", now_ms);
+            tx.execute(
+                "INSERT INTO pinned_facts (
+                    fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                    content, byte_len, source_item_id, source_item_seq,
+                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9)",
+                params![
+                    new_fact_id,
+                    target_thread_id,
+                    f.revision,
+                    f.fact_kind.code(),
+                    f.content,
+                    i64::try_from(f.byte_len).unwrap_or(i64::MAX),
+                    f.source_item_id,
+                    f.source_item_seq,
+                    now_ms,
+                ],
+            )?;
+            copied += 1;
+        }
+
+        if copied > 0 {
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET thread_facts_revision = thread_facts_revision + 1,
+                     delivered_facts_revision = 0,
+                     delivered_effective_digest = NULL,
+                     delivery_status = 'pending',
+                     updated_at_ms = ?1
+                 WHERE thread_id = ?2",
+                params![now_ms, target_thread_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(copied)
+    }
+
+    /// Startup recovery barrier (`R4-P1-02`): atomically promotes any `dispatched` receipts left
+    /// behind by a crash/power-loss to `unknown` BEFORE Watch / Schedule reconciliation runs,
+    /// returning all receipts now in `unknown` state so `CoreRuntime` can keep them under native
+    /// readback reconciliation instead of falsely settling them as `Failed`/`Interrupted`.
+    pub fn promote_dispatched_receipts_to_unknown_on_startup(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Vec<FactDeliveryReceiptRecord>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE fact_delivery_receipts
+             SET state = 'unknown', updated_at_ms = ?1
+             WHERE state = 'dispatched'",
+            params![now_ms],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET delivery_status = 'unknown', updated_at_ms = ?1
+             WHERE thread_id IN (
+                 SELECT DISTINCT thread_id FROM fact_delivery_receipts WHERE state = 'unknown'
+             )",
+            params![now_ms],
+        )?;
+        let rows: Vec<FactDeliveryReceiptRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                    receipt_id, thread_id, native_epoch, native_session_id,
+                    attempt_id, connection_generation, compaction_generation,
+                    thread_facts_revision, project_facts_revision, project_profile_revision,
+                    effective_digest, fact_ids_json, payload_sha256, payload_bytes,
+                    channel, request_ref, native_message_id, state, created_at_ms, updated_at_ms
+                 FROM fact_delivery_receipts
+                 WHERE state = 'unknown'
+                 ORDER BY updated_at_ms DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                let fact_ids_json: String = row.get(11)?;
+                let fact_ids: Vec<String> =
+                    serde_json::from_str(&fact_ids_json).unwrap_or_default();
+                let state_raw: String = row.get(17)?;
+                Ok(FactDeliveryReceiptRecord {
+                    receipt_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    native_epoch: row.get(2)?,
+                    native_session_id: row.get(3)?,
+                    attempt_id: row.get(4)?,
+                    connection_generation: row.get(5)?,
+                    compaction_generation: row.get(6)?,
+                    thread_facts_revision: row.get(7)?,
+                    project_facts_revision: row.get(8)?,
+                    project_profile_revision: row.get(9)?,
+                    effective_digest: row.get(10)?,
+                    fact_ids,
+                    payload_sha256: row.get(12)?,
+                    payload_bytes: usize::try_from(row.get::<_, i64>(13)?.max(0)).unwrap_or(0),
+                    channel: row.get(14)?,
+                    request_ref: row.get(15)?,
+                    native_message_id: row.get(16)?,
+                    state: FactReceiptState::from_code(&state_raw)
+                        .unwrap_or(FactReceiptState::Unknown),
+                    created_at_ms: row.get(18)?,
+                    updated_at_ms: row.get(19)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in mapped {
+                out.push(r?);
+            }
+            out
+        };
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Reconciles an `unknown` receipt once native readback proves whether the turn was accepted
+    /// or never reached the engine (`R3-P1-01`).
+    pub fn reconcile_unknown_fact_receipt(
+        &mut self,
+        receipt_id: &str,
+        was_accepted: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let next_state = if was_accepted { "accepted" } else { "failed" };
+        let tx = self.conn.transaction()?;
+        let info: Option<(String, i64, i64, i64, String)> = tx
+            .query_row(
+                "SELECT thread_id, thread_facts_revision, project_facts_revision,
+                        project_profile_revision, effective_digest
+                 FROM fact_delivery_receipts
+                 WHERE receipt_id = ?1 AND state = 'unknown'",
+                params![receipt_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        let Some((tid, tf_rev, pf_rev, pp_rev, digest)) = info else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let changed = tx.execute(
+            "UPDATE fact_delivery_receipts
+             SET state = ?1, updated_at_ms = ?2
+             WHERE receipt_id = ?3 AND state = 'unknown'",
+            params![next_state, now_ms, receipt_id],
+        )?;
+        if changed > 0 {
+            if was_accepted {
+                tx.execute(
+                    "UPDATE thread_context_states
+                     SET delivered_facts_revision = ?1,
+                         delivered_project_facts_revision = ?2,
+                         delivered_project_profile_revision = ?3,
+                         delivered_effective_digest = ?4,
+                         delivery_status = 'synced',
+                         updated_at_ms = ?5
+                     WHERE thread_id = ?6",
+                    params![tf_rev, pf_rev, pp_rev, digest, now_ms, tid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE thread_context_states
+                     SET delivery_status = 'pending', updated_at_ms = ?1
+                     WHERE thread_id = ?2",
+                    params![now_ms, tid],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Returns the set of `thread_id`s currently holding an unreconciled `dispatched`/`unknown` receipt.
+    pub fn list_threads_with_in_flight_dispatched_or_unknown_receipts(
+        &self,
+    ) -> Result<HashSet<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT thread_id FROM fact_delivery_receipts WHERE state IN ('dispatched', 'unknown')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
     /// Computes SHA-256 of a brief's canonical title + content + criteria.
     pub fn compute_brief_sha256(
         title: &str,
@@ -1695,6 +2765,131 @@ impl WorkbenchDb {
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         sha256_hex(&bytes)
+    }
+
+    /// Creates a scoped task brief (`delegation_briefs`) with secret scanning (`WO-160`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_delegation_brief(
+        &mut self,
+        workspace_id: &str,
+        owner_thread_id: Option<&str>,
+        route_kind: &str,
+        title: &str,
+        content: &str,
+        acceptance_criteria: &[String],
+        now_ms: i64,
+    ) -> Result<DelegationBriefRecord, StoreError> {
+        let title_clean = title.trim();
+        let content_clean = content.trim();
+        if title_clean.is_empty() {
+            return Err(StoreError::InvalidInput("任务简报标题不能为空".into()));
+        }
+        if content_clean.is_empty() {
+            return Err(StoreError::InvalidInput("任务简报内容不能为空".into()));
+        }
+        ensure_no_managed_secret(title_clean, SecretSurface::DelegationBrief)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        ensure_no_managed_secret(content_clean, SecretSurface::DelegationBrief)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        for item in acceptance_criteria {
+            ensure_no_managed_secret(item, SecretSurface::DelegationBrief)
+                .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        }
+        let brief_id = next_unique_id("brief", now_ms);
+        let criteria_json = serde_json::to_string(acceptance_criteria)?;
+        let content_sha256 = Self::compute_brief_sha256(title_clean, content_clean, acceptance_criteria);
+        let route_clean = if route_kind.trim().eq_ignore_ascii_case("review") {
+            "review"
+        } else {
+            "execute"
+        };
+        self.conn.execute(
+            "INSERT INTO delegation_briefs (
+                brief_id, workspace_id, owner_thread_id, bound_delegation_id, child_thread_id,
+                route_kind, revision, title, content, acceptance_criteria_json,
+                content_sha256, revoked_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, 1, ?5, ?6, ?7, ?8, NULL, ?9, ?9)",
+            params![
+                &brief_id,
+                workspace_id,
+                owner_thread_id,
+                route_clean,
+                title_clean,
+                content_clean,
+                &criteria_json,
+                &content_sha256,
+                now_ms,
+            ],
+        )?;
+        self.get_delegation_brief(&brief_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("delegation brief '{brief_id}'")))
+    }
+
+    /// Reads one scoped task brief (`delegation_briefs`) by `brief_id`.
+    pub fn get_delegation_brief(
+        &self,
+        brief_id: &str,
+    ) -> Result<Option<DelegationBriefRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT
+                    brief_id, workspace_id, owner_thread_id, bound_delegation_id, child_thread_id,
+                    route_kind, revision, title, content, acceptance_criteria_json,
+                    content_sha256, revoked_at_ms, created_at_ms, updated_at_ms
+                 FROM delegation_briefs
+                 WHERE brief_id = ?1",
+                params![brief_id],
+                |row| {
+                    let criteria_json: String = row.get(9)?;
+                    let acceptance_criteria: Vec<String> =
+                        serde_json::from_str(&criteria_json).unwrap_or_default();
+                    Ok(DelegationBriefRecord {
+                        brief_id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        owner_thread_id: row.get(2)?,
+                        bound_delegation_id: row.get(3)?,
+                        child_thread_id: row.get(4)?,
+                        route_kind: row.get(5)?,
+                        revision: row.get(6)?,
+                        title: row.get(7)?,
+                        content: row.get(8)?,
+                        acceptance_criteria,
+                        content_sha256: row.get(10)?,
+                        revoked_at_ms: row.get(11)?,
+                        created_at_ms: row.get(12)?,
+                        updated_at_ms: row.get(13)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists `(thread_id, harness, native_session_id)` for every thread belonging to `project_id`.
+    pub fn list_threads_for_workspace(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, HarnessKind, Option<String>)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, harness, native_session_id
+             FROM threads
+             WHERE project_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            let id: String = row.get(0)?;
+            let harness_raw: String = row.get(1)?;
+            let native_sid: Option<String> = row.get(2)?;
+            Ok((
+                id,
+                HarnessKind::from_code(&harness_raw).unwrap_or(HarnessKind::Codex),
+                native_sid,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 

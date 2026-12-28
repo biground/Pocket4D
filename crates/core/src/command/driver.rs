@@ -192,6 +192,40 @@ impl CoreWorker {
                 }
                 match result {
                     Ok(prepared) => {
+                        // R4-P1-01: Re-check whether the project was deleted / native prefix was
+                        // invalidated while `thread/start` or `thread/resume` was in flight!
+                        let prefix_invalidated = self
+                            .db
+                            .get_thread_context_state(&thread.id)
+                            .ok()
+                            .flatten()
+                            .and_then(|st| st.native_prefix_invalidated_reason)
+                            .is_some();
+                        if prefix_invalidated {
+                            if let Some(ref client) = self.codex_client {
+                                let _ = client.thread_archive(&prepared.native_tid);
+                            }
+                            self.attached_native_threads.remove(&prepared.native_tid);
+                            let _ = self.db.clear_thread_native_session_for_relay(&thread.id, now);
+                            let _ = self.db.advance_thread_native_epoch_for_relay(&thread.id, None, now);
+                            self.pending_turn_launches
+                                .complete(&thread.id, launch, live_generation);
+                            let mut fresh_thread = thread.clone();
+                            fresh_thread.native_session_id = None;
+                            if let Ok(Some(meta)) = self.db.get_thread_metadata(&thread.id, now) {
+                                fresh_thread = meta;
+                            }
+                            self.dispatch_codex_prompt(
+                                &fresh_thread,
+                                &content,
+                                images,
+                                effective_model,
+                                effective_thinking,
+                                Instant::now(),
+                                prediction,
+                            );
+                            return;
+                        }
                         if prepared.newly_started {
                             let _ = self.db.update_thread_native_session(
                                 &thread.id,
@@ -1130,6 +1164,9 @@ pub(super) fn run_worker_loop(
     peer_disable_direct_for_test: bool,
     enable_os_scheduler_sync: bool,
     publish_schedule_endpoint: bool,
+    enable_managed_skill_sync: bool,
+    enable_managed_pi_extension: bool,
+    managed_skill_root: Option<PathBuf>,
     peer_shared: Arc<PeerRuntimeShared>,
     mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
 ) {
@@ -1169,9 +1206,14 @@ pub(super) fn run_worker_loop(
         }
     };
 
-    // M4-02 crash/restart reconciliation: any delegation stuck in `Dispatching` without
-    // persisted native acceptance evidence is atomically marked `UnknownDispatch` and NEVER auto-retried.
+    // M4-02 + WO-160 (R4-P1-02) crash/restart reconciliation order:
+    // 1. FIRST promote any wire-in-flight `dispatched` fact receipts to `unknown` BEFORE Watch
+    //    and Schedule startup recovery runs so unreconciled unknown-acceptance threads are NOT
+    //    prematurely settled as Interrupted/Failed prior to native readback reconciliation!
     let boot_now = unix_epoch_ms();
+    let _startup_unknown_receipts = db
+        .promote_dispatched_receipts_to_unknown_on_startup(boot_now)
+        .unwrap_or_default();
     let _ = reconcile_in_flight_delegations(
         &mut db,
         "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
@@ -1408,7 +1450,15 @@ pub(super) fn run_worker_loop(
         enable_os_scheduler_sync,
         schedule_endpoint_path,
         active_scheduled_runs_by_thread: HashMap::new(),
+        context_runtime: context_sync::ContextRuntimeState {
+            enable_managed_skill_sync,
+            enable_managed_pi_extension,
+            managed_skill_root,
+            ..Default::default()
+        },
     };
+
+    worker.sync_managed_delegation_skill_if_enabled();
 
     if worker.enable_os_scheduler_sync {
         worker.sync_scheduled_tasks_with_os(boot_now);

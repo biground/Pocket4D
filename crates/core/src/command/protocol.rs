@@ -57,10 +57,15 @@ pub struct PiSessionLaunchRequest {
     pub local_thread_id: String,
     pub cwd: Option<PathBuf>,
     pub session_file: Option<PathBuf>,
-    /// Native system instructions appended via Pi's `--append-system-prompt` flag (`WO-031`).
+    /// Native system instructions (raw text or frozen `.md` file path) passed via `--append-system-prompt` (`WO-031`/`WO-160`).
     pub append_system_prompt: Option<String>,
-    /// Per-session control-plane environment variables (`WORKBENCH_CONTROL_PIPE`,
-    /// `WORKBENCH_SESSION_TOKEN`, `WORKBENCH_CLI_PATH`, `WORKBENCH_PARENT_PID`).
+    /// Optional managed Pi extension paths passed via `--extension <path>` (`WO-160`).
+    pub extension_paths: Vec<PathBuf>,
+    /// Optional isolated test skill paths passed via `--skill <path>` (production leaves empty so
+    /// Pi auto-discovers single-dir `~/.agents/skills/p4d-delegation/SKILL.md` with zero collision).
+    pub skill_paths: Vec<PathBuf>,
+    /// Per-session control-plane environment variables (`P4D_CONTROL_PIPE`,
+    /// `P4D_SESSION_TOKEN`, `P4D_CLI_PATH`, `P4D_PARENT_PID`, plus Pi sidecar env).
     pub env: Vec<(String, String)>,
 }
 

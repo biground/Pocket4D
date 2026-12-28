@@ -18,14 +18,16 @@ pub mod scratchpad;
 pub mod search;
 
 pub use context::{
-    AgyBillingProvenance, ConfirmFactReceiptParams, ContextDeliveryStatus,
-    ContextObservabilityMode, DelegationBriefRecord, DelegationVerificationRecord,
-    FactDeliveryReceiptRecord, FactReceiptState, ProjectContextProfileRecord,
-    ReceiptConfirmOutcome, StageFactReceiptParams, ThreadContextStateRecord,
+    AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
+    ContextDeliveryStatus, ContextObservabilityMode, DelegationBriefRecord,
+    DelegationVerificationRecord, FactDeliveryReceiptRecord, FactReceiptState,
+    PiCompactionReconcileOutcome, ProjectContextProfileRecord, ReceiptConfirmOutcome,
+    StageFactReceiptParams, ThreadContextStateRecord,
 };
 
 pub use handoff::{
-    CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend, TurnRateLimitEvidence,
+    CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend,
+    PendingStagedHandoffCarrier, TurnRateLimitEvidence,
 };
 pub use peer_grants::{
     CreatePeerInviteParams, PeerInviteRecord, PeerInviteStatus, RedeemPeerInviteParams,
@@ -1738,6 +1740,59 @@ impl WorkbenchDb {
 
         let tx = self.conn.transaction()?;
         let _ = ensure_uncategorized_project_in_conn(&tx, uncategorized_dir, now_ms)?;
+        // WO-160 (R3-P1-02): Invalidate project briefs, guides, profiles, project facts,
+        // and mark migrated threads' frozen prefix / Pi sidecar / relay excerpts invalid before
+        // removing the project row. Codex threads get `native_prefix_invalidated_reason = 'project_deleted'`
+        // so their next turn rotates to a fresh native session without deleted-project instructions.
+        let _ = tx.execute(
+            "UPDATE delegation_briefs
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+             WHERE workspace_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "UPDATE project_credential_guides
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+             WHERE project_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM pinned_facts WHERE scope_kind = 'project' AND project_id = ?1",
+            params![trimmed],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM project_context_profiles WHERE project_id = ?1",
+            params![trimmed],
+        )?;
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO thread_context_states (
+                thread_id, native_session_id, native_epoch, template_version, compaction_generation,
+                agy_billing_provenance, observability_mode, delivery_status, updated_at_ms
+             )
+             SELECT id, native_session_id, 1, 1, 0, 'default_agent_clean',
+                    CASE WHEN LOWER(harness) = 'agy' THEN 'manual_only' ELSE 'native_event' END,
+                    'pending', ?1
+             FROM threads
+             WHERE project_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "UPDATE thread_context_states
+             SET frozen_prefix_hash = NULL,
+                 pending_relay_excerpt = NULL,
+                 pending_relay_epoch = NULL,
+                 sidecar_synced_native_session_id = NULL,
+                 sidecar_synced_digest = NULL,
+                 delivery_status = 'pending',
+                 native_prefix_invalidated_reason = CASE
+                     WHEN thread_id IN (SELECT id FROM threads WHERE project_id = ?2 AND LOWER(harness) = 'codex')
+                     THEN 'project_deleted'
+                     ELSE 'project_deleted'
+                 END,
+                 updated_at_ms = ?1
+             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+            params![now_ms, trimmed],
+        )?;
         let migrated_threads = tx.execute(
             "UPDATE threads SET project_id = ?1 WHERE project_id = ?2",
             params![UNCATEGORIZED_WORKSPACE_ID, trimmed],

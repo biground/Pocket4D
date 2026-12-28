@@ -4423,6 +4423,8 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
     let (codex_s2c_read, mut codex_s2c_write) = std::io::pipe().unwrap();
     let codex_seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
     let codex_seen_prompts_srv = Arc::clone(&codex_seen_prompts);
+    let codex_seen_dev_instructions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let codex_seen_dev_instructions_srv = Arc::clone(&codex_seen_dev_instructions);
     let codex_srv = std::thread::spawn(move || {
         let mut br = BufReader::new(codex_c2s_read);
         let mut line = String::new();
@@ -4444,14 +4446,25 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
                         "result": { "serverInfo": { "name": "codex-mock", "version": "0.177.0" } }
                     }),
                 ),
-                "thread/start" => send(
-                    &mut codex_s2c_write,
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap(),
-                        "result": { "thread": { "id": "codex-forbid-1" } }
-                    }),
-                ),
+                "thread/start" => {
+                    if let Some(dev_inst) = msg
+                        .pointer("/params/developerInstructions")
+                        .and_then(|v| v.as_str())
+                    {
+                        codex_seen_dev_instructions_srv
+                            .lock()
+                            .unwrap()
+                            .push(dev_inst.to_string());
+                    }
+                    send(
+                        &mut codex_s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "thread": { "id": "codex-forbid-1" } }
+                        }),
+                    );
+                }
                 "turn/start" => {
                     if let Some(items) = msg["params"]["input"].as_array() {
                         for it in items {
@@ -4645,19 +4658,49 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
     }
 
     let child_path_str = crate::model::normalize_local_workspace_path(&child_ws.to_string_lossy());
-    let escaped_child = child_path_str.replace('\\', "\\\\");
     let agy_wire = std::fs::read_to_string(&agy_log).unwrap();
-    // WO-160 Phase 1: per-turn `[WORKTREE POLICY FORBID]` prompt prefixes are eliminated across all
-    // 3 engines; Pi still carries baseline instructions at startup while Phase 2 introduces frozen
-    // prefix & dynamic policy channels for Codex / Pi / Agy.
+    // WO-160 Phase 2: per-turn `[WORKTREE POLICY FORBID]` prompt prefixes are eliminated across
+    // all 3 engines; each engine receives the forbidden directory via its dedicated Phase 2 channel:
+    // - Codex: `thread/start.developerInstructions` (frozen prefix)
+    // - Pi: `--append-system-prompt <prefix.md>` (materialized frozen prefix file)
+    // - Agy: dynamic `[Pocket4D:ctx ...]` envelope (zero `systemPrompt.append`)
     assert!(
-        !agy_wire.contains("[WORKTREE POLICY FORBID]"),
-        "agy must no longer repeat per-turn [WORKTREE POLICY FORBID] or send systemPrompt.append"
+        !agy_wire.contains("[WORKTREE POLICY FORBID]")
+            && !agy_wire.contains("systemPrompt"),
+        "agy must never send per-turn [WORKTREE POLICY FORBID] or custom systemPrompt.append"
+    );
+    assert!(
+        agy_wire.contains(&child_path_str.replace('\\', "\\\\")),
+        "agy dynamic context envelope must carry forbidden dir {child_path_str}"
     );
     let pi_wire = std::fs::read_to_string(&pi_log).unwrap();
+    let pi_prefix_paths: Vec<String> = pi_wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("startup"))
+        .flat_map(|v| {
+            v.get("appendSystemPrompts")
+                .and_then(|arr| arr.as_array())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        pi_prefix_paths.len(),
+        1,
+        "Pi startup must pass frozen prefix file path"
+    );
+    let pi_prefix_file_content =
+        std::fs::read_to_string(&pi_prefix_paths[0]).expect("read Pi frozen prefix file");
     assert!(
-        pi_wire.contains(&escaped_child),
-        "Pi startup instructions must still reference forbidden dir {child_path_str}"
+        pi_prefix_file_content.contains(&child_path_str),
+        "Pi frozen prefix file must reference forbidden dir {child_path_str}, got: {pi_prefix_file_content}"
+    );
+    let codex_dev_instructions = codex_seen_dev_instructions.lock().unwrap().join("\n");
+    assert!(
+        codex_dev_instructions.contains(&child_path_str),
+        "Codex thread/start developerInstructions must carry forbidden dir {child_path_str}, got: {codex_dev_instructions}"
     );
     let codex_prompts = codex_seen_prompts.lock().unwrap().join("\n");
     assert!(
@@ -7092,6 +7135,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
         active_scheduled_runs_by_thread: HashMap::new(),
+        context_runtime: Default::default(),
     };
 
     // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
@@ -7412,6 +7456,7 @@ pub(super) fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) 
         enable_os_scheduler_sync: false,
         schedule_endpoint_path: None,
         active_scheduled_runs_by_thread: HashMap::new(),
+        context_runtime: Default::default(),
     };
 
     // Simulate an older background native job already in flight (gen=1).
@@ -11278,6 +11323,7 @@ fn wo152_codex_tps_excludes_tool_and_approval_wait_and_persists_across_reclaim_a
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
             active_scheduled_runs_by_thread: HashMap::new(),
+            context_runtime: Default::default(),
         };
 
         // Record Codex rate limits so live turns accumulate into `codex:primary` backcalc window.
@@ -11721,6 +11767,7 @@ fn wo152_pi_and_agy_tps_cost_and_quota_backcalc_survive_reclaim_and_restart() {
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
             active_scheduled_runs_by_thread: HashMap::new(),
+            context_runtime: Default::default(),
         };
 
         // 1. Pi turn with 2,000ms active streaming (excluding 6s tool pause) + 500 output tokens -> 250.0 tok/s (2_500).
@@ -12118,6 +12165,7 @@ fn wo152_r1_pi_turn_reset_agy_tps_preserve_codex_multi_req_reasoning_and_rollove
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
             active_scheduled_runs_by_thread: HashMap::new(),
+            context_runtime: Default::default(),
         };
 
         // 1. P1-3 + P2-1 + P2-2: Pi Turn 1 has 5s reasoning + TurnEnd with usage=None;

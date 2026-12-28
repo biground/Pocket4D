@@ -418,6 +418,16 @@ impl CoreWorker {
                         connection_generation: conn_gen,
                     };
                     self.complete_in_flight_watch_wake_delivered(&local_tid, &acceptance, now);
+                    if let Ok(Some(meta)) = self.db.get_thread_metadata(&local_tid, now) {
+                        self.confirm_in_flight_receipt_on_accept(
+                            &local_tid,
+                            &meta.workspace_id,
+                            conn_gen.map(|g| g as i64),
+                            Some(&native_tid),
+                            Some(&turn_id),
+                            now,
+                        );
+                    }
                 }
                 let state = ThreadRunState::Running {
                     action_summary: summary,
@@ -768,10 +778,21 @@ impl CoreWorker {
                 };
                 self.record_child_turn_activity(&local_tid);
                 match &item {
-                    CodexThreadItem::Other { item_type, .. }
+                    CodexThreadItem::Other { id, item_type, .. }
                         if item_type == "contextCompaction" =>
                     {
                         self.compacting_threads.remove(&local_tid);
+                        self.context_runtime
+                            .pending_codex_compact_threads
+                            .remove(&local_tid);
+                        if !id.trim().is_empty() {
+                            let _ = self.db.record_codex_compaction_item(
+                                &local_tid,
+                                id,
+                                (!turn_id.trim().is_empty()).then_some(turn_id.as_str()),
+                                now,
+                            );
+                        }
                         self.on_long_session_compaction_finished(&local_tid, true, now);
                     }
                     CodexThreadItem::CollabAgentToolCall { id, .. } => {
@@ -1536,12 +1557,16 @@ impl CoreWorker {
                 );
                 if status != CodexTurnStatus::Completed {
                     let _ = self.shared.remove_deferred_codex_prompts(&local_tid);
+                    // WO-160 (T-17): Never falsely settle `auto_compacting` on ordinary
+                    // `TurnCompleted`; only fail an active compaction if the turn errored/aborted.
+                    if self
+                        .context_runtime
+                        .pending_codex_compact_threads
+                        .remove(&local_tid)
+                    {
+                        self.on_long_session_compaction_finished(&local_tid, false, now);
+                    }
                 }
-                self.on_long_session_compaction_finished(
-                    &local_tid,
-                    status == CodexTurnStatus::Completed,
-                    now,
-                );
                 if !has_pending_interactions {
                     if status == CodexTurnStatus::Completed
                         && let Some(deferred) = self.shared.pop_deferred_codex_prompt(&local_tid)
@@ -1921,6 +1946,27 @@ impl CoreWorker {
                         changes: parsed,
                     });
                 }
+            }
+            CodexEvent::ThreadCompacted {
+                thread_id: native_tid,
+                turn_id,
+                compaction_id,
+            } => {
+                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                    return;
+                };
+                self.compacting_threads.remove(&local_tid);
+                self.context_runtime
+                    .pending_codex_compact_threads
+                    .remove(&local_tid);
+                let _ = self.db.record_codex_compaction_notified(
+                    &local_tid,
+                    turn_id.as_deref(),
+                    compaction_id.as_deref(),
+                    now,
+                );
+                self.on_long_session_compaction_finished(&local_tid, true, now);
+                self.drain_thread_mailbox_on_idle(&local_tid, now);
             }
             CodexEvent::TransportClosed {
                 reason,
