@@ -617,12 +617,12 @@ pub fn scan_latex_math_spans(text: &str) -> Vec<MathSpan> {
                 b'[' => {
                     if let Some((inner_end, full_end)) = find_bracket_display_math_close(text, i + 2)
                     {
-                        let trimmed = text[i + 2..inner_end].trim();
+                        let trimmed = extract_display_latex(text, i, i + 2, inner_end);
                         if !trimmed.is_empty() {
                             spans.push(MathSpan {
                                 range: i..full_end,
                                 kind: MathKind::Display,
-                                latex: trimmed.to_string(),
+                                latex: trimmed,
                             });
                             i = full_end;
                             continue;
@@ -659,12 +659,12 @@ pub fn scan_latex_math_spans(text: &str) -> Vec<MathSpan> {
             let run = bytes[i..].iter().take_while(|&&c| c == b'$').count();
             if run == 2 {
                 if let Some((inner_end, full_end)) = find_double_dollar_display_close(text, i + 2) {
-                    let trimmed = text[i + 2..inner_end].trim();
+                    let trimmed = extract_display_latex(text, i, i + 2, inner_end);
                     if !trimmed.is_empty() {
                         spans.push(MathSpan {
                             range: i..full_end,
                             kind: MathKind::Display,
-                            latex: trimmed.to_string(),
+                            latex: trimmed,
                         });
                         i = full_end;
                         continue;
@@ -737,20 +737,74 @@ pub fn parse_latex_segments(text: &str) -> Vec<MathSegment> {
     out
 }
 
+/// Strips leading blockquote markers (`>`) and horizontal whitespace from a line.
+fn strip_blockquote_and_ws(line: &str) -> &str {
+    let mut rest = line.trim_end_matches([' ', '\t', '\r']);
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            rest = after_gt;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Strips at most `max_depth` leading blockquote `>` prefixes from a continuation line without
+/// consuming a `>` comparison operator that belongs to the LaTeX expression itself.
+fn strip_up_to_blockquote_depth(line: &str, max_depth: usize) -> &str {
+    let mut rest = line.trim_end_matches([' ', '\t', '\r']);
+    for _ in 0..max_depth {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            rest = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+/// Extracts trimmed display-math LaTeX body, stripping continuation blockquote markers when a
+/// multi-line `$$...$$` or `\[...\]` block lives inside a blockquote (`> `).
+fn extract_display_latex(raw: &str, open_pos: usize, inner_start: usize, inner_end: usize) -> String {
+    let inner = &raw[inner_start..inner_end];
+    let bq = line_blockquote_prefix(raw, open_pos);
+    if bq.is_empty() || !inner.contains('\n') {
+        return inner.trim().to_string();
+    }
+    let depth = bq.bytes().filter(|&b| b == b'>').count();
+    let cleaned: Vec<&str> = inner
+        .split('\n')
+        .map(|line| strip_up_to_blockquote_depth(line, depth))
+        .collect();
+    cleaned.join("\n").trim().to_string()
+}
+
 /// Checks whether a display math span at `range` is already a standalone multi-line `$$\n...\n$$`
-/// block cleanly separated from surrounding blocks so `markdown-rs` parses it as `mdast::Node::Math`
-/// without any normalization edit.
+/// block (including blockquote-prefixed `> $$\n> ...\n> $$`) cleanly separated from surrounding
+/// blocks so `markdown-rs` parses it as `mdast::Node::Math` without any normalization edit.
 fn is_already_standalone_multiline_display_math(raw: &str, range: &Range<usize>) -> bool {
     let slice = &raw[range.clone()];
     if !(slice.starts_with("$$\n") || slice.starts_with("$$\r\n")) {
         return false;
     }
-    if !(slice.ends_with("\n$$") || slice.ends_with("\r\n$$")) {
+    let Some(last_line) = slice.rsplit('\n').next() else {
+        return false;
+    };
+    let last_clean = strip_blockquote_and_ws(last_line);
+    if !(last_clean.len() >= 2 && last_clean.bytes().all(|b| b == b'$')) {
         return false;
     }
+    let bq = line_blockquote_prefix(raw, range.start);
     let before = &raw[..range.start];
     let after = &raw[range.end..];
-    let before_ok = before.is_empty() || before.ends_with('\n');
+    let before_ok = if bq.is_empty() {
+        before.is_empty() || before.ends_with('\n')
+    } else {
+        let line_start = range.start - bq.len();
+        line_start == 0 || raw.as_bytes()[line_start - 1] == b'\n'
+    };
     let after_ok = after.is_empty()
         || after.starts_with('\n')
         || after.starts_with("\r\n")
@@ -759,6 +813,111 @@ fn is_already_standalone_multiline_display_math(raw: &str, range: &Range<usize>)
             .next()
             .is_some_and(|tail| tail.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r')));
     before_ok && after_ok
+}
+
+fn contains_unescaped_pipe(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn starts_with_list_item_marker(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(first, b'-' | b'*' | b'+') {
+        return bytes.get(1).is_some_and(|&b| matches!(b, b' ' | b'\t'));
+    }
+    let digits = bytes.iter().take_while(|&&b| b.is_ascii_digit()).count();
+    (1..=9).contains(&digits)
+        && bytes.get(digits).is_some_and(|&b| matches!(b, b'.' | b')'))
+        && bytes
+            .get(digits + 1)
+            .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+}
+
+/// Returns `true` when `span` opens inside a GFM table row (unescaped `|` outside the formula on
+/// the same line) or inline on a Markdown list-item line (`- `, `* `, `+ `, `1. `, etc.), where
+/// injecting `\n\n` would fracture the enclosing table or list container (`WO-161` P1-2).
+fn is_inline_container_display_math(raw: &str, span: &MathSpan) -> bool {
+    let bytes = raw.as_bytes();
+    let line_start = raw[..span.range.start].rfind('\n').map_or(0, |nl| nl + 1);
+    let (line_end, _) = line_bounds_from(bytes, line_start);
+
+    let prefix_before_span = &raw[line_start..span.range.start];
+    let suffix_after_span = if span.range.end <= line_end {
+        &raw[span.range.end..line_end]
+    } else {
+        ""
+    };
+
+    if contains_unescaped_pipe(prefix_before_span) || contains_unescaped_pipe(suffix_after_span) {
+        return true;
+    }
+
+    let trimmed_prefix = strip_blockquote_and_ws(prefix_before_span);
+    starts_with_list_item_marker(trimmed_prefix)
+}
+
+/// Checks whether replacing `span` with single-dollar `$<latex>$` passes
+/// [`is_valid_inline_dollar_bounds`] in `raw`'s surrounding context (`WO-161` P1-3).
+fn can_use_single_dollar_inline(raw: &str, span: &MathSpan) -> bool {
+    if span.latex.is_empty()
+        || span.latex.contains('$')
+        || span.latex.contains('\n')
+        || span.latex.contains('\r')
+    {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if span.range.start > 0 && bytes[span.range.start - 1].is_ascii_digit() {
+        return false;
+    }
+    let inner_bytes = span.latex.as_bytes();
+    if is_ascii_math_ws(inner_bytes[0]) || is_ascii_math_ws(inner_bytes[inner_bytes.len() - 1]) {
+        return false;
+    }
+    let after_close = raw[span.range.end..].chars().next();
+    if looks_like_currency_or_env_var(&span.latex, after_close) {
+        return false;
+    }
+    true
+}
+
+/// Formats an explicit inline formula (`\(...\)` or single-line display math downgraded inside a
+/// table/list container) for `markdown-rs` without letting single-dollar currency/env heuristics
+/// reject it or corrupting unparseable LaTeX into literal `$...$` (`WO-161` P1-2 & P1-3).
+fn format_normalized_inline_math(raw: &str, span: &MathSpan) -> Option<String> {
+    if !is_parseable_latex(&span.latex) {
+        return None;
+    }
+    if can_use_single_dollar_inline(raw, span) {
+        return Some(format!("${}$", span.latex));
+    }
+    let single_line = if span.latex.contains(['\n', '\r']) {
+        span.latex.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        span.latex.clone()
+    };
+    if single_line.is_empty() || single_line.contains("$$") {
+        return None;
+    }
+    if single_line.starts_with('$') || single_line.ends_with('$') {
+        Some(format!("$$ {single_line} $$"))
+    } else {
+        Some(format!("$${single_line}$$"))
+    }
 }
 
 /// Extracts any leading blockquote prefix (e.g. `"> "`) on the line containing `offset`.
@@ -851,7 +1010,16 @@ pub fn normalize_latex_markdown(raw: &str) -> Option<NormalizedMathMarkdown> {
         {
             let replacement = match span.kind {
                 MathKind::Display => {
-                    if is_already_standalone_multiline_display_math(raw, &span.range) {
+                    if is_inline_container_display_math(raw, span) {
+                        let raw_slice = &raw[span.range.clone()];
+                        if raw_slice.contains('\n') || raw_slice.contains('\r') {
+                            None
+                        } else if raw_slice.starts_with("$$") && raw_slice.ends_with("$$") {
+                            None
+                        } else {
+                            format_normalized_inline_math(raw, span)
+                        }
+                    } else if is_already_standalone_multiline_display_math(raw, &span.range) {
                         None
                     } else {
                         Some(format_normalized_display_math(raw, span))
@@ -861,10 +1029,8 @@ pub fn normalize_latex_markdown(raw: &str) -> Option<NormalizedMathMarkdown> {
                     let raw_slice = &raw[span.range.clone()];
                     if raw_slice.starts_with('$') && raw_slice.ends_with('$') {
                         None
-                    } else if !span.latex.contains('$') {
-                        Some(format!("${}$", span.latex))
                     } else {
-                        None
+                        format_normalized_inline_math(raw, span)
                     }
                 }
             };
@@ -1313,42 +1479,61 @@ struct DisplayMathBlockState {
 }
 
 /// Checks that an `mdast::Node::Math` source slice actually carries a closing `$$` fence line
+/// (stripping leading blockquote `>` prefixes so `> $$\n> x^2\n> $$` is recognized cleanly)
 /// so an unclosed streaming `$$\n...` block stays literal text until its closing `$$` arrives.
 fn is_closed_display_math_source(node_source: Option<&str>) -> bool {
     let Some(src) = node_source else {
         return true;
     };
     let trimmed = src.trim();
-    if trimmed.len() < 4 || !trimmed.starts_with("$$") {
+    let mut lines = trimmed.lines();
+    let Some(first_line) = lines.next() else {
+        return false;
+    };
+    let Some(last_line) = lines.next_back() else {
+        return false;
+    };
+    let first = strip_blockquote_and_ws(first_line);
+    let open_len = first.bytes().take_while(|&b| b == b'$').count();
+    if open_len < 2 {
         return false;
     }
-    let Some(last_line) = trimmed.rsplit('\n').next() else {
-        return false;
-    };
-    let last_trimmed = last_line.trim();
-    last_trimmed.len() >= 2 && last_trimmed.bytes().all(|b| b == b'$')
+    let last = strip_blockquote_and_ws(last_line);
+    last.len() >= open_len && last.bytes().all(|b| b == b'$')
 }
 
-/// Validates an `mdast::Node::InlineMath` node against our strict Pandoc / KaTeX boundary rules.
-fn validate_inline_math_mdast(node: &mdast::Node, parse_cx: &MarkdownParseContext<'_>) -> Option<String> {
-    let mdast::Node::InlineMath(math) = node else {
+/// Core `DisplayMathPlugin` parser logic shared with unit tests.
+fn parse_display_math_source(value: &str, raw_src: Option<&str>) -> Option<ParsedMathNode> {
+    if !is_closed_display_math_source(raw_src) {
         return None;
-    };
-    let trimmed = math.value.trim();
+    }
+    let trimmed = value.trim();
+    if !is_parseable_latex(trimmed) {
+        return None;
+    }
+    let raw_text = raw_src
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("$$\n{trimmed}\n$$"));
+    Some(ParsedMathNode {
+        latex: SharedString::from(trimmed.to_string()),
+        raw_source: SharedString::from(raw_text),
+    })
+}
+
+/// Validates a candidate `mdast::Node::InlineMath` slice against Pandoc / KaTeX single-dollar
+/// boundaries while allowing explicit double-dollar inline math (`$$...$$`, used for normalized
+/// `\(...\)` adjacent to digits/letters and downgraded table/list formulas).
+fn validate_inline_math_slice(source: &str, range: Range<usize>, value: &str) -> Option<String> {
+    let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_FORMULA_SOURCE_BYTES {
         return None;
     }
 
-    if let Some(pos) = node.position() {
-        let source = parse_cx.source();
-        let start = pos.start.offset;
-        let end = pos.end.offset;
-        if let Some(raw_slice) = source.get(start..end) {
-            // Single-dollar inline math enforces strict Pandoc / KaTeX boundaries.
-            if raw_slice.starts_with('$') && !raw_slice.starts_with("$$") {
-                if !is_valid_inline_dollar_bounds(source, start, end) {
-                    return None;
-                }
+    if let Some(raw_slice) = source.get(range.start..range.end) {
+        // Single-dollar inline math enforces strict Pandoc / KaTeX boundaries.
+        if raw_slice.starts_with('$') && !raw_slice.starts_with("$$") {
+            if !is_valid_inline_dollar_bounds(source, range.start, range.end) {
+                return None;
             }
         }
     }
@@ -1357,6 +1542,29 @@ fn validate_inline_math_mdast(node: &mdast::Node, parse_cx: &MarkdownParseContex
         return None;
     }
     Some(trimmed.to_string())
+}
+
+/// Validates an `mdast::Node::InlineMath` node against our strict Pandoc / KaTeX boundary rules.
+fn validate_inline_math_mdast(node: &mdast::Node, parse_cx: &MarkdownParseContext<'_>) -> Option<String> {
+    let mdast::Node::InlineMath(math) = node else {
+        return None;
+    };
+    if let Some(pos) = node.position() {
+        validate_inline_math_slice(
+            parse_cx.source(),
+            pos.start.offset..pos.end.offset,
+            &math.value,
+        )
+    } else {
+        let trimmed = math.value.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_FORMULA_SOURCE_BYTES
+            || !is_parseable_latex(trimmed)
+        {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
 }
 
 struct DisplayMathPlugin {
@@ -1374,44 +1582,11 @@ impl MarkdownPlugin for DisplayMathPlugin {
     }
 
     fn parse(&self, node: &mdast::Node, parse_cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        let (latex, raw_source) = match node {
-            mdast::Node::Math(math) => {
-                let raw_src = parse_cx.node_source(node);
-                if !is_closed_display_math_source(raw_src) {
-                    return None;
-                }
-                let trimmed = math.value.trim();
-                if !is_parseable_latex(trimmed) {
-                    return None;
-                }
-                let raw_text = raw_src
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("$$\n{trimmed}\n$$"));
-                (trimmed.to_string(), raw_text)
-            }
-            // Safety net for standalone single-line `$$...$$` paragraphs if not pre-normalized.
-            mdast::Node::Paragraph(para) if para.children.len() == 1 => {
-                let mdast::Node::InlineMath(math) = &para.children[0] else {
-                    return None;
-                };
-                let raw_src = parse_cx.node_source(&para.children[0])?;
-                if !(raw_src.starts_with("$$") && raw_src.ends_with("$$") && raw_src.len() >= 4) {
-                    return None;
-                }
-                let trimmed = math.value.trim();
-                if !is_parseable_latex(trimmed) {
-                    return None;
-                }
-                (trimmed.to_string(), raw_src.to_string())
-            }
-            _ => return None,
+        let mdast::Node::Math(math) = node else {
+            return None;
         };
-
-        let plain_text = SharedString::from(raw_source.clone());
-        let data = ParsedMathNode {
-            latex: SharedString::from(latex),
-            raw_source: plain_text.clone(),
-        };
+        let data = parse_display_math_source(&math.value, parse_cx.node_source(node))?;
+        let plain_text = data.raw_source.clone();
         Some(
             MarkdownNode::new(WORKBENCH_DISPLAY_MATH_BLOCK_NAME, data)
                 .text(plain_text.clone())
@@ -2110,5 +2285,165 @@ mod tests {
             .expect("light formula");
         assert_eq!(cache.len(), 2);
         assert!(!Arc::ptr_eq(&dark_img.image, &light_img.image));
+    }
+
+    #[test]
+    fn wo161_blockquote_display_math_parses_without_codeblock_fallback() {
+        // 1. Native multi-line blockquote display math: `> $$\n> x^2\n> $$`
+        let bq_dollar = "> $$\n> x^2\n> $$";
+        assert_eq!(
+            parse_latex_segments(bq_dollar),
+            vec![
+                MathSegment::Text("> ".into()),
+                MathSegment::Display {
+                    latex: "x^2".into(),
+                    raw: "$$\n> x^2\n> $$".into(),
+                },
+            ]
+        );
+        // Already canonical multi-line blockquote `math_flow`: no rewrite needed.
+        assert!(normalize_latex_markdown(bq_dollar).is_none());
+
+        // `markdown-rs` gives `node_source = Some("$$\n> x^2\n> $$")` with `math.value = "x^2"`.
+        let parsed = parse_display_math_source("x^2", Some("$$\n> x^2\n> $$"))
+            .expect("blockquote display math must pass DisplayMathPlugin::parse");
+        assert_eq!(parsed.latex.as_ref(), "x^2");
+
+        // Nested blockquote `>> $$\n>> x^2\n>> $$` also closes cleanly.
+        let nested = parse_display_math_source("x^2", Some("$$\n>> x^2\n>> $$"))
+            .expect("nested blockquote display math must pass DisplayMathPlugin::parse");
+        assert_eq!(nested.latex.as_ref(), "x^2");
+
+        // Unclosed streaming blockquote display math must stay rejected until closing `> $$`.
+        assert!(parse_display_math_source("x^2", Some("$$\n> x^2")).is_none());
+
+        // 2. Bracket display math inside blockquote: `> \[x^2\]` normalizes to `> $$\n> x^2\n> $$`.
+        let bq_bracket = r"> \[x^2\]";
+        let norm = normalize_latex_markdown(bq_bracket)
+            .expect("blockquote \\[x^2\\] should normalize to blockquote $$ fence");
+        assert_eq!(norm.display, "> $$\n> x^2\n> $$");
+        let node_src = &norm.display[2..];
+        let parsed_bracket = parse_display_math_source("x^2", Some(node_src))
+            .expect("normalized blockquote \\[x^2\\] must pass DisplayMathPlugin::parse");
+        assert_eq!(parsed_bracket.latex.as_ref(), "x^2");
+    }
+
+    #[test]
+    fn wo161_table_and_list_display_math_preserves_container_structure() {
+        // 1. GFM table cell with `$$x$$`: no `\n\n` injected, table remains 3 intact lines.
+        let table_double = "| A | B |\n|---|---|\n| 1 | $$x$$ |";
+        assert!(
+            normalize_latex_markdown(table_double).is_none(),
+            "table cell $$x$$ must not inject blank lines that break GFM table"
+        );
+        let cell_start = table_double.find("$$x$$").unwrap();
+        assert_eq!(
+            validate_inline_math_slice(table_double, cell_start..cell_start + 5, "x").as_deref(),
+            Some("x")
+        );
+
+        // 2. GFM table cell with `\[x\]`: downgrades cleanly to inline without breaking table row.
+        let table_bracket = "| A | B |\n|---|---|\n| 1 | \\[x\\] |";
+        let norm_tbl = normalize_latex_markdown(table_bracket)
+            .expect("table cell \\[x\\] should downgrade cleanly to inline math");
+        assert_eq!(norm_tbl.display, "| A | B |\n|---|---|\n| 1 | $x$ |");
+        assert_eq!(norm_tbl.display.lines().count(), 3);
+        let inline_start = norm_tbl.display.find("$x$").unwrap();
+        assert_eq!(
+            validate_inline_math_slice(&norm_tbl.display, inline_start..inline_start + 3, "x")
+                .as_deref(),
+            Some("x")
+        );
+        let tail_raw_start = table_bracket.rfind(" |").unwrap();
+        let tail_disp = norm_tbl.raw_to_display_range(tail_raw_start..table_bracket.len());
+        assert_eq!(&norm_tbl.display[tail_disp.clone()], " |");
+        assert_eq!(
+            norm_tbl.display_to_raw_range(tail_disp, table_bracket.len()),
+            tail_raw_start..table_bracket.len()
+        );
+
+        // 3. List item with `- $$x$$` and `1. \[x^2\]`: stays single-line inside list item.
+        let list_double = "- $$x$$";
+        assert!(
+            normalize_latex_markdown(list_double).is_none(),
+            "list item - $$x$$ must not inject blank lines that split the list item"
+        );
+        let list_start = list_double.find("$$x$$").unwrap();
+        assert_eq!(
+            validate_inline_math_slice(list_double, list_start..list_start + 5, "x").as_deref(),
+            Some("x")
+        );
+
+        let list_bracket = "1. \\[x^2\\]";
+        let norm_list = normalize_latex_markdown(list_bracket)
+            .expect("list item \\[x^2\\] should downgrade cleanly to inline math");
+        assert_eq!(norm_list.display, "1. $x^2$");
+        assert!(!norm_list.display.contains('\n'));
+
+        // 4. Standalone display math containing `|` (e.g. `$$|x| = 1$$`) is NOT treated as a table.
+        let abs_display = "$$|x| = 1$$";
+        let norm_abs = normalize_latex_markdown(abs_display)
+            .expect("standalone $$|x| = 1$$ must still normalize to display block");
+        assert_eq!(norm_abs.display, "$$\n|x| = 1\n$$");
+    }
+
+    #[test]
+    fn wo161_paren_inline_math_roundtrips_past_single_dollar_heuristics() {
+        let cases = [
+            (r"第2\(x\)", "x", "第2", ""),
+            (r"2\(n\)+1", "n", "2", "+1"),
+            (r"距离 100\(m\)", "m", "距离 100", ""),
+            (r"\(ABC\)d", "ABC", "", "d"),
+        ];
+
+        for (raw, expected_latex, prefix, suffix) in cases {
+            let norm = normalize_latex_markdown(raw)
+                .unwrap_or_else(|| panic!("{raw} must normalize cleanly"));
+            let math_raw_start = prefix.len();
+            let math_raw_end = raw.len() - suffix.len();
+            let math_disp_range = norm.raw_to_display_range(math_raw_start..math_raw_end);
+            let disp_slice = &norm.display[math_disp_range.clone()];
+
+            // Must emit `$$...$$` so `validate_inline_math_slice` never degrades it into literal `$x$`.
+            assert!(
+                disp_slice.starts_with("$$") && disp_slice.ends_with("$$"),
+                "{raw}: expected double-dollar inline token, got {disp_slice:?}"
+            );
+            assert_eq!(
+                validate_inline_math_slice(&norm.display, math_disp_range.clone(), expected_latex)
+                    .as_deref(),
+                Some(expected_latex),
+                "{raw}: normalized display {0:?} must pass InlineMathPlugin validation",
+                norm.display
+            );
+
+            // Exact bidirectional offset mapping across prefix, formula, and suffix.
+            assert_eq!(
+                norm.display_to_raw_range(math_disp_range, raw.len()),
+                math_raw_start..math_raw_end,
+                "{raw}: formula display->raw offset mismatch"
+            );
+            if !prefix.is_empty() {
+                let p_disp = norm.raw_to_display_range(0..prefix.len());
+                assert_eq!(&norm.display[p_disp.clone()], prefix);
+                assert_eq!(norm.display_to_raw_range(p_disp, raw.len()), 0..prefix.len());
+            }
+            if !suffix.is_empty() {
+                let s_raw_start = raw.len() - suffix.len();
+                let s_disp = norm.raw_to_display_range(s_raw_start..raw.len());
+                assert_eq!(&norm.display[s_disp.clone()], suffix);
+                assert_eq!(
+                    norm.display_to_raw_range(s_disp, raw.len()),
+                    s_raw_start..raw.len()
+                );
+            }
+        }
+
+        // Unparseable LaTeX inside `\(...\)` must NEVER be rewritten into corrupted literal `$...$`.
+        let invalid_paren = r"第2\(\definitelyNotARealLatexCommand{1}\)";
+        assert!(
+            normalize_latex_markdown(invalid_paren).is_none(),
+            "unparseable \\(...\\) must remain untouched verbatim"
+        );
     }
 }
