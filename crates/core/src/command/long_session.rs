@@ -181,25 +181,26 @@ impl ThreadMailbox {
         self.has_pending(thread_id) && !self.paused.contains(thread_id)
     }
 
-    /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
-    /// leaving any overflow queued for subsequent idle turns.
-    pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+    /// Non-destructively packs as many leading FIFO messages as fit within `max_bytes`
+    /// (strict UTF-8 boundary), returning `(batch_text, entry_count)` so callers only consume
+    /// entries AFTER persistence succeeds (`WO-160` P1-06).
+    pub fn peek_next_batch(&self, thread_id: &str, max_bytes: usize) -> Option<(String, usize)> {
         if self.paused.contains(thread_id) {
             return None;
         }
-        let queue = self.queues.get_mut(thread_id)?;
+        let queue = self.queues.get(thread_id)?;
         if queue.is_empty() {
-            self.queues.remove(thread_id);
             return None;
         }
         let budget = max_bytes.max(1);
         const SEP: &str = "\n\n---\n\n";
         let mut out = String::new();
+        let mut count = 0usize;
 
-        while let Some(front) = queue.front() {
-            let formatted = format_mailbox_entry(front);
+        for entry in queue {
+            let formatted = format_mailbox_entry(entry);
             if out.is_empty() {
-                let _ = queue.pop_front();
+                count += 1;
                 if formatted.len() <= budget {
                     out.push_str(&formatted);
                 } else {
@@ -207,7 +208,7 @@ impl ThreadMailbox {
                     break;
                 }
             } else if out.len() + SEP.len() + formatted.len() <= budget {
-                let _ = queue.pop_front();
+                count += 1;
                 out.push_str(SEP);
                 out.push_str(&formatted);
             } else {
@@ -215,16 +216,38 @@ impl ThreadMailbox {
             }
         }
 
-        if queue.is_empty() {
-            self.queues.remove(thread_id);
-        }
-
-        if out.is_empty() {
+        if out.is_empty() || count == 0 {
             None
         } else {
             debug_assert!(out.len() <= budget);
-            Some(out)
+            Some((out, count))
         }
+    }
+
+    /// Consumes the first `count` FIFO entries after the drained batch has been durably
+    /// committed (`WO-160` P1-06).
+    pub fn consume_front_entries(&mut self, thread_id: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(queue) = self.queues.get_mut(thread_id) {
+            for _ in 0..count {
+                if queue.pop_front().is_none() {
+                    break;
+                }
+            }
+            if queue.is_empty() {
+                self.queues.remove(thread_id);
+            }
+        }
+    }
+
+    /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
+    /// leaving any overflow queued for subsequent idle turns.
+    pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+        let (batch, count) = self.peek_next_batch(thread_id, max_bytes)?;
+        self.consume_front_entries(thread_id, count);
+        Some(batch)
     }
 
     pub fn pending_len(&self, thread_id: &str) -> usize {
@@ -597,30 +620,11 @@ impl CoreWorker {
 
     /// Consumes and returns the one-shot workspace fact snapshot or seamless relay handover brief
     /// prepared for `thread_id`, clearing it immediately so it is never injected twice.
+    #[cfg(test)]
     pub(super) fn take_pending_fact_snapshot(&mut self, thread_id: &str) -> Option<String> {
         self.long_session_states
             .get_mut(thread_id)
             .and_then(|st| st.pending_fact_snapshot.take())
-    }
-
-    /// Consumes `pending_fact_snapshot` for prompt dispatch: allowed whenever per-thread
-    /// auto-maintenance is enabled for `thread_id`, or when an explicit manual `SeamlessRelayThread`
-    /// staged a `<seamless_context_handover>` brief.
-    pub(super) fn take_pending_fact_snapshot_for_dispatch(
-        &mut self,
-        thread_id: &str,
-        policy_enabled: bool,
-    ) -> Option<String> {
-        let allow = policy_enabled
-            || self
-                .long_session_states
-                .get(thread_id)
-                .and_then(|st| st.pending_fact_snapshot.as_deref())
-                .is_some_and(|snapshot| snapshot.starts_with(RELAY_HANDOVER_OPEN_TAG));
-        if !allow {
-            return None;
-        }
-        self.take_pending_fact_snapshot(thread_id)
     }
 
     /// Performs an in-place seamless native session relay for an idle local thread (`WO-126`).
@@ -775,7 +779,14 @@ impl CoreWorker {
             native_session_file: None,
         });
 
-        // 6. Reset long-session compaction counters and stage one-shot handover brief.
+        // 6. Reset long-session compaction counters, persist pure relay excerpt into SQLite
+        //    `thread_context_states` (advancing `native_epoch += 1` so Band 0 combines dynamically
+        //    at final send point, `WO-160` `R2-P1-04`), and keep snapshot mirror for telemetry.
+        let _ = self.db.advance_thread_native_epoch_for_relay(
+            thread_id,
+            Some(&handover_brief),
+            now,
+        );
         {
             let st = self
                 .long_session_states
@@ -860,9 +871,9 @@ impl CoreWorker {
         if !is_idle {
             return false;
         }
-        let Some(batch) = self
+        let Some((batch, entry_count)) = self
             .thread_mailbox
-            .drain_next_batch(thread_id, MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .peek_next_batch(thread_id, MAX_THREAD_MAILBOX_BATCH_BYTES)
         else {
             return false;
         };
@@ -876,18 +887,28 @@ impl CoreWorker {
                 .clone()
                 .unwrap_or_else(|| thread_id.to_string()),
         };
-        self.handle_command(UiCommand::SubmitPrompt {
-            request_next_prompts: false,
-            workspace_id: meta.workspace_id,
-            thread_id: Some(meta.id),
-            content: batch,
-            harness: meta.harness,
-            model_id: meta.model_id,
-            thinking_level: meta.thinking_level,
+        // WO-160 (P1-06): Consume queued mailbox entries ONLY after `handle_submit_prompt_inner`
+        // passes preflight and commits to SQLite; retain FIFO entries intact on preflight failure!
+        let committed = self.handle_submit_prompt_inner(
+            "SubmitPrompt",
+            meta.workspace_id,
+            Some(meta.id),
+            batch,
+            meta.harness,
+            meta.model_id,
+            meta.thinking_level,
             origin,
-            references: Vec::new(),
-        });
-        true
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            now,
+        );
+        if committed {
+            self.thread_mailbox
+                .consume_front_entries(thread_id, entry_count);
+        }
+        committed
     }
 
     /// Records fresh context utilization telemetry and advances the safe-point state machine.
@@ -1052,34 +1073,127 @@ impl CoreWorker {
                 let _ = self.execute_seamless_session_relay(thread_id, now);
             }
             SafePointDecision::TriggerCompact => {
-                if !self.has_harness_factory(meta.harness) {
-                    return;
+                // WO-160 (T-17 / P1-2): Real per-engine native compaction triggers (replacing the
+                // old broken `/compact` plain-text trigger for Codex & Pi, gating Agy on ACP
+                // `available_commands`, and routing Codex by thread `CodexClientRole`).
+                match meta.harness {
+                    HarnessKind::Codex => {
+                        let Ok(client_role) = self.try_codex_role_for_thread(thread_id) else {
+                            return;
+                        };
+                        if !self.has_codex_factory_for_role(client_role) {
+                            return;
+                        }
+                        let Some(native_tid) = meta.native_session_id.clone() else {
+                            return;
+                        };
+                        let Ok(rpc) = self
+                            .ensure_codex_client_for_role(client_role)
+                            .and_then(CodexClient::rpc_handle)
+                        else {
+                            return;
+                        };
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.compacting_threads.insert(thread_id.to_string());
+                        self.context_runtime
+                            .pending_codex_compact_threads
+                            .insert(thread_id.to_string(), (client_role, Instant::now()));
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        if rpc.thread_compact_start(&native_tid).is_err() {
+                            self.compacting_threads.remove(thread_id);
+                            self.context_runtime
+                                .pending_codex_compact_threads
+                                .remove(thread_id);
+                            self.on_long_session_compaction_finished(thread_id, false, now);
+                            self.drain_thread_mailbox_on_idle(thread_id, now);
+                            self.drain_pending_watches_for_parent(thread_id, now);
+                        }
+                    }
+                    HarnessKind::Pi => {
+                        if !self.has_harness_factory(HarnessKind::Pi) {
+                            return;
+                        }
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.pi_compacting_threads.insert(thread_id.to_string());
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        let compact_res = match self.pi_clients.get(thread_id) {
+                            Some(client) => client.compact(None),
+                            None => Err(HarnessError::new("Pi 会话进程未就绪，无法触发原生 compact RPC")),
+                        };
+                        if compact_res.is_err() {
+                            self.pi_compacting_threads.remove(thread_id);
+                            self.on_long_session_compaction_finished(thread_id, false, now);
+                            self.drain_thread_mailbox_on_idle(thread_id, now);
+                        }
+                    }
+                    HarnessKind::Agy => {
+                        if !self.has_harness_factory(HarnessKind::Agy) {
+                            return;
+                        }
+                        let supports_compact = self
+                            .db
+                            .load_agy_workspace_commands(&meta.workspace_id)
+                            .ok()
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|cmd| cmd.name.trim().eq_ignore_ascii_case("compact"));
+                        if !supports_compact {
+                            // Never emit literal `/compact` text when ACP `available_commands`
+                            // has not declared `"compact"` (`T-17`).
+                            return;
+                        }
+                        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+                        {
+                            let st = self
+                                .long_session_states
+                                .entry(thread_id.to_string())
+                                .or_default();
+                            st.auto_compacting = true;
+                            st.last_compact_at_ms = Some(now);
+                            st.phase = compacting_phase.clone();
+                        }
+                        self.emit(CoreEvent::LongSessionPhaseUpdated {
+                            thread_id: thread_id.to_string(),
+                            phase: compacting_phase,
+                            compaction_count,
+                        });
+                        let model_id = meta.model_id.clone();
+                        let thinking_level = meta.thinking_level;
+                        self.enqueue_and_dispatch_prompt(
+                            meta,
+                            "/compact".to_string(),
+                            model_id,
+                            thinking_level,
+                            now,
+                        );
+                    }
                 }
-                let compacting_phase = LongSessionPhase::Compacting { usage_permille };
-                {
-                    let st = self
-                        .long_session_states
-                        .entry(thread_id.to_string())
-                        .or_default();
-                    st.auto_compacting = true;
-                    st.last_compact_at_ms = Some(now);
-                    st.phase = compacting_phase.clone();
-                }
-                self.emit(CoreEvent::LongSessionPhaseUpdated {
-                    thread_id: thread_id.to_string(),
-                    phase: compacting_phase,
-                    compaction_count,
-                });
-
-                let model_id = meta.model_id.clone();
-                let thinking_level = meta.thinking_level;
-                self.enqueue_and_dispatch_prompt(
-                    meta,
-                    "/compact".to_string(),
-                    model_id,
-                    thinking_level,
-                    now,
-                );
             }
         }
     }
@@ -1615,6 +1729,7 @@ mod tests {
             enable_os_scheduler_sync: false,
             schedule_endpoint_path: None,
             active_scheduled_runs_by_thread: HashMap::new(),
+            context_runtime: Default::default(),
         };
         (worker, sub)
     }
@@ -1860,7 +1975,21 @@ mod tests {
         assert!(brief.contains("<workspace_fact_snapshot>"));
         assert!(brief.contains("active_wo: WO-126"));
 
-        // One-shot consumption clears pending_fact_snapshot immediately.
+        // One-shot consumption clears pending_fact_snapshot immediately, while SQLite
+        // `thread_context_states.pending_relay_excerpt` persists crash-safely for the new epoch.
+        let ctx_state_after_relay = worker
+            .db
+            .get_thread_context_state(&thread.id)
+            .expect("query thread_context_states after relay")
+            .expect("thread_context_states row exists");
+        assert_eq!(ctx_state_after_relay.native_epoch, 1);
+        assert_eq!(ctx_state_after_relay.pending_relay_epoch, Some(1));
+        assert!(
+            ctx_state_after_relay
+                .pending_relay_excerpt
+                .as_deref()
+                .is_some_and(|s| s.contains("请推进 WO-126 无感换棒改造"))
+        );
         assert_eq!(worker.take_pending_fact_snapshot(&thread.id), Some(brief));
         assert_eq!(worker.take_pending_fact_snapshot(&thread.id), None);
 

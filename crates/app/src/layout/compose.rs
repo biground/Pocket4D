@@ -1656,6 +1656,62 @@ impl WorkbenchShell {
             &mut self.last_core_error,
         );
         if !outcome.handled {
+            // WO-160 (T-15b / P2-5): Scan pasted clipboard text BEFORE letting it enter `Textarea`,
+            // SQLite draft persistence, or FTS5! Host control-plane tokens (`P4D_SESSION_TOKEN`
+            // etc.) are HARD-BLOCKED unconditionally even while IME composition is active.
+            if let Some(clip_text) = clip.text()
+                && !clip_text.is_empty()
+            {
+                let env_tokens: Vec<String> = [
+                    "P4D_SESSION_TOKEN",
+                    "SB_SESSION_TOKEN",
+                    "WORKBENCH_SESSION_TOKEN",
+                ]
+                .into_iter()
+                .filter_map(|k| std::env::var(k).ok())
+                .filter(|v| !v.trim().is_empty())
+                .collect();
+                let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
+                match crate::composer::classify_composer_paste_text(&clip_text, &token_refs) {
+                    crate::composer::ComposerPasteGuardDecision::Allow => {}
+                    crate::composer::ComposerPasteGuardDecision::WarnThirdPartySecret {
+                        rule_id,
+                        masked_preview,
+                        suggested_env_ref,
+                        original_text,
+                    } if !is_composing => {
+                        self.pending_paste_guard = Some(crate::composer::PendingPasteGuardState {
+                            rule_id,
+                            masked_preview,
+                            suggested_env_ref,
+                            original_text: Some(original_text),
+                            is_host_token: false,
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                    crate::composer::ComposerPasteGuardDecision::WarnThirdPartySecret { .. } => {}
+                    crate::composer::ComposerPasteGuardDecision::HardBlockHostToken {
+                        rule_id,
+                        masked_preview,
+                    } => {
+                        self.pending_paste_guard = Some(crate::composer::PendingPasteGuardState {
+                            rule_id,
+                            masked_preview,
+                            suggested_env_ref: String::new(),
+                            original_text: None,
+                            is_host_token: true,
+                        });
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            "已硬阻断宿主控制面令牌粘贴（严禁写入草稿或会话）",
+                            cx,
+                        );
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
             return false;
         }
         if self.last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG) {
@@ -1920,6 +1976,145 @@ impl WorkbenchShell {
         {
             self.refresh_agy_quota(false, cx);
         }
+        if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::ContextFacts))
+            && let Some(tid) = self.store.active_thread_id.clone()
+        {
+            self.dispatch_core_command(UiCommand::LoadThreadContextInspector { thread_id: tid });
+        }
+        cx.notify();
+    }
+
+    /// Switches the active tab inside `UsagePopoverKind::ContextFacts` (`WO-160`).
+    pub(crate) fn set_context_facts_tab(
+        &mut self,
+        tab: crate::composer::ContextFactsPopoverTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_facts_tab != tab {
+            self.context_facts_tab = tab;
+            cx.notify();
+        }
+    }
+
+    /// Pins a trimmed message excerpt as a durable thread-scoped pinned fact (`WO-160`).
+    pub(crate) fn pin_message_as_fact(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        raw_content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = raw_content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let mut excerpt = String::new();
+        for ch in cleaned.chars() {
+            if excerpt.len() + ch.len_utf8() > 512 {
+                break;
+            }
+            excerpt.push(ch);
+        }
+        if let Err(err) = workbench_core::context::ensure_no_managed_secret(
+            &excerpt,
+            workbench_core::context::SecretSurface::PinnedFact,
+        ) {
+            self.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
+            return;
+        }
+        self.dispatch_core_command(UiCommand::AddPinnedFact {
+            scope_kind: workbench_core::context::FactScopeKind::Thread,
+            thread_id: Some(thread_id),
+            project_id: None,
+            fact_kind: workbench_core::context::FactKind::UserVerbatim,
+            content: excerpt,
+            source_item_id: Some(item_id),
+            source_item_seq: None,
+        });
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已钉住为本会话必留事实（待下一轮同步）",
+            cx,
+        );
+    }
+
+    /// Revokes an active pinned fact from the bottom `ContextFacts` popover (`WO-160`).
+    pub(crate) fn revoke_pinned_fact(
+        &mut self,
+        fact_id: String,
+        thread_id: Option<String>,
+        project_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_core_command(UiCommand::RevokePinnedFact {
+            fact_id,
+            thread_id,
+            project_id,
+        });
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已撤销必留事实（待下一轮同步）",
+            cx,
+        );
+    }
+
+    /// Resolves a user choice on the Composer secret paste-guard bar (`WO-160`, `T-15b`).
+    pub(crate) fn apply_paste_guard_action(
+        &mut self,
+        action: crate::composer::ComposerPasteGuardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_paste_guard.take() else {
+            return;
+        };
+        match crate::composer::resolve_paste_guard_action(&pending, action) {
+            Ok(Some(text_to_insert)) => {
+                let current = self.composer_textarea.read(cx).value().to_string();
+                let combined = format!("{current}{text_to_insert}");
+                self.composer_textarea
+                    .update(cx, |ta, cx| ta.set_value(combined, window, cx));
+            }
+            Ok(None) => {
+                if action == crate::composer::ComposerPasteGuardAction::OpenCredentialGuide {
+                    self.open_settings_section(crate::settings::SettingsSection::Workspaces, cx);
+                }
+            }
+            Err(msg) => {
+                self.pending_paste_guard = Some(pending);
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stages a fresh default-Agent Agy handoff from a legacy `legacy_custom_prompt_unknown`
+    /// Agy session (`WO-160` §4.2).
+    pub(crate) fn stage_handoff_to_default_agy(&mut self, cx: &mut Context<Self>) {
+        let Some(source_tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let (model_id, model_label, thinking_level) =
+            self.resolve_default_model_and_thinking_for_harness(HarnessKind::Agy);
+        self.staged_handoff = Some(crate::composer::StagedHandoffTarget {
+            source_thread_id: source_tid,
+            target_harness: HarnessKind::Agy,
+            model_id,
+            model_label,
+            thinking_level,
+            handoff_mode: workbench_core::model::HandoffMode::FreshThread,
+            has_earlier_session: false,
+            from_rate_limit_partial: None,
+        });
+        self.composer_menu = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已暂存「以默认 Agent 接力」，发送下条消息即迁移至纯净默认 Agent 会话",
+            cx,
+        );
         cx.notify();
     }
 

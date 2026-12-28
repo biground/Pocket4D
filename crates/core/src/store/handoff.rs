@@ -20,9 +20,10 @@ use crate::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HandoffChainSnapshot, HandoffEpisodeSlice,
     HandoffMode, HandoffSegmentSummary, HandoffToolSummaryInput, HandoffTriggerKind,
     HandoffTurnInput, HarnessDefaultConfig, HarnessKind, ImageAttachment, PayloadBlobMeta,
-    SequencedTranscriptItem, StitchedEpisodeData, SubmitOrigin, ThinkingLevel, ThreadHandoffEdge,
-    ThreadReference, ThreadSummary, ThreadWorktreeInfo, ToolPayload, TranscriptItem,
-    TranscriptPage, UnifiedDiffFile, compute_chain_episodes, is_watch_wake_prompt_text,
+    PendingHandoffReplayInput, SequencedTranscriptItem, StitchedEpisodeData, SubmitOrigin,
+    ThinkingLevel, ThreadHandoffEdge, ThreadReference, ThreadSummary, ThreadWorktreeInfo,
+    ToolPayload, TranscriptItem, TranscriptPage, UnifiedDiffFile, compute_chain_episodes,
+    is_watch_wake_prompt_text,
 };
 
 /// Optional new user prompt appended inside the handoff transaction (omitted for rate-limit
@@ -57,6 +58,26 @@ pub struct CommitHandoffParams {
     pub drift_summary: Option<String>,
     pub carried_preview: Option<String>,
     pub append_user_message: Option<HandoffUserPromptAppend>,
+    /// Immutable non-fact handoff body persisted inside the commit transaction for deterministic
+    /// crash recovery while receipt remains `staged` (`WO-160`, `R3-P1-04`).
+    pub pending_non_fact_body: Option<String>,
+    /// Target model context window recorded for recomputing Band 0 + non-fact budget on crash recovery.
+    pub pending_target_window_tokens: Option<u64>,
+    /// Immutable original user business input persisted for `RateLimitRetry` crash recovery (`R4-P1-03`).
+    pub pending_replay_user_input: Option<PendingHandoffReplayInput>,
+}
+
+/// Persisted crash-recoverable handoff carrier loaded ONLY when the handoff's receipt is still
+/// `staged` (proven never written to wire, `R3-P1-04` + `R4-P1-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStagedHandoffCarrier {
+    pub edge_id: String,
+    pub target_thread_id: String,
+    pub non_fact_body: String,
+    pub target_window_tokens: Option<u64>,
+    pub replay_user_input: Option<PendingHandoffReplayInput>,
+    pub staged_receipt_id: String,
+    pub initial_effective_digest: String,
 }
 
 /// Authoritative SQLite result returned after committing a cross-harness handoff transaction.
@@ -70,6 +91,9 @@ pub struct CommittedHandoffResult {
     pub inherited_worktree: Option<ThreadWorktreeInfo>,
     pub stitched_prefix_episodes: Vec<StitchedEpisodeData>,
     pub tail_page: TranscriptPage,
+    /// Receipt ID staged inside the commit transaction (`channel = 'handoff_bundle'`, `state = 'staged'`).
+    pub initial_receipt_id: Option<String>,
+    pub initial_effective_digest: Option<String>,
 }
 
 /// Truthful SQLite evidence collected on the latest user turn of a thread for rate-limit
@@ -846,6 +870,35 @@ impl WorkbenchDb {
         if self.get_thread_archived_at_ms(&p.source_thread_id)?.is_some() {
             return Err(StoreError::InvalidInput("已归档会话不支持跨引擎接力".into()));
         }
+        // WO-160: ReadOnlyReview sessions cannot be handed off to Pi or Agy (Phase 1 Codex-only
+        // provable read-only isolation).
+        let source_cap_profile = self
+            .get_thread_capability_profile(&p.source_thread_id)?
+            .unwrap_or_default();
+        if source_cap_profile.is_readonly_review() && p.target_harness != HarnessKind::Codex {
+            return Err(StoreError::InvalidInput(
+                "只读验收会话（readonly_review）禁止跨引擎接力至 Pi 或 Agy".into(),
+            ));
+        }
+        if let Some(ref preview) = p.carried_preview {
+            crate::context::ensure_no_managed_secret(
+                preview,
+                crate::context::SecretSurface::HandoffPreview,
+            )
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        }
+        if let Some(ref body) = p.pending_non_fact_body {
+            crate::context::ensure_no_managed_secret(
+                body,
+                crate::context::SecretSurface::HandoffPreview,
+            )
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        }
+        let pending_replay_json = p
+            .pending_replay_user_input
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         let inherited_worktree = self.get_thread_worktree(&p.source_thread_id)?;
         let source_title_locked = self.is_thread_title_locked(&p.source_thread_id)?;
@@ -948,6 +1001,116 @@ impl WorkbenchDb {
                         resume_tid,
                     ],
                 )?;
+                // WO-160 (P1-05): Synchronize latest active thread-scoped pinned facts and
+                // revocations from current chain head (`source_thread_id`) into `resume_tid`
+                // inside this transaction while preserving `resume_tid`'s existing native SID,
+                // `native_epoch`, `agy_billing_provenance`, and `capability_profile`.
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_context_states (
+                        thread_id, native_epoch, compaction_generation,
+                        thread_facts_revision, delivered_facts_revision,
+                        delivered_project_facts_revision, delivered_project_profile_revision,
+                        delivery_status, updated_at_ms
+                     ) VALUES (?1, 1, 0, 0, 0, 0, 0, 'pending', ?2)",
+                    params![resume_tid, now_ms],
+                )?;
+                let source_active_facts: Vec<(String, String, i64, Option<String>, Option<i64>)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT fact_kind, content, byte_len, source_item_id, source_item_seq
+                         FROM pinned_facts
+                         WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
+                         ORDER BY created_at_ms ASC, fact_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![&p.source_thread_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let resume_active_facts: Vec<(String, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT fact_id, fact_kind, content
+                         FROM pinned_facts
+                         WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'",
+                    )?;
+                    let rows = stmt.query_map(params![resume_tid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let source_keys: std::collections::HashSet<(String, String)> = source_active_facts
+                    .iter()
+                    .map(|(k, c, _, _, _)| (k.clone(), c.clone()))
+                    .collect();
+                let mut resume_keys: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut synced_fact_changes = 0usize;
+                for (fact_id, kind, content) in resume_active_facts {
+                    if source_keys.contains(&(kind.clone(), content.clone())) {
+                        resume_keys.insert((kind, content));
+                    } else {
+                        tx.execute(
+                            "UPDATE pinned_facts
+                             SET status = 'revoked', updated_at_ms = ?1
+                             WHERE fact_id = ?2 AND status = 'active'",
+                            params![now_ms, fact_id],
+                        )?;
+                        synced_fact_changes += 1;
+                    }
+                }
+                for (kind, content, byte_len, src_item_id, src_item_seq) in source_active_facts {
+                    if resume_keys.insert((kind.clone(), content.clone())) {
+                        let new_fact_id = next_unique_id("fact", now_ms);
+                        tx.execute(
+                            "INSERT INTO pinned_facts (
+                                fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                                content, byte_len, source_item_id, source_item_seq,
+                                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                             ) VALUES (?1, 'thread', ?2, NULL, 1, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?8)",
+                            params![
+                                new_fact_id,
+                                resume_tid,
+                                kind,
+                                content,
+                                byte_len,
+                                src_item_id,
+                                src_item_seq,
+                                now_ms,
+                            ],
+                        )?;
+                        synced_fact_changes += 1;
+                    }
+                }
+                let source_facts_rev: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(thread_facts_revision, 0)
+                         FROM thread_context_states
+                         WHERE thread_id = ?1",
+                        params![&p.source_thread_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                if synced_fact_changes > 0 || source_facts_rev > 0 {
+                    tx.execute(
+                        "UPDATE thread_context_states
+                         SET thread_facts_revision = thread_facts_revision + 1,
+                             sidecar_synced_digest = NULL,
+                             delivery_status = 'pending',
+                             updated_at_ms = ?1
+                         WHERE thread_id = ?2",
+                        params![now_ms, resume_tid],
+                    )?;
+                }
                 (resume_tid.to_string(), HandoffMode::ResumeExisting)
             }
             HandoffMode::FreshThread => {
@@ -965,7 +1128,7 @@ impl WorkbenchDb {
                         parent_thread_id, delegation_request_id,
                         worktree_path, worktree_branch, worktree_base_ref,
                         title_locked, creation_origin,
-                        handoff_chain_id, is_handoff_head
+                        handoff_chain_id, is_handoff_head, capability_profile
                      ) VALUES (
                         ?1, ?2, ?3, ?4, NULL,
                         ?5, ?6, 'running', ?7,
@@ -977,7 +1140,7 @@ impl WorkbenchDb {
                         NULL, NULL,
                         ?9, ?10, ?11,
                         ?12, 'user_local',
-                        ?13, 1
+                        ?13, 1, ?14
                      )",
                     params![
                         new_tid,
@@ -993,8 +1156,50 @@ impl WorkbenchDb {
                         inherited_worktree.as_ref().and_then(|w| w.base_ref.as_deref()),
                         if source_title_locked { 1_i64 } else { 0_i64 },
                         &chain_id,
+                        source_cap_profile.code(),
                     ],
                 )?;
+                // Initialize clean context state for FreshThread (including Agy `default_agent_clean`)
+                // and inherit active thread-scoped pinned facts from source thread.
+                let obs = if p.target_harness == HarnessKind::Agy {
+                    "manual_only"
+                } else {
+                    "native_event"
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_context_states (
+                        thread_id, native_session_id, native_epoch, template_version, compaction_generation,
+                        agy_billing_provenance, observability_mode, delivery_status, updated_at_ms
+                     ) VALUES (?1, NULL, 1, 1, 0, 'default_agent_clean', ?2, 'pending', ?3)",
+                    params![&new_tid, obs, now_ms],
+                )?;
+                tx.execute(
+                    "INSERT INTO pinned_facts (
+                        fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                     )
+                     SELECT
+                        fact_id || '-h-' || ?1, 'thread', ?2, NULL, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        'active', NULL, ?3, ?3
+                     FROM pinned_facts
+                     WHERE scope_kind = 'thread' AND thread_id = ?4 AND status = 'active'",
+                    params![now_ms, &new_tid, now_ms, &p.source_thread_id],
+                )?;
+                let copied_facts: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pinned_facts WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'",
+                    params![&new_tid],
+                    |row| row.get(0),
+                )?;
+                if copied_facts > 0 {
+                    tx.execute(
+                        "UPDATE thread_context_states
+                         SET thread_facts_revision = 1, delivery_status = 'pending', updated_at_ms = ?1
+                         WHERE thread_id = ?2",
+                        params![now_ms, &new_tid],
+                    )?;
+                }
                 (new_tid, HandoffMode::FreshThread)
             }
         };
@@ -1079,6 +1284,7 @@ impl WorkbenchDb {
                 trigger_kind, handoff_mode, source_user_item_id,
                 from_cwd, from_git_branch, from_git_head_sha,
                 carried_bytes, omitted_turns, drift_summary, carried_preview,
+                pending_non_fact_body, pending_target_window_tokens, pending_replay_user_input_json,
                 created_at_ms
              ) VALUES (
                 ?1, ?2, ?3,
@@ -1087,7 +1293,8 @@ impl WorkbenchDb {
                 ?8, ?9, ?10,
                 ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
-                ?18
+                ?18, ?19, ?20,
+                ?21
              )",
             params![
                 &edge_id,
@@ -1107,9 +1314,90 @@ impl WorkbenchDb {
                 p.omitted_turns as i64,
                 p.drift_summary.as_deref(),
                 p.carried_preview.as_deref(),
+                p.pending_non_fact_body.as_deref(),
+                p.pending_target_window_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                pending_replay_json.as_deref(),
                 now_ms,
             ],
         )?;
+
+        // Stage initial `handoff_bundle` receipt (`state = 'staged'`, NEVER `accepted` inside commit tx)
+        // whenever a crash-recoverable non-fact body is persisted (`R3-P1-04`).
+        let (initial_receipt_id, initial_effective_digest) = if let Some(ref body) = p.pending_non_fact_body {
+            let obs = if p.target_harness == HarnessKind::Agy {
+                "manual_only"
+            } else {
+                "native_event"
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO thread_context_states (
+                    thread_id, native_session_id, native_epoch, template_version, compaction_generation,
+                    agy_billing_provenance, observability_mode, delivery_status, updated_at_ms
+                 )
+                 SELECT id, native_session_id, 1, 1, 0,
+                        CASE WHEN LOWER(harness) = 'agy' AND TRIM(COALESCE(native_session_id, '')) != ''
+                             THEN 'legacy_custom_prompt_unknown'
+                             ELSE 'default_agent_clean'
+                        END,
+                        ?2, 'pending', ?3
+                 FROM threads WHERE id = ?1",
+                params![&target_thread_id, obs, now_ms],
+            )?;
+            let (native_epoch, native_sid, comp_gen): (i64, Option<String>, i64) = tx
+                .query_row(
+                    "SELECT native_epoch, native_session_id, compaction_generation
+                     FROM thread_context_states WHERE thread_id = ?1",
+                    params![&target_thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            // WO-160 (P2-4): Compute the real fact-set `EffectiveContextSet` inside `tx` so the
+            // initial `staged` handoff receipt records the exact fact-set `effective_digest`
+            // domain (allowing clean reuse when unchanged and real supersede detection on drift).
+            let eff_set = crate::store::context::compute_effective_context_set_in_conn(
+                &tx,
+                &target_thread_id,
+                Vec::new(),
+            )?;
+            let fact_ids_json = serde_json::to_string(&eff_set.active_fact_ids())?;
+            let rid = next_unique_id("handoff", now_ms);
+            let attempt_id = next_unique_id("att", now_ms);
+            let body_sha = crate::peer::sha256_hex(body.as_bytes());
+            tx.execute(
+                "INSERT INTO fact_delivery_receipts (
+                    receipt_id, thread_id, native_epoch, native_session_id,
+                    attempt_id, connection_generation, compaction_generation,
+                    thread_facts_revision, project_facts_revision, project_profile_revision,
+                    effective_digest, fact_ids_json, payload_sha256, payload_bytes,
+                    channel, request_ref, native_message_id, state, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4,
+                    ?5, NULL, ?6,
+                    ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13,
+                    'handoff_bundle', ?14, NULL, 'staged', ?15, ?15
+                 )",
+                params![
+                    &rid,
+                    &target_thread_id,
+                    native_epoch,
+                    native_sid,
+                    attempt_id,
+                    comp_gen,
+                    eff_set.thread_facts_revision,
+                    eff_set.project_facts_revision,
+                    eff_set.project_profile_revision,
+                    &eff_set.effective_digest,
+                    &fact_ids_json,
+                    &body_sha,
+                    i64::try_from(body.len()).unwrap_or(i64::MAX),
+                    &edge_id,
+                    now_ms,
+                ],
+            )?;
+            (Some(rid), Some(eff_set.effective_digest))
+        } else {
+            (None, None)
+        };
 
         tx.execute(
             "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
@@ -1163,6 +1451,204 @@ impl WorkbenchDb {
             inherited_worktree,
             stitched_prefix_episodes,
             tail_page,
+            initial_receipt_id,
+            initial_effective_digest,
         })
+    }
+
+    /// Loads a persisted crash-recoverable handoff carrier for `thread_id` ONLY when its
+    /// `handoff_bundle` receipt is still in `staged` state (proven never written to wire, `R3-P1-04`).
+    ///
+    /// Returns `Ok(None)` when the receipt already reached `dispatched` / `unknown` / `accepted`
+    /// so we NEVER auto-replay an in-flight or unknown-acceptance handoff after a crash!
+    pub fn get_pending_staged_handoff_carrier(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<PendingStagedHandoffCarrier>, StoreError> {
+        let row: Option<(String, String, Option<i64>, Option<String>, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT
+                    h.id,
+                    h.pending_non_fact_body,
+                    h.pending_target_window_tokens,
+                    h.pending_replay_user_input_json,
+                    r.receipt_id,
+                    r.effective_digest
+                 FROM thread_handoffs h
+                 JOIN fact_delivery_receipts r
+                   ON r.thread_id = h.to_thread_id
+                  AND r.channel = 'handoff_bundle'
+                  AND r.request_ref = h.id
+                 WHERE h.to_thread_id = ?1
+                   AND h.pending_non_fact_body IS NOT NULL
+                   AND r.state = 'staged'
+                 ORDER BY h.ordinal DESC, r.created_at_ms DESC
+                 LIMIT 1",
+                params![thread_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((edge_id, non_fact_body, target_win, replay_json, staged_receipt_id, initial_effective_digest)) = row else {
+            return Ok(None);
+        };
+        let replay_user_input = replay_json
+            .as_deref()
+            .map(serde_json::from_str::<PendingHandoffReplayInput>)
+            .transpose()?;
+        Ok(Some(PendingStagedHandoffCarrier {
+            edge_id,
+            target_thread_id: thread_id.to_string(),
+            non_fact_body,
+            target_window_tokens: target_win.and_then(|v| u64::try_from(v).ok()),
+            replay_user_input,
+            staged_receipt_id,
+            initial_effective_digest,
+        }))
+    }
+
+    /// Clears `pending_non_fact_body` & `pending_replay_user_input_json` on `edge_id` once its
+    /// handoff receipt is confirmed (`accepted`/`accepted_stale`) or explicitly cancelled (`R3-P1-04`).
+    pub fn clear_thread_handoff_pending_carrier(&mut self, edge_id: &str) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE thread_handoffs
+             SET pending_non_fact_body = NULL,
+                 pending_target_window_tokens = NULL,
+                 pending_replay_user_input_json = NULL
+             WHERE id = ?1",
+            params![edge_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically marks an explicitly rejected handoff receipt as `failed` and stages a fresh
+    /// `staged` `handoff_bundle` receipt anchored to `edge_id` (`WO-160` R2-P1-03).
+    ///
+    /// Guarantees that even after cold crash recovery followed by an explicit engine rejection
+    /// (where the rejected receipt's `request_ref` may have been bound to an ACP request identity),
+    /// both in-memory retries and subsequent crash restarts retain a recoverable `staged` carrier.
+    /// Returns `Ok(None)` without restaging if the handoff edge no longer has a pending body or
+    /// already has an `unknown`/`accepted`/`accepted_stale` receipt.
+    pub fn fail_receipt_and_restage_handoff_carrier(
+        &mut self,
+        failed_receipt_id: &str,
+        thread_id: &str,
+        edge_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "UPDATE fact_delivery_receipts
+             SET state = 'failed',
+                 updated_at_ms = ?1
+             WHERE receipt_id = ?2
+               AND state IN ('staged', 'dispatched')",
+            params![now_ms, failed_receipt_id],
+        )?;
+
+        let blocked_count: i64 = tx.query_row(
+            "SELECT COUNT(*)
+             FROM fact_delivery_receipts
+             WHERE thread_id = ?1
+               AND channel = 'handoff_bundle'
+               AND state IN ('unknown', 'accepted', 'accepted_stale')
+               AND (
+                   request_ref = ?2
+                   OR created_at_ms >= COALESCE(
+                       (SELECT created_at_ms FROM thread_handoffs WHERE id = ?2),
+                       0
+                   )
+               )",
+            params![thread_id, edge_id],
+            |row| row.get(0),
+        )?;
+        if blocked_count > 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let pending_body: Option<String> = tx
+            .query_row(
+                "SELECT pending_non_fact_body
+                 FROM thread_handoffs
+                 WHERE id = ?1
+                   AND to_thread_id = ?2
+                   AND pending_non_fact_body IS NOT NULL",
+                params![edge_id, thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(body) = pending_body else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let ctx_row: Option<(i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT native_epoch, native_session_id, compaction_generation
+                 FROM thread_context_states
+                 WHERE thread_id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (native_epoch, native_sid, comp_gen) = ctx_row.unwrap_or((1, None, 0));
+
+        let eff_set = crate::store::context::compute_effective_context_set_in_conn(
+            &tx,
+            thread_id,
+            Vec::new(),
+        )?;
+        let fact_ids_json = serde_json::to_string(&eff_set.active_fact_ids())?;
+        let new_rid = next_unique_id("handoff", now_ms);
+        let new_attempt_id = next_unique_id("att", now_ms);
+        let body_sha = crate::peer::sha256_hex(body.as_bytes());
+        tx.execute(
+            "INSERT INTO fact_delivery_receipts (
+                receipt_id, thread_id, native_epoch, native_session_id,
+                attempt_id, connection_generation, compaction_generation,
+                thread_facts_revision, project_facts_revision, project_profile_revision,
+                effective_digest, fact_ids_json, payload_sha256, payload_bytes,
+                channel, request_ref, native_message_id, state, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, NULL, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                'handoff_bundle', ?14, NULL, 'staged', ?15, ?15
+             )",
+            params![
+                &new_rid,
+                thread_id,
+                native_epoch,
+                native_sid,
+                &new_attempt_id,
+                comp_gen,
+                eff_set.thread_facts_revision,
+                eff_set.project_facts_revision,
+                eff_set.project_profile_revision,
+                &eff_set.effective_digest,
+                &fact_ids_json,
+                &body_sha,
+                i64::try_from(body.len()).unwrap_or(i64::MAX),
+                edge_id,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some((new_rid, eff_set.effective_digest)))
     }
 }

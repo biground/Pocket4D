@@ -1061,6 +1061,78 @@ fn format_drift_warning_block(
     )
 }
 
+/// Immutable snapshot of original user business input persisted for `RateLimitRetry` crash
+/// recovery (`R4-P1-03`), verified by SHA-256 and attachment existence before replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingHandoffReplayInput {
+    pub user_content: String,
+    pub user_content_sha256: String,
+    #[serde(default)]
+    pub references: Vec<crate::model::ThreadReference>,
+    #[serde(default)]
+    pub annotations: Vec<crate::model::DraftAnnotation>,
+    #[serde(default)]
+    pub images: Vec<crate::model::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_user_item_id: Option<String>,
+}
+
+/// Combines an unclipped Band 0 (fresh dynamic pinned facts) with an immutable non-fact handoff
+/// body within `effective_budget = HANDOFF_TIER2_MAX_BYTES.min(target_window_budget)` (`WO-160`, `T-11`).
+///
+/// Hard invariants:
+/// - Band 0 is reserved FIRST and is **NEVER** truncated.
+/// - If Band 0 alone exceeds the target budget, returns `Err` (Category 1 local preflight block).
+/// - If `Band 0 + non_fact_body` exceeds budget, trims the tail of `non_fact_body` cleanly on UTF-8
+///   boundaries while keeping Band 0 100% intact.
+pub fn combine_handoff_band0_and_non_fact_body(
+    band0: Option<&str>,
+    non_fact_body: &str,
+    target_context_window_tokens: Option<u64>,
+) -> Result<String, String> {
+    let window_cap = target_context_window_tokens
+        .filter(|&tok| tok > 0)
+        .map(|tok| ((tok as usize).saturating_mul(4).saturating_mul(15) / 100).max(512))
+        .unwrap_or(HANDOFF_TIER2_MAX_BYTES);
+    let effective_budget = HANDOFF_TIER2_MAX_BYTES.min(window_cap);
+
+    let band0_clean = band0.map(str::trim).filter(|s| !s.is_empty());
+    let non_fact_clean = non_fact_body.trim();
+
+    let Some(b0) = band0_clean else {
+        if non_fact_clean.len() <= effective_budget {
+            return Ok(non_fact_clean.to_string());
+        }
+        return Ok(truncate_utf8_ellipsis(non_fact_clean, effective_budget));
+    };
+
+    let b0_section = format!("### 0. 必留事实（不可裁剪基线）\n{b0}");
+    if b0_section.len() > effective_budget {
+        return Err(format!(
+            "跨引擎接力前置阻断：Band 0 必留事实（{} B）超出目标窗口交接预算上限（{} B），严禁静默裁剪必留事实",
+            b0_section.len(),
+            effective_budget
+        ));
+    }
+
+    if non_fact_clean.is_empty() {
+        return Ok(b0_section);
+    }
+
+    let separator = "\n\n";
+    let total = b0_section.len() + separator.len() + non_fact_clean.len();
+    if total <= effective_budget {
+        return Ok(format!("{b0_section}{separator}{non_fact_clean}"));
+    }
+
+    let remaining = effective_budget.saturating_sub(b0_section.len() + separator.len());
+    if remaining < 64 {
+        return Ok(b0_section);
+    }
+    let trimmed_non_fact = truncate_utf8_ellipsis(non_fact_clean, remaining);
+    Ok(format!("{b0_section}{separator}{trimmed_non_fact}"))
+}
+
 /// Deterministic two-tier carried-context packer (`<= 12 KiB` Tier 1 verbatim, `<= 16 KiB` Tier 2
 /// three-band summary, also capped at `15%` of `target_context_window_tokens * 4` when known).
 #[allow(clippy::too_many_arguments)]

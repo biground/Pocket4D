@@ -129,6 +129,7 @@ enum ScheduleCliAction {
 #[allow(clippy::large_enum_variant)]
 enum CliAction {
     Help,
+    SubcommandHelp(String),
     Version,
     Command {
         command_name: &'static str,
@@ -156,6 +157,7 @@ struct PipeRequestFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<String>,
     args: Value,
+    client_schema_version: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -220,6 +222,10 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
             print_usage();
             Ok(EXIT_OK)
         }
+        CliAction::SubcommandHelp(text) => {
+            println!("{text}");
+            Ok(EXIT_OK)
+        }
         CliAction::Version => {
             println!("p4d-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(EXIT_OK)
@@ -275,6 +281,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
                 command: command_name,
                 request_id,
                 args: Value::Object(args),
+                client_schema_version: workbench_core::store::schema::CURRENT_SCHEMA_VERSION,
             };
             let encoded = serde_json::to_string(&req)
                 .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize request: {err}")))?;
@@ -324,50 +331,106 @@ fn emit_json_value(payload: &Value, format: OutputFormat) -> Result<(), CliError
     Ok(())
 }
 
+/// Resolves a live online desktop schedule endpoint and enforces bidirectional schema version
+/// pre-checking (`WO-160`, `R3-P1-06`, `R4-P1-05`).
+///
+/// Distinguishes:
+/// - `Ok(None)`: no live desktop endpoint detected (safe to run offline / headless).
+/// - `Ok(Some((pipe, token)))`: live compatible v23 desktop endpoint verified.
+/// - `Err(CliError)`: incompatible legacy/future desktop instance detected -> MUST abort
+///   immediately without sending business writes or falling back to offline/headless execution.
 fn resolve_online_schedule_endpoint(
     pipe_override: Option<&str>,
     token_override: Option<&str>,
-) -> Option<(String, String)> {
+    db_path_override: Option<&std::path::Path>,
+) -> Result<Option<(String, String)>, CliError> {
+    let expected_schema = workbench_core::store::schema::CURRENT_SCHEMA_VERSION;
+    let check_db = db_path_override
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(workbench_core::store::default_workbench_db_path);
+    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&check_db);
+    let live_ep = workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path);
+
+    // When `--db-path` explicitly targets a non-default database, do NOT let an unrelated ambient
+    // `P4D_CONTROL_PIPE` from a parent session hijack or bypass that DB's `schedule-endpoint.json`
+    // version check. Explicit `--pipe` / `--token` overrides still apply and are verified against
+    // `live_ep` when they reference the same pipe.
+    let allow_ambient_env = db_path_override.is_none();
     let pipe = pipe_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            non_empty_env_with_fallbacks(
-                ENV_CONTROL_PIPE,
-                LEGACY_SB_ENV_CONTROL_PIPE,
-                LEGACY_ENV_CONTROL_PIPE,
-            )
+            allow_ambient_env
+                .then(|| {
+                    non_empty_env_with_fallbacks(
+                        ENV_CONTROL_PIPE,
+                        LEGACY_SB_ENV_CONTROL_PIPE,
+                        LEGACY_ENV_CONTROL_PIPE,
+                    )
+                })
+                .flatten()
         });
     let token = token_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            non_empty_env_with_fallbacks(
-                ENV_SESSION_TOKEN,
-                LEGACY_SB_ENV_SESSION_TOKEN,
-                LEGACY_ENV_SESSION_TOKEN,
-            )
+            allow_ambient_env
+                .then(|| {
+                    non_empty_env_with_fallbacks(
+                        ENV_SESSION_TOKEN,
+                        LEGACY_SB_ENV_SESSION_TOKEN,
+                        LEGACY_ENV_SESSION_TOKEN,
+                    )
+                })
+                .flatten()
         });
+
+    // If an explicit pipe matches a live sibling schedule-endpoint.json whose schema_version is
+    // missing (legacy v22) or mismatched, reject before sending any business request.
     if let (Some(p), Some(t)) = (pipe, token) {
-        return Some((p, t));
+        if let Some(ref ep) = live_ep
+            && ep.pipe_name == p
+            && ep.schema_version != Some(expected_schema)
+        {
+            return Err(CliError::runtime(
+                EXIT_ERROR,
+                format!(
+                    "schema_version_mismatch: live Pocket4D desktop (pid {}) reports schema_version {:?}, expected v{expected_schema}; refusing online write or offline fallback",
+                    ep.pid, ep.schema_version
+                ),
+            ));
+        }
+        return Ok(Some((p, t)));
     }
-    let default_db = workbench_core::store::default_workbench_db_path();
-    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&default_db);
-    workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path)
-        .map(|ep| (ep.pipe_name, ep.token))
+
+    let Some(ep) = live_ep else {
+        return Ok(None);
+    };
+    if ep.schema_version != Some(expected_schema) {
+        return Err(CliError::runtime(
+            EXIT_ERROR,
+            format!(
+                "schema_version_mismatch: live Pocket4D desktop (pid {}) reports schema_version {:?}, expected v{expected_schema}; please upgrade Desktop before running p4d-cli (refusing offline fallback)",
+                ep.pid, ep.schema_version
+            ),
+        ));
+    }
+    Ok(Some((ep.pipe_name, ep.token)))
 }
 
 fn try_send_online_schedule_command(
     pipe_override: Option<&str>,
     token_override: Option<&str>,
+    db_path_override: Option<&std::path::Path>,
     command: &'static str,
     args: Value,
     format: OutputFormat,
     connect_timeout_ms: u64,
 ) -> Result<Option<u8>, CliError> {
-    let Some((pipe_name, token)) = resolve_online_schedule_endpoint(pipe_override, token_override)
+    let Some((pipe_name, token)) =
+        resolve_online_schedule_endpoint(pipe_override, token_override, db_path_override)?
     else {
         return Ok(None);
     };
@@ -376,12 +439,14 @@ fn try_send_online_schedule_command(
         command,
         request_id: None,
         args,
+        client_schema_version: workbench_core::store::schema::CURRENT_SCHEMA_VERSION,
     };
     let encoded = serde_json::to_string(&req)
         .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize control request: {err}")))?;
     // R-223 Obs-5: Only fall back to offline SQLite when connecting to the desktop control pipe
     // fails (e.g. desktop app is not running). Once connected / sent, any write/read/timeout or
-    // malformed response MUST surface as an error to avoid duplicate offline execution.
+    // malformed response (or HTTP 426 schema mismatch) MUST surface as an error to avoid duplicate
+    // or mismatched offline execution.
     let raw_reply = match send_pipe_line_classified(
         &pipe_name,
         &encoded,
@@ -397,6 +462,14 @@ fn try_send_online_schedule_command(
             format!("invalid JSON response from online control pipe '{pipe_name}': {err}"),
         )
     })?;
+    if resp.status_code == 426 {
+        emit_response(&resp, format)?;
+        return Err(CliError::runtime(
+            EXIT_ERROR,
+            resp.message
+                .unwrap_or_else(|| "schema_version_mismatch (HTTP 426)".to_string()),
+        ));
+    }
     emit_response(&resp, format)?;
     Ok(Some(if resp.ok {
         EXIT_OK
@@ -515,6 +588,7 @@ fn set_schedule_enabled_action(
         && let Some(code) = try_send_online_schedule_command(
             pipe_override,
             token_override,
+            None,
             if enable {
                 "schedule_enable"
             } else {
@@ -846,8 +920,7 @@ fn run_schedule_action(
     use workbench_core::schedule::{
         NoopOsSchedulerDriver, OsSchedulerContext, OsSchedulerDriver, ScheduleSpec,
         ScheduledTaskDraft, SystemOsSchedulerDriver, derive_scheduled_task_name_from_prompt,
-        local_tz_offset_minutes_at, read_live_schedule_endpoint_file,
-        reconcile_os_scheduler_bidirectional, schedule_endpoint_path_for_db,
+        local_tz_offset_minutes_at, reconcile_os_scheduler_bidirectional,
         validate_schedule_spec_for_save,
     };
     use workbench_core::store::{StoreError, WorkbenchDb, default_workbench_db_path, unix_epoch_ms};
@@ -919,6 +992,7 @@ fn run_schedule_action(
                 if let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_create",
                     Value::Object(payload),
                     format,
@@ -1116,6 +1190,7 @@ fn run_schedule_action(
                 if let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_update",
                     Value::Object(payload),
                     format,
@@ -1278,6 +1353,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_delete",
                     json!({ "task_id": task_id }),
                     format,
@@ -1338,6 +1414,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_run",
                     json!({ "task_id": task_id, "run_id": run_id }),
                     format,
@@ -1363,6 +1440,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_list",
                     json!({}),
                     format,
@@ -1389,6 +1467,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_status",
                     json!({ "task_id": task_id }),
                     format,
@@ -1432,6 +1511,7 @@ fn run_schedule_action(
                 && let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
+                    None,
                     "schedule_sync",
                     json!({}),
                     format,
@@ -1481,56 +1561,20 @@ fn run_schedule_action(
             });
 
             // Tier 1: If the desktop `p4d` instance is running, dispatch live over its control pipe.
-            if !headless_only {
-                let endpoint_pair = if let (Some(p), Some(t)) =
-                    (pipe_override.clone(), token_override.clone())
-                {
-                    Some((p, t))
-                } else {
-                    let ep_path = schedule_endpoint_path_for_db(&db_path);
-                    read_live_schedule_endpoint_file(&ep_path).map(|ep| (ep.pipe_name, ep.token))
-                };
-
-                if let Some((pipe_name, token)) = endpoint_pair {
-                    let req = PipeRequestFrame {
-                        token,
-                        command: "schedule_trigger",
-                        request_id: None,
-                        args: trigger_args,
-                    };
-                    let encoded = serde_json::to_string(&req).map_err(|err| {
-                        CliError::runtime(EXIT_ERROR, format!("serialize trigger request: {err}"))
-                    })?;
-                    // R-223 Obs-5: Fall back to headless execution ONLY if connecting to the
-                    // desktop pipe fails (desktop not running). If the request was already sent
-                    // over an established pipe and reading/parsing the reply fails, surface the
-                    // error instead of double-dispatching offline!
-                    match send_pipe_line_classified(
-                        &pipe_name,
-                        &encoded,
-                        Duration::from_millis(connect_timeout_ms.min(2_000)),
-                    ) {
-                        Ok(raw_reply) => {
-                            let resp: PipeResponseFrame =
-                                serde_json::from_str(raw_reply.trim()).map_err(|err| {
-                                    CliError::runtime(
-                                        EXIT_ERROR,
-                                        format!(
-                                            "invalid JSON response from online control pipe '{pipe_name}': {err}"
-                                        ),
-                                    )
-                                })?;
-                            emit_response(&resp, format)?;
-                            return Ok(if resp.ok {
-                                EXIT_OK
-                            } else {
-                                exit_code_for_status(resp.status_code)
-                            });
-                        }
-                        Err(PipeRoundtripError::ConnectFailed(_)) => {}
-                        Err(PipeRoundtripError::AfterConnect(err)) => return Err(err),
-                    }
-                }
+            // Unified pre-check via `resolve_online_schedule_endpoint` rejects mismatched desktop
+            // versions immediately without falling back to Tier 2 headless execution (`WO-160`).
+            if !headless_only
+                && let Some(code) = try_send_online_schedule_command(
+                    pipe_override.as_deref(),
+                    token_override.as_deref(),
+                    Some(&db_path),
+                    "schedule_trigger",
+                    trigger_args,
+                    format,
+                    connect_timeout_ms.min(2_000),
+                )?
+            {
+                return Ok(code);
             }
 
             // Tier 2: Desktop app is closed or unreachable — run standalone headless CoreRuntime
@@ -1635,20 +1679,14 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
         });
     }
 
+    let mut help_requested = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let arg = raw_args[i].as_str();
         match arg {
             "-h" | "--help" => {
-                return Ok(ParsedInvocation {
-                    pipe,
-                    token,
-                    format,
-                    watch_parent_pid,
-                    timeout_ms,
-                    warnings,
-                    action: CliAction::Help,
-                });
+                help_requested = true;
+                break;
             }
             "-V" | "--version" => {
                 return Ok(ParsedInvocation {
@@ -1729,14 +1767,36 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
         i += 1;
     }
 
-    if positional.len() < 2 {
-        return Err(CliError::usage(
-            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
-        ));
+    if help_requested {
+        let action = if let Some(group) = positional.first().map(String::as_str) {
+            let verb = positional.get(1).map(String::as_str);
+            subcommand_help_text(group, verb)
+                .map(CliAction::SubcommandHelp)
+                .unwrap_or(CliAction::Help)
+        } else {
+            CliAction::Help
+        };
+        return Ok(ParsedInvocation {
+            pipe,
+            token,
+            format,
+            watch_parent_pid,
+            timeout_ms,
+            warnings,
+            action,
+        });
     }
 
-    let group = positional[0].as_str();
-    let verb = positional[1].as_str();
+    // Single-token subcommand shorthand: `p4d-cli brief --id <id>` maps to `("brief", "read")`.
+    let (group, verb): (&str, &str) = if positional.len() == 1 && positional[0] == "brief" {
+        ("brief", "read")
+    } else if positional.len() < 2 {
+        return Err(CliError::usage(
+            "expected subcommand: delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
+        ));
+    } else {
+        (positional[0].as_str(), positional[1].as_str())
+    };
     let mut args_map = Map::new();
     let mut top_request_id: Option<String> = None;
 
@@ -1748,6 +1808,37 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 match k.as_str() {
                     "--prompt" => {
                         args_map.insert("prompt".into(), Value::String(val));
+                    }
+                    "--route" => {
+                        let normalized = val.trim().to_ascii_lowercase();
+                        if normalized != "execute" && normalized != "review" {
+                            return Err(CliError::usage(format!(
+                                "unsupported --route '{}' (expected 'execute' or 'review')",
+                                val.trim()
+                            )));
+                        }
+                        args_map.insert("route".into(), Value::String(normalized));
+                    }
+                    "--brief" | "--brief-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty brief ID"
+                            )));
+                        }
+                        args_map.insert("brief_id".into(), Value::String(trimmed.to_string()));
+                    }
+                    "--execution-delegation-id" | "--exec-delegation-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty delegation ID"
+                            )));
+                        }
+                        args_map.insert(
+                            "execution_delegation_id".into(),
+                            Value::String(trimmed.to_string()),
+                        );
                     }
                     "--request-id" => {
                         top_request_id = Some(val.clone());
@@ -1816,9 +1907,9 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     "'--base' / '--base-ref' requires '--worktree <branch>'",
                 ));
             }
-            if !args_map.contains_key("prompt") {
+            if !args_map.contains_key("prompt") && !args_map.contains_key("brief_id") {
                 return Err(CliError::usage(
-                    "'delegate start' requires --prompt <text>",
+                    "'delegate start' requires --prompt <text> or --brief <id>",
                 ));
             }
             if !args_map.contains_key("request_id") {
@@ -1836,6 +1927,129 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 action: CliAction::Command {
                     command_name: "delegate_start",
                     request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        ("brief", "read") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--id" | "--brief-id" | "--brief" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty brief ID"
+                            )));
+                        }
+                        args_map.insert("brief_id".into(), Value::String(trimmed.to_string()));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'brief'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("brief_id") {
+                return Err(CliError::usage("'brief' requires --id <brief_id>"));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "brief_read",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
+        ("review", "verdict") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--verification-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty verification ID"
+                            )));
+                        }
+                        args_map.insert(
+                            "verification_id".into(),
+                            Value::String(trimmed.to_string()),
+                        );
+                    }
+                    "--status" => {
+                        let normalized = val.trim().to_ascii_lowercase();
+                        if normalized != "passed" && normalized != "failed" {
+                            return Err(CliError::usage(format!(
+                                "unsupported --status '{}' (expected 'passed' or 'failed')",
+                                val.trim()
+                            )));
+                        }
+                        args_map.insert("status".into(), Value::String(normalized));
+                    }
+                    "--summary" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--summary' requires a non-empty summary",
+                            ));
+                        }
+                        args_map.insert("summary".into(), Value::String(trimmed.to_string()));
+                    }
+                    "--evidence-json" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--evidence-json' requires valid JSON",
+                            ));
+                        }
+                        serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                            CliError::usage(format!("invalid --evidence-json: {err}"))
+                        })?;
+                        args_map.insert(
+                            "evidence_json".into(),
+                            Value::String(trimmed.to_string()),
+                        );
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'review verdict'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("verification_id") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --verification-id <id>",
+                ));
+            }
+            if !args_map.contains_key("status") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --status passed|failed",
+                ));
+            }
+            if !args_map.contains_key("summary") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --summary <text>",
+                ));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "review_submit_verdict",
+                    request_id: None,
                     args: args_map,
                 },
             })
@@ -2835,7 +3049,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             })
         }
         (g, v) => Err(CliError::usage(format!(
-            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
+            "unknown subcommand '{g} {v}' (expected delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
         ))),
     }
 }
@@ -3004,41 +3218,216 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
     Ok(val.clone())
 }
 
-fn usage_text() -> &'static str {
-    concat!(
+/// Single-source CLI subcommand help specification (`WO-160`).
+/// Drives both top-level `p4d-cli --help` and per-subcommand `<group> [<verb>] --help`,
+/// kept synchronized with `workbench_core::context::MANAGED_DELEGATION_SKILL_MD`.
+struct CliCommandHelpSpec {
+    group: &'static str,
+    verb: &'static str,
+    summary: &'static str,
+    usage_line: &'static str,
+    details: &'static str,
+}
+
+const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
+    CliCommandHelpSpec {
+        group: "delegate",
+        verb: "start",
+        summary: "Delegate a child execute or independent read-only review session",
+        usage_line: "delegate start [--prompt <text>] [--brief <id>] [--route execute|review] [--execution-delegation-id <id>] [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]",
+        details: "Requires at least one of --prompt <text> or --brief <id>.\nOmit --harness/--model/--thinking to use Pocket4D host-configured Execute / Review routes.\n--route review launches an isolated read-only Codex review session bound to --execution-delegation-id (cannot be combined with --worktree).",
+    },
+    CliCommandHelpSpec {
+        group: "brief",
+        verb: "read",
+        summary: "Read an authorized workspace-scoped task brief by ID",
+        usage_line: "brief --id <brief_id>",
+        details: "Also accepts 'brief read --id <brief_id>'. Only the brief owner thread, bound child thread, or bound review thread in the same workspace may read it.",
+    },
+    CliCommandHelpSpec {
+        group: "review",
+        verb: "verdict",
+        summary: "Submit a candidate verification verdict from an assigned read-only review session",
+        usage_line: "review verdict --verification-id <id> --status passed|failed --summary <text> [--evidence-json <json>]",
+        details: "Registers a candidate verdict during the active review turn. Finalization happens automatically on clean turn completion after verifying workspace fingerprints and read-only isolation.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "read",
+        summary: "Read a thread's settled result or paginated message history",
+        usage_line: "thread read --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]",
+        details: "Accepts bare thread IDs or thread:// / p4d://local/threads/ URIs.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "send",
+        summary: "Send a follow-up message to an existing thread",
+        usage_line: "thread send --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>",
+        details: "Queues or delivers a follow-up prompt to the specified local or remote thread.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "status",
+        summary: "Inspect delegation or thread status",
+        usage_line: "thread status [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]",
+        details: "Queries a single delegation/thread or lists recent delegations up to --limit.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "cancel",
+        summary: "Cancel a running delegation or thread",
+        usage_line: "thread cancel [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]",
+        details: "Requires at least one of --delegation-id, --request-id, or --thread-id.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "watch",
+        summary: "Register a durable lifecycle-bound watch on a target thread",
+        usage_line: "thread watch --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]",
+        details: "Watch stays armed until the target reaches a terminal state; registration returns immediately.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "watches",
+        summary: "List active or historical watches",
+        usage_line: "thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]",
+        details: "Lists watches filtered by target, notifier, or state.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "create",
+        summary: "Create a local scheduled task",
+        usage_line: "schedule create --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]",
+        details: "Dispatches to live desktop over control pipe when online, or writes offline SQLite + syncs OS scheduler.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "update",
+        summary: "Update an existing scheduled task",
+        usage_line: "schedule update --task-id <id> [--prompt <text>] [--workspace <id_or_path>] [--name <text>] [--daily|--workdays|--weekly --at|--every|--once|--cron ...] [--harness ...] [--model <id>|--clear-model] [--thinking <level>|--clear-thinking] [--permission <mode>|--clear-permission] [--fallback ...|--clear-fallbacks] [--fallback-on <csv>] [--enabled|--disabled] [--db-path <path>]",
+        details: "Updates task fields atomically and reconciles OS scheduler triggers.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "enable",
+        summary: "Enable a scheduled task",
+        usage_line: "schedule enable --task-id <id> [--db-path <path>]",
+        details: "Marks the task enabled and syncs its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "disable",
+        summary: "Disable a scheduled task",
+        usage_line: "schedule disable --task-id <id> [--db-path <path>]",
+        details: "Marks the task disabled and disables its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "delete",
+        summary: "Delete a scheduled task",
+        usage_line: "schedule delete --task-id <id> [--db-path <path>]",
+        details: "Removes the scheduled task from SQLite and unregisters its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "run",
+        summary: "Run a scheduled task immediately",
+        usage_line: "schedule run --task-id <id> [--db-path <path>] [--headless-only] [--wait-timeout-secs <n>]",
+        details: "Dispatches live via desktop when online (version-checked) or runs standalone headless.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "trigger",
+        summary: "OS-scheduler trigger entrypoint for a scheduled task",
+        usage_line: "schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]",
+        details: "Invoked by OS Task Scheduler / launchd / cron.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "list",
+        summary: "List all scheduled tasks",
+        usage_line: "schedule list [--db-path <path>]",
+        details: "Returns all configured local scheduled tasks.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "status",
+        summary: "Inspect a scheduled task and its recent runs",
+        usage_line: "schedule status --task-id <id> [--db-path <path>]",
+        details: "Returns task configuration and up to 20 recent execution runs.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "sync",
+        summary: "Reconcile SQLite scheduled tasks with the OS scheduler",
+        usage_line: "schedule sync [--db-path <path>] [--dry-run]",
+        details: "Performs bidirectional OS scheduler synchronization.",
+    },
+];
+
+fn usage_text() -> String {
+    let mut out = String::from(concat!(
         "p4d-cli — local control CLI for 哆啦A梦的四次元口袋 (Pocket4D / p4d)\n\n",
         "USAGE:\n",
-        "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+        "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n",
+        "  p4d-cli <SUBCOMMAND> --help\n\n",
         "GLOBAL OPTIONS:\n",
         "  --pipe <name>            Named Pipe or Unix socket path (default: $P4D_CONTROL_PIPE)\n",
         "  --token <hex>            Session bearer token (default: $P4D_SESSION_TOKEN)\n",
         "  --format <json|compact>  Output format (default: json)\n",
         "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $P4D_PARENT_PID)\n",
         "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
-        "  -h, --help               Show this help\n",
+        "  -h, --help               Show this help (or subcommand help)\n",
         "  -V, --version            Show version\n\n",
         "SUBCOMMANDS:\n",
-        "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]\n",
-        "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
-        "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
-        "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
-        "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
-        "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]\n",
-        "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n",
-        "  schedule create  --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]\n",
-        "  schedule update  --task-id <id> [--prompt <text>] [--workspace <id_or_path>] [--name <text>] [--daily|--workdays|--weekly --at|--every|--once|--cron ...] [--harness ...] [--model <id>|--clear-model] [--thinking <level>|--clear-thinking] [--permission <mode>|--clear-permission] [--fallback ...|--clear-fallbacks] [--fallback-on <csv>] [--enabled|--disabled] [--db-path <path>]\n",
-        "  schedule enable  --task-id <id> [--db-path <path>]\n",
-        "  schedule disable --task-id <id> [--db-path <path>]\n",
-        "  schedule delete  --task-id <id> [--db-path <path>]\n",
-        "  schedule run     --task-id <id> [--db-path <path>] [--headless-only] [--wait-timeout-secs <n>]\n",
-        "  schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]\n",
-        "  schedule list    [--db-path <path>]\n",
-        "  schedule status  --task-id <id> [--db-path <path>]\n",
-        "  schedule sync    [--db-path <path>] [--dry-run]\n\n",
-        "NOTES:\n",
+    ));
+    for spec in CLI_COMMAND_HELP_SPECS {
+        out.push_str("  ");
+        out.push_str(spec.usage_line);
+        out.push('\n');
+    }
+    out.push_str(concat!(
+        "\nNOTES:\n",
         "  Watch is asynchronous, durable, and lifecycle-bound (stays armed until the target reaches a terminal state\n",
         "  or is explicitly cancelled). Registration returns immediately; no timeout or periodic re-registration is required.\n"
-    )
+    ));
+    out
+}
+
+fn subcommand_help_text(group: &str, verb: Option<&str>) -> Option<String> {
+    let g = group.trim().to_ascii_lowercase();
+    let v = verb.map(|s| s.trim().to_ascii_lowercase());
+    let matches: Vec<&CliCommandHelpSpec> = CLI_COMMAND_HELP_SPECS
+        .iter()
+        .filter(|spec| {
+            spec.group == g
+                && match v.as_deref() {
+                    Some(vb) => spec.verb == vb,
+                    None => true,
+                }
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, spec) in matches.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "p4d-cli {} — {}\n\nUSAGE:\n  p4d-cli {}\n\nDETAILS:\n  {}\n",
+            if spec.group == "brief" {
+                "brief".to_string()
+            } else {
+                format!("{} {}", spec.group, spec.verb)
+            },
+            spec.summary,
+            spec.usage_line,
+            spec.details
+        ));
+    }
+    Some(out)
 }
 
 fn print_usage() {
@@ -4717,6 +5106,235 @@ mod tests {
                     other => panic!("unexpected parsed action for {rendered}: {other:?}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wo160_t01_online_schedule_endpoint_rejects_legacy_v22_schema_version_for_all_commands() {
+        use workbench_core::schedule::{
+            ScheduleEndpointFile, schedule_endpoint_path_for_db, write_schedule_endpoint_file,
+        };
+        use workbench_core::store::schema::CURRENT_SCHEMA_VERSION;
+        use workbench_core::store::unix_epoch_ms;
+
+        let dir = std::env::temp_dir().join(format!(
+            "p4d-cli-wo160-ver-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let ep_path = schedule_endpoint_path_for_db(&db_path);
+
+        // 1. Live legacy v22 desktop endpoint (schema_version: None) -> hard error (NO offline fallback).
+        write_schedule_endpoint_file(
+            &ep_path,
+            &ScheduleEndpointFile {
+                pid: std::process::id(),
+                pipe_name: r"\\.\pipe\legacy-v22-test".to_string(),
+                token: "b".repeat(64),
+                db_path: db_path.to_string_lossy().into_owned(),
+                started_at_ms: unix_epoch_ms(),
+                schema_version: None,
+            },
+        )
+        .unwrap();
+
+        let err = resolve_online_schedule_endpoint(None, None, Some(&db_path))
+            .expect_err("legacy v22 desktop endpoint must fail pre-check");
+        assert!(
+            err.message.contains("schema_version_mismatch"),
+            "expected schema_version_mismatch, got: {}",
+            err.message
+        );
+        // Explicit --pipe matching the same legacy endpoint is also rejected before sending writes.
+        let err_explicit = resolve_online_schedule_endpoint(
+            Some(r"\\.\pipe\legacy-v22-test"),
+            Some(&"b".repeat(64)),
+            Some(&db_path),
+        )
+        .expect_err("explicit pipe matching legacy endpoint must fail pre-check");
+        assert!(err_explicit.message.contains("schema_version_mismatch"));
+
+        // 2. Compatible v23 desktop endpoint -> resolves cleanly to Ok(Some((pipe, token))).
+        write_schedule_endpoint_file(
+            &ep_path,
+            &ScheduleEndpointFile {
+                pid: std::process::id(),
+                pipe_name: r"\\.\pipe\v23-desktop-test".to_string(),
+                token: "c".repeat(64),
+                db_path: db_path.to_string_lossy().into_owned(),
+                started_at_ms: unix_epoch_ms(),
+                schema_version: Some(CURRENT_SCHEMA_VERSION),
+            },
+        )
+        .unwrap();
+        let resolved = resolve_online_schedule_endpoint(None, None, Some(&db_path))
+            .expect("compatible v23 endpoint resolves")
+            .expect("endpoint present");
+        assert_eq!(resolved.0, r"\\.\pipe\v23-desktop-test");
+
+        // 3. No live endpoint -> Ok(None) (safe to run offline / headless).
+        std::fs::remove_file(&ep_path).unwrap();
+        assert_eq!(
+            resolve_online_schedule_endpoint(None, None, Some(&db_path)).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo160_phase3_cli_single_source_help_and_new_subcommands() {
+        // 1. Single-source top-level and per-subcommand `--help`.
+        let top = usage_text();
+        assert!(top.contains("--route execute|review"));
+        assert!(top.contains("--brief <id>"));
+        assert!(top.contains("--execution-delegation-id <id>"));
+        assert!(top.contains("brief --id <brief_id>"));
+        assert!(top.contains("review verdict --verification-id <id>"));
+        assert!(!top.contains("--watch-timeout-ms"));
+        assert!(!top.contains("--ttl-ms"));
+
+        let del_help = parse_args(&to_args(&["delegate", "start", "--help"])).unwrap();
+        match del_help.action {
+            CliAction::SubcommandHelp(text) => {
+                assert!(text.contains("delegate start"));
+                assert!(text.contains("--route execute|review"));
+                assert!(text.contains("--brief <id>"));
+            }
+            other => panic!("expected SubcommandHelp, got {other:?}"),
+        }
+
+        let brief_help = parse_args(&to_args(&["brief", "--help"])).unwrap();
+        assert!(matches!(brief_help.action, CliAction::SubcommandHelp(ref t) if t.contains("brief --id")));
+
+        let rev_help = parse_args(&to_args(&["review", "verdict", "--help"])).unwrap();
+        assert!(matches!(rev_help.action, CliAction::SubcommandHelp(ref t) if t.contains("--verification-id")));
+
+        // 2. `delegate start --brief <id>` without `--prompt` + `--route review --execution-delegation-id`.
+        let del_brief_only = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--route",
+            "review",
+            "--brief",
+            "brief-123",
+            "--execution-delegation-id",
+            "del-exec-99",
+            "--request-id",
+            "req-rev-1",
+        ]))
+        .expect("delegate start with --brief alone must parse");
+        match del_brief_only.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(request_id.as_deref(), Some("req-rev-1"));
+                assert_eq!(args["route"], json!("review"));
+                assert_eq!(args["brief_id"], json!("brief-123"));
+                assert_eq!(args["execution_delegation_id"], json!("del-exec-99"));
+                assert!(args.get("prompt").is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Invalid --route rejected with EXIT_USAGE.
+        assert_eq!(
+            parse_args(&to_args(&[
+                "delegate",
+                "start",
+                "--prompt",
+                "x",
+                "--route",
+                "turbo",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+
+        // 3. `brief --id <id>` and `brief read --id <id>`.
+        for argv in [
+            vec!["brief", "--id", "brief-42"],
+            vec!["brief", "read", "--id", "brief-42"],
+        ] {
+            let parsed = parse_args(&to_args(&argv)).expect("parse brief");
+            match parsed.action {
+                CliAction::Command {
+                    command_name, args, ..
+                } => {
+                    assert_eq!(command_name, "brief_read");
+                    assert_eq!(args["brief_id"], json!("brief-42"));
+                }
+                other => panic!("unexpected brief action: {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_args(&to_args(&["brief"])).unwrap_err().exit_code,
+            EXIT_USAGE
+        );
+
+        // 4. `review verdict` valid & invalid cases.
+        let verdict = parse_args(&to_args(&[
+            "review",
+            "verdict",
+            "--verification-id",
+            "ver-7",
+            "--status",
+            "passed",
+            "--summary",
+            "clean diff",
+            "--evidence-json",
+            r#"{"files":2}"#,
+        ]))
+        .expect("parse review verdict");
+        match verdict.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "review_submit_verdict");
+                assert_eq!(args["verification_id"], json!("ver-7"));
+                assert_eq!(args["status"], json!("passed"));
+                assert_eq!(args["summary"], json!("clean diff"));
+                assert_eq!(args["evidence_json"], json!(r#"{"files":2}"#));
+            }
+            other => panic!("unexpected review verdict action: {other:?}"),
+        }
+        assert_eq!(
+            parse_args(&to_args(&[
+                "review",
+                "verdict",
+                "--verification-id",
+                "ver-7",
+                "--status",
+                "unchecked",
+                "--summary",
+                "cannot submit unchecked manually",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+
+        // 5. Synchronization check with `MANAGED_DELEGATION_SKILL_MD`.
+        let skill = workbench_core::context::MANAGED_DELEGATION_SKILL_MD;
+        for phrase in [
+            "p4d-cli delegate start",
+            "--route execute|review",
+            "--brief BRIEF_ID",
+            "--execution-delegation-id ID",
+            "p4d-cli brief --id BRIEF_ID",
+            "p4d-cli review verdict --verification-id ID --status passed|failed --summary TEXT",
+            "--worktree BRANCH [--base REF]",
+        ] {
+            assert!(
+                skill.contains(phrase),
+                "MANAGED_DELEGATION_SKILL_MD missing CLI phrase: {phrase}"
+            );
         }
     }
 }

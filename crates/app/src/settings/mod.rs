@@ -286,6 +286,15 @@ pub struct SettingsWindow {
     agy_path_input: Entity<InputState>,
     default_model_harness: HarnessKind,
     manual_model_input: Entity<InputState>,
+    delegate_exec_model_input: Entity<InputState>,
+    delegate_review_model_input: Entity<InputState>,
+    expanded_context_workspace_id: Option<String>,
+    ws_conventions_textarea: Entity<TextareaState>,
+    ws_guide_alias_input: Entity<InputState>,
+    ws_guide_purpose_input: Entity<InputState>,
+    ws_guide_actions_input: Entity<InputState>,
+    ws_guide_hint_input: Entity<InputState>,
+    ws_guide_require_approval: bool,
     engine_probes: BTreeMap<HarnessKind, EngineBinaryProbe>,
     tpl_editing_original_name: Option<String>,
     tpl_name_input: Entity<InputState>,
@@ -504,6 +513,62 @@ impl SettingsWindow {
                 state.set_value(initial_manual_model, window, cx);
             }
             state
+        });
+        let initial_exec_model = snapshot
+            .global_delegation_routes
+            .execute
+            .model_id
+            .clone()
+            .unwrap_or_default();
+        let delegate_exec_model_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("留空跟随引擎默认模型")
+                .clean_on_escape();
+            if !initial_exec_model.is_empty() {
+                state.set_value(initial_exec_model, window, cx);
+            }
+            state
+        });
+        let initial_review_model = snapshot
+            .global_delegation_routes
+            .review
+            .model_id
+            .clone()
+            .unwrap_or_default();
+        let delegate_review_model_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("留空跟随 Codex 默认模型")
+                .clean_on_escape();
+            if !initial_review_model.is_empty() {
+                state.set_value(initial_review_model, window, cx);
+            }
+            state
+        });
+        let ws_conventions_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入项目短约定（<= 2048 B，仅填规范与约束，禁止粘贴明文密钥）…")
+                .auto_grow(3, 6)
+                .submit_on_enter(false)
+        });
+        let ws_guide_alias_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("别名，如 GH_RELEASE_TOKEN")
+                .clean_on_escape()
+        });
+        let ws_guide_purpose_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("用途，如 仅用于查询 Release 与创建 Tag")
+                .clean_on_escape()
+        });
+        let ws_guide_actions_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("允许动作（逗号分隔），如 gh release list, gh release view")
+                .clean_on_escape()
+        });
+        let ws_guide_hint_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("使用指引，如 通过环境变量 $GH_RELEASE_TOKEN 调用，勿打印值")
+                .clean_on_escape()
         });
         let tpl_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -793,6 +858,15 @@ impl SettingsWindow {
             agy_path_input,
             default_model_harness,
             manual_model_input,
+            delegate_exec_model_input,
+            delegate_review_model_input,
+            expanded_context_workspace_id: None,
+            ws_conventions_textarea,
+            ws_guide_alias_input,
+            ws_guide_purpose_input,
+            ws_guide_actions_input,
+            ws_guide_hint_input,
+            ws_guide_require_approval: true,
             engine_probes,
             tpl_editing_original_name: None,
             tpl_name_input,
@@ -852,6 +926,7 @@ impl SettingsWindow {
         } else {
             let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
         }
+        let _ = crate::dispatch_settings_command(UiCommand::LoadGlobalDelegationRoutes, cx);
         me
     }
 
@@ -890,6 +965,288 @@ impl SettingsWindow {
 
     pub fn manual_model_input(&self) -> &Entity<InputState> {
         &self.manual_model_input
+    }
+
+    pub fn delegate_exec_model_input(&self) -> &Entity<InputState> {
+        &self.delegate_exec_model_input
+    }
+
+    pub fn delegate_review_model_input(&self) -> &Entity<InputState> {
+        &self.delegate_review_model_input
+    }
+
+    pub fn expanded_context_workspace_id(&self) -> Option<&str> {
+        self.expanded_context_workspace_id.as_deref()
+    }
+
+    pub fn ws_conventions_textarea(&self) -> &Entity<TextareaState> {
+        &self.ws_conventions_textarea
+    }
+
+    pub fn ws_guide_alias_input(&self) -> &Entity<InputState> {
+        &self.ws_guide_alias_input
+    }
+
+    pub fn ws_guide_purpose_input(&self) -> &Entity<InputState> {
+        &self.ws_guide_purpose_input
+    }
+
+    pub fn ws_guide_actions_input(&self) -> &Entity<InputState> {
+        &self.ws_guide_actions_input
+    }
+
+    pub fn ws_guide_hint_input(&self) -> &Entity<InputState> {
+        &self.ws_guide_hint_input
+    }
+
+    pub fn ws_guide_require_approval(&self) -> bool {
+        self.ws_guide_require_approval
+    }
+
+    pub fn toggle_ws_guide_require_approval(&mut self, cx: &mut Context<Self>) {
+        self.ws_guide_require_approval = !self.ws_guide_require_approval;
+        cx.notify();
+    }
+
+    pub fn update_global_delegation_routes(
+        &mut self,
+        routes: workbench_core::context::GlobalDelegationRoutes,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot.global_delegation_routes = routes.clone();
+        let _ = crate::dispatch_settings_command(UiCommand::SaveGlobalDelegationRoutes { routes }, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已保存委派默认路线（下次派工生效）",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn save_global_delegation_models_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let exec_model = {
+            let raw = self.delegate_exec_model_input.read(cx).value().trim().to_string();
+            (!raw.is_empty()).then_some(raw)
+        };
+        let review_model = {
+            let raw = self.delegate_review_model_input.read(cx).value().trim().to_string();
+            (!raw.is_empty()).then_some(raw)
+        };
+        let mut routes = self.snapshot.global_delegation_routes.clone();
+        routes.execute.model_id = exec_model;
+        routes.review.model_id = review_model;
+        self.update_global_delegation_routes(routes, cx);
+    }
+
+    pub fn toggle_workspace_context_drawer(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_context_workspace_id.as_deref() == Some(project_id.as_str()) {
+            self.expanded_context_workspace_id = None;
+            cx.notify();
+            return;
+        }
+        self.expanded_context_workspace_id = Some(project_id.clone());
+        let existing_conv = self
+            .snapshot
+            .project_contexts
+            .get(&project_id)
+            .map(|c| c.profile.conventions_text.clone())
+            .unwrap_or_default();
+        self.ws_conventions_textarea
+            .update(cx, |ta, cx| ta.set_value(existing_conv, window, cx));
+        let _ = crate::dispatch_settings_command(
+            UiCommand::LoadProjectContext { project_id },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn save_workspace_context_conventions(
+        &mut self,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let conventions_text = self.ws_conventions_textarea.read(cx).value().to_string();
+        if let Err(err) = workbench_core::context::ensure_no_managed_secret(
+            &conventions_text,
+            workbench_core::context::SecretSurface::ProjectConventions,
+        ) {
+            self.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
+            return;
+        }
+        if conventions_text.trim().len() > workbench_core::context::MAX_PROJECT_CONVENTIONS_BYTES {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                format!(
+                    "项目约定超出 {} B 上限，请精简后再保存",
+                    workbench_core::context::MAX_PROJECT_CONVENTIONS_BYTES
+                ),
+                cx,
+            );
+            return;
+        }
+        let delegation_override = self
+            .snapshot
+            .project_contexts
+            .get(&project_id)
+            .map(|c| c.profile.delegation_override.clone())
+            .unwrap_or_default();
+        let _ = crate::dispatch_settings_command(
+            UiCommand::SaveProjectContextProfile {
+                project_id,
+                conventions_text,
+                delegation_override,
+            },
+            cx,
+        );
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "项目约定已保存（新会话及下一轮同步生效）",
+            cx,
+        );
+    }
+
+    pub fn toggle_workspace_delegation_override(
+        &mut self,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (conventions_text, mut ov) = self
+            .snapshot
+            .project_contexts
+            .get(&project_id)
+            .map(|c| {
+                (
+                    c.profile.conventions_text.clone(),
+                    c.profile.delegation_override.clone(),
+                )
+            })
+            .unwrap_or_default();
+        ov.override_delegation_routes = !ov.override_delegation_routes;
+        if ov.override_delegation_routes && ov.execute.is_none() {
+            ov.execute = Some(self.snapshot.global_delegation_routes.execute.clone());
+        }
+        let _ = crate::dispatch_settings_command(
+            UiCommand::SaveProjectContextProfile {
+                project_id,
+                conventions_text,
+                delegation_override: ov,
+            },
+            cx,
+        );
+    }
+
+    pub fn set_workspace_override_execute_harness(
+        &mut self,
+        project_id: String,
+        harness: HarnessKind,
+        cx: &mut Context<Self>,
+    ) {
+        let (conventions_text, mut ov) = self
+            .snapshot
+            .project_contexts
+            .get(&project_id)
+            .map(|c| {
+                (
+                    c.profile.conventions_text.clone(),
+                    c.profile.delegation_override.clone(),
+                )
+            })
+            .unwrap_or_default();
+        ov.override_delegation_routes = true;
+        let spec = ov.execute.get_or_insert_with(Default::default);
+        if spec.harness != Some(harness) {
+            spec.harness = Some(harness);
+            spec.model_id = None;
+            spec.thinking_level = None;
+        }
+        let _ = crate::dispatch_settings_command(
+            UiCommand::SaveProjectContextProfile {
+                project_id,
+                conventions_text,
+                delegation_override: ov,
+            },
+            cx,
+        );
+    }
+
+    pub fn submit_workspace_credential_guide(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let alias = self.ws_guide_alias_input.read(cx).value().trim().to_string();
+        let purpose = self.ws_guide_purpose_input.read(cx).value().trim().to_string();
+        let actions_raw = self.ws_guide_actions_input.read(cx).value().trim().to_string();
+        let usage_hint = self.ws_guide_hint_input.read(cx).value().trim().to_string();
+        if alias.is_empty() || purpose.is_empty() {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "请填写凭据别名与用途说明（禁止录入明文密钥）",
+                cx,
+            );
+            return;
+        }
+        for field in [&alias, &purpose, &actions_raw, &usage_hint] {
+            if let Err(err) = workbench_core::context::ensure_no_managed_secret(
+                field,
+                workbench_core::context::SecretSurface::CredentialGuide,
+            ) {
+                self.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
+                return;
+            }
+        }
+        let allowed_actions: Vec<String> = actions_raw
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let _ = crate::dispatch_settings_command(
+            UiCommand::UpsertProjectCredentialGuide {
+                project_id,
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval: self.ws_guide_require_approval,
+            },
+            cx,
+        );
+        self.ws_guide_alias_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_purpose_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_actions_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_hint_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "凭据用途卡已保存（仅元数据，待下一轮同步）",
+            cx,
+        );
+    }
+
+    pub fn revoke_workspace_credential_guide(
+        &mut self,
+        project_id: String,
+        guide_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = crate::dispatch_settings_command(
+            UiCommand::RevokeProjectCredentialGuide {
+                guide_id,
+                project_id,
+            },
+            cx,
+        );
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已撤销凭据用途卡（待下一轮同步，已发出的历史会话建议新开生效）",
+            cx,
+        );
     }
 
     pub fn tpl_editing_original_name(&self) -> Option<&str> {
@@ -1208,6 +1565,14 @@ impl SettingsWindow {
         }
         if outcome.failed_mcp_bridge_submit {
             self.mcp_port_guard.on_submit_failed();
+        }
+        if let Some(loaded_pid) = outcome.loaded_project_context_id
+            && self.expanded_context_workspace_id.as_deref() == Some(loaded_pid.as_str())
+            && let Some(ctx_state) = self.snapshot.project_contexts.get(&loaded_pid)
+        {
+            let text = ctx_state.profile.conventions_text.clone();
+            self.ws_conventions_textarea
+                .update(cx, |ta, cx| ta.set_value(text, window, cx));
         }
         if let Some(next_relay) = outcome.relay_url_update
             && let Some(synced) = self.relay_url_guard.on_external_update(next_relay).cloned()

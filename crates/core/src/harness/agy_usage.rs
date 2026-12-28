@@ -1902,6 +1902,129 @@ pub(crate) fn apply_cost_estimate(
     snap.unpriced_models = cost.unpriced_models;
 }
 
+/// Zero-write read-only probe for Agy native compaction/checkpoint step watermarks (`WO-160`).
+///
+/// Inspects `<home>/.gemini/antigravity-cli/brain/<sid>/.system_generated/logs/transcript.jsonl`
+/// (and/or a private temp snapshot of `conversations/<sid>.db` when present) without ever
+/// creating `-shm` or writing inside `~/.gemini/antigravity-cli/`.
+///
+/// Returns:
+/// - `Ok(Some(step))`: highest observed native compaction/checkpoint step index.
+/// - `Ok(None)`: native state is readable and currently contains no compaction checkpoints.
+/// - `Err(reason)`: native Agy storage is missing/unreadable; caller should degrade honestly to
+///   `ContextObservabilityMode::OpaqueConservative`.
+pub fn probe_agy_max_compaction_step(
+    native_home: Option<&Path>,
+    conversation_id: &str,
+) -> Result<Option<i64>, String> {
+    let sid = conversation_id.trim();
+    if sid.is_empty() || !is_valid_native_session_id(sid) {
+        return Err("invalid agy native conversation_id".to_string());
+    }
+    let home = resolve_agy_home(native_home)
+        .ok_or_else(|| "unable to resolve agy native home directory".to_string())?;
+    let base = home.join(".gemini").join("antigravity-cli");
+    let transcript_path = base
+        .join("brain")
+        .join(sid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let conv_db_path = base.join("conversations").join(format!("{sid}.db"));
+
+    let mut max_step: Option<i64> = None;
+    let mut readable_any = false;
+
+    if transcript_path.is_file() {
+        let meta = std::fs::metadata(&transcript_path)
+            .map_err(|err| format!("stat agy transcript: {err}"))?;
+        if meta.len() > MAX_TRANSCRIPT_BYTES {
+            return Err("agy transcript exceeds safe read bound".to_string());
+        }
+        let f = File::open(&transcript_path).map_err(|err| format!("open agy transcript: {err}"))?;
+        readable_any = true;
+        let mut reader = BufReader::new(f);
+        let mut buf = Vec::new();
+        let mut step_idx = 0_i64;
+        for _ in 0..MAX_TRANSCRIPT_STEPS {
+            buf.clear();
+            let n = reader
+                .by_ref()
+                .take(MAX_TRANSCRIPT_LINE_BYTES as u64)
+                .read_until(b'\n', &mut buf)
+                .map_err(|err| format!("read agy transcript: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            if let Ok(line_str) = std::str::from_utf8(&buf)
+                && let Ok(val) = serde_json::from_str::<Value>(line_str.trim())
+            {
+                let ty = val.get("type").and_then(Value::as_str).unwrap_or_default();
+                let is_compaction = ty.eq_ignore_ascii_case("CHECKPOINT")
+                    || ty.eq_ignore_ascii_case("COMPACTION")
+                    || ty.eq_ignore_ascii_case("CONTEXT_COMPACTION")
+                    || ty.eq_ignore_ascii_case("CONVERSATION_CHECKPOINT");
+                if is_compaction {
+                    let s = val
+                        .get("step_index")
+                        .or_else(|| val.get("stepIndex"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(step_idx);
+                    max_step = Some(max_step.map_or(s, |prev| prev.max(s)));
+                }
+            }
+            step_idx += 1;
+        }
+    }
+
+    if conv_db_path.is_file() {
+        let meta = std::fs::metadata(&conv_db_path)
+            .map_err(|err| format!("stat agy conversation db: {err}"))?;
+        if meta.len() <= MAX_NATIVE_DB_BYTES {
+            let tmp_dir = tempfile::Builder::new()
+                .prefix("p4d-agy-step-")
+                .tempdir()
+                .map_err(|err| format!("create agy temp dir: {err}"))?;
+            let dst_db = tmp_dir.path().join("conv.db");
+            std::fs::copy(&conv_db_path, &dst_db)
+                .map_err(|err| format!("copy agy conv db: {err}"))?;
+            let wal_src = PathBuf::from(format!("{}-wal", conv_db_path.to_string_lossy()));
+            if wal_src.is_file()
+                && std::fs::metadata(&wal_src).is_ok_and(|m| m.len() <= MAX_NATIVE_WAL_BYTES)
+            {
+                let _ = std::fs::copy(&wal_src, tmp_dir.path().join("conv.db-wal"));
+            }
+            if let Ok(conn) = Connection::open_with_flags(
+                &dst_db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                readable_any = true;
+                // Best-effort check for checkpoint/compaction step column in `checkpoints` or `steps` tables.
+                for query in [
+                    "SELECT MAX(step_index) FROM checkpoints",
+                    "SELECT MAX(step_index) FROM steps WHERE LOWER(type) LIKE '%checkpoint%' OR LOWER(type) LIKE '%compact%'",
+                ] {
+                    if let Ok(Some(step)) = conn
+                        .query_row(query, [], |row| row.get::<_, Option<i64>>(0))
+                        .optional()
+                        .map(|opt| opt.flatten())
+                    {
+                        max_step = Some(max_step.map_or(step, |prev| prev.max(step)));
+                    }
+                }
+            }
+        }
+    }
+
+    if !readable_any {
+        return Err(format!(
+            "agy native storage for '{sid}' not found or unreadable under {}",
+            base.display()
+        ));
+    }
+    Ok(max_step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

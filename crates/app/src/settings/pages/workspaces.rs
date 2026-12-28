@@ -2,8 +2,9 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::input::Input;
+use gpui_component::input::{Input, Textarea};
 use gpui_kit_assets::IconName;
+use workbench_core::context::MAX_PROJECT_CONVENTIONS_BYTES;
 use workbench_core::model::{
     HarnessKind, WorkspaceProject, WorktreePolicy, is_uncategorized_workspace_id,
 };
@@ -55,6 +56,7 @@ pub fn render_page(
         ))
         .child(render_workspaces_list_section(
             theme,
+            window_view,
             &snap.workspaces,
             snap.active_workspace_id.as_deref(),
             &snap.project_default_harnesses,
@@ -164,6 +166,7 @@ fn render_add_workspace_section(
 #[allow(clippy::too_many_arguments)]
 fn render_workspaces_list_section(
     theme: &GpuiTheme,
+    window_view: &SettingsWindow,
     workspaces: &[WorkspaceProject],
     main_active_id: Option<&str>,
     default_harnesses: &std::collections::BTreeMap<String, HarnessKind>,
@@ -195,6 +198,7 @@ fn render_workspaces_list_section(
         let shared_record = shared_workspaces.iter().find(|sw| sw.project_id == ws.id);
         section = section.child(render_workspace_inspector_row(
             theme,
+            window_view,
             idx,
             ws,
             is_main_active,
@@ -212,6 +216,7 @@ fn render_workspaces_list_section(
 #[allow(clippy::too_many_arguments)]
 fn render_workspace_inspector_row(
     theme: &GpuiTheme,
+    window_view: &SettingsWindow,
     idx: usize,
     ws: &WorkspaceProject,
     is_main_active: bool,
@@ -222,6 +227,9 @@ fn render_workspace_inspector_row(
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let is_uncategorized = is_uncategorized_workspace_id(&ws.id);
+    let context_drawer_open =
+        !is_uncategorized && window_view.expanded_context_workspace_id() == Some(ws.id.as_str());
+    let ws_id_ctx_toggle = ws.id.clone();
     let is_shared = shared_record.is_some_and(|r| r.enabled);
     let existing_shared_id = shared_record.map(|r| r.shared_workspace_id.clone());
     let copy_key = format!("settings-ws-shared-id-{}", ws.id);
@@ -547,6 +555,61 @@ fn render_workspace_inspector_row(
                             row.child(
                                 div()
                                     .id(SharedString::from(format!(
+                                        "settings-ws-toggle-context-{idx}"
+                                    )))
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_chip)
+                                    .bg(if context_drawer_open {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.inset
+                                    })
+                                    .border_1()
+                                    .border_color(if context_drawer_open {
+                                        theme.brand.opacity(0.45)
+                                    } else {
+                                        theme.line
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_workspace_context_drawer(
+                                            ws_id_ctx_toggle.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::ShieldCheck.path())
+                                            .size(px(12.))
+                                            .text_color(if context_drawer_open {
+                                                theme.brand
+                                            } else {
+                                                theme.text_muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(if context_drawer_open {
+                                                theme.brand
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child("上下文与凭证"),
+                                    ),
+                            )
+                        })
+                        .when(!is_uncategorized, |row| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!(
                                         "settings-ws-toggle-shared-{idx}"
                                     )))
                                     .h(px(26.))
@@ -652,6 +715,360 @@ fn render_workspace_inspector_row(
                                 }))
                             },
                         )),
+                ),
+        )
+        .when(context_drawer_open, |row| {
+            row.child(render_workspace_context_drawer(theme, window_view, idx, &ws.id, cx))
+        })
+}
+
+fn render_workspace_context_drawer(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    idx: usize,
+    project_id: &str,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let ctx_state = window_view.snapshot().project_contexts.get(project_id);
+    let override_enabled = ctx_state
+        .map(|c| c.profile.delegation_override.override_delegation_routes)
+        .unwrap_or(false);
+    let override_exec_harness = ctx_state
+        .and_then(|c| c.profile.delegation_override.execute.as_ref())
+        .and_then(|s| s.harness)
+        .unwrap_or(HarnessKind::Codex);
+    let guides = ctx_state
+        .map(|c| c.credential_guides.clone())
+        .unwrap_or_default();
+    let conv_bytes = window_view
+        .ws_conventions_textarea()
+        .read(cx)
+        .value()
+        .trim()
+        .len();
+    let conv_over = conv_bytes > MAX_PROJECT_CONVENTIONS_BYTES;
+    let require_approval = window_view.ws_guide_require_approval();
+
+    let pid_save = project_id.to_string();
+    let pid_ov = project_id.to_string();
+    let pid_guide = project_id.to_string();
+
+    div()
+        .id(SharedString::from(format!("settings-ws-context-drawer-{idx}")))
+        .mt(px(4.))
+        .p(px(12.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line_strong)
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        // 1. Project conventions short rules (<= 2048 B, secret-scanned)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("项目上下文短约定"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(if conv_over {
+                                    theme.signal_error_ink
+                                } else {
+                                    theme.text_faint
+                                })
+                                .child(format!("{conv_bytes} / {MAX_PROJECT_CONVENTIONS_BYTES} B")),
+                        ),
+                )
+                .child(
+                    Textarea::new(window_view.ws_conventions_textarea())
+                        .text_size(px(theme.typo.ui_size)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("仅存放规范与约束，自动拦截明文凭据；修改后待下一轮同步（新会话冻结生效）"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("settings-ws-save-conv-{idx}")))
+                                .h(theme.space_control_h)
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(theme.brand)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_workspace_context_conventions(pid_save.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.brand_fg)
+                                        .child("保存约定"),
+                                ),
+                        ),
+                ),
+        )
+        // 2. Per-project delegation override toggle
+        .child(
+            div()
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    render_choice_pill(
+                        SharedString::from(format!("settings-ws-override-del-{idx}")),
+                        if override_enabled {
+                            "✓ 覆盖全局委派路线"
+                        } else {
+                            "覆盖全局委派路线（未启用）"
+                        },
+                        override_enabled,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_workspace_delegation_override(pid_ov.clone(), cx);
+                    })),
+                )
+                .when(override_enabled, |bar| {
+                    let pid_h = project_id.to_string();
+                    bar.child(
+                        render_segmented_tray(theme).children(
+                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(h_i, h)| {
+                                    let pid_btn = pid_h.clone();
+                                    render_choice_pill(
+                                        SharedString::from(format!(
+                                            "settings-ws-ov-harness-{idx}-{h_i}"
+                                        )),
+                                        h.label(),
+                                        override_exec_harness == h,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_workspace_override_execute_harness(
+                                            pid_btn.clone(),
+                                            h,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                        ),
+                    )
+                }),
+        )
+        // 3. Metadata-only credential usage guide cards (ZERO plaintext secret fields!)
+        .child(
+            div()
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("凭证用途卡（仅元数据指引，严禁录入明文密钥）"),
+                )
+                .children(guides.into_iter().enumerate().map(|(g_idx, g)| {
+                    let pid_rev = project_id.to_string();
+                    let gid_rev = g.guide_id.clone();
+                    div()
+                        .id(SharedString::from(format!("settings-ws-guide-{idx}-{g_idx}")))
+                        .p(px(8.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(format!(
+                                            "{}{}",
+                                            g.alias,
+                                            if g.require_approval { " · 需审批" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .child(format!("用途：{} · {}", g.purpose, g.usage_hint)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-ws-guide-revoke-{idx}-{g_idx}"
+                                )))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.revoke_workspace_credential_guide(
+                                        pid_rev.clone(),
+                                        gid_rev.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.signal_error_ink)
+                                        .child("撤销"),
+                                ),
+                        )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Input::new(window_view.ws_guide_alias_input())
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Input::new(window_view.ws_guide_purpose_input())
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Input::new(window_view.ws_guide_actions_input())
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Input::new(window_view.ws_guide_hint_input())
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    render_choice_pill(
+                                        SharedString::from(format!(
+                                            "settings-ws-guide-approval-{idx}"
+                                        )),
+                                        if require_approval {
+                                            "✓ 调用前需用户审批"
+                                        } else {
+                                            "免审批指引"
+                                        },
+                                        require_approval,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_ws_guide_require_approval(cx);
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-guide-add-{idx}"
+                                        )))
+                                        .h(theme.space_control_h)
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.submit_workspace_credential_guide(
+                                                pid_guide.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text)
+                                                .child("新增用途卡"),
+                                        ),
+                                ),
+                        ),
                 ),
         )
 }

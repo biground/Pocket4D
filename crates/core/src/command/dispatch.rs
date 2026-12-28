@@ -59,75 +59,89 @@ impl CoreWorker {
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
-        // WO-125 / WO-126: inject the one-shot post-compaction workspace fact snapshot or
-        // seamless relay handover brief into the next outgoing prompt (never into `/compact`
-        // itself), consuming it immediately on use.
-        let harness_prompt = if !Self::is_compact_slash_prompt(&harness_prompt)
-            && self.has_harness_factory(effective_harness)
-            && let Some(snapshot) = self.take_pending_fact_snapshot_for_dispatch(
-                &submitted_thread.id,
-                self.is_long_session_enabled_for_thread(&submitted_thread.id),
-            )
-        {
-            if harness_prompt.trim().is_empty() {
-                snapshot
-            } else {
-                format!("{snapshot}\n\n{harness_prompt}")
-            }
-        } else {
-            harness_prompt
-        };
+        // WO-160: Context envelope assembly, pinned facts, handoff Band 0, and relay excerpts
+        // are deferred strictly to each engine's final send point (never consumed prematurely here).
         let effective_model_id = model_id
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
             .or_else(|| submitted_thread.model_id.clone());
         let effective_thinking_level = thinking_level.or(submitted_thread.thinking_level);
-        if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
-            let queued_prompt = QueuedCodexPrompt {
-                thread: submitted_thread.clone(),
-                content: harness_prompt,
-                prediction,
-                images,
-                model_id: effective_model_id,
-                thinking_level: effective_thinking_level,
-                submitted_at: Instant::now(),
-            };
-            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
-                PromptEnqueueAction::DispatchNow(prompt) => {
-                    self.dispatch_codex_prompt(
-                        &prompt.thread,
-                        &prompt.content,
-                        prompt.images,
-                        prompt.model_id,
-                        prompt.thinking_level,
-                        prompt.submitted_at,
-                        prompt.prediction,
-                    );
-                }
-                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                    let waiting_state = ThreadRunState::Running {
-                        action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
-                    };
-                    let metrics = submitted_thread.turn_metrics.clone();
-                    let _ = self.db.update_thread_state_and_metrics(
-                        &submitted_thread.id,
-                        &waiting_state,
-                        &metrics,
+        if effective_harness == HarnessKind::Codex {
+            let codex_role = match self.try_codex_role_for_thread(&submitted_thread.id) {
+                Ok(role) => role,
+                Err(reason) => {
+                    self.finalize_local_preflight_failure(
+                        &submitted_thread,
+                        None,
+                        "CodexSubmitPrompt",
+                        &reason,
+                        true,
                         now,
                     );
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: submitted_thread.id,
-                        state: waiting_state,
-                        turn_metrics: metrics,
-                    });
-                    self.emit_reclaim_report(
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        format!(
-                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
-                        ),
-                    );
+                    return;
                 }
+            };
+            if self.has_codex_factory_for_role(codex_role) {
+                let queued_prompt = QueuedCodexPrompt {
+                    thread: submitted_thread.clone(),
+                    content: harness_prompt,
+                    prediction,
+                    images,
+                    model_id: effective_model_id,
+                    thinking_level: effective_thinking_level,
+                    submitted_at: Instant::now(),
+                };
+                match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+                    PromptEnqueueAction::DispatchNow(prompt) => {
+                        self.dispatch_codex_prompt(
+                            &prompt.thread,
+                            &prompt.content,
+                            prompt.images,
+                            prompt.model_id,
+                            prompt.thinking_level,
+                            prompt.submitted_at,
+                            prompt.prediction,
+                        );
+                    }
+                    PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                        let waiting_state = ThreadRunState::Running {
+                            action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
+                        };
+                        let metrics = submitted_thread.turn_metrics.clone();
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &submitted_thread.id,
+                            &waiting_state,
+                            &metrics,
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: submitted_thread.id,
+                            state: waiting_state,
+                            turn_metrics: metrics,
+                        });
+                        self.emit_reclaim_report(
+                            ReclaimPhase::Reclaiming,
+                            Vec::new(),
+                            format!(
+                                "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+            if codex_role == CodexClientRole::ReadOnlyReview {
+                let reason =
+                    "readonly_isolation_unverified: 独立只读验收 Codex 客户端未配置（禁止回落普通客户端）";
+                self.finalize_local_preflight_failure(
+                    &submitted_thread,
+                    None,
+                    "CodexSubmitPrompt",
+                    reason,
+                    true,
+                    now,
+                );
+                return;
             }
         } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
             let queued_prompt = QueuedPiPrompt {
@@ -333,15 +347,20 @@ impl CoreWorker {
             .resolve_interaction(&thread_id, &interaction_id, action, now)
         {
             Ok(Some((updated_thread, resolution))) => {
-                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
-                    && let Some(ref client) = self.codex_client
-                {
-                    let reply = pending.request.build_response(&resolution);
-                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
-                        self.emit(CoreEvent::Error {
-                            operation: op.to_string(),
-                            message: format!("写回 Codex 双向请求响应失败：{}", err.message),
-                        });
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id) {
+                    let role = self
+                        .context_runtime
+                        .pending_server_request_roles
+                        .remove(&interaction_id)
+                        .unwrap_or(CodexClientRole::Standard);
+                    if let Some(client) = self.codex_client_for_role(role) {
+                        let reply = pending.request.build_response(&resolution);
+                        if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("写回 Codex 双向请求响应失败：{}", err.message),
+                            });
+                        }
                     }
                 }
                 if let Some(pending) = self.pending_pi_interactions.remove(&interaction_id) {
@@ -389,10 +408,15 @@ impl CoreWorker {
             }
             Ok(None) => {
                 // Already resolved or settled; ensure no stale pending slot remains and never send twice.
-                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
-                    && let Some(ref client) = self.codex_client
-                {
-                    client.cancel_pending_server_request(&pending.request_key);
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id) {
+                    let role = self
+                        .context_runtime
+                        .pending_server_request_roles
+                        .remove(&interaction_id)
+                        .unwrap_or(CodexClientRole::Standard);
+                    if let Some(client) = self.codex_client_for_role(role) {
+                        client.cancel_pending_server_request(&pending.request_key);
+                    }
                 }
                 let _ = self.pending_pi_interactions.remove(&interaction_id);
                 let _ = self.pending_agy_interactions.remove(&interaction_id);
@@ -405,7 +429,7 @@ impl CoreWorker {
     }
 
     pub(super) fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
-        let text = clean_harness_text(&text);
+        let text = crate::context::sanitize_diagnostic_log_text(&clean_harness_text(&text));
         if text.trim().is_empty() {
             return;
         }
@@ -438,7 +462,7 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         request_next_prompts: bool,
         now: i64,
-    ) {
+    ) -> bool {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
@@ -465,7 +489,7 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message: "已归档会话仅支持查看，请先取消归档再继续对话".to_string(),
             });
-            return;
+            return false;
         }
 
         // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
@@ -479,7 +503,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: reason,
                 });
-                return;
+                return false;
             }
             let existing_meta = thread_id
                 .as_deref()
@@ -552,7 +576,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: err.message,
                 });
-                return;
+                return false;
             }
         }
 
@@ -594,6 +618,20 @@ impl CoreWorker {
                         )
                     })
             });
+        // WO-160 (§3.4(1), P2-2): Pre-persistence 4096 B pinned-fact budget preflight so an
+        // oversized context set is refused cleanly BEFORE mutating `transcript_items`.
+        if let Err(reason) = self.preflight_context_budget_before_persist(
+            &workspace_id,
+            thread_id.as_deref(),
+            &content,
+            None,
+        ) {
+            self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: reason,
+            });
+            return false;
+        }
         match self.db.submit_prompt_with_attachments(
             &workspace_id,
             thread_id.as_deref(),
@@ -675,11 +713,15 @@ impl CoreWorker {
                     prediction,
                     now,
                 );
+                true
             }
-            Err(err) => self.emit(CoreEvent::Error {
-                operation: op.to_string(),
-                message: err.to_string(),
-            }),
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: op.to_string(),
+                    message: err.to_string(),
+                });
+                false
+            }
         }
     }
 
@@ -1077,6 +1119,8 @@ impl CoreWorker {
                             cwd: None,
                             session_file: None,
                             append_system_prompt: None,
+                            extension_paths: Vec::new(),
+                            skill_paths: Vec::new(),
                             env: Vec::new(),
                         };
                         match factory(&req) {
@@ -1356,6 +1400,25 @@ impl CoreWorker {
                     });
                     return;
                 }
+                match self.try_codex_role_for_thread(&thread.id) {
+                    Ok(CodexClientRole::ReadOnlyReview)
+                        if normalized_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
+                    {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式".to_string(),
+                        });
+                        return;
+                    }
+                    Err(reason) => {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: reason,
+                        });
+                        return;
+                    }
+                    Ok(_) => {}
+                }
                 if let Err(err) = self.db.update_thread_permission_mode(
                     &thread.id,
                     Some(&normalized_mode),
@@ -1487,6 +1550,9 @@ impl CoreWorker {
                         snap.quota_backcalc_samples = self.shared.current_quota_backcalc_samples();
                     }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
+                    if let Ok(routes) = self.db.get_global_delegation_routes() {
+                        self.emit(CoreEvent::GlobalDelegationRoutesUpdated(routes));
+                    }
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
                 .map_err(|e| e.to_string()),
@@ -1511,40 +1577,66 @@ impl CoreWorker {
                     Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
                 })
                 .map_err(|e| e.to_string()),
-            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => match self
-                .db
-                .remove_workspace_migrate_to_uncategorized(&project_id, now)
-            {
-                Err(e) => Err(e.to_string()),
-                Ok((migrated_threads, projects)) => {
-                    self.remote_watch_subscribers.retain(|tid, _| {
-                        self.db
-                            .get_thread_metadata(tid, now)
-                            .ok()
-                            .flatten()
-                            .and_then(|meta| {
-                                self.db
-                                    .resolve_authorized_shared_workspace_for_project(
-                                        &meta.workspace_id,
-                                    )
-                                    .ok()
-                                    .flatten()
-                            })
-                            .is_some()
-                    });
-                    self.db
-                        .list_shared_workspaces(false)
-                        .map(|shared_workspaces| {
-                            Some(CoreEvent::WorkspaceRemoved {
-                                project_id,
-                                migrated_threads,
-                                projects,
-                                shared_workspaces,
-                            })
-                        })
-                        .map_err(|e| e.to_string())
+            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => {
+                // WO-160 (R3-P1-02 / R4-P1-01): Step 0 BEFORE SQLite commit — invalidate disk
+                // Pi sidecars and reclaim active Pi subprocesses under `project_id`, and collect
+                // affected Codex threads so we detach stale native threads immediately after.
+                let affected_threads: Vec<(String, HarnessKind, Option<String>)> = self
+                    .db
+                    .list_threads_for_workspace(&project_id)
+                    .unwrap_or_default();
+                for (tid, harness, _) in &affected_threads {
+                    if *harness == HarnessKind::Pi {
+                        self.invalidate_active_pi_sidecar_step0(tid, &project_id, now);
+                        if self.pi_clients.contains_key(tid) {
+                            self.shutdown_pi_session_for_relay(tid, now);
+                        }
+                    }
                 }
-            },
+                match self
+                    .db
+                    .remove_workspace_migrate_to_uncategorized(&project_id, now)
+                {
+                    Err(e) => Err(e.to_string()),
+                    Ok((migrated_threads, projects)) => {
+                        let data_dir = self.context_data_dir();
+                        for (tid, harness, native_sid) in &affected_threads {
+                            let _ = crate::context::remove_pi_sidecar_files_for_thread(&data_dir, tid);
+                            if *harness == HarnessKind::Codex
+                                && let Some(sid) = native_sid
+                            {
+                                self.attached_native_threads.remove(sid);
+                            }
+                        }
+                        self.remote_watch_subscribers.retain(|tid, _| {
+                            self.db
+                                .get_thread_metadata(tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|meta| {
+                                    self.db
+                                        .resolve_authorized_shared_workspace_for_project(
+                                            &meta.workspace_id,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                })
+                                .is_some()
+                        });
+                        self.db
+                            .list_shared_workspaces(false)
+                            .map(|shared_workspaces| {
+                                Some(CoreEvent::WorkspaceRemoved {
+                                    project_id,
+                                    migrated_threads,
+                                    projects,
+                                    shared_workspaces,
+                                })
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                }
+            }
             UiCommand::SetProjectWorktreePolicy { project_id, policy } => self
                 .db
                 .set_project_worktree_policy(&project_id, policy, now)
@@ -2577,6 +2669,7 @@ impl CoreWorker {
                             && meta.harness == HarnessKind::Codex
                         {
                             let _ = self.best_effort_codex_rename_thread(
+                                &thread_id,
                                 meta.native_session_id.as_deref(),
                                 &final_title,
                             );
@@ -2693,6 +2786,7 @@ impl CoreWorker {
                     for meta in &restored_threads {
                         if meta.harness == HarnessKind::Codex {
                             let _ = self.best_effort_codex_unarchive_thread(
+                                &meta.id,
                                 meta.native_session_id.as_deref(),
                             );
                         }
@@ -2791,6 +2885,21 @@ impl CoreWorker {
                         });
                     }
                 };
+                let mut known_receipts_by_key: HashMap<(&'static str, String), HashSet<String>> =
+                    HashMap::new();
+                for item in &items {
+                    let ext_id = item.external_session_id.trim();
+                    if !ext_id.is_empty()
+                        && let Ok(Some(local_tid)) = self
+                            .db
+                            .find_thread_id_by_harness_and_native_session(item.harness, ext_id)
+                        && let Ok(receipts) = self.db.list_known_receipt_ids_for_thread(&local_tid)
+                        && !receipts.is_empty()
+                    {
+                        known_receipts_by_key
+                            .insert((item.harness.code(), ext_id.to_string()), receipts);
+                    }
+                }
                 self.local_session_workers.retain(|h| !h.is_finished());
                 self.next_local_import_batch_id = self.next_local_import_batch_id.saturating_add(1);
                 let batch_id = self.next_local_import_batch_id;
@@ -2809,9 +2918,12 @@ impl CoreWorker {
                                 if !key.1.is_empty() && existing_map.contains_key(&key) {
                                     LocalSessionPreparedItem::Duplicate
                                 } else {
-                                    match crate::harness::local_sessions::load_local_session_transcript(
+                                    let known = known_receipts_by_key
+                                        .get(&(item.harness.code(), key.1.clone()));
+                                    match crate::harness::local_sessions::load_local_session_transcript_with_known_receipts(
                                         &item,
                                         roots.as_ref(),
+                                        known,
                                     ) {
                                         Ok(transcript_items) => {
                                             LocalSessionPreparedItem::Ready(item, transcript_items)
@@ -2933,6 +3045,197 @@ impl CoreWorker {
                 self.sync_scheduled_tasks_with_os(now);
                 Ok(None)
             }
+            UiCommand::LoadGlobalDelegationRoutes => self
+                .db
+                .get_global_delegation_routes()
+                .map(|routes| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
+                .map_err(|e| e.to_string()),
+            UiCommand::SaveGlobalDelegationRoutes { routes } => self
+                .db
+                .set_global_delegation_routes(&routes, now)
+                .map(|()| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadProjectContext { project_id } => {
+                self.build_project_context_event(&project_id, now).map(Some)
+            }
+            UiCommand::SaveProjectContextProfile {
+                project_id,
+                conventions_text,
+                delegation_override,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                // WO-160 (P1-3): Step 0 BEFORE SQLite commit — invalidate active Pi sidecars
+                // under `project_id` so concurrent compaction cannot project stale conventions.
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
+                self.db
+                    .upsert_project_conventions(&project_id, &conventions_text, now)
+                    .map_err(|e| e.to_string())?;
+                self.db
+                    .set_project_delegation_override(&project_id, &delegation_override, now)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
+                self.build_project_context_event(&project_id, now).map(Some)
+            })(),
+            UiCommand::UpsertProjectCredentialGuide {
+                project_id,
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
+                self.db
+                    .upsert_project_credential_guide(
+                        &project_id,
+                        &alias,
+                        &purpose,
+                        &allowed_actions,
+                        &usage_hint,
+                        require_approval,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
+                self.build_project_context_event(&project_id, now).map(Some)
+            })(),
+            UiCommand::RevokeProjectCredentialGuide {
+                guide_id,
+                project_id,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let affected_pi = self.invalidate_pi_sidecars_for_project_step0(&project_id, now);
+                self.db
+                    .revoke_project_credential_guide(&guide_id, now)
+                    .map_err(|e| e.to_string())?;
+                self.refresh_live_pi_sidecars_after_tx(&affected_pi, &project_id, now);
+                self.build_project_context_event(&project_id, now).map(Some)
+            })(),
+            UiCommand::LoadThreadContextInspector { thread_id } => self
+                .build_thread_context_inspector_snapshot(&thread_id, now)
+                .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap))),
+            UiCommand::AddPinnedFact {
+                scope_kind,
+                thread_id,
+                project_id,
+                fact_kind,
+                content,
+                source_item_id,
+                source_item_seq,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) = match scope_kind {
+                    crate::context::FactScopeKind::Thread => {
+                        if let Some(tid) = thread_id.as_deref()
+                            && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                            && meta.harness == HarnessKind::Pi
+                        {
+                            self.invalidate_active_pi_sidecar_step0(tid, &meta.workspace_id, now);
+                            (vec![tid.to_string()], Some(meta.workspace_id))
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                    crate::context::FactScopeKind::Project => {
+                        if let Some(pid) = project_id.as_deref() {
+                            (
+                                self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                                Some(pid.to_string()),
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                };
+                self.db
+                    .add_pinned_fact(
+                        scope_kind,
+                        thread_id.as_deref(),
+                        project_id.as_deref(),
+                        fact_kind,
+                        &content,
+                        source_item_id.as_deref(),
+                        source_item_seq,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref pid) = step0_pid {
+                    self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                }
+                if let Some(tid) = thread_id.as_deref() {
+                    self.build_thread_context_inspector_snapshot(tid, now)
+                        .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
+                } else if let Some(pid) = project_id.as_deref() {
+                    self.build_project_context_event(pid, now).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })(),
+            UiCommand::RevokePinnedFact {
+                fact_id,
+                thread_id,
+                project_id,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                // WO-160 (R3-P1-02 / P1-3): Step 0 BEFORE SQLite commit — inspect the fact's scope
+                // and atomically invalidate affected active Pi sidecars on disk first so zero-IPC
+                // extension can NEVER project a revoked fact during or after the revocation window!
+                let existing_fact = self.db.get_pinned_fact(&fact_id).ok().flatten();
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) =
+                    if let Some(ref existing) = existing_fact {
+                        match existing.scope_kind {
+                            crate::context::FactScopeKind::Thread => {
+                                if let Some(tid) = existing.thread_id.as_deref()
+                                    && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                                    && meta.harness == HarnessKind::Pi
+                                {
+                                    self.invalidate_active_pi_sidecar_step0(
+                                        tid,
+                                        &meta.workspace_id,
+                                        now,
+                                    );
+                                    (vec![tid.to_string()], Some(meta.workspace_id))
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                            crate::context::FactScopeKind::Project => {
+                                if let Some(pid) = existing.project_id.as_deref() {
+                                    (
+                                        self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                                        Some(pid.to_string()),
+                                    )
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                        }
+                    } else if let Some(tid) = thread_id.as_deref()
+                        && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                        && meta.harness == HarnessKind::Pi
+                    {
+                        self.invalidate_active_pi_sidecar_step0(tid, &meta.workspace_id, now);
+                        (vec![tid.to_string()], Some(meta.workspace_id))
+                    } else if let Some(pid) = project_id.as_deref() {
+                        (
+                            self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                            Some(pid.to_string()),
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
+                let revoked = self
+                    .db
+                    .revoke_pinned_fact(&fact_id, now)
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref pid) = step0_pid {
+                    self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                }
+                if let Some(tid) = thread_id.as_deref().or(revoked.thread_id.as_deref()) {
+                    self.build_thread_context_inspector_snapshot(tid, now)
+                        .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
+                } else if let Some(pid) = project_id.as_deref().or(revoked.project_id.as_deref()) {
+                    self.build_project_context_event(pid, now).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })(),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -2968,6 +3271,99 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn build_project_context_event(
+        &self,
+        project_id: &str,
+        now: i64,
+    ) -> Result<CoreEvent, String> {
+        let profile = self
+            .db
+            .get_project_context_profile(project_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| crate::store::ProjectContextProfileRecord {
+                project_id: project_id.to_string(),
+                conventions_text: String::new(),
+                conventions_revision: 0,
+                project_facts_revision: 0,
+                guides_revision: 0,
+                worktree_policy_revision: 0,
+                delegation_override: crate::context::ProjectDelegationOverride::default(),
+                updated_at_ms: now,
+            });
+        let credential_guides = self
+            .db
+            .list_project_credential_guides(project_id, false)
+            .map_err(|e| e.to_string())?;
+        let project_facts = self
+            .db
+            .list_pinned_facts_for_project(project_id, true)
+            .map_err(|e| e.to_string())?;
+        Ok(CoreEvent::ProjectContextLoaded {
+            project_id: project_id.to_string(),
+            profile,
+            credential_guides,
+            project_facts,
+        })
+    }
+
+    pub(super) fn build_thread_context_inspector_snapshot(
+        &self,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<ThreadContextInspectorSnapshot, String> {
+        let meta = self
+            .db
+            .get_thread_metadata(thread_id, now)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("thread '{thread_id}' not found"))?;
+        let ctx_state = self
+            .db
+            .get_thread_context_state(thread_id)
+            .map_err(|e| e.to_string())?;
+        let cap = self
+            .db
+            .get_thread_capability_profile(thread_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(crate::context::CapabilityProfile::Standard);
+        let eff = self
+            .db
+            .compute_effective_context_set_for_thread(thread_id, Vec::new())
+            .map_err(|e| e.to_string())?;
+        let rendered = crate::context::render_dynamic_context_block(
+            &eff,
+            crate::context::MAX_PINNED_FACTS_BYTES,
+        );
+        let active_facts_bytes = match rendered {
+            crate::context::FactBlockRenderOutcome::Empty => 0,
+            crate::context::FactBlockRenderOutcome::Rendered { byte_len, .. } => byte_len,
+            crate::context::FactBlockRenderOutcome::Overflow { actual_bytes, .. } => actual_bytes,
+        };
+        Ok(ThreadContextInspectorSnapshot {
+            thread_id: thread_id.to_string(),
+            workspace_id: meta.workspace_id,
+            harness: meta.harness,
+            capability_profile: cap,
+            agy_billing_provenance: ctx_state
+                .as_ref()
+                .map(|s| s.agy_billing_provenance)
+                .unwrap_or(crate::store::AgyBillingProvenance::DefaultAgentClean),
+            compaction_generation: ctx_state.as_ref().map_or(0, |s| s.compaction_generation),
+            delivery_status: ctx_state
+                .as_ref()
+                .map(|s| s.delivery_status)
+                .unwrap_or(crate::store::ContextDeliveryStatus::Pending),
+            frozen_prefix_hash: ctx_state
+                .as_ref()
+                .and_then(|s| s.frozen_prefix_hash.clone()),
+            delivered_effective_digest: ctx_state
+                .as_ref()
+                .and_then(|s| s.delivered_effective_digest.clone()),
+            active_facts: eff.active_facts,
+            active_facts_bytes,
+            max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
+        })
+    }
+
     pub(super) fn stop_thread_turn_with_reason(
         &mut self,
         thread_id: &str,
@@ -2979,6 +3375,15 @@ impl CoreWorker {
             .filter(|s| !s.is_empty())
             .unwrap_or("目标会话已主动中止");
         self.thread_mailbox.pause_pending(thread_id);
+        // WO-160 (P1-10): Active cancellation of a review thread (even before `CodexThreadPrepared`
+        // completes!) MUST immediately finalize its pending verification as `unchecked`.
+        let _ = self
+            .db
+            .finalize_pending_verification_unchecked_for_review_thread(
+                thread_id,
+                &format!("验收回合被主动取消（{effective_reason}），终裁 unchecked"),
+                now,
+            );
         self.record_delegation_terminal_for_child(
             thread_id,
             DelegationPhase::Cancelled,
@@ -3090,9 +3495,15 @@ impl CoreWorker {
             .filter(|(_, p)| p.local_thread_id == thread_id)
             .map(|(iid, _)| iid.clone())
             .collect();
+        let fallback_role = self.codex_role_for_thread(thread_id);
         for interaction_id in &pending_ids {
+            let req_role = self
+                .context_runtime
+                .pending_server_request_roles
+                .remove(interaction_id)
+                .unwrap_or(fallback_role);
             if let Some(pending) = self.pending_server_requests.remove(interaction_id)
-                && let Some(ref client) = self.codex_client
+                && let Some(client) = self.codex_client_for_role(req_role)
             {
                 let _ = client.reply_server_request(
                     &pending.request_key,
@@ -3188,6 +3599,18 @@ impl CoreWorker {
             || active_agy_turn.is_some()
             || !settled.is_empty()
             || removed_queued > 0;
+        if force_stop || self.context_runtime.in_flight_receipts.contains_key(thread_id) {
+            // WO-160 (R3-P1-01): Active StopTurn permanently cancels any in-flight receipt and
+            // pending handoff carrier (clearing persisted `pending_non_fact_body` /
+            // `pending_replay_user_input_json` without creating a new `staged` receipt) while
+            // preserving Watch wake recovery back to retryable `PendingDelivery`.
+            self.settle_in_flight_receipt_with_kind(
+                thread_id,
+                context_sync::InFlightReceiptSettlementKind::ExplicitCancel,
+                now,
+            );
+            let _ = self.revert_in_flight_watch_wake_to_pending(thread_id, effective_reason, now);
+        }
         self.finish_stopped_turn(thread_id, force_stop, None, now);
         // WO-B: Deliver a real Cancelled terminal settlement to any watching parent(s)
         // instead of silently dropping armed watches when a target thread is explicitly stopped.
@@ -3228,6 +3651,9 @@ impl CoreWorker {
                         thread_id: thread_id.clone(),
                         native_session_file: Some(session_file),
                     });
+                }
+                if let Ok(inspector) = self.build_thread_context_inspector_snapshot(&thread_id, now) {
+                    self.emit(CoreEvent::ThreadContextInspectorLoaded(inspector));
                 }
                 if thread.harness == HarnessKind::Agy
                     && let Some(confirmed_mode) = self

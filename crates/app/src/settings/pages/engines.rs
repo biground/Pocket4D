@@ -4,6 +4,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_kit_assets::IconName;
+use workbench_core::context::DelegationReviewMode;
 use workbench_core::model::{HarnessKind, ThinkingLevel};
 use workbench_core::theme::SignalPriority;
 
@@ -120,6 +121,7 @@ pub fn render_page(
             )),
         )
         .child(render_default_approval_mode_section(theme, cx))
+        .child(render_delegation_routes_section(theme, window_view, cx))
         .child(render_new_session_default_model_card(theme, window_view, cx))
         .child(engine_cards)
         .child(render_slash_template_manager_card(theme, window_view, cx))
@@ -240,6 +242,331 @@ fn render_default_approval_mode_section(
                 ),
         )
     })
+}
+
+fn render_delegation_routes_section(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let routes = window_view.snapshot().global_delegation_routes.clone();
+    let exec_harness = routes.execute.harness.unwrap_or(HarnessKind::Codex);
+    let exec_thinking = routes.execute.thinking_level;
+    let review_mode = routes.review_mode;
+    let review_thinking = routes.review.thinking_level;
+    let require_distinct = routes.require_distinct_review_model;
+
+    let routes_for_exec_h = routes.clone();
+    let routes_for_exec_t = routes.clone();
+    let routes_for_rev_mode = routes.clone();
+    let routes_for_rev_t = routes.clone();
+    let routes_for_distinct = routes.clone();
+
+    let thinking_choices: &[(Option<ThinkingLevel>, &str)] = &[
+        (None, "自动"),
+        (Some(ThinkingLevel::Low), "低"),
+        (Some(ThinkingLevel::Medium), "中"),
+        (Some(ThinkingLevel::High), "高"),
+        (Some(ThinkingLevel::XHigh), "极高"),
+        (Some(ThinkingLevel::Max), "最大"),
+    ];
+
+    render_inspector_section(
+        theme,
+        "委派默认路线（执行 / 验收）",
+        Some("控制 p4d-cli delegate start 省略参数时的默认目标 · 下次派工生效"),
+    )
+    // Row 1: Execute Route
+    .child(render_inspector_row(
+        theme,
+        "执行模型（--route execute）",
+        Some(SharedString::from("下次派工生效；切换引擎时自动清空下层不兼容模型")),
+        render_segmented_tray(theme).children(
+            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, harness)| {
+                    let next_base = routes_for_exec_h.clone();
+                    render_choice_pill(
+                        ("settings-delegate-exec-harness", idx),
+                        harness.label(),
+                        exec_harness == harness,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut next = next_base.clone();
+                        if next.execute.harness != Some(harness) {
+                            next.execute.harness = Some(harness);
+                            next.execute.model_id = None;
+                            next.execute.thinking_level = None;
+                        }
+                        this.update_global_delegation_routes(next, cx);
+                    }))
+                }),
+        ),
+        false,
+    ))
+    .child(
+        div()
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child("执行模型"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                Input::new(window_view.delegate_exec_model_input())
+                                    .text_size(px(theme.typo.ui_size)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-delegate-save-models")
+                            .h(theme.space_control_h)
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_global_delegation_models_from_inputs(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text)
+                                    .child("保存模型"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child("执行思考"),
+                    )
+                    .children(thinking_choices.iter().enumerate().map(|(idx, &(lvl, label))| {
+                        let next_base = routes_for_exec_t.clone();
+                        render_choice_pill(
+                            ("settings-delegate-exec-thinking", idx),
+                            label,
+                            exec_thinking == lvl,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = next_base.clone();
+                            next.execute.thinking_level = lvl;
+                            this.update_global_delegation_routes(next, cx);
+                        }))
+                    })),
+            ),
+    )
+    // Row 2: Review Route
+    .child(render_inspector_row(
+        theme,
+        "验收模式（--route review）",
+        Some(SharedString::from(match review_mode {
+            DelegationReviewMode::Manual => "本人确认：拒绝自动派发验收子会话，由用户直接验收",
+            DelegationReviewMode::IndependentReadOnly => {
+                "独立只读会话：仅 Codex 支持不可升级强只读沙箱隔离（Pi / agy 暂不可选）"
+            }
+        })),
+        render_segmented_tray(theme)
+            .child({
+                let next_base = routes_for_rev_mode.clone();
+                render_choice_pill(
+                    "settings-delegate-review-manual",
+                    "本人确认",
+                    review_mode == DelegationReviewMode::Manual,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut next = next_base.clone();
+                    next.review_mode = DelegationReviewMode::Manual;
+                    this.update_global_delegation_routes(next, cx);
+                }))
+            })
+            .child({
+                let next_base = routes_for_rev_mode;
+                render_choice_pill(
+                    "settings-delegate-review-readonly",
+                    "独立只读会话",
+                    review_mode == DelegationReviewMode::IndependentReadOnly,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut next = next_base.clone();
+                    next.review_mode = DelegationReviewMode::IndependentReadOnly;
+                    next.review.harness = Some(HarnessKind::Codex);
+                    this.update_global_delegation_routes(next, cx);
+                }))
+            }),
+        review_mode == DelegationReviewMode::Manual,
+    ))
+    .when(
+        review_mode == DelegationReviewMode::IndependentReadOnly,
+        |sec| {
+            sec.child(
+                div()
+                    .pt(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .flex_shrink_0()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("验收引擎"),
+                            )
+                            .child(
+                                render_choice_pill(
+                                    "settings-delegate-rev-codex",
+                                    "Codex（强只读）",
+                                    true,
+                                    theme,
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-delegate-rev-unsupported")
+                                    .px(px(8.))
+                                    .h(px(26.))
+                                    .rounded(theme.r_chip)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_faint)
+                                            .child("Pi / agy 暂不支持不可升级只读隔离"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .flex_shrink_0()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("验收模型"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        Input::new(window_view.delegate_review_model_input())
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .w(px(72.))
+                                            .flex_shrink_0()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child("验收思考"),
+                                    )
+                                    .children(thinking_choices.iter().enumerate().map(
+                                        |(idx, &(lvl, label))| {
+                                            let next_base = routes_for_rev_t.clone();
+                                            render_choice_pill(
+                                                ("settings-delegate-rev-thinking", idx),
+                                                label,
+                                                review_thinking == lvl,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = next_base.clone();
+                                                next.review.thinking_level = lvl;
+                                                this.update_global_delegation_routes(next, cx);
+                                            }))
+                                        },
+                                    )),
+                            )
+                            .child(
+                                render_choice_pill(
+                                    "settings-delegate-require-distinct-model",
+                                    if require_distinct {
+                                        "✓ 要求与执行不同模型"
+                                    } else {
+                                        "允许与执行同模型"
+                                    },
+                                    require_distinct,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut next = routes_for_distinct.clone();
+                                    next.require_distinct_review_model = !require_distinct;
+                                    this.update_global_delegation_routes(next, cx);
+                                })),
+                            ),
+                    ),
+            )
+        },
+    )
 }
 
 fn render_new_session_default_model_card(

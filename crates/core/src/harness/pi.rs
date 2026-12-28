@@ -143,12 +143,36 @@ impl PiLaunchConfig {
     }
 
     /// Appends `--append-system-prompt <prompt>` when `prompt` is non-empty (`WO-031`).
+    /// Accepts either raw text or a `.md` file path (Pi 1.9.0 reads file paths natively, `WO-160`).
     pub fn with_append_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         let prompt = prompt.into();
         let trimmed = prompt.trim();
         if !trimmed.is_empty() {
             self.args.push("--append-system-prompt".to_string());
             self.args.push(trimmed.to_string());
+        }
+        self
+    }
+
+    /// Appends `--extension <path>` to load a managed Pi extension (e.g. `p4d-context-guard.mjs`, `WO-160`).
+    pub fn with_extension(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let s = path.to_string_lossy().into_owned();
+        if !s.trim().is_empty() {
+            self.args.push("--extension".to_string());
+            self.args.push(s);
+        }
+        self
+    }
+
+    /// Appends `--skill <path>` for isolated test skill injection (production uses single-dir
+    /// `~/.agents/skills/p4d-delegation/SKILL.md` auto-discovered by Pi with zero collision, `WO-160`).
+    pub fn with_skill(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let s = path.to_string_lossy().into_owned();
+        if !s.trim().is_empty() {
+            self.args.push("--skill".to_string());
+            self.args.push(s);
         }
         self
     }
@@ -1529,6 +1553,13 @@ pub fn is_pi_fork_unsupported_error(err: &HarnessError) -> bool {
         || lower.contains("unsupported")
 }
 
+/// Result returned by Pi `prompt` (`WO-160`), surfacing `disposition` (`started`/`queued`/`handled`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiPromptResult {
+    pub disposition: Option<String>,
+    pub raw: Value,
+}
+
 /// Result returned by Pi `steer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PiSteerResult {
@@ -1908,6 +1939,7 @@ pub enum PiEvent {
         error_message: Option<String>,
         tokens_before: Option<u64>,
         estimated_tokens_after: Option<u64>,
+        will_retry: bool,
     },
     /// Turn-level boundary emitted on `turn_end` carrying optional non-zero usage tokens (`P-03`, `WO-152`).
     TurnEnd {
@@ -2795,7 +2827,15 @@ impl PiClient {
 
     /// Reads the live session entry tree (`get_entries`).
     pub fn get_entries(&self) -> Result<PiSessionHistory, HarnessError> {
-        let data = self.request("get_entries", serde_json::Map::new(), DEFAULT_RPC_TIMEOUT)?;
+        self.get_entries_with_timeout(DEFAULT_RPC_TIMEOUT)
+    }
+
+    /// Reads the live session entry tree (`get_entries`) with an explicit timeout bound.
+    pub fn get_entries_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<PiSessionHistory, HarnessError> {
+        let data = self.request("get_entries", serde_json::Map::new(), timeout)?;
         let entries = data
             .get("entries")
             .and_then(Value::as_array)
@@ -2879,6 +2919,17 @@ impl PiClient {
         message: &str,
         images: &[PiImageContent],
     ) -> Result<(), HarnessError> {
+        let _ = self.prompt_with_images_detailed(message, images)?;
+        Ok(())
+    }
+
+    /// Starts a new prompt turn (`prompt`) returning the parsed `disposition` (`started`/`queued`/`handled`)
+    /// so callers only confirm delivery receipts when the turn actually started (`WO-160`).
+    pub fn prompt_with_images_detailed(
+        &self,
+        message: &str,
+        images: &[PiImageContent],
+    ) -> Result<PiPromptResult, HarnessError> {
         if message.trim().is_empty() && images.is_empty() {
             return Err(HarnessError::new("Pi prompt 不能为空（既无正文也无图片附件）"));
         }
@@ -2891,8 +2942,25 @@ impl PiClient {
             );
         }
         self.bump_revision();
-        let _ = self.request("prompt", payload, DEFAULT_RPC_TIMEOUT)?;
-        Ok(())
+        let data = self.request("prompt", payload, DEFAULT_RPC_TIMEOUT)?;
+        let disposition = str_field(&data, "disposition");
+        Ok(PiPromptResult {
+            disposition,
+            raw: data,
+        })
+    }
+
+    /// Triggers native Pi session compaction via the dedicated `compact` RPC (`WO-160`).
+    pub fn compact(&self, custom_instructions: Option<&str>) -> Result<Value, HarnessError> {
+        let mut payload = serde_json::Map::new();
+        if let Some(instr) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert(
+                "customInstructions".to_string(),
+                Value::String(instr.to_string()),
+            );
+        }
+        self.bump_revision();
+        self.request("compact", payload, Duration::from_secs(60))
     }
 
     /// Injects a steering message into an active turn (`steer`).
@@ -3909,6 +3977,11 @@ fn handle_inbound_frame(
                         .or_else(|| u64_field(&value, "estimated_tokens_after"))
                         .or_else(|| u64_field(&value, "tokensAfter"))
                 });
+            let will_retry = value
+                .get("willRetry")
+                .or_else(|| value.get("will_retry"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             push_event(
                 event_tx,
                 PiEvent::CompactionCompleted {
@@ -3917,6 +3990,7 @@ fn handle_inbound_frame(
                     error_message,
                     tokens_before,
                     estimated_tokens_after,
+                    will_retry,
                 },
             );
         }
@@ -5106,9 +5180,29 @@ rl.on('line', (raw) => {
         respond(id, 'prompt', false, 'prompt failed: ' + frame.message);
         break;
       }
-      respond(id, 'prompt', true, {});
-      runScenario(String(frame.message || ''));
+      respond(id, 'prompt', true, { disposition: process.env.FAKE_PI_PROMPT_DISPOSITION || 'started' });
+      if ((process.env.FAKE_PI_PROMPT_DISPOSITION || 'started') === 'started') {
+        runScenario(String(frame.message || ''));
+      }
       break;
+    case 'compact': {
+      const compactId = 'ent-compact-' + (entries.length + 1);
+      writeFrame({ type: 'compaction_start', reason: 'rpc_compact' });
+      appendEntry({
+        type: 'compaction',
+        id: compactId,
+        parentId: leafId,
+        summary: 'Pi native RPC compaction completed',
+      });
+      respond(id, 'compact', true, { id: compactId, summary: 'Pi native RPC compaction completed' });
+      writeFrame({
+        type: 'compaction_end',
+        result: { id: compactId, summary: 'Pi native RPC compaction completed', tokensBefore: 90000, estimatedTokensAfter: 12000 },
+        aborted: false,
+        willRetry: false,
+      });
+      break;
+    }
     case 'steer':
       respond(id, 'steer', true, { disposition: 'queued', message: frame.message });
       break;

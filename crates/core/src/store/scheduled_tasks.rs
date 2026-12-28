@@ -16,6 +16,43 @@ use super::{StoreError, WorkbenchDb, next_unique_id};
 
 const DEFAULT_RECENT_RUNS_PER_TASK: usize = 12;
 
+/// Enforces `SecretSurface::ScheduledTask` scanning on all persisted user-supplied scheduled task
+/// fields (`WO-160`, P1-5), blocking both third-party API keys/PEMs and active host control tokens.
+fn validate_scheduled_task_no_secrets(draft: &ScheduledTaskDraft) -> Result<(), StoreError> {
+    let env_tokens: Vec<String> = [
+        "P4D_SESSION_TOKEN",
+        "SB_SESSION_TOKEN",
+        "WORKBENCH_SESSION_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .filter(|v| !v.trim().is_empty())
+    .collect();
+    let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
+    let check = |field: &str| -> Result<(), StoreError> {
+        crate::context::ensure_no_managed_secret_with_live_tokens(
+            field,
+            crate::context::SecretSurface::ScheduledTask,
+            &token_refs,
+        )
+        .map_err(|err| StoreError::InvalidInput(err.to_string()))
+    };
+    check(&draft.name)?;
+    check(&draft.prompt)?;
+    if let Some(ref model) = draft.model_id {
+        check(model)?;
+    }
+    if let Some(ref mode) = draft.permission_mode {
+        check(mode)?;
+    }
+    for fb in &draft.fallback_models {
+        if let Some(ref model) = fb.model_id {
+            check(model)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTaskRecord> {
     let harness_code: String = row.get(4)?;
     let thinking_code: Option<String> = row.get(6)?;
@@ -182,6 +219,7 @@ impl WorkbenchDb {
         tz_offset_minutes: i32,
     ) -> Result<ScheduledTaskRecord, StoreError> {
         let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        validate_scheduled_task_no_secrets(&clean)?;
         let ws_exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
             params![clean.workspace_id],
@@ -323,6 +361,7 @@ impl WorkbenchDb {
         tz_offset_minutes: i32,
     ) -> Result<ScheduledTaskRecord, StoreError> {
         let clean = draft.normalized().map_err(StoreError::InvalidInput)?;
+        validate_scheduled_task_no_secrets(&clean)?;
         let ws_exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
             params![clean.workspace_id],
@@ -500,6 +539,10 @@ impl WorkbenchDb {
         sync_error: Option<&str>,
         synced_at_ms: i64,
     ) -> Result<bool, StoreError> {
+        let clean_sync_error = sync_error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::context::sanitize_diagnostic_log_text);
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET os_scheduler_backend = ?1,
@@ -512,7 +555,7 @@ impl WorkbenchDb {
                 backend.code(),
                 os_task_id,
                 sync_state.code(),
-                sync_error,
+                clean_sync_error.as_deref(),
                 synced_at_ms,
                 task_id,
             ],
@@ -634,14 +677,16 @@ impl WorkbenchDb {
             return Ok(task.map(|t| (t, run)));
         }
 
+        // WO-160 (P1-12): Sanitize persisted scheduled run error & result summaries through the
+        // unified secret/PEM/live-token redaction pipeline before SQLite persistence.
         let clean_err = error_summary
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(crate::context::sanitize_diagnostic_log_text);
         let clean_res = result_summary
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(crate::context::sanitize_diagnostic_log_text);
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -893,9 +938,9 @@ impl WorkbenchDb {
     where
         F: Fn(u32) -> bool,
     {
-        let running_rows: Vec<(String, String, Option<u32>)> = {
+        let running_rows: Vec<(String, String, Option<u32>, Option<String>)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT run_id, task_id, owner_pid
+                "SELECT run_id, task_id, owner_pid, thread_id
                  FROM scheduled_task_runs
                  WHERE status = 'running'",
             )?;
@@ -905,6 +950,7 @@ impl WorkbenchDb {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     pid_raw.and_then(|p| u32::try_from(p).ok()),
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })?;
             let mut list = Vec::new();
@@ -918,7 +964,7 @@ impl WorkbenchDb {
         }
         let tz = local_tz_offset_minutes_at(now_ms);
         let mut updated = 0usize;
-        for (run_id, task_id, owner_pid) in running_rows {
+        for (run_id, task_id, owner_pid, thread_id) in running_rows {
             // Preserve runs owned by another currently alive process (e.g. headless p4d-cli).
             if let Some(pid) = owner_pid
                 && pid != 0
@@ -926,6 +972,25 @@ impl WorkbenchDb {
                 && is_pid_alive(pid)
             {
                 continue;
+            }
+            // WO-160 (R4-P1-02): Do NOT prematurely settle scheduled runs to Failed when the
+            // execution thread has an unreconciled `dispatched`/`unknown` receipt awaiting native
+            // readback reconciliation.
+            if let Some(ref tid) = thread_id {
+                let has_unknown_receipt: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM fact_delivery_receipts
+                            WHERE thread_id = ?1 AND state IN ('dispatched', 'unknown')
+                         )",
+                        params![tid],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if has_unknown_receipt {
+                    continue;
+                }
             }
             let next_run = self
                 .get_scheduled_task(&task_id)?
@@ -1461,7 +1526,7 @@ mod tests {
         {
             let mut db = WorkbenchDb::open(&db_path).expect("migrate v21 -> v22");
             assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-            assert_eq!(CURRENT_SCHEMA_VERSION, 22);
+            assert!(CURRENT_SCHEMA_VERSION >= 22);
 
             // Legacy v21 row & run must be 100% preserved with default v22 fallback fields.
             let legacy = db

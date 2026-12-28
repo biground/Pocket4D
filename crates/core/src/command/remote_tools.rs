@@ -33,6 +33,8 @@ impl CoreWorker {
             SessionControlCommand::ThreadWatch => "thread_watch",
             SessionControlCommand::ThreadStatus
             | SessionControlCommand::ThreadWatches
+            | SessionControlCommand::BriefRead
+            | SessionControlCommand::ReviewSubmitVerdict
             | SessionControlCommand::ScheduleTrigger
             | SessionControlCommand::ScheduleCreate
             | SessionControlCommand::ScheduleUpdate
@@ -126,7 +128,40 @@ impl CoreWorker {
     ) {
         match tool {
             "delegate_start" => {
-                // Step 1: Register locally (`Registered`) with `(caller_principal, request_id)` + `payload_hash`.
+                // WO-160 (R2-P1-05): Zero-residue pre-DB 501 gate! Before touching SQLite
+                // `delegation_requests`, reject remote `route == review`, `brief_id`, or
+                // `execution_delegation_id` unless the remote peer negotiated `FEATURE_DELEGATION_ROUTES_V1`.
+                let requests_v23_remote_route = arguments
+                    .get("route")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("review"))
+                    || arguments
+                        .get("brief_id")
+                        .or_else(|| arguments.get("brief"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || arguments
+                        .get("execution_delegation_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                if requests_v23_remote_route {
+                    self.send_remote_tool_reply(
+                        reply_target,
+                        CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                            "ok": false,
+                            "status_code": 501,
+                            "error": "remote_capability_unsupported",
+                            "message": format!(
+                                "远端 Peer 未协商能力标志 '{}'，暂不支持跨主机独立验收/Brief 委派（已前置拒绝且未写入任何委派记录）",
+                                crate::peer::FEATURE_DELEGATION_ROUTES_V1
+                            ),
+                            "caller_thread_id": caller.thread_id,
+                        })),
+                    );
+                    return;
+                }
+
+                // Step 1: Register locally (`Registered`) with `(caller_principal, request_id)` + two-hash idempotency.
                 let base_resp = execute_dynamic_tool_call(
                     &mut self.db,
                     caller,
@@ -224,19 +259,42 @@ impl CoreWorker {
                         return;
                     }
                 };
-                let prompt = arguments
-                    .get("prompt")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let (model_id, thinking_level) = parse_delegate_model_and_thinking(arguments)
-                    .unwrap_or((None, None));
+                // WO-160 (R2-P1-05): Consume frozen `resolved_execution_snapshot_json` exclusively
+                // instead of re-parsing raw caller arguments so remote delegation uses the exact
+                // resolved harness/model/thinking/prompt snapshot persisted in SQLite!
+                let frozen_snapshot = local_rec
+                    .resolved_execution_snapshot_json
+                    .as_deref()
+                    .and_then(|raw| {
+                        serde_json::from_str::<crate::context::ResolvedExecutionSnapshot>(raw).ok()
+                    });
+                let (prompt, model_id, thinking_level, harness) = match frozen_snapshot {
+                    Some(snap) => (
+                        snap.effective_prompt,
+                        snap.model_id,
+                        snap.thinking_level,
+                        snap.harness,
+                    ),
+                    None => (
+                        arguments
+                            .get("prompt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        local_rec.requested_model_id.clone(),
+                        local_rec
+                            .requested_thinking_level
+                            .as_deref()
+                            .and_then(ThinkingLevel::from_code),
+                        local_rec.harness,
+                    ),
+                };
 
                 let rpc_params = RemoteDelegateStartParams {
                     request_id: local_rec.request_id.clone(),
                     payload_hash: Some(local_rec.payload_hash.clone()),
                     shared_workspace_id: local_rec.workspace_id.clone(),
-                    harness: local_rec.harness,
+                    harness,
                     prompt,
                     parent_thread_id: Some(caller.thread_id.clone()),
                     model_id,

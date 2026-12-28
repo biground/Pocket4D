@@ -1050,6 +1050,10 @@ pub struct ScheduleEndpointFile {
     pub token: String,
     pub db_path: String,
     pub started_at_ms: i64,
+    /// SQLite schema version spoken by the hosting desktop instance (`WO-160`).
+    /// Legacy v22 instances omit this field (`None`, treated as `<= 22`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
 }
 
 /// Resolves the sibling `schedule-endpoint.json` path next to `db_path`.

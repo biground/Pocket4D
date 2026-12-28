@@ -200,7 +200,7 @@ impl CoreWorker {
                 "Pi 空闲回收正在进行中，等待旧进程完全退出后再操作",
             ));
         }
-        let Some(ref factory) = self.pi_factory else {
+        let Some(factory) = self.pi_factory.clone() else {
             return Err(HarnessError::new("Pi RPC 适配器未启用"));
         };
         let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
@@ -250,13 +250,53 @@ impl CoreWorker {
                 .or(Some(i.header.id.as_str()))
         });
 
-        let session_env = self.build_session_control_env(local_tid, HarnessKind::Pi);
-        let instructions = self.build_session_instructions_for_thread(local_tid, workspace_id);
+        let mut session_env = self.build_session_control_env(local_tid, HarnessKind::Pi);
+        // WO-160 (T-05): Materialize content-addressed frozen static prefix `.md` file for Pi's
+        // `--append-system-prompt <file>` (survives Windows `.cmd` shims verbatim, excludes mutable
+        // guides & pinned facts). Production never passes duplicate `--skill` (single `~/.agents/skills/`).
+        let (frozen_prefix_rec, frozen_prefix_path) = self
+            .materialize_frozen_prefix_file_for_pi(local_tid, workspace_id, now)
+            .map_err(HarnessError::new)?;
+        let _ = self.db.bind_thread_frozen_prefix(
+            local_tid,
+            Some(&frozen_prefix_rec.prefix_hash),
+            expected_session_id,
+            None,
+            now,
+        );
+        let mut extension_paths = Vec::new();
+        if let Some((ext_path, native_epoch, sidecar_path_opt)) = self
+            .reconcile_pi_sidecar_before_launch(
+                local_tid,
+                workspace_id,
+                expected_session_id,
+                None,
+                now,
+            )
+        {
+            extension_paths.push(ext_path);
+            if let Some(sidecar_path) = sidecar_path_opt {
+                session_env.push((
+                    crate::context::pi_extension::ENV_P4D_CONTEXT_SIDECAR_PATH.to_string(),
+                    sidecar_path.to_string_lossy().into_owned(),
+                ));
+            }
+            session_env.push((
+                crate::context::pi_extension::ENV_P4D_CONTEXT_THREAD_ID.to_string(),
+                local_tid.to_string(),
+            ));
+            session_env.push((
+                crate::context::pi_extension::ENV_P4D_CONTEXT_NATIVE_EPOCH.to_string(),
+                native_epoch.to_string(),
+            ));
+        }
         let req = PiSessionLaunchRequest {
             local_thread_id: local_tid.to_string(),
             cwd: cwd_str.as_deref().map(PathBuf::from),
             session_file: pre_inspection.as_ref().map(|(p, _)| p.clone()),
-            append_system_prompt: Some(instructions),
+            append_system_prompt: Some(frozen_prefix_path.to_string_lossy().into_owned()),
+            extension_paths,
+            skill_paths: Vec::new(),
             env: session_env,
         };
         let mut client = match factory(&req) {
@@ -467,6 +507,34 @@ impl CoreWorker {
             native_file.as_deref(),
             now,
         );
+        // WO-160 (R3-P1-01): Reconcile active-branch Pi compaction entries directly from the
+        // on-disk JSONL v3 session file (zero extra RPC) so initial attach silently watermarks
+        // pre-existing compactions while cold-resume catches up any unseen compactions.
+        if let Some(ref sf) = native_file
+            && let Ok(plan) = crate::harness::pi::read_pi_active_branch(std::path::Path::new(sf))
+        {
+            let ctx_state = self.db.ensure_thread_context_state(local_tid, now).ok();
+            let is_initial_attach_without_baseline = !is_cold_resume
+                && ctx_state.as_ref().is_none_or(|st| {
+                    st.delivered_effective_digest.is_none() && st.compaction_generation == 0
+                });
+            let (compaction_ids, leaf_id) =
+                extract_pi_active_branch_compaction_ids_from_plan(&plan);
+            let _ = self.db.reconcile_pi_active_branch_compactions(
+                local_tid,
+                &compaction_ids,
+                leaf_id.as_deref(),
+                is_initial_attach_without_baseline,
+                now,
+            );
+            let _ = self.reconcile_pi_sidecar_before_launch(
+                local_tid,
+                workspace_id,
+                native_sid.as_deref(),
+                leaf_id.as_deref(),
+                now,
+            );
+        }
         let _ = self.db.append_journal_event(
             Some(local_tid),
             "pi.session.bound",
@@ -682,8 +750,7 @@ impl CoreWorker {
             return;
         }
 
-        let effective_content =
-            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+        let effective_content = content.to_string();
 
         // If Pi already has an active turn on this thread, inject via `steer`.
         if self.active_pi_turns.contains_key(&thread.id)
@@ -755,7 +822,7 @@ impl CoreWorker {
         let explicit_thinking = thinking_level;
 
         let mut config_events = PiConfigEvents::default();
-        let setup_res: Result<Option<String>, (HarnessError, bool)> = (|| {
+        let setup_res: Result<(Option<String>, String, Option<String>), (HarnessError, bool)> = (|| {
             let ensured = self
                 .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
                 .map_err(|err| (err, false))?;
@@ -826,23 +893,94 @@ impl CoreWorker {
                     .map_err(|err| (err, false))?;
             }
             let _ = (ensured.resumed_session_id, ensured.resume_latency_ms);
+            let live_sid = self
+                .db
+                .get_thread_metadata(&thread.id, now)
+                .ok()
+                .flatten()
+                .and_then(|m| m.native_session_id)
+                .unwrap_or_default();
+            if !live_sid.trim().is_empty() {
+                let _ = self.db.bind_thread_frozen_prefix(
+                    &thread.id,
+                    None,
+                    Some(&live_sid),
+                    None,
+                    now,
+                );
+            }
+            // WO-160: Final send-point envelope assembly + write-before-wire `staged -> dispatched`.
+            let prepared_wire = self
+                .prepare_final_wire_payload_and_stage_receipt(
+                    thread,
+                    &effective_content,
+                    (!live_sid.trim().is_empty()).then_some(live_sid.as_str()),
+                    None,
+                    now,
+                )
+                .map_err(|reason| (HarnessError::new(reason), false))?;
+            let final_pi_images = if let Some(rec_imgs) = prepared_wire.recovered_images {
+                let merged = merge_recovered_images(Some(rec_imgs), images);
+                if !merged.is_empty() {
+                    validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                        .map_err(|err| (err, false))?;
+                }
+                encode_validated_images_base64(self.db.attachments_dir(), &merged)
+                    .map_err(|err| (err, false))?
+                    .into_iter()
+                    .map(|(mime_type, data_base64)| PiImageContent {
+                        mime_type,
+                        data_base64,
+                    })
+                    .collect()
+            } else {
+                pi_images
+            };
+            self.mark_receipt_dispatched_before_wire(
+                &thread.id,
+                prepared_wire.staged_receipt,
+                (!live_sid.trim().is_empty()).then_some(live_sid.as_str()),
+                None,
+                None,
+                now,
+            )
+            .map_err(|reason| (HarnessError::new(reason), false))?;
+            let client = self
+                .pi_clients
+                .get(&thread.id)
+                .ok_or_else(|| (HarnessError::new("Pi 会话进程未就绪"), false))?;
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
             let wire_prompt = prediction
                 .as_ref()
-                .map(|req| req.wire_prompt(&effective_content));
-            client
-                .prompt_with_images(
-                    wire_prompt.as_deref().unwrap_or(&effective_content),
-                    &pi_images,
+                .map(|req| req.wire_prompt(&prepared_wire.wire_content));
+            let prompt_res = client
+                .prompt_with_images_detailed(
+                    wire_prompt.as_deref().unwrap_or(&prepared_wire.wire_content),
+                    &final_pi_images,
                 )
                 .map_err(|err| (err, true))?;
-            Ok(effective_model)
+            Ok((effective_model, live_sid, prompt_res.disposition))
         })();
 
         match setup_res {
-            Ok(effective_model) => {
+            Ok((effective_model, live_sid, disposition)) => {
+                // WO-160 (T-05): Only confirm receipt when Pi actually started the turn
+                // (`disposition` is `None` or `"started"`); `queued`/`handled` keeps receipt pending!
+                let started_now = disposition
+                    .as_deref()
+                    .is_none_or(|d| d.eq_ignore_ascii_case("started"));
+                if started_now {
+                    self.confirm_in_flight_receipt_on_accept(
+                        &thread.id,
+                        &thread.workspace_id,
+                        None,
+                        (!live_sid.trim().is_empty()).then_some(live_sid.as_str()),
+                        None,
+                        now,
+                    );
+                }
                 self.touch_pi_activity(&thread.id);
                 self.record_child_turn_activity(&thread.id);
                 let turn_token = self.next_pi_turn_token();
@@ -899,6 +1037,9 @@ impl CoreWorker {
             }
             Err((err, attempted)) => {
                 let message = clean_diagnostic(&err.message);
+                let is_unknown_acceptance =
+                    attempted && is_unknown_acceptance_transport_error(&err);
+                self.settle_in_flight_receipt_on_error(&thread.id, is_unknown_acceptance, now);
                 self.clear_child_turn_activity(&thread.id);
                 self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
@@ -908,19 +1049,46 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                let watch_failure_action =
-                    if attempted && is_unknown_acceptance_transport_error(&err) {
-                        self.mark_scheduled_run_unknown_acceptance(&thread.id);
-                        self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
-                        WatchWakeFailureAction::NotAWatchWake
-                    } else {
-                        self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
-                    };
+                let watch_failure_action = if is_unknown_acceptance {
+                    self.mark_scheduled_run_unknown_acceptance(&thread.id);
+                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &message, now);
+                    WatchWakeFailureAction::NotAWatchWake
+                } else {
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &message, now)
+                };
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: idle,
                     turn_metrics: thread.turn_metrics.clone(),
                 });
+                // WO-160 (R3-P1-03): Category 3 (unknown acceptance) MUST NOT falsely settle
+                // child delegation or target watches as `Failed`, and MUST NOT invoke fallback!
+                // Still settle any active scheduled task run via `settle_scheduled_task_run_for_thread`,
+                // which honors `unknown_acceptance = true` by skipping all backup models (`R-223` P1-2).
+                if is_unknown_acceptance {
+                    self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                    self.settle_scheduled_task_run_for_thread(
+                        &thread.id,
+                        WatchTerminalOutcome::Failed,
+                        Some(&message),
+                        now,
+                    );
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "pi-unknown-acceptance",
+                        format!("Pi 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
+                        now,
+                    );
+                    return;
+                }
+                if !attempted
+                    && (message.contains("超出")
+                        || message.contains("已拦截")
+                        || message.contains("已硬阻断")
+                        || message.contains("已阻止"))
+                {
+                    self.suppress_scheduled_run_fallback_for_config_error(&thread.id);
+                }
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
@@ -1649,6 +1817,7 @@ impl CoreWorker {
                 error_message,
                 tokens_before,
                 estimated_tokens_after,
+                will_retry,
             } => {
                 let summary = summary.as_deref().map(clean_diagnostic);
                 let error_message = error_message.as_deref().map(clean_diagnostic);
@@ -1675,16 +1844,67 @@ impl CoreWorker {
                         "text": text,
                         "tokens_before": tokens_before,
                         "estimated_tokens_after": estimated_tokens_after,
+                        "will_retry": will_retry,
                     })
                     .to_string(),
                     now,
                 );
                 self.persist_and_emit_notice(&local_tid, "pi-compaction", text, now);
 
-                if outcome == PiCompactionOutcome::Completed
-                    && let Some(client) = self.pi_clients.get(&local_tid)
-                {
-                    client.set_compacted_tokens_after(estimated_tokens_after.filter(|&v| v > 0));
+                // WO-160 (R3-P1-01): Reconcile ALL unseen active-branch compaction entries root->leaf
+                // (preferring on-disk JSONL v3 `session_file`, falling back to bounded `get_entries`)
+                // so queued multi-compaction bursts never miss an entry and minimal mock servers
+                // never block for 30s.
+                if outcome == PiCompactionOutcome::Completed {
+                    if let Some(c) = self.pi_clients.get(&local_tid) {
+                        c.set_compacted_tokens_after(estimated_tokens_after.filter(|&v| v > 0));
+                    }
+                    let meta_opt = self.db.get_thread_metadata(&local_tid, now).ok().flatten();
+                    let live_sid = meta_opt.as_ref().and_then(|m| m.native_session_id.clone());
+                    let session_file = self
+                        .db
+                        .get_thread_native_session_file(&local_tid)
+                        .ok()
+                        .flatten();
+
+                    let mut resolved: Option<(Vec<String>, Option<String>)> = session_file
+                        .as_deref()
+                        .and_then(|sf| {
+                            crate::harness::pi::read_pi_active_branch(std::path::Path::new(sf))
+                                .ok()
+                        })
+                        .map(|plan| extract_pi_active_branch_compaction_ids_from_plan(&plan));
+                    if resolved
+                        .as_ref()
+                        .is_none_or(|(ids, _)| ids.is_empty())
+                        && let Some(c) = self.pi_clients.get(&local_tid)
+                        && let Ok(history) =
+                            c.get_entries_with_timeout(Duration::from_millis(500))
+                    {
+                        let ids = extract_pi_active_branch_compaction_ids(&history);
+                        if !ids.is_empty() || resolved.is_none() {
+                            resolved = Some((ids, history.leaf_id));
+                        }
+                    }
+
+                    if let Some((compaction_ids, leaf_id)) = resolved {
+                        let _ = self.db.reconcile_pi_active_branch_compactions(
+                            &local_tid,
+                            &compaction_ids,
+                            leaf_id.as_deref(),
+                            false,
+                            now,
+                        );
+                        if let Some(ref meta) = meta_opt {
+                            let _ = self.reconcile_pi_sidecar_before_launch(
+                                &local_tid,
+                                &meta.workspace_id,
+                                live_sid.as_deref(),
+                                leaf_id.as_deref(),
+                                now,
+                            );
+                        }
+                    }
                 }
 
                 // P-02: if `AgentEnd` arrived while compaction was active, re-schedule `get_state`
@@ -2634,12 +2854,8 @@ impl CoreWorker {
                 now,
             );
         }
-        let compact_ok = !had_error
-            && !matches!(
-                settling.stop_reason.as_deref(),
-                Some("aborted") | Some("error")
-            );
-        self.on_long_session_compaction_finished(local_tid, compact_ok, now);
+        // WO-160 (T-17): Ordinary Pi turns must NEVER settle `auto_compacting`; compaction is
+        // settled exclusively by `PiEvent::CompactionCompleted` or `compact` RPC error.
         if !has_pending {
             let (del_phase, watch_outcome, del_err) =
                 if had_error || matches!(settling.stop_reason.as_deref(), Some("error")) {
@@ -2750,4 +2966,82 @@ impl CoreWorker {
         }
         false
     }
+}
+
+/// Extracts active-branch `compaction` entry IDs in root-to-leaf order from an on-disk
+/// [`crate::harness::pi::PiBranchPlan`] along with the active leaf entry ID (`WO-160`).
+fn extract_pi_active_branch_compaction_ids_from_plan(
+    plan: &crate::harness::pi::PiBranchPlan,
+) -> (Vec<String>, Option<String>) {
+    let ids = plan
+        .active_branch
+        .iter()
+        .filter(|entry| entry.entry_type == "compaction" && !entry.id.trim().is_empty())
+        .map(|entry| entry.id.clone())
+        .collect();
+    let leaf_id = plan
+        .active_branch
+        .last()
+        .map(|entry| entry.id.clone())
+        .filter(|id| !id.trim().is_empty());
+    (ids, leaf_id)
+}
+
+/// Walks the active root-to-leaf ancestry of a live [`crate::harness::pi::PiSessionHistory`]
+/// snapshot (with cycle guard) and returns every `type == "compaction"` entry ID in root-to-leaf
+/// order (`WO-160`, `R3-P1-01`).
+pub(super) fn extract_pi_active_branch_compaction_ids(
+    history: &crate::harness::pi::PiSessionHistory,
+) -> Vec<String> {
+    if history.entries.is_empty() {
+        return Vec::new();
+    }
+    let mut by_id: HashMap<&str, &serde_json::Value> = HashMap::with_capacity(history.entries.len());
+    for entry in &history.entries {
+        if let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_id.insert(id, entry);
+        }
+    }
+    let start_leaf = history
+        .leaf_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && by_id.contains_key(*s))
+        .or_else(|| {
+            history
+                .entries
+                .last()
+                .and_then(|e| e.get("id").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(mut cursor) = start_leaf else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let mut reversed_ids = Vec::new();
+    while visited.insert(cursor) {
+        let Some(entry) = by_id.get(cursor).copied() else {
+            break;
+        };
+        if entry.get("type").and_then(|v| v.as_str()) == Some("compaction") {
+            reversed_ids.push(cursor.to_string());
+        }
+        match entry
+            .get("parentId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(parent) => cursor = parent,
+            None => break,
+        }
+    }
+    reversed_ids.reverse();
+    reversed_ids
 }

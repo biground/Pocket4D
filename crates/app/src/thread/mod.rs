@@ -8604,7 +8604,14 @@ fn render_assistant_message(
                                     actions_shell.clone(),
                                 ))
                                 .when(!is_streaming && allow_fork, |row| {
-                                    row.child(render_message_fork_button(
+                                    row.child(render_message_pin_fact_button(
+                                        theme,
+                                        thread_id,
+                                        item_id,
+                                        raw_content.to_string(),
+                                        actions_shell.clone(),
+                                    ))
+                                    .child(render_message_fork_button(
                                         theme,
                                         thread_id,
                                         item_id,
@@ -8804,6 +8811,49 @@ fn render_message_copy_button(
                     theme.text_faint
                 })
                 .child(if copied { "已复制" } else { "复制" }),
+        )
+}
+
+fn render_message_pin_fact_button(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    raw_content: String,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let tid = thread_id.to_string();
+    let mid = item_id.to_string();
+    div()
+        .id(SharedString::from(format!("btn-pin-fact-msg-{item_id}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(theme.active))
+        .h(px(26.))
+        .px(px(7.))
+        .rounded(theme.r_xs)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .on_click(move |_, _, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.pin_message_as_fact(tid.clone(), mid.clone(), raw_content.clone(), cx);
+            });
+        })
+        .child(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(12.))
+                .text_color(theme.text_faint),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_faint)
+                .child("必留"),
         )
 }
 

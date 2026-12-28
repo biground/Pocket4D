@@ -145,6 +145,7 @@ impl CoreWorker {
         }
 
         self.poll_codex_interrupts(now);
+        self.poll_timed_out_codex_compactions(now);
         self.tick_agy_background_and_wake_observers(now);
         self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
@@ -164,14 +165,10 @@ impl CoreWorker {
 
     pub(super) fn handle_worker_async_result(&mut self, result: WorkerAsyncResult, now: i64) {
         self.prune_finished_dispatch_workers();
-        let live_generation = self
-            .codex_client
-            .as_ref()
-            .map(CodexClient::connection_generation)
-            .unwrap_or(0);
 
         match result {
             WorkerAsyncResult::CodexThreadPrepared {
+                client_role,
                 prediction,
                 thread,
                 content,
@@ -183,6 +180,7 @@ impl CoreWorker {
                 launch,
                 result,
             } => {
+                let live_generation = self.live_generation_for_role(client_role);
                 if !self
                     .pending_turn_launches
                     .is_current(&thread.id, launch, live_generation)
@@ -192,6 +190,100 @@ impl CoreWorker {
                 }
                 match result {
                     Ok(prepared) => {
+                        // WO-160 (R3-P0-01): Mandatory fail-closed read-only verification gate
+                        // BEFORE `spawn_codex_turn_start`! Never uses `reported_permission_mode`
+                        // fallback — requires raw `sandbox ∈ {readOnly, read-only} && approvalPolicy == never`.
+                        if client_role == CodexClientRole::ReadOnlyReview {
+                            if !prepared.reported_permissions.is_strict_read_only() {
+                                if let Some(client) = self.codex_client_for_role(client_role) {
+                                    let _ = client.thread_archive(&prepared.native_tid);
+                                }
+                                self.attached_native_threads.remove(&prepared.native_tid);
+                                self.context_runtime
+                                    .attached_native_thread_meta
+                                    .remove(&prepared.native_tid);
+                                self.pending_turn_launches
+                                    .complete(&thread.id, launch, live_generation);
+                                let reason = format!(
+                                    "readonly_isolation_unverified: Codex thread/start 未确认强只读策略（sandbox={:?}, approvalPolicy={:?}），已拒绝发送 turn/start",
+                                    prepared.reported_permissions.sandbox,
+                                    prepared.reported_permissions.approval_policy
+                                );
+                                let _ = self
+                                    .db
+                                    .finalize_pending_verification_unchecked_for_review_thread(
+                                        &thread.id, &reason, now,
+                                    );
+                                self.finalize_local_preflight_failure(
+                                    &thread,
+                                    None,
+                                    "CodexSubmitPrompt",
+                                    &reason,
+                                    true,
+                                    now,
+                                );
+                                return;
+                            }
+                            self.context_runtime
+                                .verified_strict_readonly_threads
+                                .insert((prepared.native_tid.clone(), live_generation));
+                            let live_model = prepared
+                                .reported_model
+                                .as_deref()
+                                .or(effective_model.as_deref());
+                            if let Some(del_id) = self.resolve_active_delegation_id(&thread.id) {
+                                let _ = set_delegation_read_only_enforced(
+                                    &mut self.db,
+                                    &del_id,
+                                    true,
+                                    live_model,
+                                    now,
+                                );
+                            }
+                            if let Some(m) = live_model {
+                                let _ = self.db.record_verification_actual_review_model(
+                                    &thread.id, m, now,
+                                );
+                            }
+                        }
+
+                        // R4-P1-01: Re-check whether the project was deleted / native prefix was
+                        // invalidated while `thread/start` or `thread/resume` was in flight!
+                        let prefix_invalidated = self
+                            .db
+                            .get_thread_context_state(&thread.id)
+                            .ok()
+                            .flatten()
+                            .and_then(|st| st.native_prefix_invalidated_reason)
+                            .is_some();
+                        if prefix_invalidated {
+                            if let Some(client) = self.codex_client_for_role(client_role) {
+                                let _ = client.thread_archive(&prepared.native_tid);
+                            }
+                            self.attached_native_threads.remove(&prepared.native_tid);
+                            self.context_runtime
+                                .attached_native_thread_meta
+                                .remove(&prepared.native_tid);
+                            let _ = self.db.clear_thread_native_session_for_relay(&thread.id, now);
+                            let _ = self.db.advance_thread_native_epoch_for_relay(&thread.id, None, now);
+                            self.pending_turn_launches
+                                .complete(&thread.id, launch, live_generation);
+                            let mut fresh_thread = thread.clone();
+                            fresh_thread.native_session_id = None;
+                            if let Ok(Some(meta)) = self.db.get_thread_metadata(&thread.id, now) {
+                                fresh_thread = meta;
+                            }
+                            self.dispatch_codex_prompt(
+                                &fresh_thread,
+                                &content,
+                                images,
+                                effective_model,
+                                effective_thinking,
+                                Instant::now(),
+                                prediction,
+                            );
+                            return;
+                        }
                         if prepared.newly_started {
                             let _ = self.db.update_thread_native_session(
                                 &thread.id,
@@ -204,6 +296,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": prepared.native_tid,
                                     "reported_permission_mode": prepared.reported_permission_mode,
+                                    "client_role": client_role.code(),
                                 })
                                 .to_string(),
                                 now,
@@ -215,6 +308,9 @@ impl CoreWorker {
                         }
                         self.attached_native_threads
                             .insert(prepared.native_tid.clone());
+                        self.context_runtime
+                            .attached_native_thread_meta
+                            .insert(prepared.native_tid.clone(), (client_role, live_generation));
                         if let Some((resumed_id, latency_ms)) = prepared.cold_resume_info {
                             self.last_resume_latency_ms = Some(latency_ms);
                             self.last_resumed_session_id = Some(resumed_id.clone());
@@ -225,6 +321,7 @@ impl CoreWorker {
                                     "native_session_id": resumed_id,
                                     "resume_latency_ms": latency_ms,
                                     "reported_permission_mode": prepared.reported_permission_mode,
+                                    "client_role": client_role.code(),
                                 })
                                 .to_string(),
                                 now,
@@ -236,9 +333,9 @@ impl CoreWorker {
                             );
                         }
                         let Some(rpc) = self
-                            .codex_client
-                            .as_ref()
+                            .codex_client_for_role(client_role)
                             .and_then(|c| c.rpc_handle().ok())
+                            .filter(|r| r.connection_generation() == launch.connection_generation)
                         else {
                             self.pending_turn_launches
                                 .complete(&thread.id, launch, live_generation);
@@ -256,6 +353,7 @@ impl CoreWorker {
                             return;
                         };
                         self.spawn_codex_turn_start(
+                            client_role,
                             rpc,
                             thread,
                             prepared.native_tid,
@@ -272,6 +370,15 @@ impl CoreWorker {
                     Err(err) => {
                         self.pending_turn_launches
                             .complete(&thread.id, launch, live_generation);
+                        if client_role == CodexClientRole::ReadOnlyReview {
+                            let _ = self
+                                .db
+                                .finalize_pending_verification_unchecked_for_review_thread(
+                                    &thread.id,
+                                    &format!("独立只读验收线程准备失败：{}", err.message),
+                                    now,
+                                );
+                        }
                         self.handle_codex_dispatch_error(
                             &thread,
                             &content,
@@ -287,6 +394,7 @@ impl CoreWorker {
                 }
             }
             WorkerAsyncResult::CodexTurnStarted {
+                client_role,
                 thread,
                 native_tid,
                 content,
@@ -296,6 +404,7 @@ impl CoreWorker {
                 launch,
                 result,
             } => {
+                let live_generation = self.live_generation_for_role(client_role);
                 if !self
                     .pending_turn_launches
                     .complete(&thread.id, launch, live_generation)
@@ -336,8 +445,7 @@ impl CoreWorker {
                             }
                         }
                         if let Some(rpc) = self
-                            .codex_client
-                            .as_ref()
+                            .codex_client_for_role(client_role)
                             .and_then(|c| c.rpc_handle().ok())
                         {
                             let tid_bg = native_tid;
@@ -542,6 +650,48 @@ impl CoreWorker {
                                 Some(native_tid),
                                 true,
                                 err,
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
+            WorkerAsyncResult::ReviewEndFingerprintComputed {
+                verification_id,
+                review_thread_id,
+                expected_frozen_turn_id,
+                expected_frozen_connection_gen,
+                fingerprint_result,
+            } => {
+                match self.db.finalize_verification_with_end_fingerprint(
+                    &crate::store::FinalizeVerificationParams {
+                        verification_id: verification_id.clone(),
+                        end_workspace_fingerprint: fingerprint_result,
+                        expected_frozen_turn_id,
+                        expected_frozen_connection_gen,
+                    },
+                    now,
+                ) {
+                    Ok(finalized) => {
+                        if !review_thread_id.is_empty() {
+                            let summary = finalized
+                                .verdict_summary
+                                .as_deref()
+                                .unwrap_or("已完成独立只读验收终裁");
+                            self.persist_and_emit_notice(
+                                &review_thread_id,
+                                "review-verdict-finalized",
+                                format!("验收终裁 [{}]：{summary}", finalized.verdict_status),
+                                now,
+                            );
+                        }
+                    }
+                    Err((_, _, msg)) => {
+                        if !review_thread_id.is_empty() {
+                            self.persist_and_emit_notice(
+                                &review_thread_id,
+                                "review-verdict-finalize-err",
+                                format!("验收终裁失败（{verification_id}）：{msg}"),
                                 now,
                             );
                         }
@@ -1108,6 +1258,8 @@ pub(super) fn run_worker_loop(
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     shared: Arc<SharedChannelState>,
     codex_factory: Option<CodexClientFactory>,
+    codex_review_factory: Option<CodexClientFactory>,
+    review_process_guard: ReviewProcessGuard,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
@@ -1130,6 +1282,9 @@ pub(super) fn run_worker_loop(
     peer_disable_direct_for_test: bool,
     enable_os_scheduler_sync: bool,
     publish_schedule_endpoint: bool,
+    enable_managed_skill_sync: bool,
+    enable_managed_pi_extension: bool,
+    managed_skill_root: Option<PathBuf>,
     peer_shared: Arc<PeerRuntimeShared>,
     mcp_bridge_shared: Arc<crate::mcp_bridge::McpBridgeSharedState>,
 ) {
@@ -1169,9 +1324,17 @@ pub(super) fn run_worker_loop(
         }
     };
 
-    // M4-02 crash/restart reconciliation: any delegation stuck in `Dispatching` without
-    // persisted native acceptance evidence is atomically marked `UnknownDispatch` and NEVER auto-retried.
+    // M4-02 + WO-160 (R4-P1-02) crash/restart reconciliation order:
+    // 1. FIRST promote any wire-in-flight `dispatched` fact receipts to `unknown` BEFORE Watch
+    //    and Schedule startup recovery runs so unreconciled unknown-acceptance threads are NOT
+    //    prematurely settled as Interrupted/Failed prior to native readback reconciliation!
     let boot_now = unix_epoch_ms();
+    let _promoted_unknown_receipts = db
+        .promote_dispatched_receipts_to_unknown_on_startup(boot_now)
+        .unwrap_or_default();
+    let startup_unknown_receipts = db
+        .list_unresolved_unknown_fact_receipts()
+        .unwrap_or_default();
     let _ = reconcile_in_flight_delegations(
         &mut db,
         "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
@@ -1224,6 +1387,7 @@ pub(super) fn run_worker_loop(
             token: cred.token,
             db_path: db_path.to_string_lossy().into_owned(),
             started_at_ms: boot_now,
+            schema_version: Some(crate::store::schema::CURRENT_SCHEMA_VERSION),
         };
         if crate::schedule::write_schedule_endpoint_file(&ep_path, &endpoint).is_ok() {
             Some(ep_path)
@@ -1407,7 +1571,17 @@ pub(super) fn run_worker_loop(
         enable_os_scheduler_sync,
         schedule_endpoint_path,
         active_scheduled_runs_by_thread: HashMap::new(),
+        context_runtime: context_sync::ContextRuntimeState {
+            enable_managed_skill_sync,
+            enable_managed_pi_extension,
+            managed_skill_root,
+            codex_review_factory,
+            review_process_guard,
+            ..Default::default()
+        },
     };
+
+    worker.sync_managed_delegation_skill_if_enabled();
 
     if worker.enable_os_scheduler_sync {
         worker.sync_scheduled_tasks_with_os(boot_now);
@@ -1451,6 +1625,10 @@ pub(super) fn run_worker_loop(
         }
     }
 
+    if !startup_unknown_receipts.is_empty() {
+        worker.reconcile_startup_unknown_receipts(startup_unknown_receipts, unix_epoch_ms());
+    }
+
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
         let has_stall_monitoring = (worker.watchdog.timeout.is_some()
@@ -1458,11 +1636,16 @@ pub(super) fn run_worker_loop(
             || worker.watchdog.has_pending_stall_notices();
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
+            && worker.context_runtime.codex_review_client.is_none()
             && worker.pi_clients.is_empty()
             && worker.agy_clients.is_empty()
             && worker.pi_reclaim_done_rxs.is_empty()
             && worker.agy_reclaim_done_rxs.is_empty()
             && worker.pending_turn_launches.is_empty()
+            && worker
+                .context_runtime
+                .pending_codex_compact_threads
+                .is_empty()
             && !has_watches
             && !has_stall_monitoring
         {
@@ -1477,6 +1660,11 @@ pub(super) fn run_worker_loop(
         } else {
             let codex_rx = worker
                 .codex_client
+                .as_ref()
+                .map(CodexClient::clone_event_receiver);
+            let codex_review_rx = worker
+                .context_runtime
+                .codex_review_client
                 .as_ref()
                 .map(CodexClient::clone_event_receiver);
             let pi_rxs: Vec<(String, Receiver<PiEvent>)> = worker
@@ -1558,7 +1746,16 @@ pub(super) fn run_worker_loop(
                 selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
             }
             if let Some(ref rx) = codex_rx {
-                selector = selector.recv(rx, WorkerInput::Codex);
+                selector = selector.recv(rx, |ev| WorkerInput::Codex {
+                    role: CodexClientRole::Standard,
+                    event: ev,
+                });
+            }
+            if let Some(ref rx) = codex_review_rx {
+                selector = selector.recv(rx, |ev| WorkerInput::Codex {
+                    role: CodexClientRole::ReadOnlyReview,
+                    event: ev,
+                });
             }
             for (tid, rx) in &pi_rxs {
                 let tid_owned = tid.clone();
@@ -1612,6 +1809,7 @@ pub(super) fn run_worker_loop(
                 drop(worker.async_result_rx.take());
                 worker.shutdown_btw_tasks();
                 worker.shutdown_local_session_workers();
+                worker.shutdown_codex_review();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
                 worker.shutdown_all_agy();
@@ -1631,13 +1829,20 @@ pub(super) fn run_worker_loop(
                     worker.handle_worker_async_result(async_res, unix_epoch_ms());
                 }
             }
-            Some(WorkerInput::Codex(Ok(ev))) => {
+            Some(WorkerInput::Codex {
+                role,
+                event: Ok(ev),
+            }) => {
                 if !worker.handle_watchdog_codex_event(&ev) {
-                    worker.handle_codex_event(ev);
+                    worker.handle_codex_event_for_role(role, ev);
                 }
             }
-            Some(WorkerInput::Codex(Err(_))) => {
-                worker.handle_codex_disconnect(
+            Some(WorkerInput::Codex {
+                role,
+                event: Err(_),
+            }) => {
+                worker.handle_codex_disconnect_for_role(
+                    role,
                     "Codex 事件通道意外断开".to_string(),
                     Vec::new(),
                     unix_epoch_ms(),
@@ -1755,6 +1960,7 @@ pub(super) fn run_worker_loop(
             drop(worker.async_result_rx.take());
             worker.shutdown_btw_tasks();
             worker.shutdown_local_session_workers();
+            worker.shutdown_codex_review();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
             worker.shutdown_all_agy();

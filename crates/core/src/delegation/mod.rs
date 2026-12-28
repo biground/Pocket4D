@@ -224,7 +224,7 @@ impl NativeAcceptanceEvidence {
     }
 }
 
-/// Persisted row from SQLite `delegation_requests` (Schema v4 / v9).
+/// Persisted row from SQLite `delegation_requests` (Schema v4 / v9 / v23).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationRecord {
     pub id: String,
@@ -248,7 +248,66 @@ pub struct DelegationRecord {
     pub worktree_path: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    // --- Schema v23 (WO-160) ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_execution_snapshot_json: Option<String>,
+    #[serde(default = "default_route_kind_execute")]
+    pub route_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model_id: Option<String>,
+    #[serde(default)]
+    pub read_only_requested: bool,
+    #[serde(default)]
+    pub read_only_enforced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_result_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_result_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_turn_ref: Option<String>,
 }
+
+fn default_route_kind_execute() -> String {
+    "execute".to_string()
+}
+
+/// Optional Schema v23 dual-hash / frozen-snapshot metadata attached when registering a new
+/// delegation via [`register_delegation_with_v23`] (`WO-160`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterDelegationV23Meta {
+    pub intent_hash: String,
+    pub resolved_execution_snapshot_json: String,
+    pub route_kind: String,
+    pub resolved_source: String,
+    pub requested_model_id: Option<String>,
+    pub requested_thinking_level: Option<String>,
+    pub read_only_requested: bool,
+    pub brief_id: Option<String>,
+    pub is_pure_legacy_execute: bool,
+}
+
+const DELEGATION_SELECT_COLUMNS: &str = "
+    id, caller_principal, request_id, payload_hash,
+    parent_thread_id, child_thread_id, target_host_id,
+    workspace_id, harness, phase,
+    native_acceptance_json, result_cursor_seq, error_message,
+    worktree_branch, worktree_base_ref, worktree_path,
+    created_at_ms, updated_at_ms,
+    intent_hash, resolved_execution_snapshot_json, route_kind, resolved_source,
+    requested_model_id, requested_thinking_level, actual_model_id,
+    read_only_requested, read_only_enforced, brief_id,
+    settled_result_item_id, settled_result_sha256, settled_turn_ref
+";
 
 /// Input payload for idempotently registering a delegation request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +472,17 @@ pub fn register_delegation(
     req: &RegisterDelegationRequest,
     now_ms: i64,
 ) -> Result<RegisterDelegationOutcome, DelegationError> {
+    register_delegation_with_v23(db, req, None, now_ms)
+}
+
+/// Atomically registers a delegation request with WO-160 two-hash idempotency (`intent_hash` +
+/// frozen `resolved_execution_snapshot_json`) and strict v22 legacy compatibility (`T-24`).
+pub fn register_delegation_with_v23(
+    db: &mut WorkbenchDb,
+    req: &RegisterDelegationRequest,
+    v23: Option<&RegisterDelegationV23Meta>,
+    now_ms: i64,
+) -> Result<RegisterDelegationOutcome, DelegationError> {
     let caller_principal = req.caller_principal.trim();
     let request_id = req.request_id.trim();
     let payload_hash = req.payload_hash.trim();
@@ -450,19 +520,47 @@ pub fn register_delegation(
 
     if let Some(existing) = query_by_key_in_tx(&tx, caller_principal, request_id)? {
         tx.commit()?;
-        if existing.payload_hash == payload_hash {
+        let is_match = match (existing.intent_hash.as_deref(), v23) {
+            (Some(existing_ih), Some(meta)) => existing_ih == meta.intent_hash.as_str(),
+            (None, Some(meta)) => {
+                // Strict v22 compatibility boundary: a legacy v22 row (`intent_hash IS NULL`)
+                // may ONLY deduplicate a pure legacy `execute` request whose `payload_hash`
+                // matches; any new v23 semantics (`review`/`brief_id`/`execution_delegation_id`)
+                // MUST return 409 IdempotencyConflict.
+                meta.is_pure_legacy_execute && existing.payload_hash == payload_hash
+            }
+            (_, None) => existing.payload_hash == payload_hash,
+        };
+        if is_match {
             return Ok(RegisterDelegationOutcome::Deduplicated(existing));
         }
         return Err(DelegationError::IdempotencyConflict {
             caller_principal: caller_principal.to_string(),
             request_id: request_id.to_string(),
             existing_delegation_id: existing.id,
-            existing_payload_hash: existing.payload_hash,
-            incoming_payload_hash: payload_hash.to_string(),
+            existing_payload_hash: existing
+                .intent_hash
+                .unwrap_or(existing.payload_hash),
+            incoming_payload_hash: v23
+                .map(|m| m.intent_hash.clone())
+                .unwrap_or_else(|| payload_hash.to_string()),
         });
     }
 
     let id = WorkbenchDb::next_id("del", now_ms);
+    let intent_hash = v23.map(|m| m.intent_hash.as_str());
+    let snapshot_json = v23.map(|m| m.resolved_execution_snapshot_json.as_str());
+    let route_kind = v23.map_or("execute", |m| m.route_kind.as_str());
+    let resolved_source = v23.map(|m| m.resolved_source.as_str());
+    let requested_model_id = v23.and_then(|m| m.requested_model_id.as_deref());
+    let requested_thinking_level = v23.and_then(|m| m.requested_thinking_level.as_deref());
+    let read_only_requested: i64 = if v23.is_some_and(|m| m.read_only_requested) {
+        1
+    } else {
+        0
+    };
+    let brief_id = v23.and_then(|m| m.brief_id.as_deref());
+
     tx.execute(
         "INSERT INTO delegation_requests (
             id, caller_principal, request_id, payload_hash,
@@ -470,14 +568,22 @@ pub fn register_delegation(
             workspace_id, harness, phase,
             native_acceptance_json, result_cursor_seq, error_message,
             worktree_branch, worktree_base_ref, worktree_path,
-            created_at_ms, updated_at_ms
+            created_at_ms, updated_at_ms,
+            intent_hash, resolved_execution_snapshot_json, route_kind, resolved_source,
+            requested_model_id, requested_thinking_level, actual_model_id,
+            read_only_requested, read_only_enforced, brief_id,
+            settled_result_item_id, settled_result_sha256, settled_turn_ref
          ) VALUES (
             ?1, ?2, ?3, ?4,
             ?5, NULL, ?6,
             ?7, ?8, ?9,
             NULL, NULL, NULL,
             ?10, ?11, NULL,
-            ?12, ?12
+            ?12, ?12,
+            ?13, ?14, ?15, ?16,
+            ?17, ?18, NULL,
+            ?19, 0, ?20,
+            NULL, NULL, NULL
          )",
         params![
             id,
@@ -492,6 +598,14 @@ pub fn register_delegation(
             worktree_branch,
             worktree_base_ref,
             now_ms,
+            intent_hash,
+            snapshot_json,
+            route_kind,
+            resolved_source,
+            requested_model_id,
+            requested_thinking_level,
+            read_only_requested,
+            brief_id,
         ],
     )?;
 
@@ -501,6 +615,7 @@ pub fn register_delegation(
         "request_id": request_id,
         "phase": DelegationPhase::Registered.code(),
         "harness": req.harness.code(),
+        "route_kind": route_kind,
     })
     .to_string();
     tx.execute(
@@ -546,21 +661,16 @@ pub fn list_delegations(
     let child = normalize_optional(filter.child_thread_id.as_deref());
     let phase = filter.phase.map(DelegationPhase::code);
 
-    let mut stmt = db.conn().prepare(
-        "SELECT
-            id, caller_principal, request_id, payload_hash,
-            parent_thread_id, child_thread_id, target_host_id,
-            workspace_id, harness, phase,
-            native_acceptance_json, result_cursor_seq, error_message,
-            worktree_branch, worktree_base_ref, worktree_path,
-            created_at_ms, updated_at_ms
+    let sql = format!(
+        "SELECT {DELEGATION_SELECT_COLUMNS}
          FROM delegation_requests
          WHERE (?1 IS NULL OR parent_thread_id = ?1)
            AND (?2 IS NULL OR child_thread_id = ?2)
            AND (?3 IS NULL OR phase = ?3)
          ORDER BY updated_at_ms DESC, id ASC
-         LIMIT ?4",
-    )?;
+         LIMIT ?4"
+    );
+    let mut stmt = db.conn().prepare(&sql)?;
     let rows = stmt.query_map(params![parent, child, phase, limit], parse_delegation_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -718,6 +828,36 @@ pub fn mark_terminal(
     error_message: Option<&str>,
     now_ms: i64,
 ) -> Result<DelegationRecord, DelegationError> {
+    mark_terminal_with_settled_result(
+        db,
+        delegation_id,
+        terminal_phase,
+        result_cursor_seq,
+        None,
+        None,
+        None,
+        None,
+        error_message,
+        now_ms,
+    )
+}
+
+/// Transitions an eligible delegation to a terminal phase while atomically persisting exact
+/// `settled_result_item_id`, `settled_result_sha256`, `settled_turn_ref`, and `actual_model_id`
+/// for downstream independent read-only verification (`WO-160`, `R3-P1-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn mark_terminal_with_settled_result(
+    db: &mut WorkbenchDb,
+    delegation_id: &str,
+    terminal_phase: DelegationPhase,
+    result_cursor_seq: Option<i64>,
+    settled_result_item_id: Option<&str>,
+    settled_result_sha256: Option<&str>,
+    settled_turn_ref: Option<&str>,
+    actual_model_id: Option<&str>,
+    error_message: Option<&str>,
+    now_ms: i64,
+) -> Result<DelegationRecord, DelegationError> {
     if !terminal_phase.is_terminal() {
         return Err(DelegationError::InvalidInput(format!(
             "phase '{}' is not a terminal phase",
@@ -725,6 +865,10 @@ pub fn mark_terminal(
         )));
     }
     let normalized_error = normalize_optional(error_message);
+    let item_id_clean = normalize_optional(settled_result_item_id);
+    let sha_clean = normalize_optional(settled_result_sha256);
+    let turn_ref_clean = normalize_optional(settled_turn_ref);
+    let model_clean = normalize_optional(actual_model_id);
     let tx = db
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -740,12 +884,20 @@ pub fn mark_terminal(
          SET phase = ?1,
              result_cursor_seq = ?2,
              error_message = ?3,
-             updated_at_ms = ?4
-         WHERE id = ?5",
+             settled_result_item_id = COALESCE(?4, settled_result_item_id),
+             settled_result_sha256 = COALESCE(?5, settled_result_sha256),
+             settled_turn_ref = COALESCE(?6, settled_turn_ref),
+             actual_model_id = COALESCE(?7, actual_model_id),
+             updated_at_ms = ?8
+         WHERE id = ?9",
         params![
             terminal_phase.code(),
             effective_cursor,
             effective_error,
+            item_id_clean,
+            sha_clean,
+            turn_ref_clean,
+            model_clean,
             now_ms,
             delegation_id,
         ],
@@ -761,6 +913,7 @@ pub fn mark_terminal(
             "delegation_id": delegation_id,
             "phase": terminal_phase.code(),
             "result_cursor_seq": effective_cursor,
+            "settled_result_item_id": item_id_clean,
             "error_message": effective_error,
         }),
         now_ms,
@@ -770,6 +923,60 @@ pub fn mark_terminal(
         .ok_or_else(|| DelegationError::NotFound(delegation_id.to_string()))?;
     tx.commit()?;
     Ok(updated)
+}
+
+/// Records runtime-confirmed `read_only_enforced` flag on a review delegation ONLY AFTER Codex
+/// `thread/start` / `thread/resume` returns verifiable `sandbox == readOnly && approvalPolicy == never`
+/// (`WO-160`, `R3-P0-01`).
+pub fn set_delegation_read_only_enforced(
+    db: &mut WorkbenchDb,
+    delegation_id: &str,
+    enforced: bool,
+    actual_model_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), DelegationError> {
+    let flag: i64 = if enforced { 1 } else { 0 };
+    let model_clean = normalize_optional(actual_model_id);
+    db.conn_mut().execute(
+        "UPDATE delegation_requests
+         SET read_only_enforced = ?1,
+             actual_model_id = COALESCE(?2, actual_model_id),
+             updated_at_ms = ?3
+         WHERE id = ?4",
+        params![flag, model_clean, now_ms, delegation_id],
+    )?;
+    Ok(())
+}
+
+/// Updates the settled result metadata (`item_id`, `sha256`, `turn_ref`, `actual_model_id`) on a
+/// delegation already settled via disconnect reconciliation (`WO-160`).
+pub fn record_delegation_settled_result_metadata(
+    db: &mut WorkbenchDb,
+    delegation_id: &str,
+    settled_result_item_id: Option<&str>,
+    settled_result_sha256: Option<&str>,
+    settled_turn_ref: Option<&str>,
+    actual_model_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), DelegationError> {
+    db.conn_mut().execute(
+        "UPDATE delegation_requests
+         SET settled_result_item_id = COALESCE(?1, settled_result_item_id),
+             settled_result_sha256 = COALESCE(?2, settled_result_sha256),
+             settled_turn_ref = COALESCE(?3, settled_turn_ref),
+             actual_model_id = COALESCE(?4, actual_model_id),
+             updated_at_ms = ?5
+         WHERE id = ?6",
+        params![
+            normalize_optional(settled_result_item_id),
+            normalize_optional(settled_result_sha256),
+            normalize_optional(settled_turn_ref),
+            normalize_optional(actual_model_id),
+            now_ms,
+            delegation_id,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Reconciles a delegation stuck in `UnknownDispatch` directly to a committed terminal phase
@@ -1207,21 +1414,10 @@ fn query_by_id(
     conn: &rusqlite::Connection,
     delegation_id: &str,
 ) -> Result<Option<DelegationRecord>, DelegationError> {
-    conn.query_row(
-        "SELECT
-            id, caller_principal, request_id, payload_hash,
-            parent_thread_id, child_thread_id, target_host_id,
-            workspace_id, harness, phase,
-            native_acceptance_json, result_cursor_seq, error_message,
-            worktree_branch, worktree_base_ref, worktree_path,
-            created_at_ms, updated_at_ms
-         FROM delegation_requests
-         WHERE id = ?1",
-        params![delegation_id],
-        parse_delegation_row,
-    )
-    .optional()
-    .map_err(DelegationError::from)
+    let sql = format!("SELECT {DELEGATION_SELECT_COLUMNS} FROM delegation_requests WHERE id = ?1");
+    conn.query_row(&sql, params![delegation_id], parse_delegation_row)
+        .optional()
+        .map_err(DelegationError::from)
 }
 
 fn query_by_id_in_tx(
@@ -1236,21 +1432,14 @@ fn query_by_key(
     caller_principal: &str,
     request_id: &str,
 ) -> Result<Option<DelegationRecord>, DelegationError> {
-    conn.query_row(
-        "SELECT
-            id, caller_principal, request_id, payload_hash,
-            parent_thread_id, child_thread_id, target_host_id,
-            workspace_id, harness, phase,
-            native_acceptance_json, result_cursor_seq, error_message,
-            worktree_branch, worktree_base_ref, worktree_path,
-            created_at_ms, updated_at_ms
+    let sql = format!(
+        "SELECT {DELEGATION_SELECT_COLUMNS}
          FROM delegation_requests
-         WHERE caller_principal = ?1 AND request_id = ?2",
-        params![caller_principal, request_id],
-        parse_delegation_row,
-    )
-    .optional()
-    .map_err(DelegationError::from)
+         WHERE caller_principal = ?1 AND request_id = ?2"
+    );
+    conn.query_row(&sql, params![caller_principal, request_id], parse_delegation_row)
+        .optional()
+        .map_err(DelegationError::from)
 }
 
 fn query_by_key_in_tx(
@@ -1300,6 +1489,10 @@ fn parse_delegation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationR
         _ => None,
     };
 
+    let route_kind: String = row
+        .get::<_, Option<String>>(20)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "execute".to_string());
     Ok(DelegationRecord {
         id: row.get(0)?,
         caller_principal: row.get(1)?,
@@ -1319,6 +1512,19 @@ fn parse_delegation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationR
         worktree_path: row.get(15)?,
         created_at_ms: row.get(16)?,
         updated_at_ms: row.get(17)?,
+        intent_hash: row.get(18)?,
+        resolved_execution_snapshot_json: row.get(19)?,
+        route_kind,
+        resolved_source: row.get(21)?,
+        requested_model_id: row.get(22)?,
+        requested_thinking_level: row.get(23)?,
+        actual_model_id: row.get(24)?,
+        read_only_requested: row.get::<_, i64>(25).unwrap_or(0) != 0,
+        read_only_enforced: row.get::<_, i64>(26).unwrap_or(0) != 0,
+        brief_id: row.get(27)?,
+        settled_result_item_id: row.get(28)?,
+        settled_result_sha256: row.get(29)?,
+        settled_turn_ref: row.get(30)?,
     })
 }
 

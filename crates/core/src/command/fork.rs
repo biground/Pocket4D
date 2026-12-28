@@ -91,15 +91,13 @@ fn codex_turns_strictly_truncated(
     true
 }
 
-fn normalize_native_user_prompt(raw: &str) -> String {
-    let stripped = strip_prediction_instruction(raw);
-    let trimmed = stripped.trim();
-    if trimmed.starts_with("[WORKTREE POLICY FORBID]")
-        && let Some((_, rest)) = trimmed.split_once("\n\n")
-    {
-        return rest.trim().to_string();
-    }
-    trimmed.to_string()
+fn normalize_native_user_prompt(
+    raw: &str,
+    known_receipt_ids: Option<&HashSet<String>>,
+) -> String {
+    let stripped_env = crate::context::strip_managed_context_envelope(raw, known_receipt_ids).clean_text;
+    let stripped = strip_prediction_instruction(&stripped_env);
+    stripped.trim().to_string()
 }
 
 fn codex_turn_matches_target(
@@ -107,13 +105,14 @@ fn codex_turn_matches_target(
     target_user_text: Option<&str>,
     target_assistant_text: Option<&str>,
     allow_empty_text_positional: bool,
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> bool {
     let user_ok = target_user_text.is_some_and(|txt| {
         cand.matches_user_prompt(txt)
             || cand
                 .user_prompt_texts
                 .iter()
-                .any(|p| normalize_native_user_prompt(p) == txt)
+                .any(|p| normalize_native_user_prompt(p, known_receipt_ids) == txt)
     });
     if target_user_text.is_some() && !cand.user_prompt_texts.is_empty() && !user_ok {
         return false;
@@ -144,6 +143,7 @@ fn resolve_codex_fork_turn_index(
     source_items: &[StoredTranscriptForkRow],
     cutoff_seq: i64,
     native_turns: &[NativeTurnRecord],
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> Option<usize> {
     if native_turns.is_empty() {
         return None;
@@ -231,6 +231,7 @@ fn resolve_codex_fork_turn_index(
             target_user_text,
             target_assistant_text,
             true,
+            known_receipt_ids,
         )
         .then_some(cand_idx);
     }
@@ -245,6 +246,7 @@ fn resolve_codex_fork_turn_index(
                 target_user_text,
                 target_assistant_text,
                 false,
+                known_receipt_ids,
             )
         })
         .collect();
@@ -284,6 +286,7 @@ fn resolve_pi_fork_target_entry(
     plan: &PiBranchPlan,
     source_items: &[StoredTranscriptForkRow],
     cutoff_seq: i64,
+    known_receipt_ids: Option<&HashSet<String>>,
 ) -> Option<PiForkTargetResolution> {
     if plan.active_branch.is_empty() {
         return None;
@@ -338,7 +341,10 @@ fn resolve_pi_fork_target_entry(
             .enumerate()
             .filter_map(|(idx, e)| {
                 (e.entry_type == "message" && e.role.as_deref() == Some("user")).then(|| {
-                    let normalized = e.visible_text.as_deref().map(normalize_native_user_prompt);
+                    let normalized = e
+                        .visible_text
+                        .as_deref()
+                        .map(|raw| normalize_native_user_prompt(raw, known_receipt_ids));
                     (idx, normalized)
                 })
             })
@@ -672,18 +678,35 @@ impl CoreWorker {
             None
         };
 
+        // WO-160 (T-12, P1-09): Atomically create the forked thread together with its inherited
+        // `capability_profile` (locking `readonly_review` + strict permission mode), active pinned
+        // facts <= cutoff_seq, and Agy provenance inside ONE `IMMEDIATE` transaction so a failure
+        // NEVER exposes a half-created `standard` thread.
+        let source_agy_legacy = source.harness == HarnessKind::Agy
+            && fork_mode == ForkMode::Native
+            && self
+                .db
+                .get_thread_context_state(&source.id)
+                .ok()
+                .flatten()
+                .is_some_and(|st| {
+                    st.agy_billing_provenance
+                        == crate::store::AgyBillingProvenance::LegacyCustomPromptUnknown
+                });
         let new_thread = self
             .db
-            .create_forked_thread(
+            .create_forked_thread_atomic(
                 &source,
                 &fork_info,
                 native_session_id.as_deref(),
                 native_session_file.as_deref(),
                 inherited_worktree.as_ref(),
                 excerpt_draft_text.as_deref(),
+                resolved_seq.unwrap_or(i64::MAX),
+                source_agy_legacy,
                 now,
             )
-            .map_err(|e| format!("持久化分叉会话失败：{e}"))?;
+            .map_err(|e| format!("原子持久化分叉会话与角色/事实继承失败：{e}"))?;
 
         let journal_payload = serde_json::json!({
             "source_thread_id": source.id,
@@ -727,7 +750,13 @@ impl CoreWorker {
                 reason: "源 Codex 会话尚未建立原生会话 ID，已降级为摘录新建".to_string(),
             };
         };
-        if self.codex_factory.is_none() {
+        let role = match self.try_codex_role_for_thread(&source.id) {
+            Ok(r) => r,
+            Err(reason) => {
+                return NativeForkAttempt::Fallback { reason };
+            }
+        };
+        if !self.has_codex_factory_for_role(role) {
             return NativeForkAttempt::Fallback {
                 reason: "Codex 适配器未启用，已降级为摘录新建".to_string(),
             };
@@ -750,14 +779,29 @@ impl CoreWorker {
             }
         }
 
-        let mode = self
+        let policy = if role == CodexClientRole::ReadOnlyReview {
+            crate::model::codex_permission_policy(Some(
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+            ))
+        } else {
+            let mode = self
+                .db
+                .get_thread_permission_mode(&source.id)
+                .ok()
+                .flatten()
+                .or_else(|| source.permission_mode.clone());
+            crate::model::codex_permission_policy(mode.as_deref())
+        };
+        let dynamic_tools = if role == CodexClientRole::ReadOnlyReview {
+            readonly_review_dynamic_tools()
+        } else {
+            default_workbench_dynamic_tools()
+        };
+        let known_receipts = self
             .db
-            .get_thread_permission_mode(&source.id)
-            .ok()
-            .flatten()
-            .or_else(|| source.permission_mode.clone());
-        let policy = crate::model::codex_permission_policy(mode.as_deref());
-        let client = match self.ensure_codex_client() {
+            .list_known_receipt_ids_for_thread(&source.id)
+            .ok();
+        let client = match self.ensure_codex_client_for_role(role) {
             Ok(c) => c,
             Err(err) => {
                 return NativeForkAttempt::Fallback {
@@ -775,13 +819,23 @@ impl CoreWorker {
                 approval_policy: policy.approval_policy_owned(),
                 approvals_reviewer: policy.approvals_reviewer_owned(),
                 sandbox: policy.sandbox_start_owned(),
-                dynamic_tools: default_workbench_dynamic_tools(),
+                dynamic_tools,
             };
             return match client.thread_fork(&req) {
-                Ok(res) if !res.thread_id.trim().is_empty() => NativeForkAttempt::Native {
-                    native_session_id: res.thread_id,
-                    native_session_file: None,
-                },
+                Ok(res) if !res.thread_id.trim().is_empty() => {
+                    if role == CodexClientRole::ReadOnlyReview
+                        && !res.reported_permissions.is_strict_read_only()
+                    {
+                        let _ = client.thread_archive(&res.thread_id);
+                        return NativeForkAttempt::Fallback {
+                            reason: "只读验收原生分叉未返回强只读确认（sandbox=readOnly, approvalPolicy=never），已拒绝复用原生分叉".to_string(),
+                        };
+                    }
+                    NativeForkAttempt::Native {
+                        native_session_id: res.thread_id,
+                        native_session_file: None,
+                    }
+                }
                 Ok(_) => NativeForkAttempt::Fallback {
                     reason: "Codex thread/fork 返回空会话 ID，已降级为摘录新建".to_string(),
                 },
@@ -808,9 +862,12 @@ impl CoreWorker {
             }
         };
         let native_turns = parse_codex_thread_read_turns(&source_raw);
-        let Some(target_idx) =
-            resolve_codex_fork_turn_index(source_items, cutoff_seq, &native_turns)
-        else {
+        let Some(target_idx) = resolve_codex_fork_turn_index(
+            source_items,
+            cutoff_seq,
+            &native_turns,
+            known_receipts.as_ref(),
+        ) else {
             return NativeForkAttempt::Fallback {
                 reason: "未能将所选分叉节点精确对齐到 Codex 原生回合边界，已降级为摘录新建"
                     .to_string(),
@@ -1018,7 +1075,9 @@ impl CoreWorker {
                 local_thread_id: temp_tid,
                 cwd: cwd.map(PathBuf::from),
                 session_file: Some(source_path),
-                append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
+                append_system_prompt: None,
+                extension_paths: Vec::new(),
+                skill_paths: Vec::new(),
                 env: Vec::new(),
             };
             let mut client = match factory(&req) {
@@ -1097,8 +1156,16 @@ impl CoreWorker {
             }
         };
 
-        let Some(target) = resolve_pi_fork_target_entry(&branch_plan, source_items, cutoff_seq)
-        else {
+        let known_receipts = self
+            .db
+            .list_known_receipt_ids_for_thread(&source.id)
+            .ok();
+        let Some(target) = resolve_pi_fork_target_entry(
+            &branch_plan,
+            source_items,
+            cutoff_seq,
+            known_receipts.as_ref(),
+        ) else {
             return NativeForkAttempt::Fallback {
                 reason: "未能在源 Pi JSONL v3 分支中定位指定分叉节点，已降级为摘录新建"
                     .to_string(),
@@ -1116,7 +1183,9 @@ impl CoreWorker {
                 local_thread_id: temp_tid,
                 cwd: cwd.map(PathBuf::from),
                 session_file: Some(source_path.clone()),
-                append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
+                append_system_prompt: None,
+                extension_paths: Vec::new(),
+                skill_paths: Vec::new(),
                 env: Vec::new(),
             };
             if let Ok(mut client) = factory(&req) {
@@ -1288,7 +1357,6 @@ impl CoreWorker {
             &cwd_str,
             native_message_id.as_deref(),
             &[],
-            Some(workbench_cli_system_instructions()),
         );
         let _ = client.shutdown(Duration::from_secs(2));
 

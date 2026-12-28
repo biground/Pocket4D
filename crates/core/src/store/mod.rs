@@ -9,6 +9,7 @@
 //! - `event_journal` for incremental event persistence
 //! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
 
+pub mod context;
 pub mod handoff;
 pub mod peer_grants;
 pub mod scheduled_tasks;
@@ -16,8 +17,18 @@ pub mod schema;
 pub mod scratchpad;
 pub mod search;
 
+pub use context::{
+    AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
+    ContextDeliveryStatus, ContextObservabilityMode, CreateVerificationBaselineParams,
+    DelegationBriefRecord, DelegationVerificationRecord, FactDeliveryReceiptRecord,
+    FactReceiptState, FinalizeVerificationParams, PiCompactionReconcileOutcome,
+    ProjectContextProfileRecord, ReceiptConfirmOutcome, StageFactReceiptParams,
+    SubmitCandidateVerdictParams, ThreadContextStateRecord,
+};
+
 pub use handoff::{
-    CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend, TurnRateLimitEvidence,
+    CommitHandoffParams, CommittedHandoffResult, HandoffUserPromptAppend,
+    PendingStagedHandoffCarrier, TurnRateLimitEvidence,
 };
 pub use peer_grants::{
     CreatePeerInviteParams, PeerInviteRecord, PeerInviteStatus, RedeemPeerInviteParams,
@@ -90,6 +101,10 @@ pub const PREF_TELEMETRY_AGY_QUOTA_JSON: &str = "telemetry_last_agy_quota_json";
 pub const PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON: &str = "telemetry_last_codex_rate_limits_json";
 /// Preference key in `app_preferences` storing the last sampled quota window back-calculation cache (`WO-152`).
 pub const PREF_TELEMETRY_QUOTA_BACKCALC_JSON: &str = "telemetry_last_quota_backcalc_json";
+/// Preference key in `app_preferences` storing global delegation routing settings (`WO-160`).
+pub const PREF_DELEGATION_ROUTES_JSON: &str = "delegation_routes_json";
+/// Environment variable overriding Pocket4D's default local data directory (`WO-160`).
+pub const ENV_P4D_DATA_DIR: &str = "P4D_DATA_DIR";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct PersistedQuotaBackcalcEntry {
@@ -144,6 +159,7 @@ pub enum StoreError {
     InvalidInput(String),
     NotFound(String),
     AlreadyExists(String),
+    LegacyInstanceRunning(String),
 }
 
 impl fmt::Display for StoreError {
@@ -155,6 +171,7 @@ impl fmt::Display for StoreError {
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
+            Self::LegacyInstanceRunning(msg) => write!(f, "legacy instance running: {msg}"),
         }
     }
 }
@@ -539,7 +556,19 @@ const MIGRATABLE_PREF_FILES: &[&str] = &[
     "workspace-harness-preferences.txt",
 ];
 
-fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
+/// Pure candidate resolver honoring an explicit `P4D_DATA_DIR` override (`WO-160`).
+/// When `P4D_DATA_DIR` is non-empty and valid, returns `(override_dir, [])` so isolated
+/// environments (such as `codex_review_client`) never fall back to the host user's legacy data dir.
+pub fn resolve_default_data_dir_candidates_with_override(
+    p4d_data_dir_override: Option<&std::ffi::OsStr>,
+) -> (PathBuf, Vec<PathBuf>) {
+    if let Some(raw) = p4d_data_dir_override {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return (PathBuf::from(trimmed), Vec::new());
+        }
+    }
     #[cfg(windows)]
     {
         let root = std::env::var_os("LOCALAPPDATA")
@@ -580,6 +609,11 @@ fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
             None => (PathBuf::new(), Vec::new()),
         }
     }
+}
+
+fn resolve_default_data_dir_candidates() -> (PathBuf, Vec<PathBuf>) {
+    let override_dir = std::env::var_os(ENV_P4D_DATA_DIR);
+    resolve_default_data_dir_candidates_with_override(override_dir.as_deref())
 }
 
 fn dir_has_migratable_state(dir: &Path) -> bool {
@@ -1094,6 +1128,241 @@ struct PromptAnchorCache {
     anchors: Vec<ThreadPromptAnchor>,
 }
 
+struct DbMigrationLockGuard {
+    lock_key: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for DbMigrationLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        if let Some(state) = IN_PROCESS_MIGRATION_LOCKS.get() {
+            let (lock, cvar) = &**state;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&self.lock_key);
+            cvar.notify_all();
+        }
+    }
+}
+
+static IN_PROCESS_MIGRATION_LOCKS: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<std::collections::HashSet<PathBuf>>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+
+fn migration_lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".migrate.lock");
+    PathBuf::from(os)
+}
+
+fn acquire_db_migration_lock(db_path: &Path) -> Result<DbMigrationLockGuard, StoreError> {
+    let lock_path = migration_lock_path_for(db_path);
+    let lock_key = std::fs::canonicalize(
+        lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+    .map(|dir| dir.join(lock_path.file_name().unwrap_or_default()))
+    .unwrap_or_else(|_| lock_path.clone());
+
+    let state = IN_PROCESS_MIGRATION_LOCKS.get_or_init(|| {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::HashSet::new()),
+            std::sync::Condvar::new(),
+        ))
+    });
+    {
+        let (lock, cvar) = &**state;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while active.contains(&lock_key) {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        active.insert(lock_key.clone());
+    }
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let (lock, cvar) = &**state;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&lock_key);
+            cvar.notify_all();
+            return Err(StoreError::Io(err));
+        }
+    };
+    if let Err(err) = file.lock() {
+        let (lock, cvar) = &**state;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&lock_key);
+        cvar.notify_all();
+        return Err(StoreError::Io(err));
+    }
+
+    Ok(DbMigrationLockGuard { lock_key, file })
+}
+
+fn is_brand_new_empty_db(conn: &Connection) -> rusqlite::Result<bool> {
+    let has_migrations: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_migrations {
+        return Ok(false);
+    }
+    let has_core_tables: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'threads'))",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_core_tables)
+}
+
+fn read_current_schema_version_if_present(conn: &Connection) -> rusqlite::Result<i64> {
+    let has_migrations: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_migrations {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn ensure_no_legacy_desktop_instance_running(db_path: &Path) -> Result<(), StoreError> {
+    let ep_path = crate::schedule::schedule_endpoint_path_for_db(db_path);
+    if let Some(ep) = crate::schedule::read_live_schedule_endpoint_file(&ep_path)
+        && ep.schema_version.unwrap_or(22) < schema::CURRENT_SCHEMA_VERSION
+    {
+        return Err(StoreError::LegacyInstanceRunning(format!(
+            "检测到旧版 Pocket4D 实例正在运行（pid={}, schema_version={:?} < v{}），已中止升级数据库 '{}'",
+            ep.pid,
+            ep.schema_version,
+            schema::CURRENT_SCHEMA_VERSION,
+            db_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_verified_pre_migration_backup(
+    src_conn: &Connection,
+    db_path: &Path,
+    from_version: i64,
+    now_ms: i64,
+) -> Result<PathBuf, StoreError> {
+    use std::io::Write as _;
+
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = db_path.as_os_str().to_os_string();
+    tmp_os.push(format!(
+        ".pre-v{}.{now_ms}.{}.{seq}.bak.tmp",
+        schema::CURRENT_SCHEMA_VERSION,
+        std::process::id()
+    ));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let backup_result = (|| -> Result<PathBuf, StoreError> {
+        {
+            let mut dst_conn = Connection::open(&tmp_path)?;
+            let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)?;
+            backup.run_to_completion(64, std::time::Duration::from_millis(5), None)?;
+        }
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_path)?;
+            f.sync_all()?;
+        }
+
+        // Read-only integrity & schema version verification before activating backup.
+        {
+            let verify_conn = Connection::open_with_flags(
+                &tmp_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let quick_check: String =
+                verify_conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if !quick_check.eq_ignore_ascii_case("ok") {
+                return Err(StoreError::InvalidInput(format!(
+                    "pre-migration backup quick_check failed: {quick_check}"
+                )));
+            }
+            let backup_ver = read_current_schema_version_if_present(&verify_conn)?;
+            if backup_ver != from_version {
+                return Err(StoreError::InvalidInput(format!(
+                    "pre-migration backup schema version mismatch: expected v{from_version}, got v{backup_ver}"
+                )));
+            }
+        }
+
+        let backup_bytes = std::fs::read(&tmp_path)?;
+        let full_sha256 = sha256_hex(&backup_bytes);
+        let sha8 = &full_sha256[..8.min(full_sha256.len())];
+
+        let mut final_os = db_path.as_os_str().to_os_string();
+        final_os.push(format!(
+            ".pre-v{}.{now_ms}.{sha8}.bak",
+            schema::CURRENT_SCHEMA_VERSION
+        ));
+        let mut final_path = PathBuf::from(final_os);
+        if final_path.exists() {
+            let mut disambig = db_path.as_os_str().to_os_string();
+            disambig.push(format!(
+                ".pre-v{}.{now_ms}.{sha8}.{seq}.bak",
+                schema::CURRENT_SCHEMA_VERSION
+            ));
+            final_path = PathBuf::from(disambig);
+        }
+
+        std::fs::rename(&tmp_path, &final_path)?;
+
+        let mut meta_os = final_path.as_os_str().to_os_string();
+        meta_os.push(".meta.json");
+        let meta_path = PathBuf::from(meta_os);
+        let mut meta_tmp_os = meta_path.as_os_str().to_os_string();
+        meta_tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let meta_tmp = PathBuf::from(meta_tmp_os);
+        let meta_json = serde_json::to_vec_pretty(&serde_json::json!({
+            "source_db": db_path.to_string_lossy(),
+            "from_version": from_version,
+            "to_version": schema::CURRENT_SCHEMA_VERSION,
+            "created_at_ms": now_ms,
+            "sha256": full_sha256,
+            "byte_len": backup_bytes.len(),
+        }))?;
+        {
+            let mut mf = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&meta_tmp)?;
+            mf.write_all(&meta_json)?;
+            mf.sync_all()?;
+        }
+        std::fs::rename(&meta_tmp, &meta_path)?;
+        Ok(final_path)
+    })();
+
+    if backup_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    backup_result
+}
+
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
 pub struct WorkbenchDb {
     conn: Connection,
@@ -1140,6 +1409,15 @@ impl WorkbenchDb {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        if schema_version > schema::CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+                Some(format!(
+                    "database schema version v{schema_version} is newer than this Pocket4D binary (supports up to v{})",
+                    schema::CURRENT_SCHEMA_VERSION
+                )),
+            )));
+        }
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
@@ -1151,7 +1429,8 @@ impl WorkbenchDb {
     }
 
     /// Opens (or creates) a file-backed SQLite database, creating parent directories if missing,
-    /// enabling WAL mode + foreign keys, and applying pending schema migrations.
+    /// enabling WAL mode + foreign keys, and applying pending schema migrations under a shared
+    /// cross-process `.migrate.lock` with legacy-instance rejection and verified batch backups (`WO-160`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -1159,10 +1438,35 @@ impl WorkbenchDb {
         {
             std::fs::create_dir_all(parent)?;
         }
+
+        let _migrate_lock = acquire_db_migration_lock(path)?;
         let mut conn = Connection::open(path)?;
         let journal_mode = schema::apply_pragmas(&conn)?;
-        let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        let now_ms = unix_epoch_ms();
+
+        let schema_version = if is_brand_new_empty_db(&conn)? {
+            // Brand-new empty DB: skip legacy-instance gate & pre-upgrade backup.
+            schema::migrate(&mut conn, now_ms)?
+        } else {
+            let current = read_current_schema_version_if_present(&conn)?;
+            if current > schema::CURRENT_SCHEMA_VERSION {
+                // Triggers forward version guard (SQLITE_MISMATCH).
+                schema::migrate(&mut conn, now_ms)?
+            } else if current == schema::CURRENT_SCHEMA_VERSION {
+                current
+            } else {
+                // Existing legacy DB (`current < CURRENT_SCHEMA_VERSION`):
+                // 1. Shared legacy-instance gate across Desktop, headless CLI, and offline tools.
+                ensure_no_legacy_desktop_instance_running(path)?;
+                // 2. Batch verified backup via `rusqlite::backup::Backup` before mutating schema.
+                create_verified_pre_migration_backup(&conn, path, current, now_ms)?;
+                // 3. Apply pending migrations transactionally.
+                schema::migrate(&mut conn, now_ms)?
+            }
+        };
+
         init_draft_guard(&conn)?;
+        drop(_migrate_lock);
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
@@ -1437,6 +1741,59 @@ impl WorkbenchDb {
 
         let tx = self.conn.transaction()?;
         let _ = ensure_uncategorized_project_in_conn(&tx, uncategorized_dir, now_ms)?;
+        // WO-160 (R3-P1-02): Invalidate project briefs, guides, profiles, project facts,
+        // and mark migrated threads' frozen prefix / Pi sidecar / relay excerpts invalid before
+        // removing the project row. Codex threads get `native_prefix_invalidated_reason = 'project_deleted'`
+        // so their next turn rotates to a fresh native session without deleted-project instructions.
+        let _ = tx.execute(
+            "UPDATE delegation_briefs
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+             WHERE workspace_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "UPDATE project_credential_guides
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+             WHERE project_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM pinned_facts WHERE scope_kind = 'project' AND project_id = ?1",
+            params![trimmed],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM project_context_profiles WHERE project_id = ?1",
+            params![trimmed],
+        )?;
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO thread_context_states (
+                thread_id, native_session_id, native_epoch, template_version, compaction_generation,
+                agy_billing_provenance, observability_mode, delivery_status, updated_at_ms
+             )
+             SELECT id, native_session_id, 1, 1, 0, 'default_agent_clean',
+                    CASE WHEN LOWER(harness) = 'agy' THEN 'manual_only' ELSE 'native_event' END,
+                    'pending', ?1
+             FROM threads
+             WHERE project_id = ?2",
+            params![now_ms, trimmed],
+        )?;
+        let _ = tx.execute(
+            "UPDATE thread_context_states
+             SET frozen_prefix_hash = NULL,
+                 pending_relay_excerpt = NULL,
+                 pending_relay_epoch = NULL,
+                 sidecar_synced_native_session_id = NULL,
+                 sidecar_synced_digest = NULL,
+                 delivery_status = 'pending',
+                 native_prefix_invalidated_reason = CASE
+                     WHEN thread_id IN (SELECT id FROM threads WHERE project_id = ?2 AND LOWER(harness) = 'codex')
+                     THEN 'project_deleted'
+                     ELSE 'project_deleted'
+                 END,
+                 updated_at_ms = ?1
+             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+            params![now_ms, trimmed],
+        )?;
         let migrated_threads = tx.execute(
             "UPDATE threads SET project_id = ?1 WHERE project_id = ?2",
             params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
@@ -1645,14 +2002,16 @@ impl WorkbenchDb {
         Ok(matched)
     }
 
-    /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
+    /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`),
+    /// bumping `project_context_profiles.worktree_policy_revision` (`WO-160`).
     pub fn set_project_worktree_policy(
         &mut self,
         project_id: &str,
         policy: WorktreePolicy,
         now_ms: i64,
     ) -> Result<WorkspaceProject, StoreError> {
-        let changed = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE projects SET worktree_policy = ?1 WHERE id = ?2",
             params![policy.code(), project_id],
         )?;
@@ -1661,6 +2020,27 @@ impl WorkbenchDb {
                 "project '{project_id}' not found"
             )));
         }
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO project_context_profiles (project_id, updated_at_ms)
+             VALUES (?1, ?2)",
+            params![project_id, now_ms],
+        );
+        let _ = tx.execute(
+            "UPDATE project_context_profiles
+             SET worktree_policy_revision = worktree_policy_revision + 1,
+                 updated_at_ms = ?1
+             WHERE project_id = ?2",
+            params![now_ms, project_id],
+        );
+        let _ = tx.execute(
+            "UPDATE thread_context_states
+             SET sidecar_synced_digest = NULL,
+                 delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                 updated_at_ms = ?1
+             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+            params![now_ms, project_id],
+        );
+        tx.commit()?;
         self.get_project(project_id, now_ms)?
             .ok_or_else(|| StoreError::NotFound(format!("project '{project_id}' not found")))
     }
@@ -2481,6 +2861,9 @@ impl WorkbenchDb {
     }
 
     /// Persists or clears a thread's execution/permission mode (`Schema v14`, `WO-026`).
+    ///
+    /// Security invariant (`WO-160`): threads locked to `capability_profile = 'readonly_review'`
+    /// strictly reject any permission mode other than `CODEX_MODE_READ_ONLY_STRICT`.
     pub fn update_thread_permission_mode(
         &self,
         thread_id: &str,
@@ -2491,6 +2874,23 @@ impl WorkbenchDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(crate::model::AgyModeOption::normalize_mode_id);
+        let cap_profile: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if cap_profile
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("readonly_review"))
+            && normalized.as_deref() != Some(crate::model::CODEX_MODE_READ_ONLY_STRICT)
+        {
+            return Err(StoreError::InvalidInput(
+                "只读验收会话已锁定严格只读权限，禁止切换或提权至其他权限模式".into(),
+            ));
+        }
         let rows = self.conn.execute(
             "UPDATE threads
              SET permission_mode = ?1,
@@ -3436,6 +3836,8 @@ impl WorkbenchDb {
     /// - Strictly sets `parent_thread_id = NULL` and `delegation_request_id = NULL` (never impersonates delegation);
     /// - Keeps `transcript_items` empty (only post-fork messages are persisted; zero FTS5 duplication);
     /// - Never inherits `pending_interactions`, Watch subscriptions, or `payload_blobs`;
+    /// - Atomically inherits `capability_profile` (locking `readonly_review` + strict read-only
+    ///   permission mode directly inside the INSERT transaction, `P1-09`);
     /// - Persists `forked_from_*`, `fork_mode`, optional `native_session_id` / `native_session_file`,
     ///   optional inherited `worktree`, and optional degraded `excerpt_draft_text`.
     #[allow(clippy::too_many_arguments)]
@@ -3447,6 +3849,58 @@ impl WorkbenchDb {
         native_session_file: Option<&str>,
         inherited_worktree: Option<&ThreadWorktreeInfo>,
         excerpt_draft_text: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        self.create_forked_thread_inner(
+            source,
+            fork_info,
+            native_session_id,
+            native_session_file,
+            inherited_worktree,
+            excerpt_draft_text,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Atomically creates a forked thread AND inherits `capability_profile`, active pinned facts
+    /// `<= cutoff_seq`, and Agy billing provenance inside ONE `IMMEDIATE` transaction (`P1-09`).
+    /// Any failure rolls back the entire fork so a `standard`-role thread is never exposed!
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_forked_thread_atomic(
+        &mut self,
+        source: &ThreadSummary,
+        fork_info: &ThreadForkInfo,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        inherited_worktree: Option<&ThreadWorktreeInfo>,
+        excerpt_draft_text: Option<&str>,
+        cutoff_seq: i64,
+        is_native_agy_fork_from_legacy: bool,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        self.create_forked_thread_inner(
+            source,
+            fork_info,
+            native_session_id,
+            native_session_file,
+            inherited_worktree,
+            excerpt_draft_text,
+            Some((cutoff_seq, is_native_agy_fork_from_legacy)),
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_forked_thread_inner(
+        &mut self,
+        source: &ThreadSummary,
+        fork_info: &ThreadForkInfo,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        inherited_worktree: Option<&ThreadWorktreeInfo>,
+        excerpt_draft_text: Option<&str>,
+        context_inheritance: Option<(i64, bool)>,
         now_ms: i64,
     ) -> Result<ThreadSummary, StoreError> {
         let new_id = next_unique_id("thr", now_ms);
@@ -3461,7 +3915,34 @@ impl WorkbenchDb {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let src_profile_raw: String = tx
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![&source.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "source thread '{}' not found for fork capability inheritance",
+                    source.id
+                ))
+            })?;
+        let src_profile = crate::context::CapabilityProfile::from_code(&src_profile_raw)
+            .ok_or_else(|| {
+                StoreError::InvalidInput(format!(
+                    "source thread '{}' has invalid capability_profile '{src_profile_raw}'",
+                    source.id
+                ))
+            })?;
+        let effective_permission_mode: Option<String> = if src_profile.is_readonly_review() {
+            Some(crate::model::CODEX_MODE_READ_ONLY_STRICT.to_string())
+        } else {
+            source.permission_mode.clone()
+        };
         tx.execute(
             "INSERT INTO threads (
                 id, project_id, title, harness, native_session_id,
@@ -3474,7 +3955,7 @@ impl WorkbenchDb {
                 parent_thread_id, delegation_request_id,
                 worktree_path, worktree_branch, worktree_base_ref,
                 forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode,
-                permission_mode, creation_origin
+                permission_mode, creation_origin, capability_profile
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, 'idle', NULL,
@@ -3486,7 +3967,7 @@ impl WorkbenchDb {
                 NULL, NULL,
                 ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16,
-                ?17, 'user_fork'
+                ?17, 'user_fork', ?18
              )",
             params![
                 new_id,
@@ -3505,7 +3986,8 @@ impl WorkbenchDb {
                 fork_info.forked_from_item_seq,
                 fork_info.forked_from_title.as_str(),
                 fork_info.fork_mode.code(),
-                source.permission_mode.as_deref(),
+                effective_permission_mode.as_deref(),
+                src_profile.code(),
             ],
         )?;
         if let Some(draft_text) = excerpt_draft_text.filter(|s| !s.trim().is_empty()) {
@@ -3523,6 +4005,16 @@ impl WorkbenchDb {
             "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
             params![now_ms, source.workspace_id],
         )?;
+        if let Some((cutoff_seq, is_native_agy_fork_from_legacy)) = context_inheritance {
+            context::inherit_pinned_facts_for_fork_in_tx(
+                &tx,
+                &source.id,
+                &new_id,
+                cutoff_seq,
+                is_native_agy_fork_from_legacy,
+                now_ms,
+            )?;
+        }
         tx.commit()?;
 
         Ok(ThreadSummary {
@@ -3551,8 +4043,228 @@ impl WorkbenchDb {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
-            permission_mode: source.permission_mode.clone(),
+            permission_mode: effective_permission_mode,
         })
+    }
+
+    /// Atomically creates a `readonly_review` child thread with strict read-only permission mode,
+    /// initial prompt transcript item, optional locked worktree, verification binding, and
+    /// optional brief attachment inside a SINGLE `IMMEDIATE` transaction (`WO-160` P1-09).
+    ///
+    /// Any failure rolls back the entire transaction so a half-created `standard` thread or
+    /// unbound review thread can NEVER exist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_readonly_review_child_thread_atomic(
+        &mut self,
+        workspace_id: &str,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
+        locked_worktree: Option<(&str, &str)>,
+        verification_id: Option<&str>,
+        delegation_id: &str,
+        brief_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        let content = raw_content.trim();
+        if content.is_empty() {
+            return Err(StoreError::InvalidInput("prompt must not be empty".into()));
+        }
+        let (parent_thread_id, delegation_request_id) = match origin.delegation_lineage() {
+            Some((parent_id, req_id)) => (
+                (!parent_id.trim().is_empty()).then_some(parent_id),
+                (!req_id.trim().is_empty()).then_some(req_id),
+            ),
+            None => (None, None),
+        };
+        let explicit_model = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let defaults = if explicit_model.is_none() || thinking_level.is_none() {
+            self.get_harness_default_config(harness)?
+        } else {
+            HarnessDefaultConfig::default()
+        };
+        let effective_model_id = explicit_model.or(defaults.model_id);
+        let effective_thinking_level = thinking_level.or(defaults.thinking_level);
+        let target_thread_id = next_unique_id("thr", now_ms);
+        let title = derive_thread_title(content);
+        let status_summary = format!("已创建只读验收会话，准备派发给 {}…", harness.label());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ws_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        if !ws_exists {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{workspace_id}' not found"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms,
+                parent_thread_id, delegation_request_id,
+                worktree_path, worktree_branch, worktree_base_ref,
+                permission_mode, creation_origin, capability_profile
+             ) VALUES (
+                ?1, ?2, ?3, ?4, NULL,
+                ?5, ?6, 'running', ?7,
+                '[]', 0,
+                0, NULL, NULL,
+                ?8, ?8,
+                ?9, ?10,
+                ?11, ?12, NULL,
+                ?13, 'delegated', ?14
+             )",
+            params![
+                target_thread_id,
+                workspace_id,
+                title,
+                harness.code(),
+                effective_model_id.as_deref(),
+                effective_thinking_level.map(ThinkingLevel::code),
+                status_summary,
+                now_ms,
+                parent_thread_id,
+                delegation_request_id,
+                locked_worktree.map(|(p, _)| p),
+                locked_worktree.map(|(_, b)| b),
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+                crate::context::CapabilityProfile::ReadOnlyReview.code(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO thread_context_states (
+                thread_id, native_epoch, compaction_generation,
+                thread_facts_revision, delivered_facts_revision,
+                delivered_project_facts_revision, delivered_project_profile_revision,
+                delivery_status, updated_at_ms
+             ) VALUES (?1, 1, 0, 0, 0, 0, 0, 'pending', ?2)",
+            params![target_thread_id, now_ms],
+        )?;
+
+        let msg_id = next_unique_id("msg-u", now_ms);
+        let ts = format_transcript_timestamp_label(now_ms, now_ms);
+        let user_item = TranscriptItem::user_with_media(
+            msg_id,
+            content,
+            ts,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
+        let journal_payload = serde_json::json!({
+            "item_id": user_item.id(),
+            "item_seq": item_seq,
+            "created_new_thread": true,
+            "origin": origin,
+            "capability_profile": crate::context::CapabilityProfile::ReadOnlyReview.code(),
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'prompt.submitted', ?2, ?3)",
+            params![target_thread_id, journal_payload, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, workspace_id],
+        )?;
+
+        if let Some(ver_id) = verification_id {
+            let bound = tx.execute(
+                "UPDATE delegation_verifications
+                 SET review_delegation_id = ?1,
+                     review_thread_id = ?2,
+                     actual_review_model = COALESCE(?3, actual_review_model),
+                     updated_at_ms = ?4
+                 WHERE verification_id = ?5
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![
+                    delegation_id,
+                    target_thread_id,
+                    effective_model_id.as_deref(),
+                    now_ms,
+                    ver_id,
+                ],
+            )?;
+            if bound != 1 {
+                return Err(StoreError::InvalidInput(format!(
+                    "原子绑定验收记录 '{ver_id}' 失败（记录不存在或已终裁），已回滚只读验收子线程创建"
+                )));
+            }
+        }
+        if let Some(bid) = brief_id {
+            // WO-160 (R2-P1-01): Use the actual `delegation_briefs.bound_delegation_id` column
+            // and reject revoked briefs or briefs already bound to a different delegation.
+            let existing_brief: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT bound_delegation_id, revoked_at_ms
+                     FROM delegation_briefs
+                     WHERE brief_id = ?1",
+                    params![bid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((existing_bound_del, revoked_at_ms)) = existing_brief else {
+                return Err(StoreError::NotFound(format!(
+                    "delegation brief '{bid}' not found during atomic review thread creation"
+                )));
+            };
+            if revoked_at_ms.is_some() {
+                return Err(StoreError::InvalidInput(format!(
+                    "delegation brief '{bid}' has been revoked and cannot be bound"
+                )));
+            }
+            if let Some(bound_del) = existing_bound_del.as_deref()
+                && bound_del != delegation_id
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "delegation brief '{bid}' is already bound to delegation '{bound_del}' (expected '{delegation_id}')"
+                )));
+            }
+            let attached = tx.execute(
+                "UPDATE delegation_briefs
+                 SET bound_delegation_id = COALESCE(bound_delegation_id, ?1),
+                     child_thread_id = ?2,
+                     updated_at_ms = ?3
+                 WHERE brief_id = ?4
+                   AND revoked_at_ms IS NULL
+                   AND (bound_delegation_id IS NULL OR bound_delegation_id = ?1)",
+                params![delegation_id, target_thread_id, now_ms, bid],
+            )?;
+            if attached != 1 {
+                return Err(StoreError::InvalidInput(format!(
+                    "failed to atomically bind delegation brief '{bid}' to delegation '{delegation_id}'"
+                )));
+            }
+        }
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(&target_thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(target_thread_id.clone()))?;
+        Ok((
+            updated_thread,
+            SequencedTranscriptItem {
+                item_seq,
+                item: user_item,
+            },
+            true,
+        ))
     }
 
     /// Persists a harness-native `native_message_id` (e.g. `agy` ACP `messageId`) onto an existing
@@ -4811,6 +5523,90 @@ impl WorkbenchDb {
         })
     }
 
+    /// Reads the exact finalized assistant message at `(thread_id, cursor_seq)` and verifies its
+    /// `item_id == expected_item_id`, returning `(full_content, full_sha256)` (`WO-160`, `R3-P1-05`).
+    ///
+    /// Never falls back to reading a newer message so verification strictly anchors to the target
+    /// execution delegation's settled result.
+    pub fn read_thread_result_at_cursor(
+        &self,
+        thread_id: &str,
+        cursor_seq: i64,
+        expected_item_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let now_ms = current_epoch_ms();
+        let row_opt: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT payload_json, created_at_ms
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_seq = ?2",
+                params![thread_id, cursor_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((payload_json, created_at_ms)) = row_opt else {
+            return Ok(None);
+        };
+        let parsed = parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)?;
+        match parsed {
+            TranscriptItem::AssistantMessage {
+                id,
+                content,
+                is_streaming: false,
+                ..
+            } if id == expected_item_id => {
+                let digest = sha256_hex(content.as_bytes());
+                Ok(Some((content, digest)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns `true` when `thread_id` has received any finalized assistant turn AFTER `after_seq`
+    /// OR has any later non-cancelled `execute` delegation targeting `thread_id` (`WO-160`, `R3-P1-05`).
+    pub fn has_later_execution_turns_or_delegations(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+        excluding_delegation_id: &str,
+    ) -> Result<bool, StoreError> {
+        let now_ms = current_epoch_ms();
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json, created_at_ms
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq > ?2
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, after_seq], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (payload_json, created_at_ms) = row?;
+            if let Ok(TranscriptItem::AssistantMessage { .. }) =
+                parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)
+            {
+                return Ok(true);
+            }
+        }
+        let later_delegation: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM delegation_requests
+                WHERE child_thread_id = ?1
+                  AND id != ?2
+                  AND COALESCE(route_kind, 'execute') = 'execute'
+                  AND phase != 'cancelled'
+                  AND created_at_ms > COALESCE(
+                      (SELECT created_at_ms FROM delegation_requests WHERE id = ?2),
+                      0
+                  )
+             )",
+            params![thread_id, excluding_delegation_id],
+            |row| row.get(0),
+        )?;
+        Ok(later_delegation)
+    }
+
     /// Read-only helper listing recent user and finalized (`is_streaming == false`) assistant
     /// messages across current and historical local threads for the composer `@` pinned-message
     /// completion overlay (`V3-15`). Zero schema changes; returns compact previews only.
@@ -5548,10 +6344,11 @@ impl WorkbenchDb {
         payload_json: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
+        let safe_payload = crate::context::sanitize_diagnostic_log_text(payload_json);
         self.conn.execute(
             "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
-            params![thread_id, event_type, payload_json, now_ms],
+            params![thread_id, event_type, safe_payload, now_ms],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -8457,6 +9254,14 @@ fn strip_windows_verbatim_for_policy(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// Returns `true` when two local directory paths refer to the same normalized location
+/// (case-insensitive on Windows, slash- & verbatim-prefix-normalized, `WO-160` P1-08).
+pub fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
+    let ca = normalize_path_components_for_policy(a);
+    let cb = normalize_path_components_for_policy(b);
+    !ca.is_empty() && ca == cb
 }
 
 fn normalize_path_components_for_policy(raw: &str) -> Vec<String> {

@@ -89,8 +89,8 @@ pub use remote_view::{
     merge_transcript_items_by_seq,
 };
 pub use rpc::{
-    FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
-    FEATURE_THREAD_INDEX_V1, GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
+    FEATURE_CREATION_INTENT_V1, FEATURE_DELEGATION_ROUTES_V1, FEATURE_FILE_BYTES_V1,
+    FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
     ListThreadIndexResponse, MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES,
     METHOD_CREATE_THREAD,

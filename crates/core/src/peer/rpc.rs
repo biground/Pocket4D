@@ -78,6 +78,7 @@ pub const FEATURE_THREAD_INDEX_V1: &str = "thread_index_v1";
 pub const FEATURE_CREATION_INTENT_V1: &str = "creation_intent_v1";
 pub const FEATURE_THREAD_INDEX_EVENTS_V1: &str = "thread_index_events_v1";
 pub const FEATURE_FILE_BYTES_V1: &str = "file_bytes_v1";
+pub const FEATURE_DELEGATION_ROUTES_V1: &str = "delegation_routes_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`

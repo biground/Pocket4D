@@ -51,6 +51,81 @@ const MAX_STDERR_LINES: usize = 32;
 /// Monotonic process/connection generation counter for Codex clients (`M4-01`).
 static NEXT_CODEX_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Role isolating standard execution Codex clients from strictly read-only independent review
+/// clients (`WO-160`, `R3-P0-01`). A thread with `capability_profile == ReadOnlyReview` MUST
+/// exclusively use `CodexClientRole::ReadOnlyReview` and NEVER fall back to `Standard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexClientRole {
+    #[default]
+    Standard,
+    ReadOnlyReview,
+}
+
+impl CodexClientRole {
+    pub const fn is_readonly_review(self) -> bool {
+        matches!(self, Self::ReadOnlyReview)
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::ReadOnlyReview => "readonly_review",
+        }
+    }
+}
+
+/// Raw structured permission fields reported directly by Codex `thread/start`, `thread/resume`,
+/// and `thread/fork` replies (`WO-160`, `R3-P0-01`).
+///
+/// Never uses `reported_codex_permission_mode()` fallbacks: strict read-only verification requires
+/// BOTH `sandbox ∈ {"readOnly", "read-only"}` AND `approval_policy == "never"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexReportedPermissions {
+    pub sandbox: Option<String>,
+    pub approval_policy: Option<String>,
+    pub approvals_reviewer: Option<String>,
+}
+
+impl CodexReportedPermissions {
+    pub fn is_strict_read_only(&self) -> bool {
+        matches!(self.sandbox.as_deref(), Some("readOnly" | "read-only"))
+            && self.approval_policy.as_deref() == Some("never")
+    }
+}
+
+/// Extracts raw structured permission confirmation fields from a Codex `thread/start`,
+/// `thread/resume`, or `thread/fork` JSON-RPC result.
+pub fn parse_reported_codex_permissions(reply: &Value) -> CodexReportedPermissions {
+    let approval_policy = str_field(reply, "approvalPolicy")
+        .or_else(|| str_field(reply, "approval_policy"))
+        .or_else(|| {
+            reply
+                .get("thread")
+                .and_then(|t| str_field(t, "approvalPolicy").or_else(|| str_field(t, "approval_policy")))
+        });
+    let approvals_reviewer = str_field(reply, "approvalsReviewer")
+        .or_else(|| str_field(reply, "approvals_reviewer"))
+        .or_else(|| {
+            reply.get("thread").and_then(|t| {
+                str_field(t, "approvalsReviewer").or_else(|| str_field(t, "approvals_reviewer"))
+            })
+        });
+    let sandbox = reply
+        .get("sandbox")
+        .or_else(|| reply.get("thread").and_then(|t| t.get("sandbox")))
+        .and_then(|sb| {
+            sb.as_str()
+                .map(str::to_string)
+                .or_else(|| str_field(sb, "type"))
+        });
+    CodexReportedPermissions {
+        sandbox,
+        approval_policy,
+        approvals_reviewer,
+    }
+}
+
 /// Launch specification for a `codex app-server` subprocess (real binary or test fixture).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexLaunchConfig {
@@ -99,6 +174,54 @@ impl CodexLaunchConfig {
             self = self.with_env(k.clone(), v.clone());
         }
         self
+    }
+
+    /// Derives a hardened strictly read-only independent review launch configuration (`WO-160`):
+    /// - Disables external MCP servers (`-c mcp_servers={}`) and Codex multi-agent spawning
+    ///   (`-c features.multi_agent=false`);
+    /// - Strips all local control-plane variables (`P4D_SESSION_TOKEN`, `P4D_CONTROL_PIPE`,
+    ///   `P4D_CLI_PATH`, `P4D_PARENT_PID`, `SB_*`, `WORKBENCH_*`) from `env`;
+    /// - Redirects `P4D_DATA_DIR` to an empty isolated directory (defense-in-depth alongside
+    ///   kernel peer-PID 403 interception on the local control pipe).
+    pub fn for_readonly_review(base: &Self, isolated_data_dir: &Path) -> Self {
+        let mut args = Vec::with_capacity(base.args.len() + 4);
+        let has_mcp_override = base.args.iter().any(|a| a.contains("mcp_servers="));
+        let has_multi_agent_override = base.args.iter().any(|a| a.contains("features.multi_agent="));
+        if !has_mcp_override {
+            args.push("-c".to_string());
+            args.push("mcp_servers={}".to_string());
+        }
+        if !has_multi_agent_override {
+            args.push("-c".to_string());
+            args.push("features.multi_agent=false".to_string());
+        }
+        args.extend(base.args.iter().cloned());
+
+        let mut env: Vec<(String, String)> = base
+            .env
+            .iter()
+            .filter(|(k, _)| {
+                let u = k.to_ascii_uppercase();
+                !u.starts_with("P4D_SESSION_TOKEN")
+                    && !u.starts_with("P4D_CONTROL_PIPE")
+                    && !u.starts_with("P4D_CLI_PATH")
+                    && !u.starts_with("P4D_PARENT_PID")
+                    && !u.starts_with("P4D_DATA_DIR")
+                    && !u.starts_with("SB_")
+                    && !u.starts_with("WORKBENCH_")
+            })
+            .cloned()
+            .collect();
+        env.push((
+            crate::store::ENV_P4D_DATA_DIR.to_string(),
+            isolated_data_dir.to_string_lossy().into_owned(),
+        ));
+        Self {
+            program: base.program.clone(),
+            args,
+            cwd: base.cwd.clone(),
+            env,
+        }
     }
 }
 
@@ -211,12 +334,25 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Task instructions to delegate to the child session."
+                        "description": "Task instructions to delegate to the child session (optional when brief_id is supplied)."
+                    },
+                    "route": {
+                        "type": "string",
+                        "enum": ["execute", "review"],
+                        "description": "Delegation route kind: 'execute' (default) or 'review' (independent read-only verification)."
+                    },
+                    "brief_id": {
+                        "type": "string",
+                        "description": "Optional scoped delegation brief ID created in this workspace (can be used instead of or alongside prompt)."
+                    },
+                    "execution_delegation_id": {
+                        "type": "string",
+                        "description": "Required when route='review': ID of the settled Succeeded execution delegation to verify."
                     },
                     "harness": {
                         "type": "string",
                         "enum": ["codex", "pi", "agy"],
-                        "description": "Target harness for the child session (defaults to codex)."
+                        "description": "Target harness for the child session (optional; omitted fields follow host delegation route policy)."
                     },
                     "model_id": {
                         "type": "string",
@@ -256,7 +392,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                         "description": "Alias for worktree_base_ref."
                     }
                 },
-                "required": ["request_id", "prompt"],
+                "required": ["request_id"],
                 "additionalProperties": false
             }),
         ),
@@ -415,7 +551,72 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                 "additionalProperties": false
             }),
         ),
+        CodexDynamicToolSpec::function(
+            "brief_read",
+            "Read a scoped task brief (delegation_briefs) authorized for the current workspace and caller/child/review thread.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "brief_id": {
+                        "type": "string",
+                        "description": "Scoped delegation brief ID to read."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Alias for brief_id."
+                    }
+                },
+                "required": ["brief_id"],
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "review_submit_verdict",
+            "Submit a candidate verification verdict ('passed' or 'failed') during an active independent read-only review turn. Finalization happens atomically after the review turn completes cleanly.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "verification_id": {
+                        "type": "string",
+                        "description": "ID of the pending delegation_verifications record."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["passed", "failed"],
+                        "description": "Candidate verdict status."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise factual verdict summary."
+                    },
+                    "evidence_json": {
+                        "type": "string",
+                        "description": "Optional JSON-serialized verification evidence payload."
+                    }
+                },
+                "required": ["verification_id", "status", "summary"],
+                "additionalProperties": false
+            }),
+        ),
     ]
+}
+
+/// Strictly read-only dynamic tool subset registered ONLY on `CodexClientRole::ReadOnlyReview`
+/// threads (`WO-160`): excludes `delegate_start` and `thread_watch`.
+pub fn readonly_review_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
+    default_workbench_dynamic_tools()
+        .into_iter()
+        .filter(|t| {
+            matches!(
+                t.name.as_str(),
+                "thread_read"
+                    | "delegate_status"
+                    | "brief_read"
+                    | "thread_watches"
+                    | "review_submit_verdict"
+            )
+        })
+        .collect()
 }
 
 /// Parameters for `thread/start`.
@@ -431,6 +632,9 @@ pub struct ThreadStartRequest {
     pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// Static frozen developer instructions sent once on `thread/start` (`WO-160`).
+    #[serde(rename = "developerInstructions", skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
     #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_tools: Vec<CodexDynamicToolSpec>,
 }
@@ -443,6 +647,7 @@ pub struct ThreadStartResult {
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
     pub reported_permission_mode: Option<String>,
+    pub reported_permissions: CodexReportedPermissions,
     pub raw: Value,
 }
 
@@ -466,6 +671,7 @@ pub struct ThreadResumeResult {
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
     pub reported_permission_mode: Option<String>,
+    pub reported_permissions: CodexReportedPermissions,
     pub raw: Value,
 }
 
@@ -499,6 +705,7 @@ pub struct ThreadForkResult {
     pub model: Option<String>,
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub reported_permissions: CodexReportedPermissions,
     pub raw: Value,
 }
 
@@ -2468,6 +2675,12 @@ pub enum CodexEvent {
         last_output_tokens: Option<u64>,
         last_reasoning_output_tokens: Option<u64>,
     },
+    /// Server-side notification that an explicit or automatic Codex thread compaction completed (`WO-160`).
+    ThreadCompacted {
+        thread_id: String,
+        turn_id: Option<String>,
+        compaction_id: Option<String>,
+    },
     ThreadStatusChanged {
         thread_id: String,
         status: CodexThreadStatus,
@@ -2666,12 +2879,14 @@ impl CodexRpcHandle {
                 HarnessError::new(format!("thread/start response missing thread.id: {value}"))
             })?;
         let reported_permission_mode = reported_codex_permission_mode(&value);
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadStartResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
             reported_permission_mode,
+            reported_permissions,
             raw: value,
         })
     }
@@ -2687,14 +2902,29 @@ impl CodexRpcHandle {
             .and_then(|t| str_field(t, "id"))
             .unwrap_or_else(|| req.thread_id.clone());
         let reported_permission_mode = reported_codex_permission_mode(&value);
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadResumeResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
             reported_permission_mode,
+            reported_permissions,
             raw: value,
         })
+    }
+
+    /// Archives a Codex native thread via the cloneable RPC handle (`WO-160`).
+    pub fn thread_archive(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/archive 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/archive",
+            json!({ "threadId": tid }),
+            Duration::from_secs(5),
+        )
     }
 
     /// Unarchives a previously archived Codex native thread (`thread/unarchive`, `WO-088`, `C-04`).
@@ -2707,6 +2937,19 @@ impl CodexRpcHandle {
             "thread/unarchive",
             json!({ "threadId": tid }),
             Duration::from_secs(5),
+        )
+    }
+
+    /// Triggers native Codex server-side compaction (`thread/compact/start`, `WO-160`).
+    pub fn thread_compact_start(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/compact/start 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/compact/start",
+            json!({ "threadId": tid }),
+            DEFAULT_RPC_TIMEOUT,
         )
     }
 
@@ -2725,11 +2968,13 @@ impl CodexRpcHandle {
             .ok_or_else(|| {
                 HarnessError::new(format!("thread/fork response missing thread.id: {value}"))
             })?;
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadForkResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permissions,
             raw: value,
         })
     }
@@ -3421,12 +3666,14 @@ impl CodexClient {
                 HarnessError::new(format!("thread/start response missing thread.id: {value}"))
             })?;
         let reported_permission_mode = reported_codex_permission_mode(&value);
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadStartResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
             reported_permission_mode,
+            reported_permissions,
             raw: value,
         })
     }
@@ -3443,14 +3690,34 @@ impl CodexClient {
             .and_then(|t| str_field(t, "id"))
             .unwrap_or_else(|| req.thread_id.clone());
         let reported_permission_mode = reported_codex_permission_mode(&value);
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadResumeResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
             reported_permission_mode,
+            reported_permissions,
             raw: value,
         })
+    }
+
+    /// Queries configured external MCP server status (`mcpServerStatus/list`) for fail-closed
+    /// read-only review preflight verification (`WO-160`, `R3-P0-01`).
+    ///
+    /// Returns `Err` if unsupported, timed out, or malformed so callers fail closed.
+    pub fn mcp_server_status_list(&self) -> Result<Vec<Value>, HarnessError> {
+        let value = self.request("mcpServerStatus/list", json!({}), Duration::from_secs(5))?;
+        let arr = value
+            .get("data")
+            .or_else(|| value.get("servers"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                HarnessError::new(format!(
+                    "mcpServerStatus/list 响应缺少 data 数组，无法证明外部写工具已隔离：{value}"
+                ))
+            })?;
+        Ok(arr.clone())
     }
 
     /// Forks an existing Codex native thread (`thread/fork`, `V3-19`), returning the newly
@@ -3468,11 +3735,13 @@ impl CodexClient {
             .ok_or_else(|| {
                 HarnessError::new(format!("thread/fork response missing thread.id: {value}"))
             })?;
+        let reported_permissions = parse_reported_codex_permissions(&value);
         Ok(ThreadForkResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permissions,
             raw: value,
         })
     }
@@ -4152,6 +4421,18 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 thread_id,
                 request_id,
                 request_key,
+            })
+        }
+        "thread/compacted" => {
+            let thread_id = str_field(params, "threadId")?;
+            let turn_id = str_field(params, "turnId");
+            let compaction_id = str_field(params, "compactionId")
+                .or_else(|| str_field(params, "itemId"))
+                .or_else(|| str_field(params, "id"));
+            Some(CodexEvent::ThreadCompacted {
+                thread_id,
+                turn_id,
+                compaction_id,
             })
         }
         "thread/tokenUsage/updated" => {

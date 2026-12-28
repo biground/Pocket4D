@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
+use workbench_core::context::{
+    CredentialGuideSummary, GlobalDelegationRoutes, PinnedFact,
+};
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::mcp_bridge::McpBridgeStatusSnapshot;
 use workbench_core::model::{
@@ -14,6 +17,7 @@ use workbench_core::peer::grant::{PeerPermissionGrant, decode_pairing_v2_code};
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
 };
+use workbench_core::store::ProjectContextProfileRecord;
 use workbench_core::theme::ThemeMode;
 
 use crate::window::format_window_title;
@@ -586,12 +590,22 @@ pub fn should_run_any_pairing_countdown(
             && permissioned_invite.is_some_and(|inv| now_ms < inv.expires_at_ms))
 }
 
+/// Cached per-project conventions, metadata-only credential usage guides, and project facts (`WO-160`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectContextSettingsState {
+    pub profile: ProjectContextProfileRecord,
+    pub credential_guides: Vec<CredentialGuideSummary>,
+    pub project_facts: Vec<PinnedFact>,
+}
+
 /// Lightweight initial/synced snapshot displayed by the secondary Settings window (`V4-24`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub theme_mode: ThemeMode,
     pub background_host_mode: bool,
     pub long_session_policy: LongSessionPolicyConfig,
+    pub global_delegation_routes: GlobalDelegationRoutes,
+    pub project_contexts: BTreeMap<String, ProjectContextSettingsState>,
     pub workspaces: Vec<WorkspaceProject>,
     pub active_workspace_id: Option<String>,
     pub project_default_harnesses: BTreeMap<String, HarnessKind>,
@@ -627,6 +641,8 @@ impl SettingsSnapshot {
             theme_mode,
             background_host_mode: false,
             long_session_policy: LongSessionPolicyConfig::default(),
+            global_delegation_routes: GlobalDelegationRoutes::default(),
+            project_contexts: BTreeMap::new(),
             workspaces: Vec::new(),
             active_workspace_id: None,
             project_default_harnesses: BTreeMap::new(),
@@ -683,6 +699,8 @@ impl SettingsSnapshot {
             theme_mode,
             background_host_mode: store.background_host_mode,
             long_session_policy: store.long_session_policy.clone(),
+            global_delegation_routes: GlobalDelegationRoutes::default(),
+            project_contexts: BTreeMap::new(),
             workspaces: store.workspaces.clone(),
             active_workspace_id: (!store.active_workspace_id.is_empty())
                 .then(|| store.active_workspace_id.clone()),
@@ -1057,6 +1075,17 @@ impl SettingsSnapshot {
                     out.changed = true;
                 }
             }
+            SettingsEvent::GlobalDelegationRoutesUpdated(routes) => {
+                if self.global_delegation_routes != routes {
+                    self.global_delegation_routes = routes;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::ProjectContextLoaded { project_id, state } => {
+                self.project_contexts.insert(project_id.clone(), state);
+                out.loaded_project_context_id = Some(project_id);
+                out.changed = true;
+            }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit =
                     operation == "SetPeerRelayUrl" || operation == "SetPeerRelayConfig";
@@ -1100,6 +1129,7 @@ pub struct SettingsEventApplyResult {
     pub failed_mcp_bridge_submit: bool,
     pub feedback: Option<(bool, String)>,
     pub lock_feedback_keys: Vec<String>,
+    pub loaded_project_context_id: Option<String>,
 }
 
 /// Targeted lightweight events forwarded from the main window's sole `CoreEvent` subscriber
@@ -1176,6 +1206,11 @@ pub enum SettingsEvent {
     AgyQuotaUpdated(Option<AgyQuotaSnapshot>),
     CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
     QuotaBackcalcUpdated(BTreeMap<String, QuotaWindowUsageSample>),
+    GlobalDelegationRoutesUpdated(GlobalDelegationRoutes),
+    ProjectContextLoaded {
+        project_id: String,
+        state: ProjectContextSettingsState,
+    },
     OperationError {
         operation: String,
         message: String,
@@ -1225,7 +1260,9 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::ArchivedThreadsPurged { .. }
         | CoreEvent::AgyQuotaUpdated { .. }
         | CoreEvent::CodexRateLimitsUpdated(_)
-        | CoreEvent::QuotaBackcalcUpdated(_) => true,
+        | CoreEvent::QuotaBackcalcUpdated(_)
+        | CoreEvent::GlobalDelegationRoutesUpdated(_)
+        | CoreEvent::ProjectContextLoaded { .. } => true,
         CoreEvent::Error { operation, .. } => {
             matches!(
                 operation.as_str(),
@@ -1260,6 +1297,12 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "UnarchiveThread"
                     | "ListArchivedThreads"
                     | "PurgeAllArchivedThreads"
+                    | "SaveGlobalDelegationRoutes"
+                    | "SaveProjectContextProfile"
+                    | "UpsertProjectCredentialGuide"
+                    | "RevokeProjectCredentialGuide"
+                    | "AddPinnedFact"
+                    | "RevokePinnedFact"
             ) || extract_remote_error_host_id(operation).is_some()
         }
         _ => false,
@@ -1424,6 +1467,22 @@ pub fn filter_core_event_for_settings(
         CoreEvent::QuotaBackcalcUpdated(samples) => {
             Some(SettingsEvent::QuotaBackcalcUpdated(samples.clone()))
         }
+        CoreEvent::GlobalDelegationRoutesUpdated(routes) => {
+            Some(SettingsEvent::GlobalDelegationRoutesUpdated(routes.clone()))
+        }
+        CoreEvent::ProjectContextLoaded {
+            project_id,
+            profile,
+            credential_guides,
+            project_facts,
+        } => Some(SettingsEvent::ProjectContextLoaded {
+            project_id: project_id.clone(),
+            state: ProjectContextSettingsState {
+                profile: profile.clone(),
+                credential_guides: credential_guides.clone(),
+                project_facts: project_facts.clone(),
+            },
+        }),
         CoreEvent::Error { operation, message } => {
             if let Some(host_id) = extract_remote_error_host_id(operation) {
                 Some(SettingsEvent::PeerHostStatusUpdated {

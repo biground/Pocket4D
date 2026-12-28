@@ -1318,6 +1318,10 @@ pub struct WorkbenchShell {
     quota_backcalc_cache: BTreeMap<String, crate::composer::usage_bar::QuotaWindowUsageSample>,
     quota_backcalc_signature: Option<String>,
     quota_backcalc_task: Option<Task<()>>,
+    global_delegation_routes: workbench_core::context::GlobalDelegationRoutes,
+    thread_context_inspectors: BTreeMap<String, workbench_core::command::ThreadContextInspectorSnapshot>,
+    context_facts_tab: crate::composer::ContextFactsPopoverTab,
+    pending_paste_guard: Option<crate::composer::PendingPasteGuardState>,
     forking_in_progress: bool,
     session_tab_menu: Option<session_tabs::SessionTabMenuState>,
     all_tabs_search_input: Entity<InputState>,
@@ -2591,6 +2595,10 @@ impl WorkbenchShell {
             quota_backcalc_cache: BTreeMap::new(),
             quota_backcalc_signature: None,
             quota_backcalc_task: None,
+            global_delegation_routes: workbench_core::context::GlobalDelegationRoutes::default(),
+            thread_context_inspectors: BTreeMap::new(),
+            context_facts_tab: crate::composer::ContextFactsPopoverTab::default(),
+            pending_paste_guard: None,
             forking_in_progress: false,
             session_tab_menu: None,
             all_tabs_search_input,
@@ -4096,6 +4104,7 @@ impl WorkbenchShell {
         snap.codex_rate_limits = self.codex_rate_limits.clone();
         snap.quota_backcalc_samples = self.quota_backcalc_cache.clone();
         snap.peer_grants = self.peer_grants.clone();
+        snap.global_delegation_routes = self.global_delegation_routes.clone();
         snap
     }
 

@@ -25,22 +25,23 @@ use crate::control::{
     ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH, ENV_WORKBENCH_CONTROL_PIPE,
     ENV_WORKBENCH_SESSION_TOKEN, EventSubscription, EventSubscriptionRegistry,
     NamedPipeControlServer, PeerRpcControlReply, PendingTurnLaunch, PendingTurnLaunchGuard,
-    SessionControlCommand, SessionCredentialRegistry, SessionToolReply, SubscriberFrame,
-    discover_workbench_cli_binary,
+    ReviewProcessGuard, SessionControlCommand, SessionCredentialRegistry, SessionToolReply,
+    SubscriberFrame, discover_workbench_cli_binary,
 };
 use crate::delegation::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
     DelegationListFilter, DelegationPhase, DelegationRecord, MAX_THREAD_READ_MESSAGES_MAX_BYTES,
     MAX_THREAD_READ_RESULT_MAX_BYTES, NativeAcceptanceEvidence, RegisterDelegationOutcome,
-    RegisterDelegationRequest, VerifiedToolCaller, create_manual_retry_attempt,
-    ensure_worktree_allowed, execute_dynamic_tool_call, format_prompt_with_thread_references,
-    get_delegation, get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching,
-    mark_terminal, mark_unknown_dispatch, parse_delegate_model_and_thinking,
-    parse_delegate_watch_option, parse_delegate_worktree_spec, parse_thread_read_pin_args,
-    parse_thread_reference_target, provision_managed_worktree, reconcile_in_flight_delegations,
-    reconcile_unknown_dispatch_from_native_evidence, register_delegation,
-    resolve_thread_target_with_optional_host, set_delegation_worktree_path,
-    validate_worktree_spec_parts,
+    RegisterDelegationRequest, VerifiedToolCaller,
+    create_manual_retry_attempt, ensure_worktree_allowed, execute_dynamic_tool_call,
+    format_prompt_with_thread_references, get_delegation, get_delegation_by_key, list_delegations,
+    mark_accepted, mark_dispatching, mark_terminal, mark_terminal_with_settled_result,
+    mark_unknown_dispatch, parse_delegate_model_and_thinking, parse_delegate_watch_option,
+    parse_delegate_worktree_spec, parse_thread_read_pin_args, parse_thread_reference_target,
+    provision_managed_worktree, reconcile_in_flight_delegations,
+    reconcile_unknown_dispatch_from_native_evidence, record_delegation_settled_result_metadata,
+    register_delegation, resolve_thread_target_with_optional_host,
+    set_delegation_read_only_enforced, set_delegation_worktree_path, validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
@@ -67,15 +68,15 @@ use crate::harness::agy_usage::{
 };
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
-    CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
+    CodexClient, CodexClientRole, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
     CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo,
-    CodexRateLimitsUpdate, CodexResumeErrorKind, CodexRpcHandle, CodexServerRequest,
-    CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadForkRequest, ThreadResumeRequest,
-    ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
+    CodexRateLimitsUpdate, CodexReportedPermissions, CodexResumeErrorKind, CodexRpcHandle,
+    CodexServerRequest, CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadForkRequest,
+    ThreadResumeRequest, ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
     build_codex_turn_input_items, classify_codex_resume_error, default_workbench_dynamic_tools,
     format_codex_resume_error_message, is_codex_already_unarchived_error,
     is_codex_fork_param_rejected_error, is_codex_fork_unsupported_error,
-    is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
+    is_codex_steer_fallback_error, is_codex_usage_limit_exceeded, readonly_review_dynamic_tools,
 };
 use crate::harness::pi::{
     PiBranchPlan, PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent,
@@ -87,7 +88,7 @@ use crate::harness::pi::{
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
     validate_codex_model_and_effort, validate_codex_model_supports_images,
-    validate_pi_model_supports_images, workbench_cli_system_instructions,
+    validate_pi_model_supports_images,
 };
 use crate::lifecycle::{
     BackgroundTasksState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
@@ -194,6 +195,8 @@ mod btw;
 pub use btw::{BtwPromptExcerpt, BtwPromptHistoryTurn, build_btw_explain_prompt};
 mod codex;
 mod codex_events;
+mod context_sync;
+use context_sync::merge_recovered_images;
 mod dispatch;
 mod driver;
 mod fork;
@@ -411,6 +414,12 @@ impl SharedChannelState {
     fn clear_deferred_codex_prompts(&self) {
         if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
             guard.clear();
+        }
+    }
+
+    fn clear_deferred_codex_prompts_except(&self, keep_tids: &HashSet<String>) {
+        if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
+            guard.retain(|tid, _| keep_tids.contains(tid));
         }
     }
 
@@ -785,6 +794,7 @@ impl CoreRuntime {
             DbSource::File(db_path),
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -800,6 +810,7 @@ impl CoreRuntime {
             DbSource::InMemory,
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -819,6 +830,28 @@ impl CoreRuntime {
             DbSource::File(db_path),
             config,
             Some(factory),
+            None,
+            pi_factory,
+            agy_factory,
+            None,
+        )
+    }
+
+    /// Spawns a file-backed core runtime with explicit lazy factories for BOTH standard Codex AND
+    /// isolated `ReadOnlyReview` Codex clients (`WO-160`, `T-14`).
+    pub fn spawn_file_with_codex_and_review_factories(
+        db_path: PathBuf,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        codex_review_factory: Option<CodexClientFactory>,
+    ) -> CoreHandle {
+        let pi_factory = pi_factory_from_mode(&config.pi_mode);
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            codex_review_factory,
             pi_factory,
             agy_factory,
             None,
@@ -837,6 +870,7 @@ impl CoreRuntime {
             DbSource::File(db_path),
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -854,6 +888,7 @@ impl CoreRuntime {
             DbSource::InMemory,
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -872,6 +907,7 @@ impl CoreRuntime {
             DbSource::File(db_path),
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -892,6 +928,7 @@ impl CoreRuntime {
             DbSource::File(db_path),
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             agy_native_reader,
@@ -909,6 +946,7 @@ impl CoreRuntime {
             DbSource::InMemory,
             config,
             codex_factory,
+            None,
             pi_factory,
             agy_factory,
             None,
@@ -919,6 +957,7 @@ impl CoreRuntime {
         source: DbSource,
         config: CoreRuntimeConfig,
         codex_factory: Option<CodexClientFactory>,
+        codex_review_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
         agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
@@ -938,6 +977,9 @@ impl CoreRuntime {
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let enable_os_scheduler_sync = config.enable_os_scheduler_sync;
         let publish_schedule_endpoint = config.publish_schedule_endpoint;
+        let enable_managed_skill_sync = config.enable_managed_skill_sync;
+        let enable_managed_pi_extension = config.enable_managed_pi_extension;
+        let managed_skill_root = config.managed_skill_root.clone();
         let agy_native_home = config.agy_native_home.clone();
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
@@ -959,10 +1001,16 @@ impl CoreRuntime {
             None,
         ));
         let worker_mcp_bridge_shared = Arc::clone(&mcp_bridge_shared);
+        let review_process_guard = ReviewProcessGuard::new();
+        let worker_review_guard = review_process_guard.clone();
         let pipe_server = if config.enable_control_pipe {
-            NamedPipeControlServer::start(control.clone(), credentials.clone())
-                .inspect_err(|err| eprintln!("Local control unavailable: {err}"))
-                .ok()
+            NamedPipeControlServer::start_with_review_guard(
+                control.clone(),
+                credentials.clone(),
+                review_process_guard,
+            )
+            .inspect_err(|err| eprintln!("Local control unavailable: {err}"))
+            .ok()
         } else {
             None
         };
@@ -993,6 +1041,8 @@ impl CoreRuntime {
                     worker_subscriptions,
                     worker_shared,
                     codex_factory,
+                    codex_review_factory,
+                    worker_review_guard,
                     pi_factory,
                     agy_factory,
                     pi_idle_reclaim_timeout,
@@ -1015,6 +1065,9 @@ impl CoreRuntime {
                     peer_disable_direct_for_test,
                     enable_os_scheduler_sync,
                     publish_schedule_endpoint,
+                    enable_managed_skill_sync,
+                    enable_managed_pi_extension,
+                    managed_skill_root,
                     worker_peer_shared,
                     worker_mcp_bridge_shared,
                 );
@@ -1070,6 +1123,12 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 if let Some(ref prompt) = req.append_system_prompt {
                     launch = launch.with_append_system_prompt(prompt.clone());
                 }
+                for ext in &req.extension_paths {
+                    launch = launch.with_extension(ext.clone());
+                }
+                for skill in &req.skill_paths {
+                    launch = launch.with_skill(skill.clone());
+                }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
             }))
@@ -1086,6 +1145,12 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 }
                 if let Some(ref prompt) = req.append_system_prompt {
                     launch = launch.with_append_system_prompt(prompt.clone());
+                }
+                for ext in &req.extension_paths {
+                    launch = launch.with_extension(ext.clone());
+                }
+                for skill in &req.skill_paths {
+                    launch = launch.with_skill(skill.clone());
                 }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
@@ -1385,12 +1450,15 @@ struct CodexPreparedThread {
     cold_resume_info: Option<(String, u64)>,
     newly_started: bool,
     reported_permission_mode: Option<String>,
+    reported_permissions: CodexReportedPermissions,
+    reported_model: Option<String>,
 }
 
 struct PendingCodexInterrupt {
     thread_id: String,
     turn_id: String,
     generation: u64,
+    client_role: CodexClientRole,
     watchdog: bool,
     deadline: Instant,
     reply: crate::harness::codex::InterruptReply,
@@ -1398,6 +1466,7 @@ struct PendingCodexInterrupt {
 
 enum WorkerAsyncResult {
     CodexThreadPrepared {
+        client_role: CodexClientRole,
         prediction: Option<PredictionRequest>,
         thread: ThreadSummary,
         content: String,
@@ -1410,6 +1479,7 @@ enum WorkerAsyncResult {
         result: Result<CodexPreparedThread, HarnessError>,
     },
     CodexTurnStarted {
+        client_role: CodexClientRole,
         thread: ThreadSummary,
         native_tid: String,
         content: String,
@@ -1430,6 +1500,14 @@ enum WorkerAsyncResult {
         effective_thinking: Option<ThinkingLevel>,
         submitted_at: Instant,
         result: Result<TurnSteerResult, HarnessError>,
+    },
+    /// Completed background Phase-3 end-of-review workspace fingerprint (`WO-160`, `R3-P1-05`).
+    ReviewEndFingerprintComputed {
+        verification_id: String,
+        review_thread_id: String,
+        expected_frozen_turn_id: Option<String>,
+        expected_frozen_connection_gen: Option<i64>,
+        fingerprint_result: Result<String, String>,
     },
     /// Completed on-demand `list_threads` (+ head `list_shared_workspaces`) RPC for an expanded remote host (`M6-05`, `WO-018`).
     RemoteHostThreadsLoaded {
@@ -1626,7 +1704,10 @@ enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
     Control(Result<ControlCall, flume::RecvError>),
     Async(Box<Result<WorkerAsyncResult, flume::RecvError>>),
-    Codex(Result<CodexEvent, flume::RecvError>),
+    Codex {
+        role: CodexClientRole,
+        event: Result<CodexEvent, flume::RecvError>,
+    },
     Pi {
         thread_id: String,
         event: Result<PiEvent, flume::RecvError>,
@@ -1818,6 +1899,8 @@ struct CoreWorker {
     schedule_endpoint_path: Option<PathBuf>,
     /// Active scheduled task run fallback state keyed by current execution `thread_id` (`WO-223`).
     active_scheduled_runs_by_thread: HashMap<String, schedule::ActiveScheduledRunFallback>,
+    /// Consolidated WO-160 context sync, receipt tracking, and handoff carrier state.
+    context_runtime: context_sync::ContextRuntimeState,
 }
 
 #[derive(Debug, Clone)]
@@ -2255,8 +2338,9 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("failed to enqueue rpc request")
 }
 
-/// Returns `true` when an error occurred after handing a WatchWake prompt to the native Harness
-/// transport and acceptance cannot be ruled out (disconnect / EOF / timeout -> `Undeliverable`).
+/// Returns `true` when an error occurred after handing a prompt / WatchWake to the native Harness
+/// transport and acceptance cannot be ruled out (disconnect / EOF / timeout / malformed post-send
+/// reply missing turn.id -> `unknown` / `Undeliverable`, `R3-P1-03` + `R4-P1-02`).
 fn is_unknown_acceptance_transport_error(err: &HarnessError) -> bool {
     if err.rpc_code.is_some() {
         return false;
@@ -2272,6 +2356,9 @@ fn is_unknown_acceptance_transport_error(err: &HarnessError) -> bool {
         || lower.contains("eof")
         || lower.contains("broken pipe")
         || lower.contains("disconnected")
+        || lower.contains("missing turn.id")
+        || lower.contains("invalid json")
+        || lower.contains("parse response")
         || err.message.contains("断开")
         || err.message.contains("超时")
         || err.message.contains("已退出")

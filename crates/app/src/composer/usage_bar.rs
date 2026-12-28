@@ -20,19 +20,22 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
+use workbench_core::command::ThreadContextInspectorSnapshot;
+use workbench_core::context::{CapabilityProfile, FactScopeKind};
 use workbench_core::model::{
     AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, LongSessionPhase,
     LongSessionPolicyConfig, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot, TurnMetrics,
     format_compact_tokens, format_cost_micros, format_duration_ms, format_permille_percent,
     format_speed_x10,
 };
+use workbench_core::store::{AgyBillingProvenance, ContextDeliveryStatus};
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
-/// Which session-bottom detail popover is currently open (`WO-010`, `WO-127`).
+/// Which session-bottom detail popover is currently open (`WO-010`, `WO-127`, `WO-160`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePopoverKind {
     /// `agy` account quota breakdown across model groups.
@@ -41,7 +44,76 @@ pub enum UsagePopoverKind {
     Context,
     /// Per-thread long-session auto-maintenance explanation popover (`WO-127`).
     LongSessionHelp,
+    /// Per-thread pinned facts manager + read-only turn context inspector (`WO-160`).
+    ContextFacts,
 }
+
+/// Active tab inside the `UsagePopoverKind::ContextFacts` popover (`WO-160`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextFactsPopoverTab {
+    #[default]
+    PinnedFacts,
+    TurnContext,
+}
+
+/// Honest tooltip text for a thread's [`ContextDeliveryStatus`] (`WO-160` §4.1).
+pub const fn honest_delivery_status_tooltip(status: ContextDeliveryStatus) -> &'static str {
+    match status {
+        ContextDeliveryStatus::Synced => {
+            "宿主已收到该代次有效必留事实的可靠投递回执（不保证模型主观遵守，亦不代表已核实供应商计费倍率）"
+        }
+        ContextDeliveryStatus::Pending => "存在未送达的必留事实或项目约定变更，将在下一轮同步",
+        ContextDeliveryStatus::Unknown => "上次投递后发生断连或超时，受理状态未知，待对账确认",
+        ContextDeliveryStatus::ConservativeRepeat => {
+            "当前会话无法直接观测压缩步号，将在必要时采用保守重复同步策略"
+        }
+    }
+}
+
+/// Short label for a thread's [`ContextDeliveryStatus`] (`WO-160` §4.1).
+pub const fn honest_delivery_status_label(status: ContextDeliveryStatus) -> &'static str {
+    match status {
+        ContextDeliveryStatus::Synced => "已同步",
+        ContextDeliveryStatus::Pending => "待下一轮同步",
+        ContextDeliveryStatus::Unknown => "受理未知",
+        ContextDeliveryStatus::ConservativeRepeat => "保守同步",
+    }
+}
+
+/// Per-render per-thread context facts & read-only inspector state synchronized via
+/// `cx.set_global` from `WorkbenchShell::render` (`WO-160`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerContextFactsState {
+    pub thread_id: Option<String>,
+    pub inspector: ThreadContextInspectorSnapshot,
+    pub active_tab: ContextFactsPopoverTab,
+}
+
+impl ComposerContextFactsState {
+    /// Strictly visible for existing local threads only; hidden on remote views & drafts.
+    pub fn is_visible(&self, is_remote: bool) -> bool {
+        !is_remote
+            && self
+                .thread_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    pub fn is_readonly_review_locked(&self, is_remote: bool) -> bool {
+        self.is_visible(is_remote)
+            && self.inspector.capability_profile == CapabilityProfile::ReadOnlyReview
+    }
+
+    pub fn capsule_label(&self) -> String {
+        format!(
+            "必留 {} · 第 {} 代",
+            self.inspector.active_facts.len(),
+            self.inspector.compaction_generation.max(0)
+        )
+    }
+}
+
+impl gpui::Global for ComposerContextFactsState {}
 
 /// Per-render snapshot synchronized via `cx.set_global` from `WorkbenchShell::render` for the
 /// session-bottom metrics strip and its detail popovers.
@@ -824,6 +896,11 @@ pub fn resolve_active_usage_popover_with_long_session(
         {
             Some(UsagePopoverKind::LongSessionHelp)
         }
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::ContextFacts))
+            if supports_long_session =>
+        {
+            Some(UsagePopoverKind::ContextFacts)
+        }
         _ => None,
     }
 }
@@ -852,7 +929,9 @@ pub fn next_menu_after_usage_trigger_with_long_session(
     if target == UsagePopoverKind::Quota && !supports_quota {
         return None;
     }
-    if target == UsagePopoverKind::LongSessionHelp && !supports_long_session {
+    if (target == UsagePopoverKind::LongSessionHelp || target == UsagePopoverKind::ContextFacts)
+        && !supports_long_session
+    {
         return None;
     }
     let desired = ComposerPopupMenu::Usage(target);
@@ -890,6 +969,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
         (UsagePopoverKind::LongSessionHelp, _) => "超长会话优化（仅当前会话）",
+        (UsagePopoverKind::ContextFacts, _) => "必留事实与本轮上下文",
     }
 }
 
@@ -904,6 +984,7 @@ pub fn compute_usage_popover_bounds(
         UsagePopoverKind::Quota => 480.0,
         UsagePopoverKind::Context => 440.0,
         UsagePopoverKind::LongSessionHelp => 440.0,
+        UsagePopoverKind::ContextFacts => 460.0,
     };
     let w = host_width.min(max_width).max(0.0);
     let h = max_height.max(0.0);
@@ -1483,11 +1564,17 @@ pub fn render_usage_metrics_bar(
         .try_global::<ComposerLongSessionState>()
         .cloned()
         .unwrap_or_default();
+    let ctx_facts = cx
+        .try_global::<ComposerContextFactsState>()
+        .cloned()
+        .unwrap_or_default();
     let summary = build_usage_strip_summary_with_codex_limits(state, codex_rate_limits.as_ref());
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let long_session_help_open = open_popover == Some(UsagePopoverKind::LongSessionHelp);
+    let context_facts_open = open_popover == Some(UsagePopoverKind::ContextFacts);
     let show_long_session_controls = long_session.is_visible(state.is_remote);
+    let show_context_facts_capsule = ctx_facts.is_visible(state.is_remote);
     let show_mini_bars = host_width >= if show_long_session_controls { 600.0 } else { 520.0 };
     let show_cost_meter = host_width >= if show_long_session_controls { 430.0 } else { 360.0 };
     let show_chevron = host_width >= 420.0;
@@ -1746,6 +1833,78 @@ pub fn render_usage_metrics_bar(
                     )
                 }),
         )
+        .when(show_context_facts_capsule, |bar| {
+            let label = ctx_facts.capsule_label();
+            let status = ctx_facts.inspector.delivery_status;
+            let dot_color = match status {
+                ContextDeliveryStatus::Synced => theme.signal_success,
+                ContextDeliveryStatus::Pending | ContextDeliveryStatus::ConservativeRepeat => {
+                    theme.signal_pending
+                }
+                ContextDeliveryStatus::Unknown => theme.signal_error,
+            };
+            let tip = format!(
+                "{} · {} — {}",
+                label,
+                honest_delivery_status_label(status),
+                honest_delivery_status_tooltip(status)
+            );
+            bar.child(
+                div()
+                    .id("btn-composer-usage-context-facts")
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .rounded(theme.r_chip)
+                    .bg(if context_facts_open {
+                        theme.active
+                    } else {
+                        theme.panel
+                    })
+                    .border_1()
+                    .border_color(if context_facts_open {
+                        theme.brand.opacity(0.5)
+                    } else {
+                        theme.line
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button == MouseButton::Left && !window.has_active_prompt() {
+                                this.toggle_usage_popover(UsagePopoverKind::ContextFacts, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        svg()
+                            .path(IconName::Pin.path())
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(if context_facts_open {
+                                theme.brand
+                            } else {
+                                theme.text_muted
+                            }),
+                    )
+                    .child(div().size(px(6.)).rounded_full().bg(dot_color).flex_shrink_0())
+                    .child(
+                        div()
+                            .id("usage-strip-context-facts-label")
+                            .flex_shrink_0()
+                            .font_features(theme.tabular_nums())
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            )
+        })
         .when(show_long_session_controls, |bar| {
             let ls_enabled = long_session.enabled;
             let ls_active = long_session.is_active_maintenance();
@@ -2094,14 +2253,19 @@ pub fn render_usage_metrics_popover(
         UsagePopoverKind::Quota => "composer-usage-quota-popover",
         UsagePopoverKind::Context => "composer-usage-context-popover",
         UsagePopoverKind::LongSessionHelp => "composer-usage-long-session-help-popover",
+        UsagePopoverKind::ContextFacts => "composer-usage-context-facts-popover",
     };
 
+    let right_aligned = matches!(
+        kind,
+        UsagePopoverKind::LongSessionHelp | UsagePopoverKind::ContextFacts
+    );
     let mut card = div()
         .id(popover_id)
         .absolute()
         .bottom_full()
-        .when(kind == UsagePopoverKind::LongSessionHelp, |el| el.right_0())
-        .when(kind != UsagePopoverKind::LongSessionHelp, |el| el.left_0())
+        .when(right_aligned, |el| el.right_0())
+        .when(!right_aligned, |el| el.left_0())
         .mb(px(if is_quota { 10. } else { 6. }))
         .occlude()
         .w(px(popover_w))
@@ -2158,9 +2322,331 @@ pub fn render_usage_metrics_popover(
                 cx,
             ))
         }
+        UsagePopoverKind::ContextFacts => {
+            let ctx_facts = cx
+                .try_global::<ComposerContextFactsState>()
+                .cloned()
+                .unwrap_or_default();
+            card.child(render_context_facts_popover_body(theme, &ctx_facts, cx))
+        }
     };
 
     card
+}
+
+fn render_context_facts_popover_body(
+    theme: &GpuiTheme,
+    state: &ComposerContextFactsState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let insp = &state.inspector;
+    let active_tab = state.active_tab;
+    let status_label = honest_delivery_status_label(insp.delivery_status);
+    let status_tip = honest_delivery_status_tooltip(insp.delivery_status);
+    let short_prefix = insp
+        .frozen_prefix_hash
+        .as_deref()
+        .map(|h| h.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "无（未冻结静态前缀）".to_string());
+    let short_digest = insp
+        .delivered_effective_digest
+        .as_deref()
+        .map(|h| h.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "尚未确认".to_string());
+    let show_agy_legacy_relay = insp.harness == HarnessKind::Agy
+        && insp.agy_billing_provenance == AgyBillingProvenance::LegacyCustomPromptUnknown;
+
+    let tab_body: gpui::AnyElement = if active_tab == ContextFactsPopoverTab::PinnedFacts {
+        let tid_for_rev = insp.thread_id.clone();
+        let pid_for_rev = insp.workspace_id.clone();
+        let budget_text = format!(
+            "预算：{} / {} B · 压缩代次：第 {} 代",
+            insp.active_facts_bytes,
+            insp.max_facts_bytes,
+            insp.compaction_generation.max(0)
+        );
+        let facts = insp.active_facts.clone();
+        let is_empty = facts.is_empty();
+        let fact_rows: Vec<gpui::AnyElement> = facts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, fact)| {
+                let fid = fact.fact_id.clone();
+                let scope_tag = match fact.scope_kind {
+                    FactScopeKind::Project => "项目",
+                    FactScopeKind::Thread => "会话",
+                };
+                let tid_opt =
+                    (fact.scope_kind == FactScopeKind::Thread).then(|| tid_for_rev.clone());
+                let pid_opt =
+                    (fact.scope_kind == FactScopeKind::Project).then(|| pid_for_rev.clone());
+                div()
+                    .id(SharedString::from(format!("ctx-fact-item-{idx}")))
+                    .p(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("[{scope_tag} · v{}]", fact.revision)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text)
+                                    .child(fact.content),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-revoke-fact-{idx}")))
+                            .h(px(26.))
+                            .px(px(6.))
+                            .rounded(theme.r_chip)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.revoke_pinned_fact(
+                                    fid.clone(),
+                                    tid_opt.clone(),
+                                    pid_opt.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::PinOff.path())
+                                    .size(px(12.))
+                                    .text_color(theme.signal_error_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.signal_error_ink)
+                                    .child("撤销"),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_muted)
+                    .child(budget_text),
+            )
+            .when(is_empty, |col| {
+                col.child(
+                    div()
+                        .py(px(12.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .child("当前暂无必留事实。悬停任意消息点击「必留」即可钉住关键约束，跨越压缩自动保活。"),
+                )
+            })
+            .children(fact_rows)
+            .into_any_element()
+    } else {
+        let cap_label = match insp.capability_profile {
+            CapabilityProfile::Standard => "标准会话",
+            CapabilityProfile::ReadOnlyReview => "只读验收已锁定",
+        };
+        let agy_prov_label = match insp.agy_billing_provenance {
+            AgyBillingProvenance::DefaultAgentClean => "默认 Agent（1x 安全）",
+            AgyBillingProvenance::LegacyCustomPromptUnknown => {
+                "旧会话（曾附自定义系统提示，倍率未知）"
+            }
+        };
+        let relay_card = show_agy_legacy_relay.then(|| {
+            div()
+                .mt(px(4.))
+                .p(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line_strong)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.signal_pending_ink)
+                        .child("检测到升级前的旧 Agy 会话，建议接力至纯净默认 Agent 会话。"),
+                )
+                .child(
+                    div()
+                        .id("btn-ctx-agy-legacy-relay")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.brand)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stage_handoff_to_default_agy(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.brand_fg)
+                                .child("以默认 Agent 接力"),
+                        ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(detail_row(theme, "同步状态", status_label))
+            .child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_muted)
+                    .child(status_tip),
+            )
+            .child(detail_row(
+                theme,
+                "压缩代次",
+                format!("第 {} 代", insp.compaction_generation.max(0)),
+            ))
+            .child(detail_row(theme, "冻结前缀摘要", short_prefix))
+            .child(detail_row(theme, "最近确认摘要", short_digest))
+            .child(detail_row(theme, "能力边界", cap_label))
+            .when(insp.harness == HarnessKind::Agy, |col| {
+                col.child(detail_row(theme, "Agy 来源标记", agy_prov_label))
+            })
+            .when_some(relay_card, |col, card| col.child(card))
+            .into_any_element()
+    };
+
+    div()
+        .id("usage-popover-context-facts-body")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Header + 2-tab switch ("必留事实" | "本轮上下文")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_size))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("必留事实与本轮上下文"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("btn-ctx-facts-tab-facts")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_chip)
+                                .bg(if active_tab == ContextFactsPopoverTab::PinnedFacts {
+                                    theme.accent_soft
+                                } else {
+                                    theme.inset
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_context_facts_tab(
+                                        ContextFactsPopoverTab::PinnedFacts,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(
+                                            if active_tab == ContextFactsPopoverTab::PinnedFacts {
+                                                theme.brand
+                                            } else {
+                                                theme.text_muted
+                                            },
+                                        )
+                                        .child(format!("必留事实 ({})", insp.active_facts.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-ctx-facts-tab-inspector")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_chip)
+                                .bg(if active_tab == ContextFactsPopoverTab::TurnContext {
+                                    theme.accent_soft
+                                } else {
+                                    theme.inset
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_context_facts_tab(
+                                        ContextFactsPopoverTab::TurnContext,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(
+                                            if active_tab == ContextFactsPopoverTab::TurnContext {
+                                                theme.brand
+                                            } else {
+                                                theme.text_muted
+                                            },
+                                        )
+                                        .child("本轮上下文"),
+                                ),
+                        ),
+                ),
+        )
+        .child(tab_body)
 }
 
 fn session_io_label(usage: Option<&SessionUsageSnapshot>) -> String {
@@ -4627,5 +5113,206 @@ mod tests {
         assert_eq!(summary.items[0].text, "额度 60% (5h)");
         assert_eq!(summary.items[2].text, "费用 $0.315");
         assert!(summary.context_tooltip_text.contains("150 tok/s"));
+    }
+
+    /// WO-160 T-15b: Composer paste guard intercepts suspected secrets BEFORE draft/FTS5,
+    /// provides 3 user actions for third-party secrets, and hard-blocks `P4D_SESSION_TOKEN`
+    /// with ZERO verbatim paste bypass!
+    #[test]
+    fn wo160_t15b_composer_paste_guard_three_actions_and_host_token_hard_block() {
+        use crate::composer::{
+            ComposerPasteGuardAction, ComposerPasteGuardDecision, PendingPasteGuardState,
+            classify_composer_paste_text, resolve_paste_guard_action,
+        };
+
+        // 1. Clean text passes straight through.
+        assert_eq!(
+            classify_composer_paste_text("请帮我重构 crates/core 的测试模块", &[]),
+            ComposerPasteGuardDecision::Allow
+        );
+
+        // 2. Third-party secret (synthetic fake GitHub PAT) triggers WarnThirdPartySecret with
+        //    all 3 user choices (InsertEnvRef, OpenCredentialGuide, PasteVerbatim, Cancel).
+        let fake_gh = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+        let decision = classify_composer_paste_text(&format!("use token {fake_gh}"), &[]);
+        let pending_third_party = match decision {
+            ComposerPasteGuardDecision::WarnThirdPartySecret {
+                rule_id,
+                masked_preview,
+                suggested_env_ref,
+                original_text,
+            } => {
+                assert_eq!(rule_id, "github_pat");
+                assert_eq!(suggested_env_ref, "$GITHUB_TOKEN");
+                assert!(!masked_preview.contains(&fake_gh));
+                PendingPasteGuardState {
+                    rule_id,
+                    masked_preview,
+                    suggested_env_ref,
+                    original_text: Some(original_text),
+                    is_host_token: false,
+                }
+            }
+            other => panic!("expected WarnThirdPartySecret, got {other:?}"),
+        };
+        assert_eq!(
+            resolve_paste_guard_action(&pending_third_party, ComposerPasteGuardAction::Cancel),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_paste_guard_action(&pending_third_party, ComposerPasteGuardAction::InsertEnvRef),
+            Ok(Some("$GITHUB_TOKEN".to_string()))
+        );
+        assert_eq!(
+            resolve_paste_guard_action(
+                &pending_third_party,
+                ComposerPasteGuardAction::OpenCredentialGuide
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_paste_guard_action(
+                &pending_third_party,
+                ComposerPasteGuardAction::PasteVerbatim
+            ),
+            Ok(Some(format!("use token {fake_gh}")))
+        );
+
+        // 3. Host control-plane token (`P4D_SESSION_TOKEN` or active bearer hex) is HARD-BLOCKED
+        //    with ZERO verbatim paste bypass!
+        let active_token = "9f8e7d6c5b4a39281716151413121110fedcba9876543210abcdef0123456789";
+        let host_decision = classify_composer_paste_text(
+            &format!("P4D_SESSION_TOKEN={active_token}"),
+            &[active_token],
+        );
+        let pending_host = match host_decision {
+            ComposerPasteGuardDecision::HardBlockHostToken {
+                rule_id,
+                masked_preview,
+            } => {
+                assert!(!masked_preview.contains(active_token));
+                PendingPasteGuardState {
+                    rule_id,
+                    masked_preview,
+                    suggested_env_ref: String::new(),
+                    original_text: None,
+                    is_host_token: true,
+                }
+            }
+            other => panic!("expected HardBlockHostToken, got {other:?}"),
+        };
+        assert!(
+            resolve_paste_guard_action(&pending_host, ComposerPasteGuardAction::PasteVerbatim)
+                .is_err(),
+            "host control token MUST NOT have a verbatim paste bypass"
+        );
+        assert_eq!(
+            resolve_paste_guard_action(&pending_host, ComposerPasteGuardAction::Cancel),
+            Ok(None)
+        );
+    }
+
+    /// WO-160 T-16: Minimal 3-entry UI invariants:
+    /// - `SettingsSection::ALL` retains exact 8 sections & `settings_nav_indicator_y` offsets;
+    /// - `UsagePopoverKind::ContextFacts` is mutually exclusive & hidden on remote views;
+    /// - Honest delivery status tooltips + `readonly_review` permission lock;
+    /// - `SettingsSnapshot` & `filter_core_event_for_settings` propagate delegation routes & project context.
+    #[test]
+    fn wo160_t16_ui_three_entries_wo_003_font_floor_nav_offsets_and_honest_badges() {
+        use crate::settings::{
+            SettingsEvent, SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
+            settings_nav_indicator_y,
+        };
+        use workbench_core::command::CoreEvent;
+        use workbench_core::context::{
+            DelegationReviewMode, DelegationRouteSpec, GlobalDelegationRoutes,
+        };
+        use workbench_core::model::ThinkingLevel;
+
+        // 1. Settings navigation rail preserves exact 8 sections & offsets (no extra top-level nav item).
+        assert_eq!(SettingsSection::ALL.len(), 8);
+        assert_eq!(settings_nav_indicator_y(SettingsSection::Appearance), 30.0);
+        assert_eq!(settings_nav_indicator_y(SettingsSection::Engines), 66.0);
+        assert_eq!(settings_nav_indicator_y(SettingsSection::Workspaces), 178.0);
+        assert_eq!(settings_nav_indicator_y(SettingsSection::Monitor), 362.0);
+
+        // 2. `UsagePopoverKind::ContextFacts` toggles on local threads and is hidden on remote views.
+        let opened = next_menu_after_usage_trigger_with_long_session(
+            None,
+            UsagePopoverKind::ContextFacts,
+            false,
+            true,
+        );
+        assert_eq!(
+            opened,
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::ContextFacts))
+        );
+        assert_eq!(
+            resolve_active_usage_popover_with_long_session(opened, false, true),
+            Some(UsagePopoverKind::ContextFacts)
+        );
+        // Remote view (`supports_long_session == false`) hides ContextFacts cleanly.
+        assert_eq!(
+            next_menu_after_usage_trigger_with_long_session(
+                None,
+                UsagePopoverKind::ContextFacts,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_usage_popover_with_long_session(opened, false, false),
+            None
+        );
+        assert_eq!(
+            usage_popover_title_for_harness(UsagePopoverKind::ContextFacts, HarnessKind::Codex),
+            "必留事实与本轮上下文"
+        );
+
+        // 3. Capsule label, honest tooltips, and `readonly_review` lock detection.
+        let mut insp = ThreadContextInspectorSnapshot::default();
+        insp.thread_id = "thr-ro-1".into();
+        insp.compaction_generation = 3;
+        insp.capability_profile = CapabilityProfile::ReadOnlyReview;
+        insp.delivery_status = ContextDeliveryStatus::Synced;
+        let state = ComposerContextFactsState {
+            thread_id: Some("thr-ro-1".into()),
+            inspector: insp,
+            active_tab: ContextFactsPopoverTab::PinnedFacts,
+        };
+        assert!(state.is_visible(false));
+        assert!(!state.is_visible(true));
+        assert!(state.is_readonly_review_locked(false));
+        assert!(!state.is_readonly_review_locked(true));
+        assert_eq!(state.capsule_label(), "必留 0 · 第 3 代");
+        let synced_tip = honest_delivery_status_tooltip(ContextDeliveryStatus::Synced);
+        assert!(synced_tip.contains("可靠投递回执"));
+        assert!(synced_tip.contains("不保证模型主观遵守"));
+
+        // 4. SettingsSnapshot & filter_core_event_for_settings propagate GlobalDelegationRoutes.
+        let store = workbench_core::model::WorkbenchStore::empty_for_persistence();
+        let routes = GlobalDelegationRoutes {
+            execute: DelegationRouteSpec {
+                harness: Some(HarnessKind::Pi),
+                model_id: Some("pi-fast".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            review_mode: DelegationReviewMode::IndependentReadOnly,
+            review: DelegationRouteSpec {
+                harness: Some(HarnessKind::Codex),
+                model_id: Some("gpt-5.4-review".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            },
+            require_distinct_review_model: true,
+        };
+        let ev = CoreEvent::GlobalDelegationRoutesUpdated(routes.clone());
+        let forwarded = filter_core_event_for_settings(&ev, &store, ThemeMode::Dark)
+            .expect("GlobalDelegationRoutesUpdated must forward to SettingsWindow");
+        assert!(matches!(forwarded, SettingsEvent::GlobalDelegationRoutesUpdated(_)));
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        let apply = snap.apply_event(forwarded);
+        assert!(apply.changed);
+        assert_eq!(snap.global_delegation_routes, routes);
     }
 }

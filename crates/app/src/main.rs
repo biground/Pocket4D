@@ -1384,7 +1384,9 @@ fn main() {
                 .with_agy_auto(automation.agy_path.clone())
                 .with_watchdog_config(watchdog_config.clone())
                 .with_os_scheduler_sync(true)
-                .with_publish_schedule_endpoint(true);
+                .with_publish_schedule_endpoint(true)
+                .with_managed_skill_sync(true)
+                .with_managed_pi_extension(true);
             // WorkbenchShell owns its own lag-aware subscription.
             runtime_cfg.primary_subscription = false;
             let core = Arc::new(CoreRuntime::spawn_file(db_path, runtime_cfg));

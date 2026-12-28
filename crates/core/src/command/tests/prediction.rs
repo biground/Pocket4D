@@ -410,6 +410,7 @@ fn pi_compaction_sanitizes_journal_and_notices_before_formatting() {
                 error_message: Some(format!("压缩异常\n{HIDDEN}")),
                 tokens_before: None,
                 estimated_tokens_after: None,
+                will_retry: false,
             },
         );
     }
@@ -1184,6 +1185,7 @@ fn malformed_multiline_frame_never_reaches_pi_journal() {
                 error_message: None,
                 tokens_before: None,
                 estimated_tokens_after: None,
+                will_retry: false,
             },
         );
     }
@@ -1211,6 +1213,7 @@ fn codex_replays_only_new_turn_when_completion_precedes_start_result() {
             launch
         };
         let reply = |launch, turn: &str| WorkerAsyncResult::CodexTurnStarted {
+            client_role: CodexClientRole::Standard,
             thread: thread.clone(),
             native_tid: "native".into(),
             content: turn.into(),
