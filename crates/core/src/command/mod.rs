@@ -1484,7 +1484,6 @@ enum WorkerAsyncResult {
     },
     /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`).
     CodexTurnSteered {
-        client_role: CodexClientRole,
         thread: ThreadSummary,
         native_tid: String,
         expected_turn_id: String,

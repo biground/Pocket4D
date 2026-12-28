@@ -1130,13 +1130,9 @@ fn wo160_t20_pi_sidecar_step0_invalidation_and_project_delete_purge() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        db.get_delegation_brief(&brief.brief_id)
-            .unwrap()
-            .unwrap()
-            .revoked_at_ms
-            .is_some()
-    );
+    // `delegation_briefs.workspace_id` cascades on project deletion (`ON DELETE CASCADE`) after
+    // soft-revoke, so the deleted project's brief is completely purged with zero residual leaks.
+    assert!(db.get_delegation_brief(&brief.brief_id).unwrap().is_none());
     let st = db.get_thread_context_state(&thr.id).unwrap().unwrap();
     assert_eq!(
         st.native_prefix_invalidated_reason.as_deref(),

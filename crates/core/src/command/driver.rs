@@ -535,7 +535,6 @@ impl CoreWorker {
                 }
             }
             WorkerAsyncResult::CodexTurnSteered {
-                client_role: _,
                 thread,
                 native_tid,
                 expected_turn_id,

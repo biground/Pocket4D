@@ -597,30 +597,11 @@ impl CoreWorker {
 
     /// Consumes and returns the one-shot workspace fact snapshot or seamless relay handover brief
     /// prepared for `thread_id`, clearing it immediately so it is never injected twice.
+    #[cfg(test)]
     pub(super) fn take_pending_fact_snapshot(&mut self, thread_id: &str) -> Option<String> {
         self.long_session_states
             .get_mut(thread_id)
             .and_then(|st| st.pending_fact_snapshot.take())
-    }
-
-    /// Consumes `pending_fact_snapshot` for prompt dispatch: allowed whenever per-thread
-    /// auto-maintenance is enabled for `thread_id`, or when an explicit manual `SeamlessRelayThread`
-    /// staged a `<seamless_context_handover>` brief.
-    pub(super) fn take_pending_fact_snapshot_for_dispatch(
-        &mut self,
-        thread_id: &str,
-        policy_enabled: bool,
-    ) -> Option<String> {
-        let allow = policy_enabled
-            || self
-                .long_session_states
-                .get(thread_id)
-                .and_then(|st| st.pending_fact_snapshot.as_deref())
-                .is_some_and(|snapshot| snapshot.starts_with(RELAY_HANDOVER_OPEN_TAG));
-        if !allow {
-            return None;
-        }
-        self.take_pending_fact_snapshot(thread_id)
     }
 
     /// Performs an in-place seamless native session relay for an idle local thread (`WO-126`).

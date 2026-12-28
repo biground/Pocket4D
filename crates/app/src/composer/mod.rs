@@ -131,7 +131,7 @@ fn render_composer_paste_guard_banner(
     theme: &GpuiTheme,
     guard_state: &PendingPasteGuardState,
     cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
+) -> gpui::AnyElement {
     let is_host = guard_state.is_host_token;
     let err_sig = theme.signal(workbench_core::theme::SignalPriority::Error);
     let warn_sig = theme.signal(workbench_core::theme::SignalPriority::Pending);
@@ -312,6 +312,7 @@ fn render_composer_paste_guard_banner(
                         ),
                 ),
         )
+        .into_any_element()
 }
 
 // Borderless Textarea still applies Size::default().input_py() on both edges.
@@ -2202,9 +2203,6 @@ pub fn render_composer_card(
     let paste_guard_pending = cx
         .try_global::<ComposerPasteGuardGlobal>()
         .and_then(|g| g.pending.clone());
-    let paste_guard_banner = paste_guard_pending
-        .as_ref()
-        .map(|gs| render_composer_paste_guard_banner(theme, gs, cx));
     let active_usage_popover = usage_bar::resolve_active_usage_popover_with_long_session(
         props.open_menu,
         usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
@@ -3234,7 +3232,9 @@ pub fn render_composer_card(
                                         .child(label)
                                 })),
                         )
-                        .when_some(paste_guard_banner, |col, banner| col.child(banner))
+                        .when_some(paste_guard_pending, |col, gs| {
+                            col.child(render_composer_paste_guard_banner(theme, &gs, cx))
+                        })
                         .child({
                             let paste_shell = cx.weak_entity();
                             let actual_tray_h = estimate_composer_tray_height(

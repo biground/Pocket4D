@@ -351,27 +351,40 @@ fn resolve_online_schedule_endpoint(
     let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(&check_db);
     let live_ep = workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path);
 
+    // When `--db-path` explicitly targets a non-default database, do NOT let an unrelated ambient
+    // `P4D_CONTROL_PIPE` from a parent session hijack or bypass that DB's `schedule-endpoint.json`
+    // version check. Explicit `--pipe` / `--token` overrides still apply and are verified against
+    // `live_ep` when they reference the same pipe.
+    let allow_ambient_env = db_path_override.is_none();
     let pipe = pipe_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            non_empty_env_with_fallbacks(
-                ENV_CONTROL_PIPE,
-                LEGACY_SB_ENV_CONTROL_PIPE,
-                LEGACY_ENV_CONTROL_PIPE,
-            )
+            allow_ambient_env
+                .then(|| {
+                    non_empty_env_with_fallbacks(
+                        ENV_CONTROL_PIPE,
+                        LEGACY_SB_ENV_CONTROL_PIPE,
+                        LEGACY_ENV_CONTROL_PIPE,
+                    )
+                })
+                .flatten()
         });
     let token = token_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            non_empty_env_with_fallbacks(
-                ENV_SESSION_TOKEN,
-                LEGACY_SB_ENV_SESSION_TOKEN,
-                LEGACY_ENV_SESSION_TOKEN,
-            )
+            allow_ambient_env
+                .then(|| {
+                    non_empty_env_with_fallbacks(
+                        ENV_SESSION_TOKEN,
+                        LEGACY_SB_ENV_SESSION_TOKEN,
+                        LEGACY_ENV_SESSION_TOKEN,
+                    )
+                })
+                .flatten()
         });
 
     // If an explicit pipe matches a live sibling schedule-endpoint.json whose schema_version is

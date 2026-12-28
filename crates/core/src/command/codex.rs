@@ -415,7 +415,6 @@ impl CoreWorker {
                 .spawn(move || {
                     let res = rpc.turn_steer(&native_tid, &expected_turn_id, input_items);
                     let _ = result_tx.send(WorkerAsyncResult::CodexTurnSteered {
-                        client_role,
                         thread: thread_owned,
                         native_tid,
                         expected_turn_id,
@@ -1137,6 +1136,7 @@ impl CoreWorker {
         None
     }
 
+    #[cfg(test)]
     pub(super) fn handle_codex_disconnect(
         &mut self,
         reason: String,

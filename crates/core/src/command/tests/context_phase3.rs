@@ -27,16 +27,19 @@ use serde_json::{Value, json};
 
 use crate::context::{
     CapabilityProfile, DelegationIntent, DelegationResolvedSource, DelegationReviewMode,
-    DelegationRouteKind, DelegationRouteSpec, GlobalDelegationRoutes, ProjectDelegationOverride,
-    RouteResolveError, compute_workspace_content_fingerprint, resolve_delegation_route,
+    DelegationRouteKind, DelegationRouteSpec, FactKind, FactScopeKind, GlobalDelegationRoutes,
+    ProjectDelegationOverride, RouteResolveError, compute_workspace_content_fingerprint,
+    resolve_delegation_route,
 };
 use crate::control::{
     ControlClient, PipeControlRequest, ReviewProcessGuard, SessionControlCommand,
     SessionCredentialRegistry, handle_pipe_request_line_with_guard,
 };
 use crate::delegation::{
-    RegisterDelegationRequest, VerifiedToolCaller, execute_dynamic_tool_call,
-    get_delegation_by_key, list_delegations, register_delegation,
+    DelegationPhase, NativeAcceptanceEvidence, RegisterDelegationRequest, VerifiedToolCaller,
+    execute_dynamic_tool_call, get_delegation_by_key, list_delegations, mark_accepted,
+    mark_dispatching, mark_terminal_with_settled_result, register_delegation,
+    set_delegation_read_only_enforced,
 };
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolOutputItem, CodexLaunchConfig, default_workbench_dynamic_tools,
@@ -44,7 +47,7 @@ use crate::harness::codex::{
 };
 use crate::model::{
     CODEX_MODE_FULL_ACCESS, CODEX_MODE_READ_ONLY_STRICT, HarnessDefaultConfig, HarnessKind,
-    SubmitOrigin, ThinkingLevel, ThreadRunState,
+    SubmitOrigin, ThinkingLevel, ThreadRunState, TranscriptItem,
 };
 use crate::peer::FEATURE_DELEGATION_ROUTES_V1;
 use crate::store::{
@@ -294,8 +297,8 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
     assert_eq!(
         ro_names,
         vec![
+            "delegate_status",
             "thread_read",
-            "thread_status",
             "thread_watches",
             "brief_read",
             "review_submit_verdict",
@@ -1038,13 +1041,80 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
     .unwrap()
     .record()
     .clone();
+    // Seed thread requirement fact (`thread_facts_revision == 1`), settled assistant transcript
+    // item, and settle `exec_del` to `Succeeded` with exact result metadata so Phase-3 invariants
+    // verify real persisted execution evidence end-to-end.
+    db.add_pinned_fact(
+        FactScopeKind::Thread,
+        Some(&exec_thr.id),
+        None,
+        FactKind::TaskConstraint,
+        "t22 requirement v1",
+        None,
+        None,
+        now,
+    )
+    .unwrap();
     let item_id = "item-exec-result-1".to_string();
-    let result_sha = crate::peer::sha256_hex(b"final settled output");
+    let result_body = "final settled output";
+    let result_sha = crate::peer::sha256_hex(result_body.as_bytes());
+    let cursor_seq = db
+        .append_transcript_item(
+            &exec_thr.id,
+            &TranscriptItem::assistant(&item_id, result_body, "12:00", false),
+            now,
+        )
+        .unwrap();
+    mark_dispatching(&mut db, &exec_del.id, Some(&exec_thr.id), now + 1).unwrap();
+    mark_accepted(
+        &mut db,
+        &exec_del.id,
+        Some(&exec_thr.id),
+        &NativeAcceptanceEvidence::Codex {
+            native_thread_id: "nt-t22-exec".into(),
+            turn_id: "turn-exec-1".into(),
+            connection_generation: Some(1),
+        },
+        now + 2,
+    )
+    .unwrap();
+    mark_terminal_with_settled_result(
+        &mut db,
+        &exec_del.id,
+        DelegationPhase::Succeeded,
+        Some(cursor_seq),
+        Some(&item_id),
+        Some(&result_sha),
+        Some("turn-exec-1"),
+        Some("gpt-5.3-codex"),
+        None,
+        now + 3,
+    )
+    .unwrap();
 
     let start_fp =
         compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("start fp");
 
     let make_baseline = |db: &mut WorkbenchDb, rev_tid: &str, require_distinct: bool, ts: i64| {
+        let rev_del = register_delegation(
+            db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{rev_tid}"),
+                request_id: format!("req-t22-rev-{ts}"),
+                payload_hash: format!("h-t22-rev-{ts}"),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: proj.id.clone(),
+                harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            ts,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        set_delegation_read_only_enforced(db, &rev_del.id, true, None, ts).unwrap();
         let rec = db
             .create_delegation_verification_baseline(
                 &CreateVerificationBaselineParams {
@@ -1052,7 +1122,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
                     execution_thread_id: exec_thr.id.clone(),
                     execution_cwd: ws_dir.to_string_lossy().into_owned(),
                     execution_worktree_branch: None,
-                    execution_result_cursor_seq: 1,
+                    execution_result_cursor_seq: cursor_seq,
                     execution_result_item_id: item_id.clone(),
                     execution_result_sha256: result_sha.clone(),
                     execution_turn_ref: Some("turn-exec-1".into()),
@@ -1068,7 +1138,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             .expect("create baseline");
         db.bind_verification_review_delegation(
             &rec.verification_id,
-            &format!("del-rev-{ts}"),
+            &rev_del.id,
             rev_tid,
             None,
             ts + 1,
@@ -1260,6 +1330,25 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
     // Case E: `require_distinct_model == true` and review used the exact same model as execution -> `unchecked`!
     let current_fp =
         compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("cur fp");
+    let rev_del_e = register_delegation(
+        &mut db,
+        &RegisterDelegationRequest {
+            caller_principal: format!("codex:{}", rev_thr_2.id),
+            request_id: "req-t22-rev-e".into(),
+            payload_hash: "h-t22-rev-e".into(),
+            parent_thread_id: None,
+            target_host_id: None,
+            workspace_id: proj.id.clone(),
+            harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        now + 90,
+    )
+    .unwrap()
+    .record()
+    .clone();
+    set_delegation_read_only_enforced(&mut db, &rev_del_e.id, true, None, now + 90).unwrap();
     let rec_e = db
         .create_delegation_verification_baseline(
             &CreateVerificationBaselineParams {
@@ -1267,7 +1356,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
                 execution_thread_id: exec_thr.id.clone(),
                 execution_cwd: ws_dir.to_string_lossy().into_owned(),
                 execution_worktree_branch: None,
-                execution_result_cursor_seq: 1,
+                execution_result_cursor_seq: cursor_seq,
                 execution_result_item_id: item_id,
                 execution_result_sha256: result_sha,
                 execution_turn_ref: Some("turn-exec-1".into()),
@@ -1283,7 +1372,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
         .unwrap();
     db.bind_verification_review_delegation(
         &rec_e.verification_id,
-        "del-rev-e",
+        &rev_del_e.id,
         &rev_thr_2.id,
         None,
         now + 91,
@@ -1436,9 +1525,27 @@ fn wo160_t23_scoped_brief_authorization_unique_binding_and_promptless_delegate()
             now + 5,
         )
         .unwrap();
+    let rev_del_b = register_delegation(
+        &mut db,
+        &RegisterDelegationRequest {
+            caller_principal: format!("codex:{}", reviewer.id),
+            request_id: "req-t23-rev-b".into(),
+            payload_hash: "h-t23-rev-b".into(),
+            parent_thread_id: None,
+            target_host_id: None,
+            workspace_id: ws_a.id.clone(),
+            harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        now + 5,
+    )
+    .unwrap()
+    .record()
+    .clone();
     db.bind_verification_review_delegation(
         &v_rec.verification_id,
-        "del-rev-b",
+        &rev_del_b.id,
         &reviewer.id,
         None,
         now + 6,
@@ -1730,7 +1837,7 @@ fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
             .and_then(|d| d.get("error"))
             .and_then(Value::as_str)
             .or(reply.error.as_deref()),
-        Some("remote_feature_unsupported")
+        Some("remote_capability_unsupported")
     );
     handle.shutdown_sync();
 

@@ -284,7 +284,7 @@ impl CoreWorker {
             && !matches!(
                 req.tool.trim(),
                 "thread_read"
-                    | "thread_status"
+                    | "delegate_status"
                     | "thread_watches"
                     | "brief_read"
                     | "review_submit_verdict"
@@ -434,6 +434,7 @@ impl CoreWorker {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn handle_codex_event(&mut self, event: CodexEvent) {
         self.handle_codex_event_for_role(CodexClientRole::Standard, event);
     }
