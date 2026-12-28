@@ -1056,9 +1056,17 @@ impl CoreWorker {
                     turn_metrics: thread.turn_metrics.clone(),
                 });
                 // WO-160 (R3-P1-03): Category 3 (unknown acceptance) MUST NOT falsely settle
-                // child delegation or target watches as `Failed`!
+                // child delegation or target watches as `Failed`, and MUST NOT invoke fallback!
+                // Still settle any active scheduled task run via `settle_scheduled_task_run_for_thread`,
+                // which honors `unknown_acceptance = true` by skipping all backup models (`R-223` P1-2).
                 if is_unknown_acceptance {
                     self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                    self.settle_scheduled_task_run_for_thread(
+                        &thread.id,
+                        WatchTerminalOutcome::Failed,
+                        Some(&message),
+                        now,
+                    );
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-unknown-acceptance",

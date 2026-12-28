@@ -1158,7 +1158,15 @@ impl CoreWorker {
             } else {
                 // Non-disconnect post-send unknown error (e.g. response timeout or missing turn.id):
                 // still record UnknownDispatch and do NOT settle delegation/watch as Failed!
+                // Settle any active scheduled task run with `unknown_acceptance = true` so fallback
+                // is strictly skipped and `ScheduledTaskRunsUpdated` is emitted (`R-223` P1-2).
                 self.record_delegation_unknown_dispatch_for_child(&thread.id, &message, now);
+                self.settle_scheduled_task_run_for_thread(
+                    &thread.id,
+                    WatchTerminalOutcome::Failed,
+                    Some(&message),
+                    now,
+                );
                 self.persist_and_emit_notice(
                     &thread.id,
                     "codex-unknown-acceptance",
