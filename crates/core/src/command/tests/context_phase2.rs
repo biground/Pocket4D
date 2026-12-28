@@ -3753,7 +3753,7 @@ fn wo160_gpt_r2_p1_04_codex_startup_unknown_never_confirms_older_same_text_turn(
         // Persist user message "继续" (same text as an older completed turn!).
         db.upsert_transcript_item(
             &codex_tid,
-            &TranscriptItem::user("u-r2-p1-04".into(), "继续".into(), "12:00".into()),
+            &TranscriptItem::user("u-r2-p1-04", "继续", "12:00"),
             now + 2,
         )
         .unwrap();

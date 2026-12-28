@@ -1547,7 +1547,7 @@ impl WorkbenchDb {
     ) -> Result<Option<(String, String)>, StoreError> {
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         tx.execute(
             "UPDATE fact_delivery_receipts
