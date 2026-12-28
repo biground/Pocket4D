@@ -587,6 +587,7 @@ impl CoreWorker {
         }
 
         let dispatch_thread = committed.new_head_thread.clone();
+        let edge_id = committed.edge.id.clone();
         let migrated_watch_count = committed.migrated_watch_count;
         self.emit(CoreEvent::ThreadHandoffCommitted {
             previous_head_thread_id: source_thread_id.clone(),
@@ -609,7 +610,6 @@ impl CoreWorker {
         // WO-160 (T-11 / R3-P1-04): Register immutable non-fact carrier in memory (backed by
         // `thread_handoffs.pending_non_fact_body` in SQLite) so Band 0 is combined strictly at
         // the final send point after reclaim queues & Codex async `thread/start`.
-        let edge_id = committed.edge.id.clone();
         self.context_runtime.pending_handoff_carriers.insert(
             dispatch_thread.id.clone(),
             context_sync::PendingHandoffCarrier {
@@ -866,6 +866,7 @@ impl CoreWorker {
         );
 
         let dispatch_thread = committed.new_head_thread.clone();
+        let edge_id = committed.edge.id.clone();
         let migrated_watch_count = committed.migrated_watch_count;
         self.emit(CoreEvent::ThreadHandoffCommitted {
             previous_head_thread_id: source_thread_id.clone(),
@@ -885,7 +886,6 @@ impl CoreWorker {
             self.emit_thread_watch_count_updated(&dispatch_thread.id);
         }
 
-        let edge_id = committed.edge.id.clone();
         self.context_runtime.pending_handoff_carriers.insert(
             dispatch_thread.id.clone(),
             context_sync::PendingHandoffCarrier {

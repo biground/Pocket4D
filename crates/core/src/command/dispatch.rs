@@ -1493,7 +1493,7 @@ impl CoreWorker {
                         snap.quota_backcalc_samples = self.shared.current_quota_backcalc_samples();
                     }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
-                    if let Ok(routes) = self.db.load_global_delegation_routes() {
+                    if let Ok(routes) = self.db.get_global_delegation_routes() {
                         self.emit(CoreEvent::GlobalDelegationRoutesUpdated(routes));
                     }
                     Some(CoreEvent::InitialStateLoaded(snap))
@@ -2970,12 +2970,12 @@ impl CoreWorker {
             }
             UiCommand::LoadGlobalDelegationRoutes => self
                 .db
-                .load_global_delegation_routes()
+                .get_global_delegation_routes()
                 .map(|routes| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
                 .map_err(|e| e.to_string()),
             UiCommand::SaveGlobalDelegationRoutes { routes } => self
                 .db
-                .save_global_delegation_routes(&routes, now)
+                .set_global_delegation_routes(&routes, now)
                 .map(|()| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
                 .map_err(|e| e.to_string()),
             UiCommand::LoadProjectContext { project_id } => {
@@ -2985,7 +2985,7 @@ impl CoreWorker {
                 project_id,
                 conventions_text,
                 delegation_override,
-            } => {
+            } => (|| -> Result<Option<CoreEvent>, String> {
                 self.db
                     .upsert_project_conventions(&project_id, &conventions_text, now)
                     .map_err(|e| e.to_string())?;
@@ -2993,7 +2993,7 @@ impl CoreWorker {
                     .set_project_delegation_override(&project_id, &delegation_override, now)
                     .map_err(|e| e.to_string())?;
                 self.build_project_context_event(&project_id, now).map(Some)
-            }
+            })(),
             UiCommand::UpsertProjectCredentialGuide {
                 project_id,
                 alias,
@@ -3001,7 +3001,7 @@ impl CoreWorker {
                 allowed_actions,
                 usage_hint,
                 require_approval,
-            } => {
+            } => (|| -> Result<Option<CoreEvent>, String> {
                 self.db
                     .upsert_project_credential_guide(
                         &project_id,
@@ -3014,16 +3014,16 @@ impl CoreWorker {
                     )
                     .map_err(|e| e.to_string())?;
                 self.build_project_context_event(&project_id, now).map(Some)
-            }
+            })(),
             UiCommand::RevokeProjectCredentialGuide {
                 guide_id,
                 project_id,
-            } => {
+            } => (|| -> Result<Option<CoreEvent>, String> {
                 self.db
                     .revoke_project_credential_guide(&guide_id, now)
                     .map_err(|e| e.to_string())?;
                 self.build_project_context_event(&project_id, now).map(Some)
-            }
+            })(),
             UiCommand::LoadThreadContextInspector { thread_id } => self
                 .build_thread_context_inspector_snapshot(&thread_id, now)
                 .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap))),
@@ -3035,7 +3035,7 @@ impl CoreWorker {
                 content,
                 source_item_id,
                 source_item_seq,
-            } => {
+            } => (|| -> Result<Option<CoreEvent>, String> {
                 self.db
                     .add_pinned_fact(
                         scope_kind,
@@ -3056,12 +3056,12 @@ impl CoreWorker {
                 } else {
                     Ok(None)
                 }
-            }
+            })(),
             UiCommand::RevokePinnedFact {
                 fact_id,
                 thread_id,
                 project_id,
-            } => {
+            } => (|| -> Result<Option<CoreEvent>, String> {
                 let revoked = self
                     .db
                     .revoke_pinned_fact(&fact_id, now)
@@ -3074,7 +3074,7 @@ impl CoreWorker {
                 } else {
                     Ok(None)
                 }
-            }
+            })(),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }

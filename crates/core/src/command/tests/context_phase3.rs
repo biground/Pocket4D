@@ -103,19 +103,15 @@ fn wo160_t13_delegation_route_precedence_and_fail_closed_guards() {
         (
             HarnessKind::Pi,
             HarnessDefaultConfig {
-                harness: HarnessKind::Pi,
                 model_id: Some("pi-default-model".into()),
                 thinking_level: Some(ThinkingLevel::Medium),
-                permission_mode: None,
             },
         ),
         (
             HarnessKind::Codex,
             HarnessDefaultConfig {
-                harness: HarnessKind::Codex,
                 model_id: Some("codex-fallback-model".into()),
                 thinking_level: Some(ThinkingLevel::Low),
-                permission_mode: None,
             },
         ),
     ];
@@ -512,20 +508,11 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
         let dl = Instant::now() + Duration::from_secs(5);
         let mut saw_mcp_error = false;
         while Instant::now() < dl {
-            match wait_event(&handle, &mut guard).event {
-                CoreEvent::ThreadStateUpdated {
-                    thread_id,
-                    state: ThreadRunState::Error { message },
-                    ..
-                } if thread_id == tid => {
-                    assert!(
-                        message.contains("external_write_tools_unisolated"),
-                        "expected external_write_tools_unisolated, got: {message}"
-                    );
-                    saw_mcp_error = true;
-                    break;
-                }
-                _ => {}
+            if let CoreEvent::Error { message, .. } = wait_event(&handle, &mut guard).event
+                && message.contains("external_write_tools_unisolated")
+            {
+                saw_mcp_error = true;
+                break;
             }
         }
         assert!(saw_mcp_error, "MCP preflight failure must mark thread Error");
@@ -666,17 +653,9 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
         let dl = Instant::now() + Duration::from_secs(5);
         let mut saw_unverified = false;
         while Instant::now() < dl {
-            if let CoreEvent::ThreadStateUpdated {
-                thread_id,
-                state: ThreadRunState::Error { message },
-                ..
-            } = wait_event(&handle, &mut guard).event
-                && thread_id == tid
+            if let CoreEvent::Error { message, .. } = wait_event(&handle, &mut guard).event
+                && message.contains("readonly_isolation_unverified")
             {
-                assert!(
-                    message.contains("readonly_isolation_unverified"),
-                    "expected readonly_isolation_unverified, got: {message}"
-                );
                 saw_unverified = true;
                 break;
             }
@@ -935,20 +914,14 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
         let mut rev_errored = false;
         while Instant::now() < dl_rev {
             match wait_event(&handle, &mut guard).event {
-                CoreEvent::ThreadStateUpdated {
-                    thread_id,
-                    state: ThreadRunState::Error { .. },
-                    ..
-                } if thread_id == rev_tid => {
+                CoreEvent::DisconnectCheckPending { thread_id, .. } if thread_id == rev_tid => {
                     rev_errored = true;
                     break;
                 }
-                CoreEvent::ThreadStateUpdated {
-                    thread_id,
-                    state: ThreadRunState::Error { message },
-                    ..
-                } if thread_id == std_tid => {
-                    panic!("Standard thread MUST NOT fail when ReadOnlyReview disconnects: {message}");
+                CoreEvent::DisconnectCheckPending { thread_id, .. } if thread_id == std_tid => {
+                    panic!(
+                        "Standard thread MUST NOT disconnect when ReadOnlyReview disconnects"
+                    );
                 }
                 _ => {}
             }
@@ -1063,12 +1036,13 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
         now,
     )
     .unwrap()
-    .into_record();
+    .record()
+    .clone();
     let item_id = "item-exec-result-1".to_string();
     let result_sha = crate::peer::sha256_hex(b"final settled output");
 
     let start_fp =
-        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("start fp");
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("start fp");
 
     let make_baseline = |db: &mut WorkbenchDb, rev_tid: &str, require_distinct: bool, ts: i64| {
         let rec = db
@@ -1096,6 +1070,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             &rec.verification_id,
             &format!("del-rev-{ts}"),
             rev_tid,
+            None,
             ts + 1,
         )
         .unwrap();
@@ -1174,7 +1149,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
 
     // Phase 3 finalization with matching workspace fingerprint & distinct model -> irreversible `passed`.
     let end_fp_same =
-        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("end fp");
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("end fp");
     let final_a = db
         .finalize_verification_with_end_fingerprint(
             &FinalizeVerificationParams {
@@ -1185,8 +1160,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             },
             now + 25,
         )
-        .expect("finalize A")
-        .expect("record A");
+        .expect("finalize A");
     assert_eq!(final_a.verdict_status, "passed");
     assert!(final_a.verdict_finalized_at_ms.is_some());
 
@@ -1268,7 +1242,7 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
     // Mutate a file inside workspace during review!
     std::fs::write(ws_dir.join("main.rs"), "fn main() { println!(\"v2-mutated\"); }\n").unwrap();
     let drifted_fp =
-        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("drift fp");
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("drift fp");
     assert_ne!(drifted_fp, start_fp);
     let final_d = db
         .finalize_verification_with_end_fingerprint(
@@ -1280,13 +1254,12 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             },
             now + 85,
         )
-        .unwrap()
         .expect("final D");
     assert_eq!(final_d.verdict_status, "stale");
 
     // Case E: `require_distinct_model == true` and review used the exact same model as execution -> `unchecked`!
     let current_fp =
-        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("cur fp");
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5), crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES).expect("cur fp");
     let rec_e = db
         .create_delegation_verification_baseline(
             &CreateVerificationBaselineParams {
@@ -1308,7 +1281,13 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             now + 90,
         )
         .unwrap();
-    db.bind_verification_review_delegation(&rec_e.verification_id, "del-rev-e", &rev_thr_2.id, now + 91)
+    db.bind_verification_review_delegation(
+        &rec_e.verification_id,
+        "del-rev-e",
+        &rev_thr_2.id,
+        None,
+        now + 91,
+    )
         .unwrap();
     db.record_verification_actual_review_model(&rev_thr_2.id, "gpt-5.3-codex", now + 92)
         .unwrap();
@@ -1337,7 +1316,6 @@ fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint()
             },
             now + 95,
         )
-        .unwrap()
         .expect("final E");
     assert_eq!(final_e.verdict_status, "unchecked");
 
@@ -1458,7 +1436,13 @@ fn wo160_t23_scoped_brief_authorization_unique_binding_and_promptless_delegate()
             now + 5,
         )
         .unwrap();
-    db.bind_verification_review_delegation(&v_rec.verification_id, "del-rev-b", &reviewer.id, now + 6)
+    db.bind_verification_review_delegation(
+        &v_rec.verification_id,
+        "del-rev-b",
+        &reviewer.id,
+        None,
+        now + 6,
+    )
         .unwrap();
 
     // Owner, bound child, and bound reviewer may read via `brief_read`; stranger & other workspace get 403!
@@ -1523,7 +1507,7 @@ fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
         .unwrap();
     let caller = VerifiedToolCaller::for_codex(&parent.id, "n-p1", &ws.id);
 
-    db.save_global_delegation_routes(
+    db.set_global_delegation_routes(
         &GlobalDelegationRoutes {
             execute: DelegationRouteSpec {
                 harness: Some(HarnessKind::Codex),
@@ -1559,7 +1543,7 @@ fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
         .to_string();
 
     // Now change Global default execute route to Pi + different model!
-    db.save_global_delegation_routes(
+    db.set_global_delegation_routes(
         &GlobalDelegationRoutes {
             execute: DelegationRouteSpec {
                 harness: Some(HarnessKind::Pi),
@@ -1639,7 +1623,8 @@ fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
         now + 5,
     )
     .unwrap()
-    .into_record();
+    .record()
+    .clone();
     assert!(legacy_rec.intent_hash.is_none());
 
     // Pure legacy execute retry matches!

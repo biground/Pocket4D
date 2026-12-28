@@ -127,6 +127,193 @@ pub struct ComposerPasteGuardGlobal {
 
 impl gpui::Global for ComposerPasteGuardGlobal {}
 
+fn render_composer_paste_guard_banner(
+    theme: &GpuiTheme,
+    guard_state: &PendingPasteGuardState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let is_host = guard_state.is_host_token;
+    let err_sig = theme.signal(workbench_core::theme::SignalPriority::Error);
+    let warn_sig = theme.signal(workbench_core::theme::SignalPriority::Pending);
+    let (bg, border, ink) = if is_host {
+        (err_sig.bg, err_sig.border, err_sig.ink)
+    } else {
+        (warn_sig.bg, warn_sig.border, warn_sig.ink)
+    };
+    let msg = if is_host {
+        format!(
+            "已阻断宿主控制面令牌粘贴（{}）：严禁写入草稿或会话，无原文绕过选项。",
+            guard_state.masked_preview
+        )
+    } else {
+        format!(
+            "检测到疑似密钥（{} · {}），已暂缓写入草稿：",
+            guard_state.rule_id, guard_state.masked_preview
+        )
+    };
+    let third_party_actions = (!is_host).then(|| {
+        let env_label = format!("按变量名引用 ({})", guard_state.suggested_env_ref);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("btn-paste-guard-env-ref")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_chip)
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_paste_guard_action(
+                            ComposerPasteGuardAction::InsertEnvRef,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text)
+                            .child(env_label),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-paste-guard-open-guide")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_chip)
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_paste_guard_action(
+                            ComposerPasteGuardAction::OpenCredentialGuide,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text)
+                            .child("写入用途卡"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-paste-guard-verbatim")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(theme.r_chip)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_paste_guard_action(
+                            ComposerPasteGuardAction::PasteVerbatim,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child("仍按原文粘贴"),
+                    ),
+            )
+    });
+
+    div()
+        .id("composer-paste-guard-banner")
+        .mb(px(6.))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(theme.r_control)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .path(IconName::ShieldAlert.path())
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(ink),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(ink)
+                        .child(msg),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .when_some(third_party_actions, |row, actions| row.child(actions))
+                .child(
+                    div()
+                        .id("btn-paste-guard-cancel")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_paste_guard_action(
+                                ComposerPasteGuardAction::Cancel,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child(if is_host { "关闭" } else { "取消" }),
+                        ),
+                ),
+        )
+}
+
 // Borderless Textarea still applies Size::default().input_py() on both edges.
 const TEXTAREA_VERTICAL_PADDING: f32 = 16.0;
 const COMPOSER_TOOLBAR_GAP: f32 = 4.0;
@@ -2015,6 +2202,9 @@ pub fn render_composer_card(
     let paste_guard_pending = cx
         .try_global::<ComposerPasteGuardGlobal>()
         .and_then(|g| g.pending.clone());
+    let paste_guard_banner = paste_guard_pending
+        .as_ref()
+        .map(|gs| render_composer_paste_guard_banner(theme, gs, cx));
     let active_usage_popover = usage_bar::resolve_active_usage_popover_with_long_session(
         props.open_menu,
         usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
@@ -3044,187 +3234,7 @@ pub fn render_composer_card(
                                         .child(label)
                                 })),
                         )
-                        .when_some(paste_guard_pending.clone(), |col, guard_state| {
-                            let is_host = guard_state.is_host_token;
-                            let err_sig = theme.signal(workbench_core::theme::SignalPriority::Error);
-                            let warn_sig = theme.signal(workbench_core::theme::SignalPriority::Pending);
-                            let (bg, border, ink) = if is_host {
-                                (err_sig.bg, err_sig.border, err_sig.ink)
-                            } else {
-                                (warn_sig.bg, warn_sig.border, warn_sig.ink)
-                            };
-                            let msg = if is_host {
-                                format!(
-                                    "已阻断宿主控制面令牌粘贴（{}）：严禁写入草稿或会话，无原文绕过选项。",
-                                    guard_state.masked_preview
-                                )
-                            } else {
-                                format!(
-                                    "检测到疑似密钥（{} · {}），已暂缓写入草稿：",
-                                    guard_state.rule_id, guard_state.masked_preview
-                                )
-                            };
-                            col.child(
-                                div()
-                                    .id("composer-paste-guard-banner")
-                                    .mb(px(6.))
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(theme.r_control)
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                svg()
-                                                    .path(IconName::ShieldAlert.path())
-                                                    .size(px(14.))
-                                                    .flex_shrink_0()
-                                                    .text_color(ink),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .text_color(ink)
-                                                    .child(msg),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .when(!is_host, |row| {
-                                                let env_label = format!(
-                                                    "按变量名引用 ({})",
-                                                    guard_state.suggested_env_ref
-                                                );
-                                                row.child(
-                                                    div()
-                                                        .id("btn-paste-guard-env-ref")
-                                                        .h(px(26.))
-                                                        .px(px(8.))
-                                                        .rounded(theme.r_chip)
-                                                        .bg(theme.panel)
-                                                        .border_1()
-                                                        .border_color(theme.line_strong)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(theme.hover))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.apply_paste_guard_action(
-                                                                ComposerPasteGuardAction::InsertEnvRef,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme.typo.caption_size))
-                                                                .text_color(theme.text)
-                                                                .child(env_label),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("btn-paste-guard-open-guide")
-                                                        .h(px(26.))
-                                                        .px(px(8.))
-                                                        .rounded(theme.r_chip)
-                                                        .bg(theme.panel)
-                                                        .border_1()
-                                                        .border_color(theme.line)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(theme.hover))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.apply_paste_guard_action(
-                                                                ComposerPasteGuardAction::OpenCredentialGuide,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme.typo.caption_size))
-                                                                .text_color(theme.text)
-                                                                .child("写入用途卡"),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("btn-paste-guard-verbatim")
-                                                        .h(px(26.))
-                                                        .px(px(8.))
-                                                        .rounded(theme.r_chip)
-                                                        .bg(theme.inset)
-                                                        .border_1()
-                                                        .border_color(theme.line)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(theme.hover))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.apply_paste_guard_action(
-                                                                ComposerPasteGuardAction::PasteVerbatim,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme.typo.caption_size))
-                                                                .text_color(theme.text_muted)
-                                                                .child("仍按原文粘贴"),
-                                                        ),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .id("btn-paste-guard-cancel")
-                                                    .h(px(26.))
-                                                    .px(px(8.))
-                                                    .rounded(theme.r_chip)
-                                                    .bg(theme.inset)
-                                                    .border_1()
-                                                    .border_color(theme.line)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme.hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.apply_paste_guard_action(
-                                                            ComposerPasteGuardAction::Cancel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(theme.typo.caption_size))
-                                                            .text_color(theme.text_muted)
-                                                            .child(if is_host { "关闭" } else { "取消" }),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                        })
+                        .when_some(paste_guard_banner, |col, banner| col.child(banner))
                         .child({
                             let paste_shell = cx.weak_entity();
                             let actual_tray_h = estimate_composer_tray_height(

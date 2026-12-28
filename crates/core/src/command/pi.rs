@@ -200,7 +200,7 @@ impl CoreWorker {
                 "Pi 空闲回收正在进行中，等待旧进程完全退出后再操作",
             ));
         }
-        let Some(ref factory) = self.pi_factory else {
+        let Some(factory) = self.pi_factory.clone() else {
             return Err(HarnessError::new("Pi RPC 适配器未启用"));
         };
         let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
@@ -822,7 +822,7 @@ impl CoreWorker {
         let explicit_thinking = thinking_level;
 
         let mut config_events = PiConfigEvents::default();
-        let setup_res: Result<Option<String>, (HarnessError, bool)> = (|| {
+        let setup_res: Result<(Option<String>, String, Option<String>), (HarnessError, bool)> = (|| {
             let ensured = self
                 .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
                 .map_err(|err| (err, false))?;

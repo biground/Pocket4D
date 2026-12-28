@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::delegation::{
     DelegationListFilter, RegisterDelegationOutcome, RegisterDelegationRequest,
     compute_payload_hash, ensure_worktree_allowed, get_delegation, get_delegation_by_key,
-    list_delegations, parse_delegate_worktree_spec, register_delegation,
+    list_delegations, parse_delegate_worktree_spec,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
 use crate::model::{
@@ -576,7 +576,7 @@ fn handle_delegate_start(
         (None, None) => String::new(),
     };
 
-    let global_routes = db.load_global_delegation_routes().unwrap_or_default();
+    let global_routes = db.get_global_delegation_routes().unwrap_or_default();
     let project_override = db
         .get_project_context_profile(&workspace_id)
         .ok()

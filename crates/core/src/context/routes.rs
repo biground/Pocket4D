@@ -611,7 +611,7 @@ fn run_git_capture_bounded(
         .stdout
         .take()
         .ok_or_else(|| "missing git stdout pipe".to_string())?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| "missing git stderr pipe".to_string())?;

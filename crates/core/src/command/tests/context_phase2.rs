@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::context::{
     AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL, CONTEXT_TEMPLATE_VERSION, CapabilityProfile, EnvelopeMeta,
-    FactKind, FactScopeKind, MAX_AGY_FIRST_TURN_BOOTSTRAP_BYTES, MAX_FROZEN_PREFIX_BYTES,
+    FactKind, FactScopeKind, MAX_AGY_BOOTSTRAP_BYTES, MAX_FROZEN_PREFIX_BYTES,
     MAX_PINNED_FACTS_BYTES, PI_SIDECAR_SCHEMA_VERSION, PiContextSidecarPayload,
     STATIC_SOFTWARE_PREFIX, ensure_managed_pi_guard_extension, invalidate_pi_sidecar_before_tx,
     publish_pi_sidecar_after_tx, read_pi_sidecar, sidecar_path_for,
@@ -62,8 +62,8 @@ fn temp_test_dir(tag: &str) -> std::path::PathBuf {
 #[test]
 fn wo160_t03_agy_first_turn_bootstrap_once_and_clean_slash_compact() {
     assert!(
-        AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL.len() <= MAX_AGY_FIRST_TURN_BOOTSTRAP_BYTES,
-        "Agy bootstrap must stay <= {MAX_AGY_FIRST_TURN_BOOTSTRAP_BYTES} B"
+        AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL.len() <= MAX_AGY_BOOTSTRAP_BYTES,
+        "Agy bootstrap must stay <= {MAX_AGY_BOOTSTRAP_BYTES} B"
     );
 
     let dir = temp_test_dir("t03-agy");
@@ -348,7 +348,7 @@ fn wo160_t04_codex_frozen_developer_instructions_resume_and_invalidation_rotatio
             FactScopeKind::Project,
             None,
             Some(&proj.id),
-            FactKind::Rule,
+            FactKind::TaskConstraint,
             "动态项目事实：严禁出现在静态前缀",
             None,
             None,
@@ -505,7 +505,7 @@ fn wo160_t05_pi_disposition_queued_does_not_confirm_receipt() {
             FactScopeKind::Project,
             None,
             Some(&proj.id),
-            FactKind::Rule,
+            FactKind::TaskConstraint,
             "Pi 必留约束：验证 disposition=queued 不提前确认回执",
             None,
             None,
@@ -721,7 +721,7 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
             FactScopeKind::Thread,
             Some(&thr.id),
             None,
-            FactKind::Rule,
+            FactKind::TaskConstraint,
             &body,
             None,
             None,
@@ -797,7 +797,7 @@ fn wo160_t12_fork_inherits_cutoff_facts_readonly_profile_and_agy_legacy_provenan
             FactScopeKind::Thread,
             Some(&src.id),
             None,
-            FactKind::Decision,
+            FactKind::AcceptanceCriteria,
             "seq2 保留事实",
             Some("it-2"),
             Some(2),
@@ -809,7 +809,7 @@ fn wo160_t12_fork_inherits_cutoff_facts_readonly_profile_and_agy_legacy_provenan
             FactScopeKind::Thread,
             Some(&src.id),
             None,
-            FactKind::Decision,
+            FactKind::AcceptanceCriteria,
             "seq3 已撤销事实",
             Some("it-3"),
             Some(3),
@@ -822,7 +822,7 @@ fn wo160_t12_fork_inherits_cutoff_facts_readonly_profile_and_agy_legacy_provenan
             FactScopeKind::Thread,
             Some(&src.id),
             None,
-            FactKind::Decision,
+            FactKind::AcceptanceCriteria,
             "seq9 截断点之后事实",
             Some("it-9"),
             Some(9),
@@ -1100,7 +1100,7 @@ fn wo160_t20_pi_sidecar_step0_invalidation_and_project_delete_purge() {
         FactScopeKind::Project,
         None,
         Some(&proj.id),
-        FactKind::Rule,
+        FactKind::TaskConstraint,
         "项目必留",
         None,
         None,
@@ -1173,7 +1173,7 @@ fn wo160_t21_receipt_two_phase_and_startup_unknown_protects_watch_and_schedule()
             FactScopeKind::Thread,
             Some(&parent.id),
             None,
-            FactKind::Rule,
+            FactKind::TaskConstraint,
             "v1 fact",
             None,
             None,
@@ -1219,7 +1219,7 @@ fn wo160_t21_receipt_two_phase_and_startup_unknown_protects_watch_and_schedule()
             FactScopeKind::Thread,
             Some(&parent.id),
             None,
-            FactKind::Rule,
+            FactKind::TaskConstraint,
             "v2 fact added mid-flight",
             None,
             None,
@@ -1476,6 +1476,8 @@ fn wo160_t26_handoff_crash_recovery_staged_vs_unknown_and_replay_integrity() {
                 target_model_id: None,
                 target_thinking_level: None,
                 trigger_kind: HandoffTriggerKind::RateLimitRetry,
+                handoff_mode: crate::model::HandoffMode::FreshSession,
+                resume_target_thread_id: None,
                 source_user_item_id: Some("u-1".into()),
                 from_cwd: None,
                 from_git_branch: None,
@@ -1493,7 +1495,7 @@ fn wo160_t26_handoff_crash_recovery_staged_vs_unknown_and_replay_integrity() {
         )
         .unwrap();
 
-    let target_tid = committed.target_thread.id.clone();
+    let target_tid = committed.new_head_thread.id.clone();
     let init_rid = committed
         .initial_receipt_id
         .clone()
@@ -1534,7 +1536,9 @@ fn wo160_t26_handoff_crash_recovery_staged_vs_unknown_and_replay_integrity() {
                 target_harness: HarnessKind::Pi,
                 target_model_id: None,
                 target_thinking_level: None,
-                trigger_kind: HandoffTriggerKind::ManualCompose,
+                trigger_kind: HandoffTriggerKind::ManualSwitch,
+                handoff_mode: crate::model::HandoffMode::FreshSession,
+                resume_target_thread_id: None,
                 source_user_item_id: None,
                 from_cwd: None,
                 from_git_branch: None,

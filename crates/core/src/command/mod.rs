@@ -32,7 +32,7 @@ use crate::delegation::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
     DelegationListFilter, DelegationPhase, DelegationRecord, MAX_THREAD_READ_MESSAGES_MAX_BYTES,
     MAX_THREAD_READ_RESULT_MAX_BYTES, NativeAcceptanceEvidence, RegisterDelegationOutcome,
-    RegisterDelegationRequest, RegisterDelegationV23Meta, VerifiedToolCaller,
+    RegisterDelegationRequest, VerifiedToolCaller,
     create_manual_retry_attempt, ensure_worktree_allowed, execute_dynamic_tool_call,
     format_prompt_with_thread_references, get_delegation, get_delegation_by_key, list_delegations,
     mark_accepted, mark_dispatching, mark_terminal, mark_terminal_with_settled_result,
@@ -40,7 +40,7 @@ use crate::delegation::{
     parse_delegate_worktree_spec, parse_thread_read_pin_args, parse_thread_reference_target,
     provision_managed_worktree, reconcile_in_flight_delegations,
     reconcile_unknown_dispatch_from_native_evidence, record_delegation_settled_result_metadata,
-    register_delegation, register_delegation_with_v23, resolve_thread_target_with_optional_host,
+    register_delegation, resolve_thread_target_with_optional_host,
     set_delegation_read_only_enforced, set_delegation_worktree_path, validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
@@ -88,7 +88,7 @@ use crate::harness::pi::{
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
     validate_codex_model_and_effort, validate_codex_model_supports_images,
-    validate_pi_model_supports_images, workbench_cli_system_instructions,
+    validate_pi_model_supports_images,
 };
 use crate::lifecycle::{
     BackgroundTasksState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,

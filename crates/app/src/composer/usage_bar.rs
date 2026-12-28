@@ -2356,6 +2356,201 @@ fn render_context_facts_popover_body(
     let show_agy_legacy_relay = insp.harness == HarnessKind::Agy
         && insp.agy_billing_provenance == AgyBillingProvenance::LegacyCustomPromptUnknown;
 
+    let tab_body: gpui::AnyElement = if active_tab == ContextFactsPopoverTab::PinnedFacts {
+        let tid_for_rev = insp.thread_id.clone();
+        let pid_for_rev = insp.workspace_id.clone();
+        let budget_text = format!(
+            "预算：{} / {} B · 压缩代次：第 {} 代",
+            insp.active_facts_bytes,
+            insp.max_facts_bytes,
+            insp.compaction_generation.max(0)
+        );
+        let facts = insp.active_facts.clone();
+        let is_empty = facts.is_empty();
+        let fact_rows: Vec<gpui::AnyElement> = facts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, fact)| {
+                let fid = fact.fact_id.clone();
+                let scope_tag = match fact.scope_kind {
+                    FactScopeKind::Project => "项目",
+                    FactScopeKind::Thread => "会话",
+                };
+                let tid_opt =
+                    (fact.scope_kind == FactScopeKind::Thread).then(|| tid_for_rev.clone());
+                let pid_opt =
+                    (fact.scope_kind == FactScopeKind::Project).then(|| pid_for_rev.clone());
+                div()
+                    .id(SharedString::from(format!("ctx-fact-item-{idx}")))
+                    .p(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("[{scope_tag} · v{}]", fact.revision)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text)
+                                    .child(fact.content),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-revoke-fact-{idx}")))
+                            .h(px(26.))
+                            .px(px(6.))
+                            .rounded(theme.r_chip)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.revoke_pinned_fact(
+                                    fid.clone(),
+                                    tid_opt.clone(),
+                                    pid_opt.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::PinOff.path())
+                                    .size(px(12.))
+                                    .text_color(theme.signal_error_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.signal_error_ink)
+                                    .child("撤销"),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_muted)
+                    .child(budget_text),
+            )
+            .when(is_empty, |col| {
+                col.child(
+                    div()
+                        .py(px(12.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .child("当前暂无必留事实。悬停任意消息点击「必留」即可钉住关键约束，跨越压缩自动保活。"),
+                )
+            })
+            .children(fact_rows)
+            .into_any_element()
+    } else {
+        let cap_label = match insp.capability_profile {
+            CapabilityProfile::Standard => "标准会话",
+            CapabilityProfile::ReadOnlyReview => "只读验收已锁定",
+        };
+        let agy_prov_label = match insp.agy_billing_provenance {
+            AgyBillingProvenance::DefaultAgentClean => "默认 Agent（1x 安全）",
+            AgyBillingProvenance::LegacyCustomPromptUnknown => {
+                "旧会话（曾附自定义系统提示，倍率未知）"
+            }
+        };
+        let relay_card = show_agy_legacy_relay.then(|| {
+            div()
+                .mt(px(4.))
+                .p(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line_strong)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.signal_pending_ink)
+                        .child("检测到升级前的旧 Agy 会话，建议接力至纯净默认 Agent 会话。"),
+                )
+                .child(
+                    div()
+                        .id("btn-ctx-agy-legacy-relay")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.brand)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stage_handoff_to_default_agy(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.brand_fg)
+                                .child("以默认 Agent 接力"),
+                        ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(detail_row(theme, "同步状态", status_label))
+            .child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_muted)
+                    .child(status_tip),
+            )
+            .child(detail_row(
+                theme,
+                "压缩代次",
+                format!("第 {} 代", insp.compaction_generation.max(0)),
+            ))
+            .child(detail_row(theme, "冻结前缀摘要", short_prefix))
+            .child(detail_row(theme, "最近确认摘要", short_digest))
+            .child(detail_row(theme, "能力边界", cap_label))
+            .when(insp.harness == HarnessKind::Agy, |col| {
+                col.child(detail_row(theme, "Agy 来源标记", agy_prov_label))
+            })
+            .when_some(relay_card, |col, card| col.child(card))
+            .into_any_element()
+    };
+
     div()
         .id("usage-popover-context-facts-body")
         .w_full()
@@ -2451,184 +2646,7 @@ fn render_context_facts_popover_body(
                         ),
                 ),
         )
-        .when(active_tab == ContextFactsPopoverTab::PinnedFacts, |body| {
-            let tid_for_rev = insp.thread_id.clone();
-            let pid_for_rev = insp.workspace_id.clone();
-            let budget_text = format!(
-                "预算：{} / {} B · 压缩代次：第 {} 代",
-                insp.active_facts_bytes,
-                insp.max_facts_bytes,
-                insp.compaction_generation.max(0)
-            );
-            let facts = insp.active_facts.clone();
-            body.child(
-                div()
-                    .text_size(px(theme.typo.caption_size))
-                    .text_color(theme.text_muted)
-                    .child(budget_text),
-            )
-            .when(facts.is_empty(), |col| {
-                col.child(
-                    div()
-                        .py(px(12.))
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child("当前暂无必留事实。悬停任意消息点击「必留」即可钉住关键约束，跨越压缩自动保活。"),
-                )
-            })
-            .children(facts.into_iter().enumerate().map(move |(idx, fact)| {
-                let fid = fact.fact_id.clone();
-                let scope_tag = match fact.scope_kind {
-                    FactScopeKind::Project => "项目",
-                    FactScopeKind::Thread => "会话",
-                };
-                let tid_opt = (fact.scope_kind == FactScopeKind::Thread)
-                    .then(|| tid_for_rev.clone());
-                let pid_opt = (fact.scope_kind == FactScopeKind::Project)
-                    .then(|| pid_for_rev.clone());
-                div()
-                    .id(SharedString::from(format!("ctx-fact-item-{idx}")))
-                    .p(px(8.))
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .child(format!("[{scope_tag} · v{}]", fact.revision)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text)
-                                    .child(fact.content),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("btn-revoke-fact-{idx}")))
-                            .h(px(26.))
-                            .px(px(6.))
-                            .rounded(theme.r_chip)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.revoke_pinned_fact(
-                                    fid.clone(),
-                                    tid_opt.clone(),
-                                    pid_opt.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::PinOff.path())
-                                    .size(px(12.))
-                                    .text_color(theme.signal_error_ink),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.signal_error_ink)
-                                    .child("撤销"),
-                            ),
-                    )
-            }))
-        })
-        .when(active_tab == ContextFactsPopoverTab::TurnContext, |body| {
-            let cap_label = match insp.capability_profile {
-                CapabilityProfile::Standard => "标准会话",
-                CapabilityProfile::ReadOnlyReview => "只读验收已锁定",
-            };
-            let agy_prov_label = match insp.agy_billing_provenance {
-                AgyBillingProvenance::DefaultAgentClean => "默认 Agent（1x 安全）",
-                AgyBillingProvenance::LegacyCustomPromptUnknown => {
-                    "旧会话（曾附自定义系统提示，倍率未知）"
-                }
-            };
-            body.child(detail_row(theme, "同步状态", status_label))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_muted)
-                        .child(status_tip),
-                )
-                .child(detail_row(
-                    theme,
-                    "压缩代次",
-                    format!("第 {} 代", insp.compaction_generation.max(0)),
-                ))
-                .child(detail_row(theme, "冻结前缀摘要", short_prefix))
-                .child(detail_row(theme, "最近确认摘要", short_digest))
-                .child(detail_row(theme, "能力边界", cap_label))
-                .when(insp.harness == HarnessKind::Agy, |col| {
-                    col.child(detail_row(theme, "Agy 来源标记", agy_prov_label))
-                })
-                .when(show_agy_legacy_relay, |col| {
-                    col.child(
-                        div()
-                            .mt(px(4.))
-                            .p(px(8.))
-                            .rounded(theme.r_control)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.signal_pending_ink)
-                                    .child("检测到升级前的旧 Agy 会话，建议接力至纯净默认 Agent 会话。"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-ctx-agy-legacy-relay")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.brand)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .flex()
-                                    .items_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stage_handoff_to_default_agy(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.brand_fg)
-                                            .child("以默认 Agent 接力"),
-                                    ),
-                            ),
-                    )
-                })
-        })
+        .child(tab_body)
 }
 
 fn session_io_label(usage: Option<&SessionUsageSnapshot>) -> String {

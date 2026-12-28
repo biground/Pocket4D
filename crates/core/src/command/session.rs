@@ -823,7 +823,13 @@ impl CoreWorker {
             let cwd_for_fp = PathBuf::from(&exec_cwd);
             let fp_res = thread::Builder::new()
                 .name("p4d-review-start-fp".to_string())
-                .spawn(move || crate::context::compute_workspace_content_fingerprint(&cwd_for_fp))
+                .spawn(move || {
+                    crate::context::compute_workspace_content_fingerprint(
+                        &cwd_for_fp,
+                        crate::context::WORKSPACE_FINGERPRINT_TIMEOUT,
+                        crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES,
+                    )
+                })
                 .ok()
                 .and_then(|h| h.join().ok())
                 .unwrap_or_else(|| Err("failed to join start fingerprint thread".to_string()));

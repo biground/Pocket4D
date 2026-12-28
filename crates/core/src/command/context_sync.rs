@@ -291,7 +291,11 @@ impl CoreWorker {
         let handle = thread::Builder::new()
             .name("p4d-review-end-fp".to_string())
             .spawn(move || {
-                let fp_res = crate::context::compute_workspace_content_fingerprint(&cwd);
+                let fp_res = crate::context::compute_workspace_content_fingerprint(
+                    &cwd,
+                    crate::context::WORKSPACE_FINGERPRINT_TIMEOUT,
+                    crate::context::WORKSPACE_FINGERPRINT_MAX_BYTES,
+                );
                 let _ = tx.send(WorkerAsyncResult::ReviewEndFingerprintComputed {
                     verification_id,
                     review_thread_id,

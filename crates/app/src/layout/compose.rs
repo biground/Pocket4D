@@ -2028,7 +2028,7 @@ impl WorkbenchShell {
             scope_kind: workbench_core::context::FactScopeKind::Thread,
             thread_id: Some(thread_id),
             project_id: None,
-            fact_kind: workbench_core::context::FactKind::Decision,
+            fact_kind: workbench_core::context::FactKind::UserVerbatim,
             content: excerpt,
             source_item_id: Some(item_id),
             source_item_seq: None,
