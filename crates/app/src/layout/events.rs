@@ -2,8 +2,8 @@ use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    AgyModeOption, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, ThreadRunState, TranscriptItem,
-    WorkbenchStore, is_watch_wake_prompt_text,
+    AgyModeOption, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, PeerConnectionStatus, ThreadRunState,
+    TranscriptItem, WorkbenchStore, is_watch_wake_prompt_text,
 };
 use workbench_core::peer::RemoteThreadViewUpdate;
 
@@ -1394,6 +1394,40 @@ impl WorkbenchShell {
                 )));
                 true
             }
+            CoreEvent::PermissionedPairingFinished { outcome, .. } => {
+                match outcome {
+                    workbench_core::command::PermissionedPairingOutcome::Succeeded {
+                        peer, ..
+                    } => {
+                        self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
+                            "已配对远程主机「{}」，正在建立连接并检测在线状态…",
+                            peer.display_name
+                        )));
+                    }
+                    workbench_core::command::PermissionedPairingOutcome::Cancelled {
+                        message,
+                        ..
+                    }
+                    | workbench_core::command::PermissionedPairingOutcome::Failed {
+                        message, ..
+                    } => {
+                        self.peer_modal_feedback = Some(PeerModalFeedback::Error(message));
+                    }
+                }
+                true
+            }
+            CoreEvent::PeerHostStatusUpdated {
+                host_id,
+                status,
+                last_error,
+            } => {
+                if status != PeerConnectionStatus::Reconnecting {
+                    self.remote_sync.mark_finished(&host_id);
+                }
+                self.store
+                    .apply_peer_host_status_updated(&host_id, status, last_error);
+                true
+            }
             CoreEvent::PairedPeersLoaded(peers) => {
                 self.store.set_paired_peers(peers);
                 self.reconcile_sidebar_host_filter();
@@ -2679,6 +2713,7 @@ impl WorkbenchShell {
                     operation.as_str(),
                     "GeneratePairingCode"
                         | "ConsumePairingCode"
+                        | "ConsumePermissionedPairingCode"
                         | "SetPairedPeerRevoked"
                         | "RemovePairedPeer"
                         | "SetSharedWorkspaceEnabled"

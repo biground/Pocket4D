@@ -37,10 +37,11 @@ use serde::{Deserialize, Serialize};
 pub use grant::{
     LEGACY_PAIRING_V2_PREFIX, LEGACY_SB_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PAIRING_V2_VERSION,
     PairingV2Payload, PairingV2Summary, PeerCapabilities, PeerCapabilityKind, PeerContext,
-    PeerGrantDraft, PeerInviteRedeemRequest, PeerInviteRedeemResponse, PeerPermissionGrant,
+    PeerGrantDraft, PeerInviteRedeemRequest, PeerInviteRedeemResponse,
+    PeerInviteRedeemValidationError, PeerPermissionGrant, ValidatedPeerInviteRedeem,
     constant_time_eq_ascii, decode_pairing_v2_code, encode_pairing_v2_code,
     generate_pairing_v2_secret_hex, hash_pairing_secret_hex, is_pairing_v2_code_prefix,
-    validate_grant_draft,
+    validate_grant_draft, validate_peer_invite_redeem_response,
 };
 pub use identity::{
     HostIdentity, HostIdentitySummary, PEER_CERT_FILE_NAME, PEER_KEY_FILE_NAME,
@@ -126,9 +127,11 @@ pub use runtime::{
     relay_token_for_target_url, send_watch_terminal_callback, spawn_remote_thread_stream_task,
 };
 pub use service::{
-    PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,
-    handle_pair_enrollment_stream, redeem_peer_invite_over_stream, redeem_peer_invite_over_tls,
-    redeem_peer_invite_over_tls_with_relay_token, serve_mtls_stream,
+    PeerInviteRedeemError, PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics,
+    accept_and_serve_stream, handle_pair_enrollment_stream, redeem_peer_invite_over_stream,
+    redeem_peer_invite_over_stream_detailed, redeem_peer_invite_over_tls,
+    redeem_peer_invite_over_tls_detailed, redeem_peer_invite_over_tls_with_relay_token,
+    serve_mtls_stream,
 };
 pub use tailnet::{
     PeerBindError, bind_peer_tcp_listener, discover_local_interface_tailnet_ips,

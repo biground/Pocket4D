@@ -260,6 +260,7 @@ pub struct SettingsWindow {
     prose_font_error: Option<String>,
     code_font_error: Option<String>,
     pairing_code_input: Entity<InputState>,
+    pairing_consume: state::PairingConsumeController,
     relay_link_input: Entity<InputState>,
     relay_link_error: Option<String>,
     relay_url_input: Entity<InputState>,
@@ -400,7 +401,7 @@ impl SettingsWindow {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴 p4dpair1: 建立桌面配对，或粘贴 p4dpair2: 预览权限")
+                .placeholder("粘贴 p4dpair2 分权限配对码或兼容的 p4dpair1 配对码")
                 .clean_on_escape()
         });
         let mut grant_manual_model_inputs = BTreeMap::new();
@@ -642,7 +643,10 @@ impl SettingsWindow {
                 &pairing_code_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        this.pairing_consume.clear_error_on_edit();
+                        cx.notify();
+                    }
                     InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.submit_pairing_code(window, cx);
                     }
@@ -832,6 +836,7 @@ impl SettingsWindow {
             prose_font_error: None,
             code_font_error: None,
             pairing_code_input,
+            pairing_consume: state::PairingConsumeController::default(),
             relay_link_input,
             relay_link_error: None,
             relay_url_input,
@@ -1301,6 +1306,18 @@ impl SettingsWindow {
         &self.pairing_code_input
     }
 
+    pub fn is_pairing_consume_pending(&self) -> bool {
+        self.pairing_consume.is_pending()
+    }
+
+    pub fn pairing_consume_active(&self) -> Option<&state::PendingPairingAttempt> {
+        self.pairing_consume.active()
+    }
+
+    pub fn pairing_consume_error(&self) -> Option<&str> {
+        self.pairing_consume.last_error()
+    }
+
     pub fn relay_link_input(&self) -> &Entity<InputState> {
         &self.relay_link_input
     }
@@ -1663,6 +1680,27 @@ impl SettingsWindow {
                         );
                 } else {
                     self.editing_grant_expected_version = 0;
+                }
+            }
+        }
+        if let Some((request_id, pairing_outcome)) = outcome.permissioned_pairing_finished {
+            let current_input = self.pairing_code_input.read(cx).value().to_string();
+            let effect = self
+                .pairing_consume
+                .on_finished(&request_id, &pairing_outcome, &current_input);
+            if effect.matched {
+                if effect.should_clear_input {
+                    self.pairing_code_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                if let Some((is_error, msg)) = effect.feedback {
+                    if is_error {
+                        self.feedback = Some((true, msg.clone()));
+                        self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+                    } else {
+                        self.feedback = None;
+                        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                    }
                 }
             }
         }
@@ -3044,12 +3082,8 @@ impl SettingsWindow {
         entry.status = PeerConnectionStatus::Reconnecting;
         entry.last_error = None;
         if !crate::dispatch_settings_command(
-            UiCommand::LoadRemoteHostThreads {
+            UiCommand::ProbePairedPeer {
                 host_id: host_id.clone(),
-                shared_workspace_id: None,
-                search: None,
-                cursor: None,
-                limit: 20,
             },
             cx,
         ) {
@@ -3779,6 +3813,9 @@ impl SettingsWindow {
     }
 
     pub fn submit_pairing_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pairing_consume.is_pending() {
+            return;
+        }
         let code = self
             .pairing_code_input
             .read(cx)
@@ -3791,46 +3828,81 @@ impl SettingsWindow {
         match pages::peers::parse_pairing_code_preview(&code, unix_epoch_ms()) {
             pages::peers::PairingCodePreview::Empty => return,
             pages::peers::PairingCodePreview::Invalid { message } => {
+                self.pairing_consume.set_preflight_error(message.clone());
                 self.feedback = Some((true, message));
                 cx.notify();
                 return;
             }
             pages::peers::PairingCodePreview::ValidV1 { expired: true, .. }
             | pages::peers::PairingCodePreview::ValidV2 { expired: true, .. } => {
-                self.feedback = Some((true, "该配对码已过期，请向对端主机重新获取".to_string()));
+                let msg = "配对码已过期，请向对方重新获取".to_string();
+                self.pairing_consume.set_preflight_error(msg.clone());
+                self.feedback = Some((true, msg));
                 cx.notify();
                 return;
             }
             pages::peers::PairingCodePreview::ValidV1 { .. } => {
                 if crate::dispatch_settings_command(UiCommand::ConsumePairingCode { code }, cx) {
+                    self.pairing_consume.clear_error_on_edit();
                     self.pairing_code_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                 } else {
-                    self.feedback = Some((
-                        true,
-                        "回放模式未连接 CoreRuntime，无法消费配对码".to_string(),
-                    ));
+                    let msg = "回放模式未连接 CoreRuntime，无法消费配对码".to_string();
+                    self.pairing_consume.set_preflight_error(msg.clone());
+                    self.feedback = Some((true, msg));
                 }
             }
             pages::peers::PairingCodePreview::ValidV2 {
                 display_name,
                 host_id,
-                fingerprint_prefix_12,
-                workspace_count,
-                harness_count,
-                model_count,
-                capability_summary,
+                has_relay,
+                endpoint_count,
                 ..
             } => {
+                if endpoint_count == 0 && !has_relay {
+                    let msg = "配对码缺少可用连接地址（直连端点或中继地址），请让对方检查共享配置后重新生成".to_string();
+                    self.pairing_consume.set_preflight_error(msg.clone());
+                    self.feedback = Some((true, msg));
+                    cx.notify();
+                    return;
+                }
+                let Some(request_id) =
+                    self.pairing_consume
+                        .begin_v2_attempt(&code, host_id, display_name)
+                else {
+                    return;
+                };
                 self.feedback = None;
-                self.show_toast(
-                    crate::theme::ToastTone::Info,
-                    format!(
-                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。桌面消费框当前仅用于 p4dpair1 本地写库，移动端请扫码或走 p4dpair2 远端握手完成首次配对。"
-                    ),
-                    cx,
-                );
+                let cmd = UiCommand::ConsumePermissionedPairingCode {
+                    request_id: request_id.clone(),
+                    code: workbench_core::command::RedactedPairingCode::new(code),
+                };
+                if !crate::dispatch_settings_command(cmd, cx) {
+                    let msg = "回放模式未连接 CoreRuntime，无法消费 p4dpair2 配对码".to_string();
+                    self.pairing_consume.on_dispatch_failed(&request_id, msg.clone());
+                    self.feedback = Some((true, msg));
+                }
             }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_pairing_attempt(&mut self, cx: &mut Context<Self>) {
+        let Some(request_id) = self
+            .pairing_consume
+            .active()
+            .map(|a| a.request_id.clone())
+        else {
+            return;
+        };
+        if !crate::dispatch_settings_command(
+            UiCommand::CancelPairingAttempt {
+                request_id: request_id.clone(),
+            },
+            cx,
+        ) {
+            self.pairing_consume
+                .on_dispatch_failed(&request_id, "已取消本次配对连接".to_string());
         }
         cx.notify();
     }

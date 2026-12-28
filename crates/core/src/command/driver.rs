@@ -1005,6 +1005,16 @@ impl CoreWorker {
                     self.emit(CoreEvent::PeerTransportUpdated { host_id, transport });
                 }
             }
+            WorkerAsyncResult::PeerInviteRedeemed {
+                request_id,
+                invite,
+                result,
+            } => {
+                self.finish_peer_invite_redeemed(request_id, invite, result, now);
+            }
+            WorkerAsyncResult::PeerHostProbed { host_id, result } => {
+                self.finish_peer_host_probed(host_id, result);
+            }
             WorkerAsyncResult::PeerRelayStateChanged(state) => {
                 self.peer_shared.set_relay_state(state.clone());
                 let (relay_url, connected, message) = match state {
@@ -1542,6 +1552,8 @@ pub(super) fn run_worker_loop(
         child_turn_last_activity_at: HashMap::new(),
         host_identity,
         pairing_nonces: PairingNonceRegistry::new(),
+        active_pairing_attempts: HashMap::new(),
+        active_pairing_dedup_keys: HashMap::new(),
         peer_trust_store,
         peer_shared,
         peer_net,
@@ -1802,6 +1814,7 @@ pub(super) fn run_worker_loop(
                     );
                 }
                 worker.flush_drafts();
+                worker.abort_active_pairing_attempts();
                 worker.stop_mcp_bridge_server();
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
@@ -1953,6 +1966,7 @@ pub(super) fn run_worker_loop(
                 );
             }
             worker.flush_drafts();
+            worker.abort_active_pairing_attempts();
             worker.stop_mcp_bridge_server();
             worker.close_active_remote_thread_view();
             worker.stop_relay_registration();
