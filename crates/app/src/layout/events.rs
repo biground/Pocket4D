@@ -3186,6 +3186,19 @@ impl WorkbenchShell {
                     false
                 }
             }
+            CoreEvent::GlobalDelegationRoutesUpdated(routes) => {
+                self.global_delegation_routes = routes;
+                true
+            }
+            CoreEvent::ProjectContextLoaded { .. } => {
+                // Forwarded cleanly to SettingsWindow via `filter_core_event_for_settings`.
+                false
+            }
+            CoreEvent::ThreadContextInspectorLoaded(snapshot) => {
+                self.thread_context_inspectors
+                    .insert(snapshot.thread_id.clone(), snapshot);
+                true
+            }
             CoreEvent::ScheduledTaskUpserted {
                 task,
                 triggered_run: _,

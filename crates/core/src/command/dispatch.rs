@@ -1493,6 +1493,9 @@ impl CoreWorker {
                         snap.quota_backcalc_samples = self.shared.current_quota_backcalc_samples();
                     }
                     snap.mcp_bridge = self.mcp_bridge_status_snapshot(now);
+                    if let Ok(routes) = self.db.load_global_delegation_routes() {
+                        self.emit(CoreEvent::GlobalDelegationRoutesUpdated(routes));
+                    }
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
                 .map_err(|e| e.to_string()),
@@ -2965,6 +2968,113 @@ impl CoreWorker {
                 self.sync_scheduled_tasks_with_os(now);
                 Ok(None)
             }
+            UiCommand::LoadGlobalDelegationRoutes => self
+                .db
+                .load_global_delegation_routes()
+                .map(|routes| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
+                .map_err(|e| e.to_string()),
+            UiCommand::SaveGlobalDelegationRoutes { routes } => self
+                .db
+                .save_global_delegation_routes(&routes, now)
+                .map(|()| Some(CoreEvent::GlobalDelegationRoutesUpdated(routes)))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadProjectContext { project_id } => {
+                self.build_project_context_event(&project_id, now).map(Some)
+            }
+            UiCommand::SaveProjectContextProfile {
+                project_id,
+                conventions_text,
+                delegation_override,
+            } => {
+                self.db
+                    .upsert_project_conventions(&project_id, &conventions_text, now)
+                    .map_err(|e| e.to_string())?;
+                self.db
+                    .set_project_delegation_override(&project_id, &delegation_override, now)
+                    .map_err(|e| e.to_string())?;
+                self.build_project_context_event(&project_id, now).map(Some)
+            }
+            UiCommand::UpsertProjectCredentialGuide {
+                project_id,
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            } => {
+                self.db
+                    .upsert_project_credential_guide(
+                        &project_id,
+                        &alias,
+                        &purpose,
+                        &allowed_actions,
+                        &usage_hint,
+                        require_approval,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.build_project_context_event(&project_id, now).map(Some)
+            }
+            UiCommand::RevokeProjectCredentialGuide {
+                guide_id,
+                project_id,
+            } => {
+                self.db
+                    .revoke_project_credential_guide(&guide_id, now)
+                    .map_err(|e| e.to_string())?;
+                self.build_project_context_event(&project_id, now).map(Some)
+            }
+            UiCommand::LoadThreadContextInspector { thread_id } => self
+                .build_thread_context_inspector_snapshot(&thread_id, now)
+                .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap))),
+            UiCommand::AddPinnedFact {
+                scope_kind,
+                thread_id,
+                project_id,
+                fact_kind,
+                content,
+                source_item_id,
+                source_item_seq,
+            } => {
+                self.db
+                    .add_pinned_fact(
+                        scope_kind,
+                        thread_id.as_deref(),
+                        project_id.as_deref(),
+                        fact_kind,
+                        &content,
+                        source_item_id.as_deref(),
+                        source_item_seq,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(tid) = thread_id.as_deref() {
+                    self.build_thread_context_inspector_snapshot(tid, now)
+                        .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
+                } else if let Some(pid) = project_id.as_deref() {
+                    self.build_project_context_event(pid, now).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            UiCommand::RevokePinnedFact {
+                fact_id,
+                thread_id,
+                project_id,
+            } => {
+                let revoked = self
+                    .db
+                    .revoke_pinned_fact(&fact_id, now)
+                    .map_err(|e| e.to_string())?;
+                if let Some(tid) = thread_id.as_deref().or(revoked.thread_id.as_deref()) {
+                    self.build_thread_context_inspector_snapshot(tid, now)
+                        .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
+                } else if let Some(pid) = project_id.as_deref().or(revoked.project_id.as_deref()) {
+                    self.build_project_context_event(pid, now).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -2998,6 +3108,99 @@ impl CoreWorker {
                 message,
             }),
         }
+    }
+
+    pub(super) fn build_project_context_event(
+        &self,
+        project_id: &str,
+        now: i64,
+    ) -> Result<CoreEvent, String> {
+        let profile = self
+            .db
+            .get_project_context_profile(project_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| crate::store::ProjectContextProfileRecord {
+                project_id: project_id.to_string(),
+                conventions_text: String::new(),
+                conventions_revision: 0,
+                project_facts_revision: 0,
+                guides_revision: 0,
+                worktree_policy_revision: 0,
+                delegation_override: crate::context::ProjectDelegationOverride::default(),
+                updated_at_ms: now,
+            });
+        let credential_guides = self
+            .db
+            .list_project_credential_guides(project_id, false)
+            .map_err(|e| e.to_string())?;
+        let project_facts = self
+            .db
+            .list_pinned_facts_for_project(project_id, true)
+            .map_err(|e| e.to_string())?;
+        Ok(CoreEvent::ProjectContextLoaded {
+            project_id: project_id.to_string(),
+            profile,
+            credential_guides,
+            project_facts,
+        })
+    }
+
+    pub(super) fn build_thread_context_inspector_snapshot(
+        &self,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<ThreadContextInspectorSnapshot, String> {
+        let meta = self
+            .db
+            .get_thread_metadata(thread_id, now)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("thread '{thread_id}' not found"))?;
+        let ctx_state = self
+            .db
+            .get_thread_context_state(thread_id)
+            .map_err(|e| e.to_string())?;
+        let cap = self
+            .db
+            .get_thread_capability_profile(thread_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(crate::context::CapabilityProfile::Standard);
+        let eff = self
+            .db
+            .compute_effective_context_set_for_thread(thread_id, Vec::new())
+            .map_err(|e| e.to_string())?;
+        let rendered = crate::context::render_dynamic_context_block(
+            &eff,
+            crate::context::MAX_PINNED_FACTS_BYTES,
+        );
+        let active_facts_bytes = match rendered {
+            crate::context::FactBlockRenderOutcome::Empty => 0,
+            crate::context::FactBlockRenderOutcome::Rendered { byte_len, .. } => byte_len,
+            crate::context::FactBlockRenderOutcome::Overflow { actual_bytes, .. } => actual_bytes,
+        };
+        Ok(ThreadContextInspectorSnapshot {
+            thread_id: thread_id.to_string(),
+            workspace_id: meta.workspace_id,
+            harness: meta.harness,
+            capability_profile: cap,
+            agy_billing_provenance: ctx_state
+                .as_ref()
+                .map(|s| s.agy_billing_provenance)
+                .unwrap_or(crate::store::AgyBillingProvenance::DefaultAgentClean),
+            compaction_generation: ctx_state.as_ref().map_or(0, |s| s.compaction_generation),
+            delivery_status: ctx_state
+                .as_ref()
+                .map(|s| s.delivery_status)
+                .unwrap_or(crate::store::ContextDeliveryStatus::Pending),
+            frozen_prefix_hash: ctx_state
+                .as_ref()
+                .and_then(|s| s.frozen_prefix_hash.clone()),
+            delivered_effective_digest: ctx_state
+                .as_ref()
+                .and_then(|s| s.delivered_effective_digest.clone()),
+            active_facts: eff.active_facts,
+            active_facts_bytes,
+            max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
+        })
     }
 
     pub(super) fn stop_thread_turn_with_reason(
@@ -3260,6 +3463,9 @@ impl CoreWorker {
                         thread_id: thread_id.clone(),
                         native_session_file: Some(session_file),
                     });
+                }
+                if let Ok(inspector) = self.build_thread_context_inspector_snapshot(&thread_id, now) {
+                    self.emit(CoreEvent::ThreadContextInspectorLoaded(inspector));
                 }
                 if thread.harness == HarnessKind::Agy
                     && let Some(confirmed_mode) = self

@@ -525,6 +525,36 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn build_composer_context_facts_state(
+        &self,
+    ) -> crate::composer::ComposerContextFactsState {
+        if self.store.is_remote_composer_target() {
+            return crate::composer::ComposerContextFactsState {
+                thread_id: None,
+                inspector: Default::default(),
+                active_tab: self.context_facts_tab,
+            };
+        }
+        let thread_id = self.store.active_thread_id.clone();
+        let inspector = thread_id
+            .as_deref()
+            .and_then(|tid| self.thread_context_inspectors.get(tid).cloned())
+            .unwrap_or_else(|| {
+                let mut d = workbench_core::command::ThreadContextInspectorSnapshot::default();
+                if let Some(tid) = thread_id.as_deref() {
+                    d.thread_id = tid.to_string();
+                }
+                d.workspace_id = self.store.active_workspace_id.clone();
+                d.harness = self.store.active_harness();
+                d
+            });
+        crate::composer::ComposerContextFactsState {
+            thread_id,
+            inspector,
+            active_tab: self.context_facts_tab,
+        }
+    }
+
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
         self.right_files.lightbox.read(cx).is_open() || self.table_lightbox.read(cx).is_open()
     }
@@ -3508,6 +3538,10 @@ impl Render for WorkbenchShell {
         // Synchronize the session-bottom usage/quota/perf/cache/cost & per-thread maintenance snapshot (`WO-007`, `WO-091`, `WO-127`).
         cx.set_global(self.build_composer_usage_metrics_state());
         cx.set_global(self.build_composer_long_session_state());
+        cx.set_global(self.build_composer_context_facts_state());
+        cx.set_global(crate::composer::ComposerPasteGuardGlobal {
+            pending: self.pending_paste_guard.clone(),
+        });
         cx.set_global(crate::composer::ComposerCodexRateLimitsState {
             snapshot: self.codex_rate_limits.clone(),
         });

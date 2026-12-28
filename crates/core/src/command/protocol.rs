@@ -1007,6 +1007,56 @@ pub enum UiCommand {
     },
     /// Reconciles all persisted scheduled tasks bidirectionally with the OS native scheduler (`WO-159`).
     SyncScheduledTasksWithOs,
+    /// Loads global host delegation route defaults (`WO-160`).
+    LoadGlobalDelegationRoutes,
+    /// Persists global host delegation route defaults (`WO-160`).
+    SaveGlobalDelegationRoutes {
+        routes: crate::context::GlobalDelegationRoutes,
+    },
+    /// Loads project conventions, delegation override, credential usage guides, and project facts (`WO-160`).
+    LoadProjectContext {
+        project_id: String,
+    },
+    /// Saves project conventions text (<= 2048 B, secret-scanned) and delegation override (`WO-160`).
+    SaveProjectContextProfile {
+        project_id: String,
+        conventions_text: String,
+        delegation_override: crate::context::ProjectDelegationOverride,
+    },
+    /// Creates or updates a metadata-only credential usage guide card (zero plaintext secrets, `WO-160`).
+    UpsertProjectCredentialGuide {
+        project_id: String,
+        alias: String,
+        purpose: String,
+        allowed_actions: Vec<String>,
+        usage_hint: String,
+        require_approval: bool,
+    },
+    /// Revokes a project credential usage guide card (`WO-160`).
+    RevokeProjectCredentialGuide {
+        guide_id: String,
+        project_id: String,
+    },
+    /// Loads live read-only context inspector snapshot & active pinned facts for a local thread (`WO-160`).
+    LoadThreadContextInspector {
+        thread_id: String,
+    },
+    /// Pins a durable fact (thread or project scoped; secret-scanned & 4096 B budgeted, `WO-160`).
+    AddPinnedFact {
+        scope_kind: crate::context::FactScopeKind,
+        thread_id: Option<String>,
+        project_id: Option<String>,
+        fact_kind: crate::context::FactKind,
+        content: String,
+        source_item_id: Option<String>,
+        source_item_seq: Option<i64>,
+    },
+    /// Revokes an active pinned fact (never blocked by budget overflow, `WO-160`).
+    RevokePinnedFact {
+        fact_id: String,
+        thread_id: Option<String>,
+        project_id: Option<String>,
+    },
     Shutdown,
 }
 
@@ -1132,7 +1182,52 @@ impl UiCommand {
             Self::RunScheduledTaskNow { .. } => "RunScheduledTaskNow",
             Self::LoadScheduledTaskRuns { .. } => "LoadScheduledTaskRuns",
             Self::SyncScheduledTasksWithOs => "SyncScheduledTasksWithOs",
+            Self::LoadGlobalDelegationRoutes => "LoadGlobalDelegationRoutes",
+            Self::SaveGlobalDelegationRoutes { .. } => "SaveGlobalDelegationRoutes",
+            Self::LoadProjectContext { .. } => "LoadProjectContext",
+            Self::SaveProjectContextProfile { .. } => "SaveProjectContextProfile",
+            Self::UpsertProjectCredentialGuide { .. } => "UpsertProjectCredentialGuide",
+            Self::RevokeProjectCredentialGuide { .. } => "RevokeProjectCredentialGuide",
+            Self::LoadThreadContextInspector { .. } => "LoadThreadContextInspector",
+            Self::AddPinnedFact { .. } => "AddPinnedFact",
+            Self::RevokePinnedFact { .. } => "RevokePinnedFact",
             Self::Shutdown => "Shutdown",
+        }
+    }
+}
+
+/// Read-only per-thread context inspector snapshot emitted to the session-bottom popover (`WO-160`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadContextInspectorSnapshot {
+    pub thread_id: String,
+    pub workspace_id: String,
+    pub harness: HarnessKind,
+    pub capability_profile: crate::context::CapabilityProfile,
+    pub agy_billing_provenance: crate::store::AgyBillingProvenance,
+    pub compaction_generation: i64,
+    pub delivery_status: crate::store::ContextDeliveryStatus,
+    pub frozen_prefix_hash: Option<String>,
+    pub delivered_effective_digest: Option<String>,
+    pub active_facts: Vec<crate::context::PinnedFact>,
+    pub active_facts_bytes: usize,
+    pub max_facts_bytes: usize,
+}
+
+impl Default for ThreadContextInspectorSnapshot {
+    fn default() -> Self {
+        Self {
+            thread_id: String::new(),
+            workspace_id: String::new(),
+            harness: HarnessKind::Codex,
+            capability_profile: crate::context::CapabilityProfile::Standard,
+            agy_billing_provenance: crate::store::AgyBillingProvenance::DefaultAgentClean,
+            compaction_generation: 0,
+            delivery_status: crate::store::ContextDeliveryStatus::Pending,
+            frozen_prefix_hash: None,
+            delivered_effective_digest: None,
+            active_facts: Vec::new(),
+            active_facts_bytes: 0,
+            max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
         }
     }
 }
@@ -1698,6 +1793,17 @@ pub enum CoreEvent {
     ScheduledTaskSyncCompleted {
         report: crate::schedule::ScheduledTaskSyncReport,
     },
+    /// Updated global host delegation execution/review routing defaults (`WO-160`).
+    GlobalDelegationRoutesUpdated(crate::context::GlobalDelegationRoutes),
+    /// Authoritative project context profile, metadata-only credential usage guides, and project facts (`WO-160`).
+    ProjectContextLoaded {
+        project_id: String,
+        profile: crate::store::ProjectContextProfileRecord,
+        credential_guides: Vec<crate::context::CredentialGuideSummary>,
+        project_facts: Vec<crate::context::PinnedFact>,
+    },
+    /// Read-only per-thread context & pinned-facts inspector snapshot (`WO-160`).
+    ThreadContextInspectorLoaded(ThreadContextInspectorSnapshot),
     Error {
         operation: String,
         message: String,

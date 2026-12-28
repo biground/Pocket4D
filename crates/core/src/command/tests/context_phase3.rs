@@ -477,7 +477,7 @@ fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect(
         handle
             .try_send(UiCommand::SetThreadPermissionMode {
                 thread_id: tid.clone(),
-                permission_mode: Some(CODEX_MODE_FULL_ACCESS.to_string()),
+                mode_id: CODEX_MODE_FULL_ACCESS.to_string(),
             })
             .unwrap();
         let dl_perm = Instant::now() + Duration::from_secs(3);
