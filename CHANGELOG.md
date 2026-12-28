@@ -2,6 +2,16 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [v0.1.14] - 2026-12-28
+
+| 简体中文 | English |
+| --- | --- |
+| **正文纯 Rust 真 LaTeX 数学公式渲染（WO-161）** — 新增正文数学公式原生解析与渲染，支持行内与块级定界符（含 `$...$` / `$$...$$`）；基于 STIX Two Math 渲染 2x HiDPI `RenderImage` 实现零 WebView 方案，内置 128 条 LRU 缓存与 GPU 纹理自动回收；通过双向偏移映射兼容流式输出、选区复制与批注定位，并对引用块、表格与列表等容器做好结构与边界保护。 | **Pure-Rust native LaTeX math rendering (WO-161)** — Added native parsing and rendering for inline and block math delimiters (including `$...$` and `$$...$$`) in conversation messages using 2x HiDPI STIX Two Math `RenderImage`s with zero WebView, backed by a 128-entry LRU cache and automatic GPU texture reclamation. Bidirectional offset mapping preserves compatibility with streaming output, text selection, and annotations alongside container protection for blockquotes, tables, and lists. |
+| **会话上下文注入与超长会话重构（WO-160）** — 全面重构会话上下文与超长会话底座：新增 Antigravity（`agy`）1x 额度保护与 SQLite Schema v23 原子迁移锁及备份机制；统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，建立两阶段投递回执、跨引擎接力恢复与「必留事实」跨压缩保活；落地宿主级委派双路由与 Codex 严格只读审阅隔离，并配备 Live 凭证扫描脱敏与极简三入口上下文 UI。 | **Session context injection & long-session overhaul (WO-160)** — Rebuilt the session context and long-session architecture with Antigravity (`agy`) 1x quota protection and an atomic SQLite Schema v23 migration lock with automatic backup. Unified context injection and genuine native compaction across Codex, Pi, and Antigravity with two-phase delivery receipts, cross-harness handoff recovery, and durable pinned-fact preservation across compactions; added dual-route host delegation with strict read-only Codex review isolation, live credential scanning and redaction, and a minimalist three-entry context UI. |
+| **「超长会话优化」文案统一重构** — 将输入框底部用量条与设置页中的「保养」文案统一重构为「超长会话优化」，更直观地表达安全点压缩与跨会话换棒能力。 | **Unified "Long-session optimization" UI terminology** — Standardized the "Maintenance" (`保养`) labels across the composer usage bar and Settings pages to **Long-session optimization** (`超长会话优化`) to communicate safe-point compaction and session handoff more clearly. |
+
+[v0.1.14]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.14
+
 ## [v0.1.13] - 2026-12-28
 
 | 简体中文 | English |

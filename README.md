@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13"><img alt="Latest Release · v0.1.13" src="https://img.shields.io/badge/Release-v0.1.13-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.13/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.13/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.13/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.14"><img alt="Latest Release · v0.1.14" src="https://img.shields.io/badge/Release-v0.1.14-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.14/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.14/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.14/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -57,6 +57,7 @@ Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，
 - **右栏与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏。草稿纸可跨会话保存和复用正文与附件。调入草稿时，若输入框已有内容，可先另存再替换。
 - **聊天文件定位** — 点击聊天中的本地路径或 `file:///` 链接，右栏会展开「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外的文件仅提供手动定位或打开操作。
 - **引用、批注与侧栏解释** — 选中正文即可引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
+- **纯 Rust 真 LaTeX 数学公式渲染** — 原生解析正文行内与块级数学定界符（含 `$...$` / `$$...$$`），采用 STIX Two Math 渲染 2x HiDPI `RenderImage`（零 WebView），内置 128 条 LRU 缓存与 GPU 纹理自动回收；通过双向偏移映射兼容流式输出、选区与批注，并对引用块、表格与列表容器提供结构保护。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
 - **额度面板与消耗预测** — 480 px 图标化额度浮层统一展示 Antigravity 与 Codex 窗口卡片，带 2 px 时间基线刻度、按当前速率计算的耗尽倒计时或重置余量、本地费用反推，以及单行上下文、费用与真实活动流窗口 TPS 遥测；会话回收或重启后持久化保留最后采样与快照。
 - **后台看门狗巡检** — 默认以非终结停滞提醒方式自动发现长时间无进展的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
@@ -66,7 +67,7 @@ Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，
 - **Android 文件预览与下载** — 经[桌面端授权](#远程访问)后，可在应用内预览并下载图片、PDF、文本（含代码和 Markdown）及 HTML 文件。HTML 在禁用脚本和网络访问的沙箱中显示。
 - **外部 MCP 网关** — 通过 Streamable HTTP 接入 ChatGPT Dot、Claude Desktop、Cursor、n8n 等客户端。支持 MCP Events 的客户端可订阅消息、任务完成和待审批事件，无需轮询。
 - **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
-- **超长会话优化** — 本地会话默认关闭该优化。点击输入框底部用量条最右侧的「超长会话优化」即可为当前会话开启。按默认设置，上下文用量达到 75% 后，工作台会在安全点压缩上下文。累计压缩 3 次后，下一次优化会切换到新的引擎会话，保留原会话 ID、聊天记录和子会话监听。点击 `?` 可查看当前阈值并进入设置。
+- **会话上下文注入与超长会话优化** — 本地会话默认关闭，点击输入框底部用量条最右侧的「超长会话优化」（底部栏与设置页已由「保养」统一升级）即可为当前会话开启。基于 SQLite Schema v23 原子迁移锁与备份，统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，提供 Antigravity 1x 额度保护、两阶段投递回执、跨引擎接力恢复、「必留事实」跨压缩保活、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏及极简三入口上下文 UI；点击 `?` 可查看当前阈值并进入设置。
 - **长运行资源治理** — 桌面端限制视口外 Markdown 实体缓存，并将已完工的工具大载荷卸载至匿名临时文件；空闲子委派会话可自动提前回收，Antigravity 后台任务、双队列出队与跨轮执行计划均结合原生状态校验，避免长时间运行下的内存滞留与假运行积压。
 - **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
@@ -115,17 +116,17 @@ flowchart LR
 
 ## 安装
 
-> **v0.1.13 亮点**：升级定时任务多引擎回退链（Schema v22）与完整 `p4d-cli schedule` 命令行 CRUD，重构极简自适应定时任务弹窗，按模型全量展示并透传 Pi / Antigravity 思考档位，并修复 Agy 新会话首轮权限模式滞后。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
+> **v0.1.14 亮点**：新增正文纯 Rust 真 LaTeX 数学公式渲染（STIX Two Math 2x HiDPI `RenderImage` 零 WebView、128 条 LRU 与 GPU 纹理回收、双向偏移兼容选区批注与流式输出、引用块/表格/列表容器保护），全面重构会话上下文注入与超长会话底座（Agy 1x 额度保护、Schema v23 原子迁移锁与备份、三引擎统一上下文注入与真原生压缩、两阶段回执与跨引擎接力恢复、必留事实保活、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏与极简三入口 UI），并将底部栏与设置页「保养」文案统一重构为「超长会话优化」。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
 
-| 平台 | [v0.1.13 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13) | 安装方式 |
+| 平台 | [v0.1.14 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.14) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-windows-x64-v0.1.13-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-windows-x64-v0.1.13.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d_0.1.13_amd64.deb) | `sudo apt install ./p4d_0.1.13_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-linux-x64-v0.1.13.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-macos-arm64-v0.1.13.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/p4d-macos-arm64-v0.1.13.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [v0.1.13 Release 页面](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13) | 如发布页附带 APK 可直接下载安装，或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建（兼容旧版 `applicationId` 原地升级）。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-windows-x64-v0.1.14-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-windows-x64-v0.1.14.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d_0.1.14_amd64.deb) | `sudo apt install ./p4d_0.1.14_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-linux-x64-v0.1.14.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-macos-arm64-v0.1.14.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-macos-arm64-v0.1.14.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/p4d-android-arm64-v0.1.14.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.13/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.14/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
