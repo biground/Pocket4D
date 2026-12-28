@@ -264,7 +264,8 @@ impl CoreWorker {
             self.compacting_threads.remove(&tid);
             self.interrupting_turns.remove(&tid);
             self.active_background_tasks.remove(&tid);
-            self.pending_codex_interrupts.remove(&tid);
+            self.pending_codex_interrupts
+                .retain(|p| p.thread_id != tid && p.client_role != CodexClientRole::ReadOnlyReview);
             self.cancelled_codex_turns.remove(&tid);
             self.codex_cancelled_unconfirmed_launches.remove(&tid);
             self.codex_hosted_threads.remove(&tid);

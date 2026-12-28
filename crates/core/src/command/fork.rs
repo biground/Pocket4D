@@ -796,6 +796,10 @@ impl CoreWorker {
         } else {
             default_workbench_dynamic_tools()
         };
+        let known_receipts = self
+            .db
+            .list_known_receipt_ids_for_thread(&source.id)
+            .ok();
         let client = match self.ensure_codex_client_for_role(role) {
             Ok(c) => c,
             Err(err) => {
@@ -857,10 +861,6 @@ impl CoreWorker {
             }
         };
         let native_turns = parse_codex_thread_read_turns(&source_raw);
-        let known_receipts = self
-            .db
-            .list_known_receipt_ids_for_thread(&source.id)
-            .ok();
         let Some(target_idx) = resolve_codex_fork_turn_index(
             source_items,
             cutoff_seq,

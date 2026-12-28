@@ -202,8 +202,10 @@ impl CoreWorker {
             .filter(|tid| !protected_review_tids.contains(*tid))
             .cloned()
             .collect();
-        self.pending_codex_interrupts
-            .retain(|tid, _| protected_review_tids.contains(tid));
+        self.pending_codex_interrupts.retain(|p| {
+            p.client_role == CodexClientRole::ReadOnlyReview
+                || protected_review_tids.contains(&p.thread_id)
+        });
         self.codex_hosted_threads
             .retain(|tid| protected_review_tids.contains(tid));
         self.compacting_threads

@@ -2842,7 +2842,7 @@ impl CoreWorker {
                         });
                     }
                 };
-                let mut known_receipts_by_key: HashMap<(HarnessKind, String), HashSet<String>> =
+                let mut known_receipts_by_key: HashMap<(&'static str, String), HashSet<String>> =
                     HashMap::new();
                 for item in &items {
                     let ext_id = item.external_session_id.trim();
@@ -2853,7 +2853,8 @@ impl CoreWorker {
                         && let Ok(receipts) = self.db.list_known_receipt_ids_for_thread(&local_tid)
                         && !receipts.is_empty()
                     {
-                        known_receipts_by_key.insert((item.harness, ext_id.to_string()), receipts);
+                        known_receipts_by_key
+                            .insert((item.harness.code(), ext_id.to_string()), receipts);
                     }
                 }
                 self.local_session_workers.retain(|h| !h.is_finished());
@@ -2874,7 +2875,8 @@ impl CoreWorker {
                                 if !key.1.is_empty() && existing_map.contains_key(&key) {
                                     LocalSessionPreparedItem::Duplicate
                                 } else {
-                                    let known = known_receipts_by_key.get(&key);
+                                    let known = known_receipts_by_key
+                                        .get(&(item.harness.code(), key.1.clone()));
                                     match crate::harness::local_sessions::load_local_session_transcript_with_known_receipts(
                                         &item,
                                         roots.as_ref(),

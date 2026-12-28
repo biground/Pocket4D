@@ -599,39 +599,149 @@ pub fn classify_composer_paste(text: &str, live_tokens: &[&str]) -> ComposerPast
 /// returns `text` untouched on the clean fast path, and replaces any suspected secret or host
 /// session token span with `[REDACTED:<rule_id>]` (safe inside both plain text and JSON strings).
 pub fn sanitize_diagnostic_log_text(text: &str) -> String {
-    let env_tokens: Vec<String> = [
-        "P4D_SESSION_TOKEN",
-        "SB_SESSION_TOKEN",
-        "WORKBENCH_SESSION_TOKEN",
-    ]
-    .into_iter()
-    .filter_map(|k| std::env::var(k).ok())
-    .filter(|v| !v.trim().is_empty())
-    .collect();
-    let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
-    let Err(block) =
-        ensure_no_managed_secret_with_live_tokens(text, SecretSurface::DiagnosticLog, &token_refs)
-    else {
-        return text.to_string();
-    };
-    let mut spans: Vec<(usize, usize, &str)> = block
-        .scan
-        .findings
+    let env_tokens: Vec<String> = HOST_TOKEN_ENV_NAMES
         .iter()
-        .filter(|f| {
-            f.byte_start < f.byte_end
-                && f.byte_end <= text.len()
-                && text.is_char_boundary(f.byte_start)
-                && text.is_char_boundary(f.byte_end)
-        })
-        .map(|f| (f.byte_start, f.byte_end, f.rule_id.as_str()))
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| !v.trim().is_empty())
         .collect();
+    let token_refs: Vec<&str> = env_tokens.iter().map(String::as_str).collect();
+    if ensure_no_managed_secret_with_live_tokens(text, SecretSurface::DiagnosticLog, &token_refs)
+        .is_ok()
+    {
+        return text.to_string();
+    }
+
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+
+    // 1. Live/env host session control tokens.
+    for &tok in &token_refs {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 16 {
+            for (start, _) in text.match_indices(trimmed) {
+                spans.push((start, start + trimmed.len(), "host_env_session_token_value"));
+            }
+        }
+    }
+
+    // 2. Literal host token assignments (`P4D_SESSION_TOKEN=<val>`).
+    let upper = text.to_ascii_uppercase();
+    for &env_name in HOST_TOKEN_ENV_NAMES {
+        let mut offset = 0usize;
+        while let Some(rel) = upper[offset..].find(env_name) {
+            let after_key = offset + rel + env_name.len();
+            offset = after_key;
+            let rest = &text[after_key..];
+            let bytes = rest.as_bytes();
+            let mut idx = 0usize;
+            let mut saw_delim = false;
+            while idx < bytes.len() && idx < 16 {
+                match bytes[idx] {
+                    b'=' | b':' => {
+                        saw_delim = true;
+                        idx += 1;
+                    }
+                    b' ' | b'\t' | b'"' | b'\'' => idx += 1,
+                    _ => break,
+                }
+            }
+            if !saw_delim || idx >= bytes.len() {
+                continue;
+            }
+            let val_start = idx;
+            while idx < bytes.len() && is_token_char(bytes[idx]) {
+                idx += 1;
+            }
+            let candidate = &rest[val_start..idx];
+            if candidate.len() >= 16 && !is_placeholder_value(candidate) {
+                spans.push((
+                    after_key + val_start,
+                    after_key + idx,
+                    "host_session_token_assignment",
+                ));
+            }
+        }
+    }
+
+    // 3. PEM private key markers (bounded to marker line if no end marker present).
+    for marker in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN DSA PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ] {
+        let mut offset = 0usize;
+        while let Some(rel) = upper[offset..].find(marker) {
+            let start = offset + rel;
+            let end = start + marker.len();
+            spans.push((start, end, "pem_private_key"));
+            offset = end;
+        }
+    }
+
+    // 4. Bearer JWT / long Bearer tokens.
+    let lower = text.to_ascii_lowercase();
+    let needle = "bearer ";
+    let mut b_offset = 0usize;
+    while let Some(rel) = lower[b_offset..].find(needle) {
+        let abs = b_offset + rel + needle.len();
+        b_offset = abs;
+        let rest = &text[abs..];
+        let leading = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let trimmed = &rest[leading..];
+        let bytes = trimmed.as_bytes();
+        let mut end = 0usize;
+        while end < bytes.len() && is_token_char(bytes[end]) {
+            end += 1;
+        }
+        let tok = &trimmed[..end];
+        if tok.is_empty() || is_placeholder_value(tok) {
+            continue;
+        }
+        let dot_parts: Vec<&str> = tok.split('.').collect();
+        if tok.starts_with("eyJ")
+            && dot_parts.len() == 3
+            && dot_parts.iter().all(|p| p.len() >= 6)
+        {
+            spans.push((abs + leading, abs + leading + end, "bearer_jwt"));
+        } else if tok.len() >= 24 && tok.bytes().any(|b| b.is_ascii_digit()) {
+            spans.push((abs + leading, abs + leading + end, "bearer_token"));
+        }
+    }
+
+    // 5. Prefixed third-party credentials (`ghp_`, `sk-ant-`, `sk-`, `AKIA`, `AIza`, `xox*`, raw JWT).
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_token_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_token_char(bytes[i]) {
+            i += 1;
+        }
+        let tok = &text[start..i];
+        if tok.len() >= 16
+            && let Some((rule_id, _)) = match_credential_token(tok)
+        {
+            spans.push((start, i, rule_id));
+        }
+    }
+
+    spans.retain(|&(start, end, _)| {
+        start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+    });
     if spans.is_empty() {
         return text.to_string();
     }
     spans.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
-    // Merge overlapping spans so reverse replacement is always strictly disjoint.
-    let mut merged: Vec<(usize, usize, &str)> = Vec::with_capacity(spans.len());
+    let mut merged: Vec<(usize, usize, &'static str)> = Vec::with_capacity(spans.len());
     for (start, end, rule) in spans {
         if let Some(last) = merged.last_mut()
             && start < last.1
