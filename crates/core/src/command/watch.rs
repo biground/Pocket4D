@@ -1283,7 +1283,9 @@ impl CoreWorker {
         let timeout = Duration::from_millis(500);
         match meta.harness {
             HarnessKind::Codex => {
-                let (Some(client), Some(turn)) = (&self.codex_client, self.active_turns.get(id))
+                let role = self.codex_role_for_thread(id);
+                let (Some(client), Some(turn)) =
+                    (self.codex_client_for_role(role), self.active_turns.get(id))
                 else {
                     return false;
                 };

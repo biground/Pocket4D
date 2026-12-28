@@ -358,15 +358,18 @@ fn wo160_t04_codex_frozen_developer_instructions_resume_and_invalidation_rotatio
     }
 
     let client_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
-    let runtime_cfg = CoreRuntimeConfig::default().with_codex_factory(Arc::new(move || {
-        let (r, w) = client_slot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("single mock codex client");
-        Ok(CodexClient::from_io(r, w))
-    }));
-    let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Arc::new(move || {
+            let (r, w) = client_slot
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single mock codex client");
+            Ok(CodexClient::from_io(r, w, None))
+        }),
+    );
     let mut guard = EventSeqGuard::new();
 
     handle
@@ -897,7 +900,7 @@ fn wo160_t17_real_native_compaction_triggers_and_agy_capability_gate() {
             line.clear();
         }
     });
-    let mut codex = CodexClient::from_io(s2c_r, c2s_w);
+    let mut codex = CodexClient::from_io(s2c_r, c2s_w, None);
     codex.initialize().unwrap();
     let rpc = codex.rpc_handle().unwrap();
     rpc.thread_compact_start("codex-thr-17").unwrap();

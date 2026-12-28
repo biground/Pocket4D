@@ -138,6 +138,7 @@ impl CoreWorker {
 
     pub(super) fn handle_codex_dynamic_tool_call(
         &mut self,
+        role: CodexClientRole,
         req: CodexDynamicToolCallRequest,
         now: i64,
     ) {
@@ -148,7 +149,7 @@ impl CoreWorker {
             &req.call_id,
         );
 
-        let Some(client) = self.codex_client.as_ref() else {
+        let Some(client) = self.codex_client_for_role(role) else {
             return;
         };
         let live_generation = client.connection_generation();
@@ -171,6 +172,32 @@ impl CoreWorker {
             self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
             return;
         };
+
+        // WO-160 (R3-P0-01): Cross-verify persisted `capability_profile` matches the inbound
+        // client role; any cross-role mismatch is immediately rejected with 403 and audited!
+        let persisted_role = self.codex_role_for_thread(&caller_local_tid);
+        if persisted_role != role {
+            let _ = self.db.append_journal_event(
+                Some(&caller_local_tid),
+                "codex.tool_call.rejected_cross_role",
+                &serde_json::json!({
+                    "expected_role": persisted_role.code(),
+                    "actual_role": role.code(),
+                    "tool": req.tool,
+                })
+                .to_string(),
+                now,
+            );
+            let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 403,
+                "error": "cross_role_tool_call_forbidden",
+                "message": "动态工具调用的客户端角色与会话持久化 capability_profile 不匹配，已拒绝",
+                "caller_thread_id": caller_local_tid,
+            }));
+            self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+            return;
+        }
 
         let is_cancelled_turn = self
             .cancelled_codex_turns
@@ -250,6 +277,32 @@ impl CoreWorker {
             caller_meta.workspace_id,
         );
         self.record_child_turn_activity(&caller_local_tid);
+        // WO-160 (R3-P0-01): Enforce read-only tool whitelist strictly BEFORE remote dispatch
+        // so a `ReadOnlyReview` thread can never invoke remote `delegate_start` / `thread_send` /
+        // `thread_cancel` / `thread_watch` either!
+        if role == CodexClientRole::ReadOnlyReview
+            && !matches!(
+                req.tool.trim(),
+                "thread_read"
+                    | "thread_status"
+                    | "thread_watches"
+                    | "brief_read"
+                    | "review_submit_verdict"
+            )
+        {
+            let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 403,
+                "error": "readonly_review_tool_forbidden",
+                "message": format!(
+                    "只读验收会话禁止调用写/委派类动态工具 '{}'",
+                    req.tool.trim()
+                ),
+                "caller_thread_id": caller.thread_id,
+            }));
+            self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+            return;
+        }
         if self.try_dispatch_remote_codex_tool(
             &caller,
             req.tool.trim(),
@@ -261,9 +314,27 @@ impl CoreWorker {
             return;
         }
         let response = if req.tool.trim() == "thread_watch" {
-            self.handle_thread_watch_tool(&caller, &req.arguments, now)
+            if role == CodexClientRole::ReadOnlyReview {
+                CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "readonly_review_tool_forbidden",
+                    "message": "只读验收会话禁止注册 thread_watch",
+                    "caller_thread_id": caller.thread_id,
+                }))
+            } else {
+                self.handle_thread_watch_tool(&caller, &req.arguments, now)
+            }
         } else {
-            let base = execute_dynamic_tool_call(&mut self.db, &caller, &req.tool, &req.arguments, now);
+            let base = crate::delegation::tools::execute_dynamic_tool_call_with_review_binding(
+                &mut self.db,
+                &caller,
+                &req.tool,
+                &req.arguments,
+                Some(binding.turn_id.as_str()),
+                Some(binding.connection_generation as i64),
+                now,
+            );
             if req.tool.trim() == "delegate_start" {
                 self.maybe_dispatch_registered_delegation(&caller, &req.arguments, base, now)
             } else {
@@ -345,12 +416,18 @@ impl CoreWorker {
             return;
         }
         let confirmed = turn.turn_id.clone();
+        let role = self
+            .context_runtime
+            .active_turn_roles
+            .get(id)
+            .copied()
+            .unwrap_or(CodexClientRole::Standard);
         for event in std::mem::take(&mut turn.early_events) {
             if !codex_turn_key(&event).is_some_and(|(_, tid)| tid == confirmed.as_str()) {
                 continue;
             }
             let terminal = matches!(event, CodexEvent::TurnCompleted { .. });
-            self.handle_codex_event(event);
+            self.handle_codex_event_for_role(role, event);
             if terminal {
                 break;
             }
@@ -358,6 +435,10 @@ impl CoreWorker {
     }
 
     pub(super) fn handle_codex_event(&mut self, event: CodexEvent) {
+        self.handle_codex_event_for_role(CodexClientRole::Standard, event);
+    }
+
+    pub(super) fn handle_codex_event_for_role(&mut self, role: CodexClientRole, event: CodexEvent) {
         // The RPC result and native notifications arrive on different channels.
         // Once buffering begins, keep the entire launch ordered even if the old
         // cancellation resolves before this launch receives its own ID.
@@ -408,7 +489,8 @@ impl CoreWorker {
                             elapsed_secs: Some(0),
                             ..TurnMetrics::empty()
                         },
-                        self.codex_client.as_ref().map(CodexClient::connection_generation),
+                        self.codex_client_for_role(role)
+                            .map(CodexClient::connection_generation),
                     )
                 };
                 if !turn_id.trim().is_empty() {
@@ -483,11 +565,49 @@ impl CoreWorker {
                     {
                         self.compacting_threads.insert(local_tid.clone());
                     }
+                    CodexThreadItem::McpToolCall { tool, .. }
+                        if role == CodexClientRole::ReadOnlyReview =>
+                    {
+                        let trip_reason = format!("readonly_review_mcp_tripwire:{tool}");
+                        let _ = self
+                            .db
+                            .record_verification_tripwire_and_finalize_unchecked(
+                                &local_tid,
+                                &trip_reason,
+                                now,
+                            );
+                        let _ = self.interrupt_codex_turn(&local_tid, &native_tid, &turn_id, false);
+                        self.persist_and_emit_notice(
+                            &local_tid,
+                            "review-tripwire",
+                            format!("只读验收触发外部 MCP 熔断绊线（{tool}），已中断回合並终裁 unchecked"),
+                            now,
+                        );
+                    }
                     CodexThreadItem::CollabAgentToolCall { id, .. } => {
-                        self.active_background_tasks
-                            .entry(local_tid.clone())
-                            .or_default()
-                            .insert(id.clone());
+                        if role == CodexClientRole::ReadOnlyReview {
+                            let trip_reason = format!("readonly_review_collab_tripwire:{id}");
+                            let _ = self
+                                .db
+                                .record_verification_tripwire_and_finalize_unchecked(
+                                    &local_tid,
+                                    &trip_reason,
+                                    now,
+                                );
+                            let _ =
+                                self.interrupt_codex_turn(&local_tid, &native_tid, &turn_id, false);
+                            self.persist_and_emit_notice(
+                                &local_tid,
+                                "review-tripwire",
+                                "只读验收触发子代理协同熔断绊线，已中断回合並终裁 unchecked".to_string(),
+                                now,
+                            );
+                        } else {
+                            self.active_background_tasks
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .insert(id.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -795,7 +915,29 @@ impl CoreWorker {
                         }
                         self.on_long_session_compaction_finished(&local_tid, true, now);
                     }
+                    CodexThreadItem::McpToolCall { tool, .. }
+                        if role == CodexClientRole::ReadOnlyReview =>
+                    {
+                        let trip_reason = format!("readonly_review_mcp_tripwire:{tool}");
+                        let _ = self
+                            .db
+                            .record_verification_tripwire_and_finalize_unchecked(
+                                &local_tid,
+                                &trip_reason,
+                                now,
+                            );
+                    }
                     CodexThreadItem::CollabAgentToolCall { id, .. } => {
+                        if role == CodexClientRole::ReadOnlyReview {
+                            let trip_reason = format!("readonly_review_collab_tripwire:{id}");
+                            let _ = self
+                                .db
+                                .record_verification_tripwire_and_finalize_unchecked(
+                                    &local_tid,
+                                    &trip_reason,
+                                    now,
+                                );
+                        }
                         if let Some(tasks) = self.active_background_tasks.get_mut(&local_tid) {
                             tasks.remove(id);
                             if tasks.is_empty() {
@@ -1313,6 +1455,7 @@ impl CoreWorker {
                     return;
                 }
                 let finished_turn = self.active_turns.remove(&local_tid);
+                self.context_runtime.active_turn_roles.remove(&local_tid);
                 if finished_turn.is_some() {
                     let _ = self.pending_turn_launches.cancel(&local_tid);
                 }
@@ -1412,7 +1555,10 @@ impl CoreWorker {
                     };
                     for (interaction_id, request_key) in turn_pending_ids {
                         self.pending_server_requests.remove(&interaction_id);
-                        if let Some(ref client) = self.codex_client {
+                        self.context_runtime
+                            .pending_server_request_roles
+                            .remove(&interaction_id);
+                        if let Some(client) = self.codex_client_for_role(role) {
                             client.cancel_pending_server_request(&request_key);
                         }
                         if let Ok(Some((updated_thread, resolution))) = self.db.resolve_interaction(
@@ -1546,6 +1692,38 @@ impl CoreWorker {
                             );
                         }
                         CodexTurnStatus::Failed | CodexTurnStatus::InProgress => {}
+                    }
+                }
+                // WO-160 (R3-P1-05, R4-P1-04): Phase 3 independent review verification finalization.
+                if role == CodexClientRole::ReadOnlyReview {
+                    let turn_opt = (!turn_id.trim().is_empty()).then_some(turn_id.as_str());
+                    let conn_gen_opt = finished_conn_gen.map(|g| g as i64);
+                    if status == CodexTurnStatus::Completed {
+                        if let Ok(Some(frozen)) = self.db.freeze_review_candidate_at_turn_end(
+                            &local_tid,
+                            turn_opt,
+                            conn_gen_opt,
+                            now,
+                        ) && frozen.verdict_status == "pending"
+                        {
+                            self.spawn_review_end_fingerprint_and_finalize(
+                                frozen,
+                                turn_opt.map(str::to_string),
+                                conn_gen_opt,
+                            );
+                        }
+                    } else {
+                        let reason = match status {
+                            CodexTurnStatus::Interrupted => {
+                                "独立只读验收回合被中断，忽略候选裁决并终裁 unchecked"
+                            }
+                            _ => "独立只读验收回合异常失败，忽略候选裁决并终裁 unchecked",
+                        };
+                        let _ = self
+                            .db
+                            .finalize_pending_verification_unchecked_for_review_thread(
+                                &local_tid, reason, now,
+                            );
                     }
                 }
                 self.finalize_codex_turn_rate_limit(
@@ -1704,7 +1882,7 @@ impl CoreWorker {
             }
             CodexEvent::ServerRequestReceived(req) => {
                 let Some(local_tid) = self.resolve_local_thread_id(&req.thread_id) else {
-                    if let Some(ref client) = self.codex_client {
+                    if let Some(client) = self.codex_client_for_role(role) {
                         let _ = client.reply_server_request(
                             &req.request_key,
                             req.build_cancel_response("未找到对应的本地会话"),
@@ -1715,6 +1893,30 @@ impl CoreWorker {
                 self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.stream_meter.pause(Instant::now());
+                }
+                // WO-160 (R3-P0-01): Strict read-only review threads NEVER surface approval
+                // prompts or grant permissions; immediately reply with exact protocol rejection
+                // (`PermissionsApproval` -> `{ "permissions": {}, "scope": "turn" }`,
+                // `Command/FileChange/UserInput/Elicitation` -> `decline`).
+                if role == CodexClientRole::ReadOnlyReview
+                    || self.codex_role_for_thread(&local_tid) == CodexClientRole::ReadOnlyReview
+                {
+                    if let Some(client) = self.codex_client_for_role(role) {
+                        let reject_reply = req.build_response(&InteractionResolution::Rejected {
+                            note: Some(
+                                "只读验收会话（readonly_review）严格禁止权限提升、文件修改与写命令审批"
+                                    .to_string(),
+                            ),
+                        });
+                        let _ = client.reply_server_request(&req.request_key, reject_reply);
+                    }
+                    let _ = self.db.append_journal_event(
+                        Some(&local_tid),
+                        "codex.readonly_review.approval_auto_rejected",
+                        &serde_json::json!({ "request_key": req.request_key }).to_string(),
+                        now,
+                    );
+                    return;
                 }
                 if let CodexServerRequestKind::CommandExecutionApproval {
                     command: Some(cmd),
@@ -1742,7 +1944,7 @@ impl CoreWorker {
                             thread_cwd.as_deref(),
                         )
                     {
-                        if let Some(ref client) = self.codex_client {
+                        if let Some(client) = self.codex_client_for_role(role) {
                             let reply = req.build_response(&InteractionResolution::Rejected {
                                 note: Some(reason.clone()),
                             });
@@ -1790,6 +1992,9 @@ impl CoreWorker {
                     now,
                 ) {
                     Ok(Some((updated_thread, seq_item))) => {
+                        self.context_runtime
+                            .pending_server_request_roles
+                            .insert(interaction_id.clone(), role);
                         self.pending_server_requests.insert(
                             interaction_id,
                             PendingCodexServerRequest {
@@ -1804,7 +2009,7 @@ impl CoreWorker {
                         });
                     }
                     Ok(None) => {
-                        if let Some(ref client) = self.codex_client {
+                        if let Some(client) = self.codex_client_for_role(role) {
                             let _ = client.reply_server_request(
                                 &req.request_key,
                                 req.build_cancel_response("目标会话不存在"),
@@ -1812,7 +2017,7 @@ impl CoreWorker {
                         }
                     }
                     Err(err) => {
-                        if let Some(ref client) = self.codex_client {
+                        if let Some(client) = self.codex_client_for_role(role) {
                             let _ = client.reply_server_request(
                                 &req.request_key,
                                 req.build_cancel_response("持久化交互卡失败"),
@@ -1826,14 +2031,14 @@ impl CoreWorker {
                 }
             }
             CodexEvent::DynamicToolCallRequested(req) => {
-                self.handle_codex_dynamic_tool_call(*req, now);
+                self.handle_codex_dynamic_tool_call(role, *req, now);
             }
             CodexEvent::ServerRequestResolved {
                 thread_id: native_tid,
                 request_key,
                 ..
             } => {
-                if let Some(ref client) = self.codex_client {
+                if let Some(client) = self.codex_client_for_role(role) {
                     client.cancel_pending_server_request(&request_key);
                 }
                 let matched_id = self
@@ -1844,6 +2049,9 @@ impl CoreWorker {
                 if let Some(interaction_id) = matched_id
                     && let Some(pending) = self.pending_server_requests.remove(&interaction_id)
                 {
+                    self.context_runtime
+                        .pending_server_request_roles
+                        .remove(&interaction_id);
                     if self.active_turns.contains_key(&pending.local_thread_id) {
                         self.record_child_turn_activity(&pending.local_thread_id);
                     }
@@ -1972,7 +2180,7 @@ impl CoreWorker {
                 reason,
                 recent_stderr,
             } => {
-                self.handle_codex_disconnect(reason, recent_stderr, now);
+                self.handle_codex_disconnect_for_role(role, reason, recent_stderr, now);
             }
         }
     }

@@ -126,9 +126,86 @@ pub struct SessionCredential {
     pub local_thread_id: String,
     pub harness: HarnessKind,
     pub caller_principal: String,
+    pub capability_profile: crate::context::CapabilityProfile,
     pub issued_at_ms: i64,
     pub expires_at_ms: Option<i64>,
     pub revoked: bool,
+}
+
+/// Thread-safe guard tracking active strictly read-only review OS process containers (`WO-160`).
+///
+/// Every inbound local control-pipe connection is checked against this guard using its kernel
+/// peer PID **BEFORE** bearer token verification. Any process inside a registered review Job /
+/// process tree is hard-rejected with HTTP 403 `review_process_control_plane_denied`, even if
+/// it somehow read `schedule-endpoint.json` or any bearer token.
+#[derive(Clone, Default)]
+pub struct ReviewProcessGuard {
+    jobs: Arc<Mutex<Vec<Arc<crate::process::ProcessJob>>>>,
+}
+
+impl fmt::Debug for ReviewProcessGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self
+            .jobs
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        f.debug_struct("ReviewProcessGuard")
+            .field("active_review_jobs", &count)
+            .finish()
+    }
+}
+
+impl ReviewProcessGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_job(&self, job: Arc<crate::process::ProcessJob>) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.push(job);
+        }
+    }
+
+    pub fn clear_jobs(&self) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.lock().map(|g| g.is_empty()).unwrap_or(false)
+    }
+
+    /// Checks whether `peer_pid` belongs to any registered read-only review process tree.
+    ///
+    /// Fail-closed: if at least one review job is registered and `peer_pid` cannot be read or
+    /// queried reliably, returns `Err(...)` so the pipe server rejects the request with 403.
+    pub fn is_pid_blocked(&self, peer_pid: Option<u32>) -> Result<bool, String> {
+        let jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| "review process guard mutex poisoned".to_string())?
+            .clone();
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        let pid = peer_pid.ok_or_else(|| {
+            "control_plane_isolation_unverified: unable to determine kernel peer PID".to_string()
+        })?;
+        for job in &jobs {
+            match job.contains_pid(pid) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "control_plane_isolation_unverified: {err}"
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -164,6 +241,22 @@ impl SessionCredentialRegistry {
         harness: HarnessKind,
         ttl: Option<Duration>,
     ) -> Result<SessionCredential, PipeControlError> {
+        self.issue_with_capability_profile(
+            local_thread_id,
+            harness,
+            crate::context::CapabilityProfile::Standard,
+            ttl,
+        )
+    }
+
+    /// Issues a session credential carrying an explicit [`crate::context::CapabilityProfile`].
+    pub fn issue_with_capability_profile(
+        &self,
+        local_thread_id: impl Into<String>,
+        harness: HarnessKind,
+        capability_profile: crate::context::CapabilityProfile,
+        ttl: Option<Duration>,
+    ) -> Result<SessionCredential, PipeControlError> {
         let local_thread_id = local_thread_id.into();
         if local_thread_id.trim().is_empty() {
             return Err(PipeControlError::new(
@@ -183,6 +276,7 @@ impl SessionCredentialRegistry {
             local_thread_id: local_thread_id.clone(),
             harness,
             caller_principal,
+            capability_profile,
             issued_at_ms,
             expires_at_ms,
             revoked: false,
@@ -212,6 +306,7 @@ impl SessionCredentialRegistry {
             local_thread_id: crate::schedule::SYSTEM_SCHEDULER_THREAD_ID.to_string(),
             harness: HarnessKind::Codex,
             caller_principal: crate::schedule::SYSTEM_SCHEDULER_PRINCIPAL.to_string(),
+            capability_profile: crate::context::CapabilityProfile::Standard,
             issued_at_ms,
             expires_at_ms: None,
             revoked: false,
@@ -608,6 +703,7 @@ pub fn current_user_exclusive_sddl() -> Result<String, PipeControlError> {
 /// Named Pipe / Unix socket local control server hosted by `CoreRuntime` (`M4-04`).
 pub struct NamedPipeControlServer {
     pipe_name: String,
+    review_guard: ReviewProcessGuard,
     shutdown: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
     #[cfg(unix)]
@@ -629,8 +725,17 @@ impl NamedPipeControlServer {
         control: ControlClient,
         credentials: SessionCredentialRegistry,
     ) -> Result<Self, PipeControlError> {
+        Self::start_with_review_guard(control, credentials, ReviewProcessGuard::new())
+    }
+
+    /// Creates a private local endpoint bound to an explicit [`ReviewProcessGuard`].
+    pub fn start_with_review_guard(
+        control: ControlClient,
+        credentials: SessionCredentialRegistry,
+        review_guard: ReviewProcessGuard,
+    ) -> Result<Self, PipeControlError> {
         let pipe_name = next_control_pipe_name()?;
-        Self::start_with_name(pipe_name, control, credentials)
+        Self::start_with_name_and_guard(pipe_name, control, credentials, review_guard)
     }
 
     /// Starts the Named Pipe server bound to an explicit `pipe_name`.
@@ -638,6 +743,16 @@ impl NamedPipeControlServer {
         pipe_name: String,
         control: ControlClient,
         credentials: SessionCredentialRegistry,
+    ) -> Result<Self, PipeControlError> {
+        Self::start_with_name_and_guard(pipe_name, control, credentials, ReviewProcessGuard::new())
+    }
+
+    /// Starts the Named Pipe server bound to an explicit `pipe_name` and [`ReviewProcessGuard`].
+    pub fn start_with_name_and_guard(
+        pipe_name: String,
+        control: ControlClient,
+        credentials: SessionCredentialRegistry,
+        review_guard: ReviewProcessGuard,
     ) -> Result<Self, PipeControlError> {
         #[cfg(windows)]
         {
@@ -649,6 +764,7 @@ impl NamedPipeControlServer {
             let shutdown_worker = Arc::clone(&shutdown);
             let pipe_name_worker = pipe_name.clone();
             let active_handlers = Arc::new(AtomicUsize::new(0));
+            let guard_worker = review_guard.clone();
 
             let listener = thread::Builder::new()
                 .name("workbench-pipe-ctrl".to_string())
@@ -659,6 +775,7 @@ impl NamedPipeControlServer {
                         first_instance,
                         control,
                         credentials,
+                        guard_worker,
                         shutdown_worker,
                         active_handlers,
                     );
@@ -669,6 +786,7 @@ impl NamedPipeControlServer {
 
             Ok(Self {
                 pipe_name,
+                review_guard,
                 shutdown,
                 listener: Some(listener),
             })
@@ -682,6 +800,7 @@ impl NamedPipeControlServer {
             let socket = UnixListener::bind(&pipe_name).map_err(socket_error)?;
             let shutdown = Arc::new(AtomicBool::new(false));
             let stop = shutdown.clone();
+            let guard_worker = review_guard.clone();
             let listener = thread::Builder::new()
                 .name("workbench-socket-ctrl".into())
                 .spawn(move || {
@@ -711,13 +830,17 @@ impl NamedPipeControlServer {
                         if active.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_HANDLERS {
                             continue;
                         }
-                        let (creds, ctrl, count) =
-                            (credentials.clone(), control.clone(), active.clone());
+                        let (creds, ctrl, rguard, count) = (
+                            credentials.clone(),
+                            control.clone(),
+                            guard_worker.clone(),
+                            active.clone(),
+                        );
                         active.fetch_add(1, Ordering::AcqRel);
                         if thread::Builder::new()
                             .name("workbench-socket-conn".into())
                             .spawn(move || {
-                                let _ = serve_unix_stream(stream, &creds, &ctrl);
+                                let _ = serve_unix_stream(stream, &creds, &ctrl, &rguard);
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })
                             .is_err()
@@ -732,6 +855,7 @@ impl NamedPipeControlServer {
                 })?;
             Ok(Self {
                 pipe_name,
+                review_guard,
                 shutdown,
                 listener: Some(listener),
                 wake,
@@ -741,6 +865,10 @@ impl NamedPipeControlServer {
 
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
+    }
+
+    pub fn review_guard(&self) -> ReviewProcessGuard {
+        self.review_guard.clone()
     }
 
     /// Wake the platform listener and join it before releasing the endpoint.
@@ -826,22 +954,90 @@ fn socket_error(err: std::io::Error) -> PipeControlError {
 }
 
 #[cfg(unix)]
+fn unix_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && cred.pid > 0 {
+            return u32::try_from(cred.pid).ok();
+        }
+        None
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && pid > 0 {
+            return u32::try_from(pid).ok();
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+#[cfg(unix)]
 fn serve_unix_stream(
     mut stream: std::os::unix::net::UnixStream,
     credentials: &SessionCredentialRegistry,
     control: &ControlClient,
+    review_guard: &ReviewProcessGuard,
 ) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read, Write};
     stream.set_read_timeout(Some(DEFAULT_CONTROL_CALL_TIMEOUT))?;
     stream.set_write_timeout(Some(DEFAULT_CONTROL_CALL_TIMEOUT))?;
+    let peer_pid = unix_peer_pid(&stream);
     let mut line = String::new();
     let mut reader = BufReader::new(&stream).take(MAX_PIPE_REQUEST_BYTES as u64 + 1);
-    let reply = match reader.read_line(&mut line) {
-        Ok(n) if n > MAX_PIPE_REQUEST_BYTES && !line.ends_with('\n') => {
-            PipeControlResponse::err(413, "payload_too_large", "request frame too large", None)
-        }
-        Ok(_) => handle_pipe_request_line(&line, credentials, control),
-        Err(err) => PipeControlResponse::err(400, "read_error", err.to_string(), None),
+    let reply = match review_guard.is_pid_blocked(peer_pid) {
+        Ok(true) => PipeControlResponse::err(
+            403,
+            "review_process_control_plane_denied",
+            "只读验收进程树禁止访问本地控制平面（内核对等 PID 硬拦截）",
+            None,
+        ),
+        Err(reason) => PipeControlResponse::err(
+            403,
+            "review_process_control_plane_denied",
+            reason,
+            None,
+        ),
+        Ok(false) => match reader.read_line(&mut line) {
+            Ok(n) if n > MAX_PIPE_REQUEST_BYTES && !line.ends_with('\n') => {
+                PipeControlResponse::err(413, "payload_too_large", "request frame too large", None)
+            }
+            Ok(_) => handle_pipe_request_line_with_guard(
+                &line,
+                credentials,
+                control,
+                Some((review_guard, peer_pid)),
+            ),
+            Err(err) => PipeControlResponse::err(400, "read_error", err.to_string(), None),
+        },
     };
     let mut encoded = serde_json::to_vec(&reply)?;
     encoded.push(b'\n');
@@ -855,6 +1051,38 @@ pub fn handle_pipe_request_line(
     credentials: &SessionCredentialRegistry,
     control: &ControlClient,
 ) -> PipeControlResponse {
+    handle_pipe_request_line_with_guard(raw_line, credentials, control, None)
+}
+
+/// Processes a single JSON request line while enforcing kernel peer-PID review isolation BEFORE
+/// token authentication (`WO-160`, `T-14`).
+pub fn handle_pipe_request_line_with_guard(
+    raw_line: &str,
+    credentials: &SessionCredentialRegistry,
+    control: &ControlClient,
+    review_peer_check: Option<(&ReviewProcessGuard, Option<u32>)>,
+) -> PipeControlResponse {
+    if let Some((guard, peer_pid)) = review_peer_check {
+        match guard.is_pid_blocked(peer_pid) {
+            Ok(true) => {
+                return PipeControlResponse::err(
+                    403,
+                    "review_process_control_plane_denied",
+                    "只读验收进程树禁止访问本地控制平面（内核对等 PID 硬拦截）",
+                    None,
+                );
+            }
+            Err(reason) => {
+                return PipeControlResponse::err(
+                    403,
+                    "review_process_control_plane_denied",
+                    reason,
+                    None,
+                );
+            }
+            Ok(false) => {}
+        }
+    }
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
         return PipeControlResponse::err(400, "empty_request", "empty control request frame", None);
@@ -908,6 +1136,29 @@ pub fn handle_pipe_request_line(
             );
         }
     };
+
+    // WO-160: Enforce strict read-only capability whitelist at the local control plane for any
+    // session credential bound to `readonly_review`.
+    if cred.capability_profile.is_readonly_review()
+        && !matches!(
+            req.command,
+            SessionControlCommand::ThreadRead
+                | SessionControlCommand::ThreadStatus
+                | SessionControlCommand::ThreadWatches
+                | SessionControlCommand::BriefRead
+                | SessionControlCommand::ReviewSubmitVerdict
+        )
+    {
+        return PipeControlResponse::err(
+            403,
+            "readonly_review_tool_forbidden",
+            format!(
+                "只读验收会话（readonly_review）禁止调用写/派发控制命令 '{:?}'",
+                req.command
+            ),
+            None,
+        );
+    }
 
     // Build arguments while explicitly preserving optional top-level `request_id` if absent in `args`,
     // and strictly stripping any client-spoofed `caller_thread_id` / `caller_principal` / `parent_thread_id`.
@@ -978,6 +1229,7 @@ fn run_windows_pipe_listener(
     first_instance: windows_impl::OwnedPipeHandle,
     control: ControlClient,
     credentials: SessionCredentialRegistry,
+    review_guard: ReviewProcessGuard,
     shutdown: Arc<AtomicBool>,
     active_handlers: Arc<AtomicUsize>,
 ) {
@@ -1014,16 +1266,17 @@ fn run_windows_pipe_listener(
 
         if active_handlers.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_HANDLERS {
             // Handle inline when concurrency cap is reached instead of spawning unbounded threads.
-            serve_connected_pipe(pipe, &credentials, &control);
+            serve_connected_pipe(pipe, &credentials, &control, &review_guard);
         } else {
             let creds = credentials.clone();
             let ctrl = control.clone();
+            let rguard = review_guard.clone();
             let active = Arc::clone(&active_handlers);
             active.fetch_add(1, Ordering::AcqRel);
             let spawn_res = thread::Builder::new()
                 .name("workbench-pipe-conn".to_string())
                 .spawn(move || {
-                    serve_connected_pipe(pipe, &creds, &ctrl);
+                    serve_connected_pipe(pipe, &creds, &ctrl, &rguard);
                     active.fetch_sub(1, Ordering::AcqRel);
                 });
             if spawn_res.is_err() {
@@ -1038,10 +1291,31 @@ fn serve_connected_pipe(
     pipe: windows_impl::OwnedPipeHandle,
     credentials: &SessionCredentialRegistry,
     control: &ControlClient,
+    review_guard: &ReviewProcessGuard,
 ) {
-    let response = match windows_impl::read_pipe_line(&pipe, MAX_PIPE_REQUEST_BYTES) {
-        Ok(line) => handle_pipe_request_line(&line, credentials, control),
-        Err(err) => PipeControlResponse::err(400, "read_error", err.message, None),
+    let peer_pid = windows_impl::get_named_pipe_client_process_id(&pipe).ok();
+    let response = match review_guard.is_pid_blocked(peer_pid) {
+        Ok(true) => PipeControlResponse::err(
+            403,
+            "review_process_control_plane_denied",
+            "只读验收进程树禁止访问本地控制平面（内核对等 PID 硬拦截）",
+            None,
+        ),
+        Err(reason) => PipeControlResponse::err(
+            403,
+            "review_process_control_plane_denied",
+            reason,
+            None,
+        ),
+        Ok(false) => match windows_impl::read_pipe_line(&pipe, MAX_PIPE_REQUEST_BYTES) {
+            Ok(line) => handle_pipe_request_line_with_guard(
+                &line,
+                credentials,
+                control,
+                Some((review_guard, peer_pid)),
+            ),
+            Err(err) => PipeControlResponse::err(400, "read_error", err.message, None),
+        },
     };
     let mut encoded = serde_json::to_string(&response).unwrap_or_else(|_| {
         "{\"ok\":false,\"status_code\":500,\"error\":\"encode_error\",\"message\":\"failed to encode response\"}"
@@ -1169,6 +1443,7 @@ mod windows_impl {
             lp_security_attributes: *const SecurityAttributes,
         ) -> *mut c_void;
         fn ConnectNamedPipe(h_named_pipe: *mut c_void, lp_overlapped: *mut c_void) -> i32;
+        fn GetNamedPipeClientProcessId(h_pipe: *mut c_void, client_process_id: *mut u32) -> i32;
         fn DisconnectNamedPipe(h_named_pipe: *mut c_void) -> i32;
         fn FlushFileBuffers(h_file: *mut c_void) -> i32;
         fn CreateFileW(
@@ -1404,6 +1679,20 @@ mod windows_impl {
         Err(PipeControlError::new(format!(
             "ConnectNamedPipe failed with Win32 error {err}"
         )))
+    }
+
+    pub(super) fn get_named_pipe_client_process_id(
+        pipe: &OwnedPipeHandle,
+    ) -> Result<u32, PipeControlError> {
+        let mut pid: u32 = 0;
+        let ok = unsafe { GetNamedPipeClientProcessId(pipe.raw, &mut pid) };
+        if ok == 0 || pid == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(PipeControlError::new(format!(
+                "GetNamedPipeClientProcessId failed with Win32 error {err}"
+            )));
+        }
+        Ok(pid)
     }
 
     pub(super) fn disconnect_named_pipe(pipe: &OwnedPipeHandle) {

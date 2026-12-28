@@ -568,20 +568,366 @@ impl CoreWorker {
         else {
             return resp;
         };
-        if !self.has_harness_factory(target_harness) {
+        let frozen_snapshot = delegation_val
+            .get("resolved_execution_snapshot_json")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| {
+                serde_json::from_str::<crate::context::ResolvedExecutionSnapshot>(raw).ok()
+            });
+        let route_kind = frozen_snapshot
+            .as_ref()
+            .map(|s| s.route_kind)
+            .unwrap_or(crate::context::DelegationRouteKind::Execute);
+        let is_review_route = route_kind == crate::context::DelegationRouteKind::Review;
+        let brief_id = frozen_snapshot
+            .as_ref()
+            .and_then(|s| s.brief_id.clone())
+            .or_else(|| {
+                delegation_val
+                    .get("brief_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+
+        if is_review_route {
+            if target_harness != HarnessKind::Codex
+                || !self.has_codex_factory_for_role(CodexClientRole::ReadOnlyReview)
+            {
+                let msg = "独立只读验收仅支持 Codex 且需启用隔离只读验收客户端";
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "readonly_unsupported_for_harness",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+        } else if !self.has_harness_factory(target_harness) {
             return resp;
         }
-        let Some(prompt) = arguments
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+
+        let Some(mut prompt) = frozen_snapshot
+            .as_ref()
+            .map(|s| s.effective_prompt.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                arguments
+                    .get("prompt")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
         else {
             return resp;
         };
-        let (model_id, thinking_level) = parse_delegate_model_and_thinking(arguments)
-            .unwrap_or((None, None));
+        let (model_id, thinking_level) = match frozen_snapshot.as_ref() {
+            Some(snap) => (snap.model_id.clone(), snap.thinking_level),
+            None => parse_delegate_model_and_thinking(arguments).unwrap_or((None, None)),
+        };
+
+        // WO-160 (R3-P1-05): Phase 1 baseline verification for `--route review` BEFORE spawning
+        // the read-only review child session.
+        let mut created_verification_id: Option<String> = None;
+        let mut review_locked_cwd: Option<(String, Option<String>)> = None;
+        if is_review_route {
+            let Some(exec_del_id) = frozen_snapshot
+                .as_ref()
+                .and_then(|s| s.execution_delegation_id.clone())
+                .filter(|s| !s.trim().is_empty())
+            else {
+                let msg = "独立验收路线（--route review）必须提供已结算的 execution_delegation_id";
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "missing_execution_delegation_id",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            };
+            let Ok(Some(exec_del)) = get_delegation(&self.db, &exec_del_id) else {
+                let msg = format!("执行委派 '{exec_del_id}' 不存在");
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 404,
+                    "error": "execution_delegation_not_found",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            };
+            if exec_del.phase != DelegationPhase::Succeeded {
+                let msg = format!(
+                    "执行委派 '{exec_del_id}' 尚未达到 Succeeded 终态（当前为 {}），禁止启动验收",
+                    exec_del.phase.code()
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "execution_not_settled",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            let (Some(exec_tid), Some(cursor_seq), Some(item_id), Some(result_sha)) = (
+                exec_del.child_thread_id.clone(),
+                exec_del.result_cursor_seq,
+                exec_del.settled_result_item_id.clone(),
+                exec_del.settled_result_sha256.clone(),
+            ) else {
+                let msg = format!(
+                    "执行委派 '{exec_del_id}' 缺少精确结果锚点（cursor_seq / item_id / sha256），无法证明验收对象归属"
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "execution_result_unverifiable",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            };
+            let exec_is_running = self
+                .db
+                .get_thread_metadata(&exec_tid, now)
+                .ok()
+                .flatten()
+                .is_some_and(|m| matches!(m.state, ThreadRunState::Running { .. }));
+            let has_later = self
+                .db
+                .has_later_execution_turns_or_delegations(&exec_tid, cursor_seq, &exec_del_id)
+                .unwrap_or(true);
+            if exec_is_running || has_later {
+                let msg = format!(
+                    "执行会话 '{exec_tid}' 正在运行或已产生超越游标 {cursor_seq} 的后续执行回合，原执行委派 '{exec_del_id}' 已被覆盖，拒绝误验新结果"
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "execution_superseded_by_later_turn",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            let exact_res = self
+                .db
+                .read_thread_result_at_cursor(&exec_tid, cursor_seq, &item_id)
+                .ok()
+                .flatten();
+            if exact_res.as_ref().is_none_or(|(_, sha)| sha != &result_sha) {
+                let msg = format!(
+                    "执行委派 '{exec_del_id}' 的锚定结果在游标 {cursor_seq} 处已漂移或缺失，拒绝启动验收"
+                );
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "execution_result_unverifiable",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            let Some(exec_cwd) = self
+                .db
+                .get_thread_working_dir(&exec_tid)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                let msg = format!("无法锁定执行会话 '{exec_tid}' 的真实工作目录（execution_cwd）");
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "execution_cwd_missing",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            };
+            let exec_wt_branch = self
+                .db
+                .get_thread_worktree(&exec_tid)
+                .ok()
+                .flatten()
+                .map(|w| w.branch);
+            // Collect bounded start workspace content fingerprint on a dedicated worker thread
+            // so SQLite & main stack stay clean (`10s / 64 MiB`).
+            let cwd_for_fp = PathBuf::from(&exec_cwd);
+            let fp_res = thread::Builder::new()
+                .name("p4d-review-start-fp".to_string())
+                .spawn(move || crate::context::compute_workspace_content_fingerprint(&cwd_for_fp))
+                .ok()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| Err("failed to join start fingerprint thread".to_string()));
+            let start_fingerprint = match fp_res {
+                Ok(fp) => fp,
+                Err(fp_err) => {
+                    let msg = format!(
+                        "采集执行目录 '{exec_cwd}' 开始工作区指纹失败（{fp_err}），已拒绝启动独立验收"
+                    );
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &delegation_id,
+                        DelegationPhase::Failed,
+                        None,
+                        Some(&msg),
+                        now,
+                    );
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": 500,
+                        "error": "workspace_fingerprint_failed",
+                        "message": msg,
+                        "caller_thread_id": caller.thread_id,
+                        "delegation_id": delegation_id,
+                    }));
+                }
+            };
+            let req_rev = self
+                .db
+                .get_thread_context_state(&exec_tid)
+                .ok()
+                .flatten()
+                .map_or(0, |s| s.thread_facts_revision);
+            let effective_brief_id = brief_id.clone().or(exec_del.brief_id.clone());
+            let brief_digest = effective_brief_id.as_deref().and_then(|bid| {
+                self.db
+                    .get_delegation_brief(bid)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.content_sha256)
+            });
+            let exec_actual_model = exec_del
+                .actual_model_id
+                .clone()
+                .or(exec_del.requested_model_id.clone())
+                .or_else(|| {
+                    self.db
+                        .get_thread_metadata(&exec_tid, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.model_id)
+                });
+            let require_distinct = frozen_snapshot
+                .as_ref()
+                .is_some_and(|s| s.require_distinct_model);
+            match self.db.create_delegation_verification_baseline(
+                &crate::store::CreateVerificationBaselineParams {
+                    execution_delegation_id: exec_del_id.clone(),
+                    execution_thread_id: exec_tid.clone(),
+                    execution_cwd: exec_cwd.clone(),
+                    execution_worktree_branch: exec_wt_branch.clone(),
+                    execution_result_cursor_seq: cursor_seq,
+                    execution_result_item_id: item_id,
+                    execution_result_sha256: result_sha,
+                    execution_turn_ref: exec_del.settled_turn_ref.clone(),
+                    requirements_revision: req_rev,
+                    brief_id: effective_brief_id,
+                    brief_digest,
+                    workspace_content_fingerprint: start_fingerprint,
+                    actual_execution_model: exec_actual_model,
+                    require_distinct_model: require_distinct,
+                },
+                now,
+            ) {
+                Ok(ver) => {
+                    body["verification_id"] = serde_json::json!(ver.verification_id);
+                    prompt = format!(
+                        "{prompt}\n\n[独立只读验收上下文]\nverification_id: {}\nexecution_delegation_id: {}\nexecution_thread_id: {}\nexecution_result_cursor_seq: {}\n请在完成只读核查后，务必在本回合内调用 `review_submit_verdict` 提交候选裁决（status: passed|failed, summary）。",
+                        ver.verification_id, exec_del_id, exec_tid, cursor_seq
+                    );
+                    created_verification_id = Some(ver.verification_id);
+                    review_locked_cwd = Some((exec_cwd, exec_wt_branch));
+                }
+                Err(err) => {
+                    let msg = format!("创建验收基线失败：{err}");
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &delegation_id,
+                        DelegationPhase::Failed,
+                        None,
+                        Some(&msg),
+                        now,
+                    );
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": 500,
+                        "error": "verification_baseline_failed",
+                        "message": msg,
+                        "caller_thread_id": caller.thread_id,
+                        "delegation_id": delegation_id,
+                    }));
+                }
+            }
+        }
         let worktree_spec = match parse_delegate_worktree_spec(arguments) {
             Ok(spec) => spec,
             Err(err) => {
@@ -768,11 +1114,45 @@ impl CoreWorker {
             return resp;
         };
 
-        if let Some(ref mode) = inherited_permission_mode {
+        if is_review_route {
+            let _ = self.db.set_thread_capability_profile(
+                &child_thread.id,
+                crate::context::CapabilityProfile::ReadOnlyReview,
+                now,
+            );
+            let _ = self.db.update_thread_permission_mode(
+                &child_thread.id,
+                Some(crate::model::CODEX_MODE_READ_ONLY_STRICT),
+                now,
+            );
+            child_thread.permission_mode =
+                Some(crate::model::CODEX_MODE_READ_ONLY_STRICT.to_string());
+            if let Some((ref locked_cwd, ref locked_branch)) = review_locked_cwd
+                && let Some(ref b) = locked_branch
+            {
+                let _ = self
+                    .db
+                    .set_thread_worktree(&child_thread.id, locked_cwd, b, None, now);
+            }
+            if let Some(ref ver_id) = created_verification_id {
+                let _ = self.db.bind_verification_review_delegation(
+                    ver_id,
+                    &delegation_id,
+                    &child_thread.id,
+                    model_id.as_deref(),
+                    now,
+                );
+            }
+        } else if let Some(ref mode) = inherited_permission_mode {
             let _ = self
                 .db
                 .update_thread_permission_mode(&child_thread.id, Some(mode), now);
             child_thread.permission_mode = Some(mode.clone());
+        }
+        if let Some(ref bid) = brief_id {
+            let _ = self
+                .db
+                .attach_brief_child_thread(bid, &delegation_id, &child_thread.id, now);
         }
 
         if let Some(ref wt) = provisioned_worktree {
@@ -950,16 +1330,36 @@ impl CoreWorker {
         {
             self.record_delegation_accepted_for_child(child_thread_id, evidence, now);
         }
-        let result_cursor_seq = self
+        let result_view = self.db.read_thread_result(child_thread_id, 64).ok();
+        let result_cursor_seq = result_view
+            .as_ref()
+            .and_then(|v| v.result.as_ref().map(|r| r.item_seq).or(v.latest_seq));
+        let (settled_item_id, settled_sha256) = if phase == DelegationPhase::Succeeded
+            && let Some(seq) = result_cursor_seq
+            && let Ok(pinned) = self.db.read_thread_item_at_seq(child_thread_id, seq, 64)
+            && let Some(it) = pinned.item
+            && it.role == "assistant"
+        {
+            (Some(it.item_id), Some(it.content_sha256))
+        } else {
+            (None, None)
+        };
+        let settled_turn_ref = self.last_completed_turn_ids.get(child_thread_id).cloned();
+        let actual_model_id = self
             .db
-            .read_thread_result(child_thread_id, 64)
+            .get_thread_metadata(child_thread_id, now)
             .ok()
-            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
-        match mark_terminal(
+            .flatten()
+            .and_then(|m| m.model_id);
+        match mark_terminal_with_settled_result(
             &mut self.db,
             &delegation_id,
             phase,
             result_cursor_seq,
+            settled_item_id.as_deref(),
+            settled_sha256.as_deref(),
+            settled_turn_ref.as_deref(),
+            actual_model_id.as_deref(),
             error_message,
             now,
         ) {
@@ -1044,6 +1444,29 @@ impl CoreWorker {
         };
         match update_res {
             Ok(_) => {
+                if phase == DelegationPhase::Succeeded
+                    && let Some(seq) = result_cursor_seq
+                    && let Ok(pinned) = self.db.read_thread_item_at_seq(child_thread_id, seq, 64)
+                    && let Some(it) = pinned.item
+                    && it.role == "assistant"
+                {
+                    let turn_ref = self.last_completed_turn_ids.get(child_thread_id).cloned();
+                    let actual_model = self
+                        .db
+                        .get_thread_metadata(child_thread_id, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.model_id);
+                    let _ = record_delegation_settled_result_metadata(
+                        &mut self.db,
+                        &delegation_id,
+                        Some(&it.item_id),
+                        Some(&it.content_sha256),
+                        turn_ref.as_deref(),
+                        actual_model.as_deref(),
+                        now,
+                    );
+                }
                 self.active_delegations_by_child.remove(child_thread_id);
                 self.emit_delegation_summary(child_thread_id, now);
             }
@@ -1242,6 +1665,38 @@ impl CoreWorker {
                     &caller,
                     "thread_watches",
                     arguments,
+                    now,
+                );
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::BriefRead => {
+                let resp = execute_dynamic_tool_call(
+                    &mut self.db,
+                    &caller,
+                    "brief_read",
+                    arguments,
+                    now,
+                );
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ReviewSubmitVerdict => {
+                let (turn_id_opt, conn_gen_opt) = self
+                    .active_turns
+                    .get(caller_thread_id)
+                    .map(|t| {
+                        (
+                            (!t.turn_id.trim().is_empty()).then(|| t.turn_id.clone()),
+                            Some(t.connection_generation as i64),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                let resp = crate::delegation::tools::execute_dynamic_tool_call_with_review_binding(
+                    &mut self.db,
+                    &caller,
+                    "review_submit_verdict",
+                    arguments,
+                    turn_id_opt.as_deref(),
+                    conn_gen_opt,
                     now,
                 );
                 session_reply_from_dynamic_tool_response(resp)

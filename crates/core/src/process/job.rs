@@ -128,6 +128,49 @@ impl ProcessJob {
         }
     }
 
+    /// Returns `Ok(true)` if OS process `pid` belongs to this Job Object / process tree.
+    ///
+    /// - Windows: queries kernel membership directly via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+    ///   + `IsProcessInJob`, falling back to `QueryInformationJobObject` if the process just exited.
+    /// - Unix: checks process group membership AND walks ancestor `ppid`s so descendants that called
+    ///   `setsid()` cannot escape detection (`WO-160`).
+    pub fn contains_pid(&self, pid: u32) -> Result<bool, JobError> {
+        if pid == 0 {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            self.inner.contains_pid(pid)
+        }
+        #[cfg(unix)]
+        {
+            let Some(&pgid) = self.pgid.get() else {
+                return Ok(false);
+            };
+            let root_pid = u32::try_from(pgid).unwrap_or(0);
+            if pid == root_pid {
+                return Ok(true);
+            }
+            if self.alive_pids()?.contains(&pid) {
+                return Ok(true);
+            }
+            let mut cursor = pid;
+            for _ in 0..64 {
+                let Some(ppid) = unix_parent_pid(cursor) else {
+                    break;
+                };
+                if ppid == 0 || ppid == cursor {
+                    break;
+                }
+                if ppid == root_pid {
+                    return Ok(true);
+                }
+                cursor = ppid;
+            }
+            Ok(false)
+        }
+    }
+
     /// Terminates every process in this Job Object with `exit_code`.
     pub fn terminate(&self, exit_code: u32) -> Result<(), JobError> {
         #[cfg(windows)]
@@ -196,6 +239,29 @@ pub(super) fn linux_process_state(pid: u32) -> Option<(char, libc::pid_t)> {
     let fields = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
     let mut fields = std::str::from_utf8(fields).ok()?.split_ascii_whitespace();
     Some((fields.next()?.chars().next()?, fields.nth(1)?.parse().ok()?))
+}
+
+#[cfg(unix)]
+fn unix_parent_pid(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let fields = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
+        let mut fields = std::str::from_utf8(fields).ok()?.split_ascii_whitespace();
+        let _state = fields.next()?;
+        fields.next()?.parse::<u32>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+    }
 }
 
 /// A root process and its descendants in a Windows Job Object or dedicated Unix process group.
@@ -404,6 +470,8 @@ mod windows_impl {
             lp_return_length: *mut u32,
         ) -> i32;
         fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn IsProcessInJob(h_process: *mut c_void, h_job: *mut c_void, result: *mut i32) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn DuplicateHandle(
             h_source_process_handle: *mut c_void,
@@ -549,6 +617,25 @@ mod windows_impl {
             Err(JobError::new(
                 "QueryInformationJobObject(JobObjectBasicProcessIdList) exceeded retry limit",
             ))
+        }
+
+        pub(super) fn contains_pid(&self, pid: u32) -> Result<bool, JobError> {
+            let h_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h_proc.is_null() {
+                return Ok(self.query_process_ids()?.contains(&pid));
+            }
+            let mut in_job: i32 = 0;
+            let ok = unsafe { IsProcessInJob(h_proc, self.handle, &mut in_job) };
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(h_proc);
+            }
+            if ok == 0 {
+                return Err(JobError::new(format!(
+                    "IsProcessInJob(pid={pid}) failed with Win32 error {err}"
+                )));
+            }
+            Ok(in_job != 0)
         }
 
         pub(super) fn terminate(&self, exit_code: u32) -> Result<(), JobError> {

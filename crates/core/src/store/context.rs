@@ -306,6 +306,47 @@ pub struct DelegationBriefRecord {
     pub updated_at_ms: i64,
 }
 
+/// Phase 1 parameters for creating a `pending` verification baseline (`delegation_verifications`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateVerificationBaselineParams {
+    pub execution_delegation_id: String,
+    pub execution_thread_id: String,
+    pub execution_cwd: String,
+    pub execution_worktree_branch: Option<String>,
+    pub execution_result_cursor_seq: i64,
+    pub execution_result_item_id: String,
+    pub execution_result_sha256: String,
+    pub execution_turn_ref: Option<String>,
+    pub requirements_revision: i64,
+    pub brief_id: Option<String>,
+    pub brief_digest: Option<String>,
+    pub workspace_content_fingerprint: String,
+    pub actual_execution_model: Option<String>,
+    pub require_distinct_model: bool,
+}
+
+/// Phase 2 parameters for submitting a candidate review verdict during an active review turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitCandidateVerdictParams {
+    pub verification_id: String,
+    pub caller_thread_id: String,
+    pub review_turn_id: Option<String>,
+    pub review_connection_gen: Option<i64>,
+    pub status: String,
+    pub summary: String,
+    pub evidence_json: Option<String>,
+}
+
+/// Phase 3 parameters for atomically finalizing a pending verification after clean `TurnCompleted`
+/// + background `end_fingerprint` computation (`WO-160`, `R3-P1-05`, `R4-P1-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizeVerificationParams {
+    pub verification_id: String,
+    pub end_workspace_fingerprint: Result<String, String>,
+    pub expected_frozen_turn_id: Option<String>,
+    pub expected_frozen_connection_gen: Option<i64>,
+}
+
 /// Three-phase independent review verification contract record (`delegation_verifications`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationVerificationRecord {
@@ -2825,44 +2866,928 @@ impl WorkbenchDb {
             .ok_or_else(|| StoreError::NotFound(format!("delegation brief '{brief_id}'")))
     }
 
+    /// 4-step authorization & unique binding of a scoped brief to a new delegation (`WO-160`).
+    ///
+    /// Checks:
+    /// 1. Brief exists and is NOT revoked (`revoked_at_ms IS NULL`);
+    /// 2. `brief.workspace_id == expected_workspace_id` (zero cross-project leak);
+    /// 3. `brief.owner_thread_id` is `None` or equals `caller_thread_id`;
+    /// 4. `brief.bound_delegation_id` is `None` or already equals `delegation_id` (unique binding).
+    pub fn authorize_and_bind_brief_for_delegation(
+        &mut self,
+        brief_id: &str,
+        expected_workspace_id: &str,
+        caller_thread_id: &str,
+        delegation_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<DelegationBriefRecord, (u16, &'static str, String)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let brief = read_delegation_brief_in_conn(&tx, brief_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "brief_not_found", format!("任务简报 '{brief_id}' 不存在")))?;
+        if brief.revoked_at_ms.is_some() {
+            return Err((403, "brief_revoked", format!("任务简报 '{brief_id}' 已撤销")));
+        }
+        if brief.workspace_id != expected_workspace_id {
+            return Err((
+                403,
+                "brief_workspace_mismatch",
+                "禁止跨项目引用其他工作区的任务简报".to_string(),
+            ));
+        }
+        if let Some(ref owner) = brief.owner_thread_id
+            && owner != caller_thread_id
+        {
+            return Err((
+                403,
+                "brief_owner_mismatch",
+                "仅创建该任务简报的父会话可将其绑定到新委派".to_string(),
+            ));
+        }
+        if let Some(ref existing_del) = brief.bound_delegation_id
+            && (delegation_id.is_none() || delegation_id != Some(existing_del.as_str()))
+        {
+            return Err((
+                403,
+                "brief_already_bound",
+                format!(
+                    "任务简报 '{brief_id}' 已唯一绑定到委派 '{existing_del}'，禁止重复绑定"
+                ),
+            ));
+        }
+        if let Some(del_id) = delegation_id {
+            tx.execute(
+                "UPDATE delegation_briefs
+                 SET bound_delegation_id = ?1, updated_at_ms = ?2
+                 WHERE brief_id = ?3",
+                params![del_id, now_ms, brief_id],
+            )
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        }
+        let updated = read_delegation_brief_in_conn(&tx, brief_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "brief_not_found", format!("任务简报 '{brief_id}' 不存在")))?;
+        tx.commit()
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// Attaches the dispatched `child_thread_id` onto an already-bound brief (`WO-160`).
+    pub fn attach_brief_child_thread(
+        &mut self,
+        brief_id: &str,
+        delegation_id: &str,
+        child_thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE delegation_briefs
+             SET child_thread_id = ?1,
+                 bound_delegation_id = COALESCE(bound_delegation_id, ?2),
+                 updated_at_ms = ?3
+             WHERE brief_id = ?4",
+            params![child_thread_id, delegation_id, now_ms, brief_id],
+        )?;
+        Ok(())
+    }
+
+    /// 4-step read authorization for `brief_read` / `p4d-cli brief --id` (`WO-160`, `T-23`).
+    ///
+    /// Authorized callers:
+    /// - Same workspace AND not revoked AND one of:
+    ///   (a) `brief.owner_thread_id == caller_thread_id`,
+    ///   (b) `brief.child_thread_id == caller_thread_id`,
+    ///   (c) caller is the `review_thread_id` of a `delegation_verifications` row referencing `brief_id`.
+    pub fn read_authorized_brief(
+        &self,
+        brief_id: &str,
+        caller_thread_id: &str,
+        caller_workspace_id: &str,
+    ) -> Result<DelegationBriefRecord, (u16, &'static str, String)> {
+        let brief = read_delegation_brief_in_conn(&self.conn, brief_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "brief_not_found", format!("任务简报 '{brief_id}' 不存在")))?;
+        if brief.revoked_at_ms.is_some() {
+            return Err((403, "brief_revoked", format!("任务简报 '{brief_id}' 已撤销")));
+        }
+        if brief.workspace_id != caller_workspace_id {
+            return Err((
+                403,
+                "brief_workspace_mismatch",
+                "禁止跨项目读取其他工作区的任务简报".to_string(),
+            ));
+        }
+        let is_owner = brief.owner_thread_id.as_deref() == Some(caller_thread_id);
+        let is_child = brief.child_thread_id.as_deref() == Some(caller_thread_id);
+        let is_bound_reviewer: bool = if !is_owner && !is_child {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM delegation_verifications
+                        WHERE brief_id = ?1 AND review_thread_id = ?2
+                     )",
+                    params![brief_id, caller_thread_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !is_owner && !is_child && !is_bound_reviewer {
+            return Err((
+                403,
+                "brief_forbidden",
+                "当前会话未绑定到该任务简报（仅创建者、受派子会话或对应验收会话可读）".to_string(),
+            ));
+        }
+        Ok(brief)
+    }
+
     /// Reads one scoped task brief (`delegation_briefs`) by `brief_id`.
     pub fn get_delegation_brief(
         &self,
         brief_id: &str,
     ) -> Result<Option<DelegationBriefRecord>, StoreError> {
-        self.conn
+        read_delegation_brief_in_conn(&self.conn, brief_id)
+    }
+
+    /// Marks a delegation brief as revoked (`revoked_at_ms = now_ms`), immediately blocking all
+    /// further reads and bindings (`WO-160`, `T-23`).
+    pub fn revoke_delegation_brief(
+        &mut self,
+        brief_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE delegation_briefs
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+             WHERE brief_id = ?2",
+            params![now_ms, brief_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!("delegation brief '{brief_id}'")));
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Three-Phase Independent Review Verification Contract (`delegation_verifications`)
+    // =========================================================================
+
+    /// Phase 1 (`R3-P1-05`): Creates a `pending` verification baseline anchored to an execution
+    /// delegation's exact settled result cursor, item ID, SHA-256, cwd, and start workspace
+    /// fingerprint.
+    pub fn create_delegation_verification_baseline(
+        &mut self,
+        p: &CreateVerificationBaselineParams,
+        now_ms: i64,
+    ) -> Result<DelegationVerificationRecord, StoreError> {
+        let verification_id = next_unique_id("ver", now_ms);
+        self.conn.execute(
+            "INSERT INTO delegation_verifications (
+                verification_id, execution_delegation_id, execution_thread_id,
+                execution_cwd, execution_worktree_branch,
+                execution_result_cursor_seq, execution_result_item_id, execution_result_sha256,
+                execution_turn_ref, requirements_revision, brief_id, brief_digest,
+                workspace_content_fingerprint,
+                review_delegation_id, review_thread_id,
+                actual_execution_model, actual_review_model, require_distinct_model,
+                verdict_status, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3,
+                ?4, ?5,
+                ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13,
+                NULL, NULL,
+                ?14, NULL, ?15,
+                'pending', ?16, ?16
+             )",
+            params![
+                &verification_id,
+                &p.execution_delegation_id,
+                &p.execution_thread_id,
+                &p.execution_cwd,
+                p.execution_worktree_branch.as_deref(),
+                p.execution_result_cursor_seq,
+                &p.execution_result_item_id,
+                &p.execution_result_sha256,
+                p.execution_turn_ref.as_deref(),
+                p.requirements_revision,
+                p.brief_id.as_deref(),
+                p.brief_digest.as_deref(),
+                &p.workspace_content_fingerprint,
+                p.actual_execution_model.as_deref(),
+                if p.require_distinct_model { 1_i64 } else { 0_i64 },
+                now_ms,
+            ],
+        )?;
+        self.get_delegation_verification(&verification_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("verification '{verification_id}'")))
+    }
+
+    /// Binds the review delegation and review child thread onto a `pending` verification row.
+    pub fn bind_verification_review_delegation(
+        &mut self,
+        verification_id: &str,
+        review_delegation_id: &str,
+        review_thread_id: &str,
+        actual_review_model: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE delegation_verifications
+             SET review_delegation_id = ?1,
+                 review_thread_id = ?2,
+                 actual_review_model = COALESCE(?3, actual_review_model),
+                 updated_at_ms = ?4
+             WHERE verification_id = ?5",
+            params![
+                review_delegation_id,
+                review_thread_id,
+                actual_review_model,
+                now_ms,
+                verification_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates `actual_review_model` on any pending verification owned by `review_thread_id` once
+    /// the review Codex session confirms its live model.
+    pub fn record_verification_actual_review_model(
+        &mut self,
+        review_thread_id: &str,
+        actual_review_model: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let model = actual_review_model.trim();
+        if model.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE delegation_verifications
+             SET actual_review_model = ?1, updated_at_ms = ?2
+             WHERE review_thread_id = ?3
+               AND verdict_status = 'pending'
+               AND verdict_finalized_at_ms IS NULL",
+            params![model, now_ms, review_thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Phase 2 (`R3-P1-05`, `R4-P1-04`): Records an in-flight candidate verdict submitted by the
+    /// authenticated `review_thread_id` during its active review turn.
+    ///
+    /// Hard invariants:
+    /// - NEVER writes irreversible `verdict_status = 'passed'` or `verdict_finalized_at_ms`!
+    /// - Rejects self-approval by `execution_thread_id` or any unrelated thread (403).
+    /// - Rejects if already finalized (409), candidate already frozen (409), or tripwire fired (409).
+    pub fn submit_review_candidate_verdict(
+        &mut self,
+        p: &SubmitCandidateVerdictParams,
+        now_ms: i64,
+    ) -> Result<DelegationVerificationRecord, (u16, &'static str, String)> {
+        let status_norm = p.status.trim().to_ascii_lowercase();
+        if status_norm != "passed" && status_norm != "failed" {
+            return Err((
+                400,
+                "invalid_verdict_status",
+                "候选裁决 status 仅允许 'passed' 或 'failed'".to_string(),
+            ));
+        }
+        let summary_clean = p.summary.trim();
+        if summary_clean.is_empty() {
+            return Err((
+                400,
+                "empty_verdict_summary",
+                "候选裁决 summary 不能为空".to_string(),
+            ));
+        }
+        ensure_no_managed_secret(summary_clean, SecretSurface::DelegationBrief)
+            .map_err(|err| (400, "secret_blocked", err.to_string()))?;
+        if let Some(ref ev) = p.evidence_json {
+            ensure_no_managed_secret(ev, SecretSurface::DelegationBrief)
+                .map_err(|err| (400, "secret_blocked", err.to_string()))?;
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let existing = read_delegation_verification_in_conn(&tx, &p.verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    404,
+                    "verification_not_found",
+                    format!("验收记录 '{}' 不存在", p.verification_id),
+                )
+            })?;
+
+        if existing.verdict_finalized_at_ms.is_some() || existing.verdict_status != "pending" {
+            return Err((
+                409,
+                "verdict_already_finalized",
+                format!(
+                    "验收记录 '{}' 已不可逆终裁为 '{}'，禁止覆盖",
+                    existing.verification_id, existing.verdict_status
+                ),
+            ));
+        }
+        if existing.tripwire_reason.is_some() {
+            return Err((
+                409,
+                "review_tripwire_triggered",
+                "验收回合已触发隔离熔断，禁止提交候选裁决".to_string(),
+            ));
+        }
+        if existing.candidate_frozen_at_ms.is_some() {
+            return Err((
+                409,
+                "candidate_already_frozen",
+                "验收回合已结束并冻结候选裁决，禁止在终裁阶段迟到修改".to_string(),
+            ));
+        }
+        if existing.execution_thread_id == p.caller_thread_id {
+            return Err((
+                403,
+                "self_approval_forbidden",
+                "执行会话禁止自我验收批准".to_string(),
+            ));
+        }
+        if existing.review_thread_id.as_deref() != Some(p.caller_thread_id.as_str()) {
+            return Err((
+                403,
+                "review_caller_mismatch",
+                "仅绑定的独立只读验收会话可提交候选裁决".to_string(),
+            ));
+        }
+
+        let submitted_by = format!("review_thread:{}", p.caller_thread_id);
+        tx.execute(
+            "UPDATE delegation_verifications
+             SET candidate_verdict_status = ?1,
+                 candidate_verdict_summary = ?2,
+                 candidate_verdict_evidence_json = ?3,
+                 candidate_submitted_by = ?4,
+                 candidate_submitted_at_ms = ?5,
+                 candidate_review_turn_id = ?6,
+                 candidate_review_connection_gen = ?7,
+                 updated_at_ms = ?5
+             WHERE verification_id = ?8
+               AND verdict_status = 'pending'
+               AND verdict_finalized_at_ms IS NULL
+               AND candidate_frozen_at_ms IS NULL
+               AND tripwire_reason IS NULL",
+            params![
+                &status_norm,
+                summary_clean,
+                p.evidence_json.as_deref(),
+                &submitted_by,
+                now_ms,
+                p.review_turn_id.as_deref(),
+                p.review_connection_gen,
+                &p.verification_id,
+            ],
+        )
+        .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let updated = read_delegation_verification_in_conn(&tx, &p.verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "verification_not_found", "verification missing".into()))?;
+        tx.commit()
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// R4-P1-04 freeze point on clean review `TurnCompleted`:
+    /// - If a candidate was submitted during this review turn, atomically stamps
+    ///   `candidate_frozen_at_ms = now_ms` (blocking any late post-turn overwrites while the
+    ///   background `end_fingerprint` runs) and returns `Ok(Some(rec))` (still `pending`, ready for
+    ///   Phase 3 `end_fingerprint`).
+    /// - If NO candidate was submitted (or turn/conn_gen mismatched), IMMEDIATELY finalizes the
+    ///   verification as irreversible `unchecked` so it never hangs in `pending`!
+    pub fn freeze_review_candidate_at_turn_end(
+        &mut self,
+        review_thread_id: &str,
+        turn_id: Option<&str>,
+        connection_gen: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rec) = find_pending_verification_for_review_thread_in_conn(&tx, review_thread_id)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let has_matching_candidate = rec.candidate_verdict_status.is_some()
+            && rec.tripwire_reason.is_none()
+            && (rec.candidate_review_turn_id.is_none()
+                || turn_id.is_none()
+                || rec.candidate_review_turn_id.as_deref() == turn_id)
+            && (rec.candidate_review_connection_gen.is_none()
+                || connection_gen.is_none()
+                || rec.candidate_review_connection_gen == connection_gen);
+
+        if has_matching_candidate {
+            tx.execute(
+                "UPDATE delegation_verifications
+                 SET candidate_frozen_at_ms = COALESCE(candidate_frozen_at_ms, ?1),
+                     updated_at_ms = ?1
+                 WHERE verification_id = ?2
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![now_ms, &rec.verification_id],
+            )?;
+        } else {
+            let reason = if rec.tripwire_reason.is_some() {
+                format!(
+                    "验收回合触发隔离熔断（{}），已终裁为 unchecked",
+                    rec.tripwire_reason.as_deref().unwrap_or("tripwire")
+                )
+            } else {
+                "验收回合正常结束但未提交有效候选裁决，已终裁为 unchecked".to_string()
+            };
+            tx.execute(
+                "UPDATE delegation_verifications
+                 SET verdict_status = 'unchecked',
+                     verdict_summary = ?1,
+                     verdict_submitted_by = 'system_host',
+                     verdict_finalized_at_ms = ?2,
+                     updated_at_ms = ?2
+                 WHERE verification_id = ?3
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![&reason, now_ms, &rec.verification_id],
+            )?;
+        }
+        let updated = read_delegation_verification_in_conn(&tx, &rec.verification_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Runtime tripwire handler (`R3-P0-01`): records `tripwire_reason` AND immediately finalizes
+    /// any pending verification for `review_thread_id` as irreversible `unchecked` (invalidating
+    /// any prior Phase 2 candidate `passed`).
+    pub fn record_verification_tripwire_and_finalize_unchecked(
+        &mut self,
+        review_thread_id: &str,
+        tripwire_reason: &str,
+        now_ms: i64,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rec) = find_pending_verification_for_review_thread_in_conn(&tx, review_thread_id)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let summary = format!("只读验收触发隔离熔断（{tripwire_reason}），已强制终裁为 unchecked");
+        tx.execute(
+            "UPDATE delegation_verifications
+             SET tripwire_reason = COALESCE(tripwire_reason, ?1),
+                 verdict_status = 'unchecked',
+                 verdict_summary = ?2,
+                 verdict_submitted_by = 'system_tripwire',
+                 verdict_finalized_at_ms = ?3,
+                 updated_at_ms = ?3
+             WHERE verification_id = ?4
+               AND verdict_status = 'pending'
+               AND verdict_finalized_at_ms IS NULL",
+            params![tripwire_reason, &summary, now_ms, &rec.verification_id],
+        )?;
+        let updated = read_delegation_verification_in_conn(&tx, &rec.verification_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Finalizes a pending verification for `review_thread_id` as `unchecked` (used when the review
+    /// turn errors, cancels, or disconnects before clean completion).
+    pub fn finalize_pending_verification_unchecked_for_review_thread(
+        &mut self,
+        review_thread_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(rec) = find_pending_verification_for_review_thread_in_conn(&tx, review_thread_id)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE delegation_verifications
+             SET verdict_status = 'unchecked',
+                 verdict_summary = ?1,
+                 verdict_submitted_by = 'system_host',
+                 verdict_finalized_at_ms = ?2,
+                 updated_at_ms = ?2
+             WHERE verification_id = ?3
+               AND verdict_status = 'pending'
+               AND verdict_finalized_at_ms IS NULL",
+            params![reason, now_ms, &rec.verification_id],
+        )?;
+        let updated = read_delegation_verification_in_conn(&tx, &rec.verification_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Phase 3 atomic finalization (`R3-P1-05`, `R4-P1-04`): evaluates all 7 contract invariants
+    /// inside a single `IMMEDIATE` transaction and transitions `pending -> {passed|failed|stale|unchecked}`
+    /// irreversibly (`WHERE verification_id = ? AND verdict_status = 'pending' AND verdict_finalized_at_ms IS NULL`).
+    pub fn finalize_verification_with_end_fingerprint(
+        &mut self,
+        p: &FinalizeVerificationParams,
+        now_ms: i64,
+    ) -> Result<DelegationVerificationRecord, (u16, &'static str, String)> {
+        // Pre-read execution result & later-turn checks outside the write lock (same connection,
+        // re-verified inside IMMEDIATE tx).
+        let existing_pre = self
+            .get_delegation_verification(&p.verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    404,
+                    "verification_not_found",
+                    format!("验收记录 '{}' 不存在", p.verification_id),
+                )
+            })?;
+        let cursor_result = self
+            .read_thread_result_at_cursor(
+                &existing_pre.execution_thread_id,
+                existing_pre.execution_result_cursor_seq,
+                &existing_pre.execution_result_item_id,
+            )
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let has_later_turns = self
+            .has_later_execution_turns_or_delegations(
+                &existing_pre.execution_thread_id,
+                existing_pre.execution_result_cursor_seq,
+                &existing_pre.execution_delegation_id,
+            )
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let rec = read_delegation_verification_in_conn(&tx, &p.verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    404,
+                    "verification_not_found",
+                    format!("验收记录 '{}' 不存在", p.verification_id),
+                )
+            })?;
+
+        // Invariant 1: Must still be `pending` and not finalized.
+        if rec.verdict_finalized_at_ms.is_some() || rec.verdict_status != "pending" {
+            return Err((
+                409,
+                "verdict_already_finalized",
+                format!(
+                    "验收记录 '{}' 已不可逆终裁为 '{}'",
+                    rec.verification_id, rec.verdict_status
+                ),
+            ));
+        }
+
+        // Gather review delegation `read_only_enforced` + actual models + execution delegation phase +
+        // execution thread status + current requirements revision + brief digest inside tx.
+        let (ro_enforced, review_actual_model_db): (bool, Option<String>) =
+            if let Some(ref rev_del_id) = rec.review_delegation_id {
+                tx.query_row(
+                    "SELECT read_only_enforced, actual_model_id FROM delegation_requests WHERE id = ?1",
+                    params![rev_del_id],
+                    |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(|e| (500, "storage_error", e.to_string()))?
+                .unwrap_or((false, None))
+            } else {
+                (false, None)
+            };
+
+        let (exec_phase, exec_actual_model_db): (String, Option<String>) = tx
             .query_row(
-                "SELECT
-                    brief_id, workspace_id, owner_thread_id, bound_delegation_id, child_thread_id,
-                    route_kind, revision, title, content, acceptance_criteria_json,
-                    content_sha256, revoked_at_ms, created_at_ms, updated_at_ms
-                 FROM delegation_briefs
-                 WHERE brief_id = ?1",
-                params![brief_id],
-                |row| {
-                    let criteria_json: String = row.get(9)?;
-                    let acceptance_criteria: Vec<String> =
-                        serde_json::from_str(&criteria_json).unwrap_or_default();
-                    Ok(DelegationBriefRecord {
-                        brief_id: row.get(0)?,
-                        workspace_id: row.get(1)?,
-                        owner_thread_id: row.get(2)?,
-                        bound_delegation_id: row.get(3)?,
-                        child_thread_id: row.get(4)?,
-                        route_kind: row.get(5)?,
-                        revision: row.get(6)?,
-                        title: row.get(7)?,
-                        content: row.get(8)?,
-                        acceptance_criteria,
-                        content_sha256: row.get(10)?,
-                        revoked_at_ms: row.get(11)?,
-                        created_at_ms: row.get(12)?,
-                        updated_at_ms: row.get(13)?,
-                    })
-                },
+                "SELECT phase, actual_model_id FROM delegation_requests WHERE id = ?1",
+                params![&rec.execution_delegation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(StoreError::from)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .unwrap_or_else(|| ("unknown".to_string(), None));
+
+        let exec_thread_status: String = tx
+            .query_row(
+                "SELECT status_kind FROM threads WHERE id = ?1",
+                params![&rec.execution_thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .unwrap_or_else(|| "missing".to_string());
+
+        let current_req_rev: i64 = tx
+            .query_row(
+                "SELECT thread_facts_revision FROM thread_context_states WHERE thread_id = ?1",
+                params![&rec.execution_thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .unwrap_or(0);
+
+        let current_brief_state: Option<(String, Option<i64>)> =
+            if let Some(ref bid) = rec.brief_id {
+                tx.query_row(
+                    "SELECT content_sha256, revoked_at_ms FROM delegation_briefs WHERE brief_id = ?1",
+                    params![bid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| (500, "storage_error", e.to_string()))?
+            } else {
+                None
+            };
+
+        let expected_submitter = rec
+            .review_thread_id
+            .as_deref()
+            .map(|tid| format!("review_thread:{tid}"));
+
+        let actual_exec_model = rec
+            .actual_execution_model
+            .clone()
+            .or(exec_actual_model_db);
+        let actual_rev_model = rec
+            .actual_review_model
+            .clone()
+            .or(review_actual_model_db);
+
+        // Evaluate invariants 2..7 deterministically:
+        let (final_status, final_summary): (&'static str, String) = if rec.tripwire_reason.is_some()
+        {
+            (
+                "unchecked",
+                format!(
+                    "触发只读隔离熔断（{}），终裁 unchecked",
+                    rec.tripwire_reason.as_deref().unwrap_or("tripwire")
+                ),
+            )
+        } else if !ro_enforced {
+            (
+                "unchecked",
+                "验收会话未获得可验证的强只读沙箱确认（read_only_enforced=0），终裁 unchecked"
+                    .to_string(),
+            )
+        } else if rec.candidate_verdict_status.is_none()
+            || rec.candidate_submitted_by.as_deref() != expected_submitter.as_deref()
+            || (p.expected_frozen_turn_id.is_some()
+                && rec.candidate_review_turn_id.is_some()
+                && rec.candidate_review_turn_id != p.expected_frozen_turn_id)
+            || (p.expected_frozen_connection_gen.is_some()
+                && rec.candidate_review_connection_gen.is_some()
+                && rec.candidate_review_connection_gen != p.expected_frozen_connection_gen)
+        {
+            (
+                "unchecked",
+                "缺少由绑定验收会话在当前回合提交的有效候选裁决，终裁 unchecked".to_string(),
+            )
+        } else if exec_phase != "succeeded"
+            || exec_thread_status == "running"
+            || has_later_turns
+            || cursor_result
+                .as_ref()
+                .is_none_or(|(_, sha)| sha != &rec.execution_result_sha256)
+        {
+            (
+                "stale",
+                "执行委派结果已漂移或被同线程后续执行回合覆盖，验收结果已失效（stale）".to_string(),
+            )
+        } else if current_req_rev != rec.requirements_revision
+            || (rec.brief_id.is_some()
+                && current_brief_state.as_ref().is_none_or(|(sha, revoked)| {
+                    revoked.is_some() || rec.brief_digest.as_deref() != Some(sha.as_str())
+                }))
+        {
+            (
+                "stale",
+                "需求必留事实或任务简报在验收期间发生变更/撤销，验收结果已失效（stale）".to_string(),
+            )
+        } else {
+            match &p.end_workspace_fingerprint {
+                Err(fp_err) => (
+                    "unchecked",
+                    format!("结束工作区指纹采集失败（{fp_err}），无法证明验收期间工作区未被修改，终裁 unchecked"),
+                ),
+                Ok(end_fp) if end_fp != &rec.workspace_content_fingerprint => (
+                    "stale",
+                    "验收期间工作区内容指纹发生变化（文件被修改或新增），验收结果已失效（stale）"
+                        .to_string(),
+                ),
+                Ok(_) => {
+                    let cand = rec
+                        .candidate_verdict_status
+                        .as_deref()
+                        .unwrap_or("unchecked");
+                    if cand == "passed" && rec.require_distinct_model {
+                        match (actual_exec_model.as_deref(), actual_rev_model.as_deref()) {
+                            (Some(em), Some(rm))
+                                if !em.trim().is_empty()
+                                    && !rm.trim().is_empty()
+                                    && !em.trim().eq_ignore_ascii_case(rm.trim()) =>
+                            {
+                                (
+                                    "passed",
+                                    rec.candidate_verdict_summary
+                                        .clone()
+                                        .unwrap_or_else(|| "独立只读验收通过".to_string()),
+                                )
+                            }
+                            (Some(em), Some(rm))
+                                if !em.trim().is_empty() && em.trim().eq_ignore_ascii_case(rm.trim()) =>
+                            {
+                                (
+                                    "unchecked",
+                                    format!(
+                                        "已开启「要求与执行不同模型」，但实际执行模型与验收模型均为 '{em}'，已拒绝通过并终裁 unchecked"
+                                    ),
+                                )
+                            }
+                            _ => (
+                                "unchecked",
+                                "已开启「要求与执行不同模型」，但缺少实际执行/验收模型信息，无法证明模型独立性，终裁 unchecked"
+                                    .to_string(),
+                            ),
+                        }
+                    } else if cand == "passed" {
+                        (
+                            "passed",
+                            rec.candidate_verdict_summary
+                                .clone()
+                                .unwrap_or_else(|| "独立只读验收通过".to_string()),
+                        )
+                    } else {
+                        (
+                            "failed",
+                            rec.candidate_verdict_summary
+                                .clone()
+                                .unwrap_or_else(|| "独立只读验收未通过".to_string()),
+                        )
+                    }
+                }
+            }
+        };
+
+        let final_submitter = rec
+            .candidate_submitted_by
+            .as_deref()
+            .unwrap_or("system_host");
+        let changed = tx
+            .execute(
+                "UPDATE delegation_verifications
+                 SET verdict_status = ?1,
+                     verdict_summary = ?2,
+                     verdict_evidence_json = candidate_verdict_evidence_json,
+                     verdict_submitted_by = ?3,
+                     verdict_finalized_at_ms = ?4,
+                     actual_execution_model = COALESCE(?5, actual_execution_model),
+                     actual_review_model = COALESCE(?6, actual_review_model),
+                     updated_at_ms = ?4
+                 WHERE verification_id = ?7
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![
+                    final_status,
+                    &final_summary,
+                    final_submitter,
+                    now_ms,
+                    actual_exec_model.as_deref(),
+                    actual_rev_model.as_deref(),
+                    &p.verification_id,
+                ],
+            )
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        if changed == 0 {
+            return Err((
+                409,
+                "verdict_already_finalized",
+                format!("验收记录 '{}' 已被并发终裁", p.verification_id),
+            ));
+        }
+        let updated = read_delegation_verification_in_conn(&tx, &p.verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "verification_not_found", "verification missing".into()))?;
+        tx.commit()
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// Human operator explicit finalization for `Manual` review or direct operator sign-off.
+    pub fn finalize_verification_by_human_operator(
+        &mut self,
+        verification_id: &str,
+        status: &str,
+        summary: &str,
+        evidence_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<DelegationVerificationRecord, (u16, &'static str, String)> {
+        let st = status.trim().to_ascii_lowercase();
+        if st != "passed" && st != "failed" {
+            return Err((
+                400,
+                "invalid_verdict_status",
+                "人工终裁 status 仅允许 'passed' 或 'failed'".to_string(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        let changed = tx
+            .execute(
+                "UPDATE delegation_verifications
+                 SET verdict_status = ?1,
+                     verdict_summary = ?2,
+                     verdict_evidence_json = ?3,
+                     verdict_submitted_by = 'human_operator',
+                     verdict_finalized_at_ms = ?4,
+                     updated_at_ms = ?4
+                 WHERE verification_id = ?5
+                   AND verdict_status = 'pending'
+                   AND verdict_finalized_at_ms IS NULL",
+                params![&st, summary.trim(), evidence_json, now_ms, verification_id],
+            )
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        if changed == 0 {
+            return Err((
+                409,
+                "verdict_already_finalized",
+                format!("验收记录 '{verification_id}' 不存在或已终裁"),
+            ));
+        }
+        let updated = read_delegation_verification_in_conn(&tx, verification_id)
+            .map_err(|e| (500, "storage_error", e.to_string()))?
+            .ok_or_else(|| (404, "verification_not_found", "verification missing".into()))?;
+        tx.commit()
+            .map_err(|e| (500, "storage_error", e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// Reads one `delegation_verifications` row by `verification_id`.
+    pub fn get_delegation_verification(
+        &self,
+        verification_id: &str,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        read_delegation_verification_in_conn(&self.conn, verification_id)
+    }
+
+    /// Finds the active `pending` verification row owned by `review_thread_id`, if any.
+    pub fn get_pending_verification_for_review_thread(
+        &self,
+        review_thread_id: &str,
+    ) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+        find_pending_verification_for_review_thread_in_conn(&self.conn, review_thread_id)
+    }
+
+    /// Lists verification records associated with an `execution_delegation_id`.
+    pub fn list_verifications_for_execution_delegation(
+        &self,
+        execution_delegation_id: &str,
+    ) -> Result<Vec<DelegationVerificationRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                verification_id, execution_delegation_id, execution_thread_id,
+                execution_cwd, execution_worktree_branch,
+                execution_result_cursor_seq, execution_result_item_id, execution_result_sha256,
+                execution_turn_ref, requirements_revision, brief_id, brief_digest,
+                workspace_content_fingerprint, review_delegation_id, review_thread_id,
+                actual_execution_model, actual_review_model, require_distinct_model,
+                candidate_verdict_status, candidate_verdict_summary, candidate_verdict_evidence_json,
+                candidate_submitted_by, candidate_submitted_at_ms,
+                candidate_review_turn_id, candidate_review_connection_gen, candidate_frozen_at_ms,
+                tripwire_reason, verdict_status, verdict_summary, verdict_evidence_json,
+                verdict_submitted_by, verdict_finalized_at_ms, created_at_ms, updated_at_ms
+             FROM delegation_verifications
+             WHERE execution_delegation_id = ?1
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![execution_delegation_id], read_verification_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Lists `(thread_id, harness, native_session_id)` for every thread belonging to `project_id`.
@@ -2891,6 +3816,141 @@ impl WorkbenchDb {
         }
         Ok(out)
     }
+}
+
+fn read_delegation_brief_in_conn(
+    conn: &Connection,
+    brief_id: &str,
+) -> Result<Option<DelegationBriefRecord>, StoreError> {
+    conn.query_row(
+        "SELECT
+            brief_id, workspace_id, owner_thread_id, bound_delegation_id, child_thread_id,
+            route_kind, revision, title, content, acceptance_criteria_json,
+            content_sha256, revoked_at_ms, created_at_ms, updated_at_ms
+         FROM delegation_briefs
+         WHERE brief_id = ?1",
+        params![brief_id],
+        |row| {
+            let criteria_json: String = row.get(9)?;
+            let acceptance_criteria: Vec<String> =
+                serde_json::from_str(&criteria_json).unwrap_or_default();
+            Ok(DelegationBriefRecord {
+                brief_id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                owner_thread_id: row.get(2)?,
+                bound_delegation_id: row.get(3)?,
+                child_thread_id: row.get(4)?,
+                route_kind: row.get(5)?,
+                revision: row.get(6)?,
+                title: row.get(7)?,
+                content: row.get(8)?,
+                acceptance_criteria,
+                content_sha256: row.get(10)?,
+                revoked_at_ms: row.get(11)?,
+                created_at_ms: row.get(12)?,
+                updated_at_ms: row.get(13)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn read_verification_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<DelegationVerificationRecord> {
+    Ok(DelegationVerificationRecord {
+        verification_id: row.get(0)?,
+        execution_delegation_id: row.get(1)?,
+        execution_thread_id: row.get(2)?,
+        execution_cwd: row.get(3)?,
+        execution_worktree_branch: row.get(4)?,
+        execution_result_cursor_seq: row.get(5)?,
+        execution_result_item_id: row.get(6)?,
+        execution_result_sha256: row.get(7)?,
+        execution_turn_ref: row.get(8)?,
+        requirements_revision: row.get(9)?,
+        brief_id: row.get(10)?,
+        brief_digest: row.get(11)?,
+        workspace_content_fingerprint: row.get(12)?,
+        review_delegation_id: row.get(13)?,
+        review_thread_id: row.get(14)?,
+        actual_execution_model: row.get(15)?,
+        actual_review_model: row.get(16)?,
+        require_distinct_model: row.get::<_, i64>(17)? != 0,
+        candidate_verdict_status: row.get(18)?,
+        candidate_verdict_summary: row.get(19)?,
+        candidate_verdict_evidence_json: row.get(20)?,
+        candidate_submitted_by: row.get(21)?,
+        candidate_submitted_at_ms: row.get(22)?,
+        candidate_review_turn_id: row.get(23)?,
+        candidate_review_connection_gen: row.get(24)?,
+        candidate_frozen_at_ms: row.get(25)?,
+        tripwire_reason: row.get(26)?,
+        verdict_status: row.get(27)?,
+        verdict_summary: row.get(28)?,
+        verdict_evidence_json: row.get(29)?,
+        verdict_submitted_by: row.get(30)?,
+        verdict_finalized_at_ms: row.get(31)?,
+        created_at_ms: row.get(32)?,
+        updated_at_ms: row.get(33)?,
+    })
+}
+
+fn read_delegation_verification_in_conn(
+    conn: &Connection,
+    verification_id: &str,
+) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+    conn.query_row(
+        "SELECT
+            verification_id, execution_delegation_id, execution_thread_id,
+            execution_cwd, execution_worktree_branch,
+            execution_result_cursor_seq, execution_result_item_id, execution_result_sha256,
+            execution_turn_ref, requirements_revision, brief_id, brief_digest,
+            workspace_content_fingerprint, review_delegation_id, review_thread_id,
+            actual_execution_model, actual_review_model, require_distinct_model,
+            candidate_verdict_status, candidate_verdict_summary, candidate_verdict_evidence_json,
+            candidate_submitted_by, candidate_submitted_at_ms,
+            candidate_review_turn_id, candidate_review_connection_gen, candidate_frozen_at_ms,
+            tripwire_reason, verdict_status, verdict_summary, verdict_evidence_json,
+            verdict_submitted_by, verdict_finalized_at_ms, created_at_ms, updated_at_ms
+         FROM delegation_verifications
+         WHERE verification_id = ?1",
+        params![verification_id],
+        read_verification_row,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn find_pending_verification_for_review_thread_in_conn(
+    conn: &Connection,
+    review_thread_id: &str,
+) -> Result<Option<DelegationVerificationRecord>, StoreError> {
+    conn.query_row(
+        "SELECT
+            verification_id, execution_delegation_id, execution_thread_id,
+            execution_cwd, execution_worktree_branch,
+            execution_result_cursor_seq, execution_result_item_id, execution_result_sha256,
+            execution_turn_ref, requirements_revision, brief_id, brief_digest,
+            workspace_content_fingerprint, review_delegation_id, review_thread_id,
+            actual_execution_model, actual_review_model, require_distinct_model,
+            candidate_verdict_status, candidate_verdict_summary, candidate_verdict_evidence_json,
+            candidate_submitted_by, candidate_submitted_at_ms,
+            candidate_review_turn_id, candidate_review_connection_gen, candidate_frozen_at_ms,
+            tripwire_reason, verdict_status, verdict_summary, verdict_evidence_json,
+            verdict_submitted_by, verdict_finalized_at_ms, created_at_ms, updated_at_ms
+         FROM delegation_verifications
+         WHERE review_thread_id = ?1
+           AND verdict_status = 'pending'
+           AND verdict_finalized_at_ms IS NULL
+         ORDER BY created_at_ms DESC
+         LIMIT 1",
+        params![review_thread_id],
+        read_verification_row,
+    )
+    .optional()
+    .map_err(StoreError::from)
 }
 
 fn read_fact_receipt_in_conn(

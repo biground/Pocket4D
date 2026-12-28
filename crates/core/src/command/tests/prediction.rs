@@ -1213,6 +1213,7 @@ fn codex_replays_only_new_turn_when_completion_precedes_start_result() {
             launch
         };
         let reply = |launch, turn: &str| WorkerAsyncResult::CodexTurnStarted {
+            client_role: CodexClientRole::Standard,
             thread: thread.clone(),
             native_tid: "native".into(),
             content: turn.into(),

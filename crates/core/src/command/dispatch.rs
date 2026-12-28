@@ -66,7 +66,8 @@ impl CoreWorker {
             .filter(|m| !m.is_empty())
             .or_else(|| submitted_thread.model_id.clone());
         let effective_thinking_level = thinking_level.or(submitted_thread.thinking_level);
-        if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
+        let codex_role = self.codex_role_for_thread(&submitted_thread.id);
+        if effective_harness == HarnessKind::Codex && self.has_codex_factory_for_role(codex_role) {
             let queued_prompt = QueuedCodexPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
@@ -317,15 +318,20 @@ impl CoreWorker {
             .resolve_interaction(&thread_id, &interaction_id, action, now)
         {
             Ok(Some((updated_thread, resolution))) => {
-                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
-                    && let Some(ref client) = self.codex_client
-                {
-                    let reply = pending.request.build_response(&resolution);
-                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
-                        self.emit(CoreEvent::Error {
-                            operation: op.to_string(),
-                            message: format!("写回 Codex 双向请求响应失败：{}", err.message),
-                        });
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id) {
+                    let role = self
+                        .context_runtime
+                        .pending_server_request_roles
+                        .remove(&interaction_id)
+                        .unwrap_or(CodexClientRole::Standard);
+                    if let Some(client) = self.codex_client_for_role(role) {
+                        let reply = pending.request.build_response(&resolution);
+                        if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("写回 Codex 双向请求响应失败：{}", err.message),
+                            });
+                        }
                     }
                 }
                 if let Some(pending) = self.pending_pi_interactions.remove(&interaction_id) {
@@ -373,10 +379,15 @@ impl CoreWorker {
             }
             Ok(None) => {
                 // Already resolved or settled; ensure no stale pending slot remains and never send twice.
-                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
-                    && let Some(ref client) = self.codex_client
-                {
-                    client.cancel_pending_server_request(&pending.request_key);
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id) {
+                    let role = self
+                        .context_runtime
+                        .pending_server_request_roles
+                        .remove(&interaction_id)
+                        .unwrap_or(CodexClientRole::Standard);
+                    if let Some(client) = self.codex_client_for_role(role) {
+                        client.cancel_pending_server_request(&pending.request_key);
+                    }
                 }
                 let _ = self.pending_pi_interactions.remove(&interaction_id);
                 let _ = self.pending_agy_interactions.remove(&interaction_id);
@@ -1339,6 +1350,15 @@ impl CoreWorker {
                             "当前会话 Harness 为 {}，仅本地 Codex 会话支持此权限模式切换",
                             thread.harness.label()
                         ),
+                    });
+                    return;
+                }
+                if self.codex_role_for_thread(&thread.id) == CodexClientRole::ReadOnlyReview
+                    && normalized_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT
+                {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式".to_string(),
                     });
                     return;
                 }

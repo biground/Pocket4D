@@ -70,7 +70,15 @@ impl CoreWorker {
         turn_id: &str,
         watchdog: bool,
     ) -> Result<(), String> {
-        let client = self.codex_client.as_ref().ok_or("Codex 未连接")?;
+        let role = self
+            .context_runtime
+            .active_turn_roles
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.codex_role_for_thread(id));
+        let client = self
+            .codex_client_for_role(role)
+            .ok_or("Codex 未连接")?;
         let generation = client.connection_generation();
         let reply = client
             .enqueue_interrupt(native_id, turn_id)
@@ -86,6 +94,7 @@ impl CoreWorker {
             thread_id: id.to_owned(),
             turn_id: turn_id.to_owned(),
             generation,
+            client_role: role,
             watchdog,
             deadline: Instant::now() + Duration::from_secs(if watchdog { 2 } else { 10 }),
             reply,
@@ -106,8 +115,7 @@ impl CoreWorker {
             }
             let pending = self.pending_codex_interrupts.swap_remove(i);
             if self
-                .codex_client
-                .as_ref()
+                .codex_client_for_role(pending.client_role)
                 .is_none_or(|c| c.connection_generation() != pending.generation)
             {
                 continue;
@@ -168,6 +176,11 @@ impl CoreWorker {
         &self,
         thread: &ThreadSummary,
     ) -> crate::model::CodexPermissionPolicy {
+        if self.codex_role_for_thread(&thread.id) == CodexClientRole::ReadOnlyReview {
+            return crate::model::codex_permission_policy(Some(
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+            ));
+        }
         let mode = self
             .db
             .get_thread_permission_mode(&thread.id)
@@ -188,7 +201,26 @@ impl CoreWorker {
         prediction: Option<PredictionRequest>,
     ) {
         self.cancel_prediction(&thread.id);
-        if self.codex_factory.is_none() {
+        let client_role = self.codex_role_for_thread(&thread.id);
+        if !self.has_codex_factory_for_role(client_role) {
+            if client_role == CodexClientRole::ReadOnlyReview {
+                let reason =
+                    "readonly_isolation_unverified: 独立只读验收 Codex 客户端未配置（禁止回落普通客户端）";
+                let now = unix_epoch_ms();
+                let _ = self
+                    .db
+                    .finalize_pending_verification_unchecked_for_review_thread(
+                        &thread.id, reason, now,
+                    );
+                self.finalize_local_preflight_failure(
+                    thread,
+                    None,
+                    "CodexSubmitPrompt",
+                    reason,
+                    true,
+                    now,
+                );
+            }
             return;
         }
         self.prune_finished_dispatch_workers();
@@ -351,7 +383,10 @@ impl CoreWorker {
                     return;
                 }
             };
-            let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
+            let rpc = match self
+                .ensure_codex_client_for_role(client_role)
+                .and_then(CodexClient::rpc_handle)
+            {
                 Ok(rpc) => rpc,
                 Err(err) => {
                     if is_transport_disconnect_error(&err) {
@@ -380,6 +415,7 @@ impl CoreWorker {
                 .spawn(move || {
                     let res = rpc.turn_steer(&native_tid, &expected_turn_id, input_items);
                     let _ = result_tx.send(WorkerAsyncResult::CodexTurnSteered {
+                        client_role,
                         thread: thread_owned,
                         native_tid,
                         expected_turn_id,
@@ -415,9 +451,30 @@ impl CoreWorker {
             return;
         }
 
-        let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
+        let rpc = match self
+            .ensure_codex_client_for_role(client_role)
+            .and_then(CodexClient::rpc_handle)
+        {
             Ok(rpc) => rpc,
             Err(err) => {
+                if client_role == CodexClientRole::ReadOnlyReview {
+                    let _ = self
+                        .db
+                        .finalize_pending_verification_unchecked_for_review_thread(
+                            &thread.id,
+                            &err.message,
+                            now,
+                        );
+                    self.finalize_local_preflight_failure(
+                        thread,
+                        None,
+                        "CodexSubmitPrompt",
+                        &err.message,
+                        true,
+                        now,
+                    );
+                    return;
+                }
                 self.handle_codex_dispatch_error(
                     thread,
                     content,
@@ -481,14 +538,28 @@ impl CoreWorker {
         } else {
             thread.native_session_id.clone()
         };
-        let already_attached = existing_native
-            .as_ref()
-            .is_some_and(|id| self.attached_native_threads.contains(id));
+        let rpc_gen = rpc.connection_generation();
+        let already_attached = existing_native.as_ref().is_some_and(|id| {
+            let meta_ok = self
+                .context_runtime
+                .attached_native_thread_meta
+                .get(id)
+                .is_some_and(|&(r, g)| r == client_role && g == rpc_gen);
+            let legacy_ok = client_role == CodexClientRole::Standard
+                && self.attached_native_threads.contains(id);
+            let readonly_ok = client_role != CodexClientRole::ReadOnlyReview
+                || self
+                    .context_runtime
+                    .verified_strict_readonly_threads
+                    .contains(&(id.clone(), rpc_gen));
+            (meta_ok || legacy_ok) && readonly_ok
+        });
 
         let effective_content = content.to_string();
 
         if already_attached && let Some(native_tid) = existing_native {
             self.spawn_codex_turn_start(
+                client_role,
                 rpc,
                 thread.clone(),
                 native_tid,
@@ -524,10 +595,7 @@ impl CoreWorker {
                     Some(prefix_rec.content)
                 }
                 Err(reason) => {
-                    let live_gen = self
-                        .codex_client
-                        .as_ref()
-                        .map_or(0, CodexClient::connection_generation);
+                    let live_gen = self.live_generation_for_role(client_role);
                     self.pending_turn_launches
                         .complete(&thread.id, launch, live_gen);
                     self.finalize_local_preflight_failure(
@@ -654,27 +722,38 @@ impl CoreWorker {
                                 cold_resume_info: Some((resumed.thread_id, latency_ms)),
                                 newly_started: false,
                                 reported_permission_mode: resumed.reported_permission_mode,
+                                reported_permissions: resumed.reported_permissions,
+                                reported_model: resumed.model,
                             }
                         })
                     }
-                    None => rpc
-                        .thread_start(&ThreadStartRequest {
+                    None => {
+                        let tools = if client_role == CodexClientRole::ReadOnlyReview {
+                            readonly_review_dynamic_tools()
+                        } else {
+                            default_workbench_dynamic_tools()
+                        };
+                        rpc.thread_start(&ThreadStartRequest {
                             cwd: cwd_for_rpc,
                             model: model_for_rpc,
                             approval_policy,
                             approvals_reviewer,
                             sandbox,
                             developer_instructions: frozen_developer_instructions,
-                            dynamic_tools: default_workbench_dynamic_tools(),
+                            dynamic_tools: tools,
                         })
                         .map(|started| CodexPreparedThread {
                             native_tid: started.thread_id,
                             cold_resume_info: None,
                             newly_started: true,
                             reported_permission_mode: started.reported_permission_mode,
-                        }),
+                            reported_permissions: started.reported_permissions,
+                            reported_model: started.model,
+                        })
+                    }
                 };
                 let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
+                    client_role,
                     prediction,
                     thread: thread_owned,
                     content: content_owned,
@@ -694,6 +773,7 @@ impl CoreWorker {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_codex_turn_start(
         &mut self,
+        client_role: CodexClientRole,
         rpc: CodexRpcHandle,
         thread: ThreadSummary,
         native_tid: String,
@@ -720,10 +800,7 @@ impl CoreWorker {
         ) {
             Ok(p) => p,
             Err(reason) => {
-                let live_gen = self
-                    .codex_client
-                    .as_ref()
-                    .map_or(0, CodexClient::connection_generation);
+                let live_gen = self.live_generation_for_role(client_role);
                 self.pending_turn_launches
                     .complete(&thread.id, launch, live_gen);
                 self.finalize_local_preflight_failure(
@@ -744,10 +821,7 @@ impl CoreWorker {
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                 Ok(paths) => paths,
                 Err(err) => {
-                    let live_gen = self
-                        .codex_client
-                        .as_ref()
-                        .map_or(0, CodexClient::connection_generation);
+                    let live_gen = self.live_generation_for_role(client_role);
                     self.pending_turn_launches
                         .complete(&thread.id, launch, live_gen);
                     self.finalize_local_preflight_failure(
@@ -817,6 +891,9 @@ impl CoreWorker {
                 confirmed_file_changes: Vec::new(),
             },
         );
+        self.context_runtime
+            .active_turn_roles
+            .insert(thread.id.clone(), client_role);
         self.record_child_turn_activity(&thread.id);
 
         let result_tx = self.async_result_tx.clone();
@@ -842,6 +919,7 @@ impl CoreWorker {
             .spawn(move || {
                 let res = rpc.turn_start(&req);
                 let _ = result_tx.send(WorkerAsyncResult::CodexTurnStarted {
+                    client_role,
                     thread,
                     native_tid,
                     content,
@@ -977,7 +1055,11 @@ impl CoreWorker {
                     expected_turn_id: None,
                     reason: message.clone(),
                 });
-                self.shutdown_codex();
+                if self.codex_role_for_thread(&thread.id) == CodexClientRole::ReadOnlyReview {
+                    self.shutdown_codex_review();
+                } else {
+                    self.shutdown_codex();
+                }
                 self.sample_and_emit_memory();
                 if self.has_any_target_watch(&thread.id) {
                     self.reconcile_codex_disconnect_for_watched_thread(
@@ -1055,31 +1137,99 @@ impl CoreWorker {
         None
     }
 
-    pub(super) fn handle_codex_disconnect(&mut self, reason: String, recent_stderr: Vec<String>, now: i64) {
+    pub(super) fn handle_codex_disconnect(
+        &mut self,
+        reason: String,
+        recent_stderr: Vec<String>,
+        now: i64,
+    ) {
+        self.handle_codex_disconnect_for_role(CodexClientRole::Standard, reason, recent_stderr, now);
+    }
+
+    /// Role-isolated disconnect handler (`WO-160`, `R3-P0-01`): cleans up ONLY the disconnecting
+    /// `CodexClientRole` without ever disturbing in-flight turns on the sibling client!
+    pub(super) fn handle_codex_disconnect_for_role(
+        &mut self,
+        role: CodexClientRole,
+        reason: String,
+        recent_stderr: Vec<String>,
+        now: i64,
+    ) {
         let reason = clean_diagnostic(&reason);
-        let mut affected_threads: HashSet<String> = self.active_turns.keys().cloned().collect();
-        for tid in self.pending_turn_launches.clear() {
-            affected_threads.insert(tid);
+        let disconnected_gen = self.live_generation_for_role(role);
+        let mut affected_threads: HashSet<String> = self
+            .active_turns
+            .keys()
+            .filter(|tid| {
+                self.context_runtime
+                    .active_turn_roles
+                    .get(*tid)
+                    .copied()
+                    .unwrap_or(CodexClientRole::Standard)
+                    == role
+            })
+            .cloned()
+            .collect();
+        if disconnected_gen != 0 {
+            for tid in self.pending_turn_launches.cancel_generation(disconnected_gen) {
+                affected_threads.insert(tid);
+            }
+        } else if role == CodexClientRole::Standard {
+            for tid in self.pending_turn_launches.clear() {
+                affected_threads.insert(tid);
+            }
         }
-        for pending in self.pending_server_requests.values() {
-            affected_threads.insert(pending.local_thread_id.clone());
+        let role_req_ids: Vec<String> = self
+            .pending_server_requests
+            .iter()
+            .filter(|(iid, _)| {
+                self.context_runtime
+                    .pending_server_request_roles
+                    .get(*iid)
+                    .copied()
+                    .unwrap_or(CodexClientRole::Standard)
+                    == role
+            })
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in role_req_ids {
+            self.context_runtime.pending_server_request_roles.remove(&iid);
+            if let Some(pending) = self.pending_server_requests.remove(&iid) {
+                affected_threads.insert(pending.local_thread_id);
+            }
         }
         let codex_watch_parents: Vec<String> = self
             .in_flight_watch_wakes
             .iter()
-            .filter(|(_, w)| w.harness == HarnessKind::Codex)
+            .filter(|(tid, w)| {
+                w.harness == HarnessKind::Codex && self.codex_role_for_thread(tid) == role
+            })
             .map(|(tid, _)| tid.clone())
             .collect();
         for tid in codex_watch_parents {
             self.handle_in_flight_watch_wake_on_disconnect(&tid, "Codex", &reason, now);
         }
-        self.pending_server_requests.clear();
-        self.cancelled_codex_turns.clear();
-        self.codex_cancelled_unconfirmed_launches.clear();
-        let remaining_turns = std::mem::take(&mut self.active_turns);
+        let mut remaining_turns = HashMap::new();
+        for tid in &affected_threads {
+            self.cancelled_codex_turns.remove(tid);
+            self.codex_cancelled_unconfirmed_launches.remove(tid);
+            self.context_runtime.active_turn_roles.remove(tid);
+            if let Some(turn) = self.active_turns.remove(tid) {
+                remaining_turns.insert(tid.clone(), turn);
+            }
+        }
         let disconnecting_auto_compacts: Vec<String> = affected_threads.iter().cloned().collect();
         for tid in disconnecting_auto_compacts {
             self.on_long_session_compaction_finished(&tid, false, now);
+            if role == CodexClientRole::ReadOnlyReview {
+                let _ = self
+                    .db
+                    .finalize_pending_verification_unchecked_for_review_thread(
+                        &tid,
+                        &format!("只读验收客户端断开（{reason}），终裁 unchecked"),
+                        now,
+                    );
+            }
         }
 
         let suffix = if recent_stderr.is_empty() {
@@ -1176,7 +1326,11 @@ impl CoreWorker {
                 disconnected_without_check.push(local_tid);
             }
         }
-        self.shutdown_codex();
+        if role == CodexClientRole::ReadOnlyReview {
+            self.shutdown_codex_review();
+        } else {
+            self.shutdown_codex();
+        }
         let mut watched_checks_to_reconcile: Vec<(String, String)> = Vec::new();
         for check in pending_checks_to_emit {
             let prompt_text = check.display_prompt();

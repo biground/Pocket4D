@@ -19,10 +19,11 @@ pub mod search;
 
 pub use context::{
     AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
-    ContextDeliveryStatus, ContextObservabilityMode, DelegationBriefRecord,
-    DelegationVerificationRecord, FactDeliveryReceiptRecord, FactReceiptState,
-    PiCompactionReconcileOutcome, ProjectContextProfileRecord, ReceiptConfirmOutcome,
-    StageFactReceiptParams, ThreadContextStateRecord,
+    ContextDeliveryStatus, ContextObservabilityMode, CreateVerificationBaselineParams,
+    DelegationBriefRecord, DelegationVerificationRecord, FactDeliveryReceiptRecord,
+    FactReceiptState, FinalizeVerificationParams, PiCompactionReconcileOutcome,
+    ProjectContextProfileRecord, ReceiptConfirmOutcome, StageFactReceiptParams,
+    SubmitCandidateVerdictParams, ThreadContextStateRecord,
 };
 
 pub use handoff::{
@@ -5208,6 +5209,90 @@ impl WorkbenchDb {
                 truncated,
             }),
         })
+    }
+
+    /// Reads the exact finalized assistant message at `(thread_id, cursor_seq)` and verifies its
+    /// `item_id == expected_item_id`, returning `(full_content, full_sha256)` (`WO-160`, `R3-P1-05`).
+    ///
+    /// Never falls back to reading a newer message so verification strictly anchors to the target
+    /// execution delegation's settled result.
+    pub fn read_thread_result_at_cursor(
+        &self,
+        thread_id: &str,
+        cursor_seq: i64,
+        expected_item_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let now_ms = current_epoch_ms();
+        let row_opt: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT payload_json, created_at_ms
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_seq = ?2",
+                params![thread_id, cursor_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((payload_json, created_at_ms)) = row_opt else {
+            return Ok(None);
+        };
+        let parsed = parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)?;
+        match parsed {
+            TranscriptItem::AssistantMessage {
+                id,
+                content,
+                is_streaming: false,
+                ..
+            } if id == expected_item_id => {
+                let digest = sha256_hex(content.as_bytes());
+                Ok(Some((content, digest)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns `true` when `thread_id` has received any finalized assistant turn AFTER `after_seq`
+    /// OR has any later non-cancelled `execute` delegation targeting `thread_id` (`WO-160`, `R3-P1-05`).
+    pub fn has_later_execution_turns_or_delegations(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+        excluding_delegation_id: &str,
+    ) -> Result<bool, StoreError> {
+        let now_ms = current_epoch_ms();
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json, created_at_ms
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq > ?2
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, after_seq], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (payload_json, created_at_ms) = row?;
+            if let Ok(TranscriptItem::AssistantMessage { .. }) =
+                parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)
+            {
+                return Ok(true);
+            }
+        }
+        let later_delegation: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM delegation_requests
+                WHERE child_thread_id = ?1
+                  AND id != ?2
+                  AND COALESCE(route_kind, 'execute') = 'execute'
+                  AND phase != 'cancelled'
+                  AND created_at_ms > COALESCE(
+                      (SELECT created_at_ms FROM delegation_requests WHERE id = ?2),
+                      0
+                  )
+             )",
+            params![thread_id, excluding_delegation_id],
+            |row| row.get(0),
+        )?;
+        Ok(later_delegation)
     }
 
     /// Read-only helper listing recent user and finalized (`is_streaming == false`) assistant

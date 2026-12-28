@@ -283,12 +283,60 @@ pub fn execute_dynamic_tool_call(
     arguments: &Value,
     now_ms: i64,
 ) -> CodexDynamicToolCallResponse {
-    match tool.trim() {
+    execute_dynamic_tool_call_with_review_binding(db, caller, tool, arguments, None, None, now_ms)
+}
+
+/// Dispatches a validated dynamic tool call with optional host-verified active review turn
+/// binding (`review_turn_id`, `review_connection_gen`) for `review_submit_verdict` (`WO-160`, `R4-P1-04`).
+pub fn execute_dynamic_tool_call_with_review_binding(
+    db: &mut WorkbenchDb,
+    caller: &VerifiedToolCaller,
+    tool: &str,
+    arguments: &Value,
+    review_turn_id: Option<&str>,
+    review_connection_gen: Option<i64>,
+    now_ms: i64,
+) -> CodexDynamicToolCallResponse {
+    let tool_name = tool.trim();
+    // WO-160: Enforce strict read-only capability whitelist at the tool dispatcher layer too.
+    if db
+        .get_thread_capability_profile(&caller.thread_id)
+        .ok()
+        .flatten()
+        .is_some_and(crate::context::CapabilityProfile::is_readonly_review)
+        && !matches!(
+            tool_name,
+            "thread_read"
+                | "delegate_status"
+                | "brief_read"
+                | "thread_watches"
+                | "review_submit_verdict"
+        )
+    {
+        return CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": 403,
+            "error": "readonly_review_tool_forbidden",
+            "message": format!("只读验收会话（readonly_review）禁止调用写/派发工具 '{tool_name}'"),
+            "caller_thread_id": caller.thread_id,
+        }));
+    }
+
+    match tool_name {
         "delegate_start" => handle_delegate_start(db, caller, arguments, now_ms),
         "delegate_status" => handle_delegate_status(db, caller, arguments),
         "thread_read" => handle_thread_read(db, caller, arguments, now_ms),
         "thread_watch" => handle_thread_watch(db, caller, arguments, now_ms),
         "thread_watches" => handle_thread_watches(db, caller, arguments),
+        "brief_read" => handle_brief_read(db, caller, arguments),
+        "review_submit_verdict" => handle_review_submit_verdict(
+            db,
+            caller,
+            arguments,
+            review_turn_id,
+            review_connection_gen,
+            now_ms,
+        ),
         other => CodexDynamicToolCallResponse::err_json(&json!({
             "ok": false,
             "status_code": 404,
@@ -311,17 +359,32 @@ fn handle_delegate_start(
             return invalid_arg_error(caller, "delegate_start requires non-empty string 'request_id'");
         }
     };
-    let prompt = match non_empty_str_arg(arguments, "prompt") {
-        Some(v) => v,
-        None => {
-            return invalid_arg_error(caller, "delegate_start requires non-empty string 'prompt'");
-        }
+    let prompt_opt = non_empty_str_arg(arguments, "prompt");
+    let brief_id = non_empty_str_arg(arguments, "brief_id").or_else(|| non_empty_str_arg(arguments, "brief"));
+    let execution_delegation_id = non_empty_str_arg(arguments, "execution_delegation_id");
+    let route = match non_empty_str_arg(arguments, "route") {
+        None => crate::context::DelegationRouteKind::Execute,
+        Some(raw) => match crate::context::DelegationRouteKind::from_code(&raw) {
+            Some(r) => r,
+            None => {
+                return invalid_arg_error(
+                    caller,
+                    &format!("unsupported route '{raw}' (expected 'execute' or 'review')"),
+                );
+            }
+        },
     };
+    if prompt_opt.is_none() && brief_id.is_none() {
+        return invalid_arg_error(
+            caller,
+            "delegate_start requires non-empty 'prompt' or 'brief_id'",
+        );
+    }
 
-    let harness = match arguments.get("harness").and_then(Value::as_str) {
-        None => HarnessKind::Codex,
+    let explicit_harness = match arguments.get("harness").and_then(Value::as_str) {
+        None => None,
         Some(raw) => match parse_harness(raw) {
-            Some(kind) => kind,
+            Some(kind) => Some(kind),
             None => {
                 return invalid_arg_error(
                     caller,
@@ -338,7 +401,7 @@ fn handle_delegate_start(
         .or_else(|| non_empty_str_arg(arguments, "host_id"))
         .filter(|h| !h.eq_ignore_ascii_case("local"));
 
-    let (model_id, thinking_level) = match parse_delegate_model_and_thinking(arguments) {
+    let (explicit_model_id, explicit_thinking_level) = match parse_delegate_model_and_thinking(arguments) {
         Ok(pair) => pair,
         Err(msg) => return invalid_arg_error(caller, &msg),
     };
@@ -364,6 +427,98 @@ fn handle_delegate_start(
             }));
         }
     };
+    let worktree_branch = worktree_spec.as_ref().map(|s| s.branch.clone());
+    let worktree_base_ref = worktree_spec.as_ref().and_then(|s| s.base_ref.clone());
+
+    // WO-160 (T-24): Compute stable `intent_hash` strictly BEFORE reading mutable global/project
+    // route defaults, and check idempotency FIRST!
+    let intent = crate::context::DelegationIntent {
+        workspace_id: workspace_id.clone(),
+        target_host_id: target_host_id.clone(),
+        route,
+        explicit_harness,
+        explicit_model_id: explicit_model_id.clone(),
+        explicit_thinking_level,
+        prompt: prompt_opt.clone(),
+        brief_id: brief_id.clone(),
+        execution_delegation_id: execution_delegation_id.clone(),
+        use_worktree: worktree_spec.is_some(),
+        worktree_branch: worktree_branch.clone(),
+        worktree_base_ref: worktree_base_ref.clone(),
+    };
+    let intent_hash = intent.compute_intent_hash();
+    let is_pure_legacy = intent.is_pure_legacy_execute();
+
+    // Check existing `(caller_principal, request_id)` BEFORE running mutable route resolution so
+    // retries with identical caller intent ALWAYS deduplicate to the originally frozen snapshot
+    // even after global/project defaults change!
+    if let Ok(Some(existing)) = get_delegation_by_key(db, &caller.caller_principal, &request_id) {
+        let legacy_hash_for_compat = if existing.intent_hash.is_none() && is_pure_legacy {
+            let legacy_harness = explicit_harness.unwrap_or(HarnessKind::Codex);
+            let legacy_prompt = prompt_opt.as_deref().unwrap_or_default();
+            if target_host_id.is_some() {
+                crate::peer::rpc::canonical_remote_delegate_payload_hash_with_worktree(
+                    &workspace_id,
+                    legacy_harness,
+                    legacy_prompt,
+                    explicit_model_id.as_deref(),
+                    explicit_thinking_level,
+                    worktree_branch.as_deref(),
+                    worktree_base_ref.as_deref(),
+                )
+            } else {
+                let canonical_payload = json!({
+                    "workspace_id": workspace_id,
+                    "harness": legacy_harness.code(),
+                    "target_host_id": target_host_id,
+                    "prompt": legacy_prompt,
+                    "model_id": explicit_model_id,
+                    "thinking_level": explicit_thinking_level.map(ThinkingLevel::code),
+                    "worktree_branch": worktree_branch,
+                    "worktree_base_ref": worktree_base_ref,
+                })
+                .to_string();
+                compute_payload_hash(&canonical_payload)
+            }
+        } else {
+            String::new()
+        };
+        let matched = match existing.intent_hash.as_deref() {
+            Some(existing_ih) => existing_ih == intent_hash.as_str(),
+            None => is_pure_legacy && existing.payload_hash == legacy_hash_for_compat,
+        };
+        if matched {
+            let mut body = json!({
+                "ok": true,
+                "deduplicated": true,
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+                "model_id": existing.requested_model_id,
+                "thinking_level": existing.requested_thinking_level,
+                "worktree_branch": existing.worktree_branch,
+                "worktree_base_ref": existing.worktree_base_ref,
+                "delegation": existing,
+            });
+            if watch_opt.deprecated_timeout_ignored {
+                body["warnings"] = json!([WATCH_TIMEOUT_DEPRECATION_WARNING]);
+            }
+            return CodexDynamicToolCallResponse::ok_json(&body);
+        }
+        return CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": 409,
+            "error": "idempotency_conflict",
+            "message": format!(
+                "409 Conflict: delegation key ({}, {}) already registered as '{}' with a different intent",
+                caller.caller_principal, request_id, existing.id
+            ),
+            "caller_thread_id": caller.thread_id,
+            "caller_principal": caller.caller_principal,
+        }));
+    }
+
+    // New delegation request: validate worktree policy, authorize optional brief, and resolve
+    // host dual-route defaults (`Explicit > Project > Global > HarnessDefault`).
     if target_host_id.is_none()
         && worktree_spec.is_some()
         && let Err(err) = ensure_worktree_allowed(db, &workspace_id)
@@ -379,32 +534,107 @@ fn handle_delegate_start(
         }));
     }
 
-    let worktree_branch = worktree_spec.as_ref().map(|s| s.branch.clone());
-    let worktree_base_ref = worktree_spec.as_ref().and_then(|s| s.base_ref.clone());
+    // Compose effective prompt from optional brief + optional prompt (pre-authorizing brief before DB insert).
+    let brief_record = if let Some(ref bid) = brief_id {
+        match db.authorize_and_bind_brief_for_delegation(
+            bid,
+            &workspace_id,
+            &caller.thread_id,
+            None,
+            now_ms,
+        ) {
+            Ok(b) => Some(b),
+            Err((status, code, msg)) => {
+                return CodexDynamicToolCallResponse::err_json(&json!({
+                    "ok": false,
+                    "status_code": status,
+                    "error": code,
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "caller_principal": caller.caller_principal,
+                }));
+            }
+        }
+    } else {
+        None
+    };
+
+    let effective_prompt = match (&brief_record, &prompt_opt) {
+        (Some(b), Some(p)) => format!(
+            "【任务简报 {id}】{title}\n{content}\n\n【补充指令】\n{p}",
+            id = b.brief_id,
+            title = b.title,
+            content = b.content
+        ),
+        (Some(b), None) => format!(
+            "【任务简报 {id}】{title}\n{content}",
+            id = b.brief_id,
+            title = b.title,
+            content = b.content
+        ),
+        (None, Some(p)) => p.clone(),
+        (None, None) => String::new(),
+    };
+
+    let global_routes = db.load_global_delegation_routes().unwrap_or_default();
+    let project_override = db
+        .get_project_context_profile(&workspace_id)
+        .ok()
+        .flatten()
+        .map(|p| p.delegation_override);
+    let harness_defaults: Vec<(HarnessKind, crate::model::HarnessDefaultConfig)> = db
+        .load_harness_defaults()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let snapshot = match crate::context::resolve_delegation_route(
+        &intent,
+        &global_routes,
+        project_override.as_ref(),
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        effective_prompt,
+    ) {
+        Ok(snap) => snap,
+        Err(err) => {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": err.status_code(),
+                "error": err.error_code(),
+                "message": err.to_string(),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        }
+    };
+
+    let snapshot_json = match serde_json::to_string(&snapshot) {
+        Ok(s) => s,
+        Err(err) => {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 500,
+                "error": "snapshot_serialize_error",
+                "message": err.to_string(),
+                "caller_thread_id": caller.thread_id,
+            }));
+        }
+    };
 
     let payload_hash = if target_host_id.is_some() {
         crate::peer::rpc::canonical_remote_delegate_payload_hash_with_worktree(
             &workspace_id,
-            harness,
-            &prompt,
-            model_id.as_deref(),
-            thinking_level,
-            worktree_branch.as_deref(),
-            worktree_base_ref.as_deref(),
+            snapshot.harness,
+            &snapshot.effective_prompt,
+            snapshot.model_id.as_deref(),
+            snapshot.thinking_level,
+            snapshot.worktree_branch.as_deref(),
+            snapshot.worktree_base_ref.as_deref(),
         )
     } else {
-        let canonical_payload = json!({
-            "workspace_id": workspace_id,
-            "harness": harness.code(),
-            "target_host_id": target_host_id,
-            "prompt": prompt,
-            "model_id": model_id,
-            "thinking_level": thinking_level.map(ThinkingLevel::code),
-            "worktree_branch": worktree_branch,
-            "worktree_base_ref": worktree_base_ref,
-        })
-        .to_string();
-        compute_payload_hash(&canonical_payload)
+        compute_payload_hash(&snapshot_json)
     };
 
     // Strictly use verified protocol-bound caller identity; never read caller_* from `arguments`.
@@ -414,25 +644,66 @@ fn handle_delegate_start(
         payload_hash,
         parent_thread_id: Some(caller.thread_id.clone()),
         target_host_id,
-        workspace_id,
-        harness,
-        worktree_branch: worktree_branch.clone(),
-        worktree_base_ref: worktree_base_ref.clone(),
+        workspace_id: workspace_id.clone(),
+        harness: snapshot.harness,
+        worktree_branch: snapshot.worktree_branch.clone(),
+        worktree_base_ref: snapshot.worktree_base_ref.clone(),
+    };
+    let v23_meta = super::RegisterDelegationV23Meta {
+        intent_hash,
+        resolved_execution_snapshot_json: snapshot_json,
+        route_kind: snapshot.route_kind.code().to_string(),
+        resolved_source: snapshot.resolved_source.code().to_string(),
+        requested_model_id: snapshot.model_id.clone(),
+        requested_thinking_level: snapshot.thinking_level.map(|t| t.code().to_string()),
+        read_only_requested: snapshot.read_only_requested,
+        brief_id: snapshot.brief_id.clone(),
+        is_pure_legacy_execute: is_pure_legacy,
     };
 
-    match register_delegation(db, &req, now_ms) {
+    match super::register_delegation_with_v23(db, &req, Some(&v23_meta), now_ms) {
         Ok(outcome) => {
             let deduplicated = matches!(outcome, RegisterDelegationOutcome::Deduplicated(_));
-            let record = outcome.record();
+            let record = outcome.record().clone();
+            if !deduplicated
+                && let Some(ref bid) = brief_id
+                && let Err((status, code, msg)) = db.authorize_and_bind_brief_for_delegation(
+                    bid,
+                    &workspace_id,
+                    &caller.thread_id,
+                    Some(&record.id),
+                    now_ms,
+                )
+            {
+                let _ = super::mark_terminal(
+                    db,
+                    &record.id,
+                    super::DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now_ms,
+                );
+                return CodexDynamicToolCallResponse::err_json(&json!({
+                    "ok": false,
+                    "status_code": status,
+                    "error": code,
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "caller_principal": caller.caller_principal,
+                }));
+            }
             let mut body = json!({
                 "ok": true,
                 "deduplicated": deduplicated,
                 "caller_thread_id": caller.thread_id,
                 "caller_principal": caller.caller_principal,
-                "model_id": model_id,
-                "thinking_level": thinking_level.map(ThinkingLevel::code),
-                "worktree_branch": worktree_branch,
-                "worktree_base_ref": worktree_base_ref,
+                "route_kind": record.route_kind,
+                "resolved_source": record.resolved_source,
+                "model_id": record.requested_model_id,
+                "thinking_level": record.requested_thinking_level,
+                "worktree_branch": record.worktree_branch,
+                "worktree_base_ref": record.worktree_base_ref,
+                "brief_id": record.brief_id,
                 "delegation": record,
             });
             if watch_opt.deprecated_timeout_ignored {
@@ -446,6 +717,92 @@ fn handle_delegate_start(
             "error": err.to_string(),
             "caller_thread_id": caller.thread_id,
             "caller_principal": caller.caller_principal,
+        })),
+    }
+}
+
+fn handle_brief_read(
+    db: &WorkbenchDb,
+    caller: &VerifiedToolCaller,
+    arguments: &Value,
+) -> CodexDynamicToolCallResponse {
+    let Some(brief_id) =
+        non_empty_str_arg(arguments, "brief_id").or_else(|| non_empty_str_arg(arguments, "id"))
+    else {
+        return invalid_arg_error(caller, "brief_read requires non-empty string 'brief_id'");
+    };
+    match db.read_authorized_brief(&brief_id, &caller.thread_id, &caller.workspace_id) {
+        Ok(brief) => CodexDynamicToolCallResponse::ok_json(&json!({
+            "ok": true,
+            "caller_thread_id": caller.thread_id,
+            "brief": brief,
+        })),
+        Err((status, code, msg)) => CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": status,
+            "error": code,
+            "message": msg,
+            "caller_thread_id": caller.thread_id,
+            "brief_id": brief_id,
+        })),
+    }
+}
+
+fn handle_review_submit_verdict(
+    db: &mut WorkbenchDb,
+    caller: &VerifiedToolCaller,
+    arguments: &Value,
+    review_turn_id: Option<&str>,
+    review_connection_gen: Option<i64>,
+    now_ms: i64,
+) -> CodexDynamicToolCallResponse {
+    let Some(verification_id) = non_empty_str_arg(arguments, "verification_id") else {
+        return invalid_arg_error(
+            caller,
+            "review_submit_verdict requires non-empty string 'verification_id'",
+        );
+    };
+    let Some(status) = non_empty_str_arg(arguments, "status") else {
+        return invalid_arg_error(
+            caller,
+            "review_submit_verdict requires 'status' ('passed' or 'failed')",
+        );
+    };
+    let Some(summary) = non_empty_str_arg(arguments, "summary") else {
+        return invalid_arg_error(
+            caller,
+            "review_submit_verdict requires non-empty string 'summary'",
+        );
+    };
+    let evidence_json = non_empty_str_arg(arguments, "evidence_json");
+    match db.submit_review_candidate_verdict(
+        &crate::store::SubmitCandidateVerdictParams {
+            verification_id: verification_id.clone(),
+            caller_thread_id: caller.thread_id.clone(),
+            review_turn_id: review_turn_id.map(str::to_string),
+            review_connection_gen,
+            status,
+            summary,
+            evidence_json,
+        },
+        now_ms,
+    ) {
+        Ok(rec) => CodexDynamicToolCallResponse::ok_json(&json!({
+            "ok": true,
+            "candidate_accepted": true,
+            "caller_thread_id": caller.thread_id,
+            "verification_id": rec.verification_id,
+            "verdict_status": rec.verdict_status,
+            "candidate_verdict_status": rec.candidate_verdict_status,
+            "note": "候选裁决已登记；将在本验收回合正常结束后自动核验工作区指纹与只读约束并不可逆终裁",
+        })),
+        Err((status_code, code, msg)) => CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": status_code,
+            "error": code,
+            "message": msg,
+            "caller_thread_id": caller.thread_id,
+            "verification_id": verification_id,
         })),
     }
 }

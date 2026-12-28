@@ -46,7 +46,7 @@ You are running inside **Pocket4D**. Control environment variables are already c
 p4d-cli delegate start [--prompt TEXT] [--brief BRIEF_ID] [--route execute|review]
   [--execution-delegation-id ID] [--harness codex|pi|agy] [--model ID]
   [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--request-id ID]
-  [--workspace ID] [--host ID] [--worktree] [--watch true]
+  [--workspace ID] [--host ID] [--worktree BRANCH [--base REF]] [--watch true]
 ```
 - Omit `--harness`/`--model`/`--thinking` to use Pocket4D's configured Execute / Review route.
 - `--route review` launches an independent read-only review session bound to `--execution-delegation-id` (cannot combine with `--worktree`).

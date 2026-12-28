@@ -14,6 +14,7 @@ use crate::context::{
     publish_pi_sidecar_after_tx, read_pi_sidecar, render_dynamic_context_block, sidecar_path_for,
     wrap_wire_user_prompt,
 };
+use crate::harness::codex::{CodexClient, CodexClientRole, CodexLaunchConfig};
 use crate::model::{
     HarnessKind, PendingHandoffReplayInput, ThreadRunState, ThreadSummary,
     combine_handoff_band0_and_non_fact_body,
@@ -21,7 +22,7 @@ use crate::model::{
 use crate::peer::sha256_hex;
 use crate::store::{
     ConfirmFactReceiptParams, ContextDeliveryStatus, ContextObservabilityMode,
-    ReceiptConfirmOutcome, StageFactReceiptParams,
+    DelegationVerificationRecord, ReceiptConfirmOutcome, StageFactReceiptParams,
 };
 
 use super::*;
@@ -57,8 +58,8 @@ pub(super) struct PreparedWirePayload {
     pub recovered_images: Option<Vec<ImageAttachment>>,
 }
 
-/// Consolidated WO-160 context runtime state embedded in [`CoreWorker`].
-#[derive(Debug, Default)]
+/// Consolidated WO-160 context runtime & dual-client ReadOnlyReview state embedded in [`CoreWorker`].
+#[derive(Default)]
 pub(super) struct ContextRuntimeState {
     pub enable_managed_skill_sync: bool,
     pub enable_managed_pi_extension: bool,
@@ -71,6 +72,19 @@ pub(super) struct ContextRuntimeState {
     /// Tracks threads whose active Pi sidecar projection failed Step-0 invalidation and was
     /// force-disabled/reclaimed (`R4-P1-01`).
     pub pi_sidecar_disabled_threads: HashSet<String>,
+    // --- Phase 3: Dual-client ReadOnlyReview isolation (`R3-P0-01`) ---
+    pub codex_review_factory: Option<CodexClientFactory>,
+    pub codex_review_client: Option<CodexClient>,
+    pub review_process_guard: crate::control::ReviewProcessGuard,
+    /// Maps `native_tid -> (CodexClientRole, connection_generation)` for role-isolated attachment checks.
+    pub attached_native_thread_meta: HashMap<String, (CodexClientRole, u64)>,
+    /// Verified `(native_tid, connection_generation)` pairs whose `thread/start`/`thread/resume`
+    /// returned raw `sandbox ∈ {readOnly, read-only} && approvalPolicy == never`.
+    pub verified_strict_readonly_threads: HashSet<(String, u64)>,
+    /// Maps active local `thread_id -> CodexClientRole` owning its active Codex turn.
+    pub active_turn_roles: HashMap<String, CodexClientRole>,
+    /// Maps `interaction_id -> CodexClientRole` for pending Codex ServerRequests.
+    pub pending_server_request_roles: HashMap<String, CodexClientRole>,
 }
 
 impl CoreWorker {
@@ -89,6 +103,206 @@ impl CoreWorker {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.db.attachments_dir().to_path_buf())
+    }
+
+    /// Determines the authoritative [`CodexClientRole`] for `local_tid` strictly from persisted
+    /// SQLite `threads.capability_profile` (`R3-P0-01`). NEVER falls back from `ReadOnlyReview`
+    /// to `Standard`.
+    pub(super) fn codex_role_for_thread(&self, local_tid: &str) -> CodexClientRole {
+        if self
+            .db
+            .get_thread_capability_profile(local_tid)
+            .ok()
+            .flatten()
+            .is_some_and(crate::context::CapabilityProfile::is_readonly_review)
+        {
+            CodexClientRole::ReadOnlyReview
+        } else {
+            CodexClientRole::Standard
+        }
+    }
+
+    /// Role-scoped accessor for the live Codex client (`Standard` vs `ReadOnlyReview`).
+    pub(super) fn codex_client_for_role(&self, role: CodexClientRole) -> Option<&CodexClient> {
+        match role {
+            CodexClientRole::Standard => self.codex_client.as_ref(),
+            CodexClientRole::ReadOnlyReview => self.context_runtime.codex_review_client.as_ref(),
+        }
+    }
+
+    /// Role-scoped accessor for the live connection generation (0 when disconnected).
+    pub(super) fn live_generation_for_role(&self, role: CodexClientRole) -> u64 {
+        self.codex_client_for_role(role)
+            .map_or(0, CodexClient::connection_generation)
+    }
+
+    /// Returns `true` if a Codex client can be lazily started for `role`.
+    pub(super) fn has_codex_factory_for_role(&self, role: CodexClientRole) -> bool {
+        match role {
+            CodexClientRole::Standard => self.codex_factory.is_some(),
+            CodexClientRole::ReadOnlyReview => {
+                self.context_runtime.codex_review_factory.is_some()
+                    || !matches!(self.codex_mode, CoreCodexMode::Disabled)
+            }
+        }
+    }
+
+    /// Lazily ensures a Codex client for `role`, enforcing ALL Phase 1 fail-closed isolation gates
+    /// for `CodexClientRole::ReadOnlyReview` (`R3-P0-01`):
+    /// 1. Hardened launch (`-c mcp_servers={}`, `-c features.multi_agent=false`, control env stripped,
+    ///    `P4D_DATA_DIR` redirected to empty isolated directory).
+    /// 2. Registers OS `ProcessJob` with `review_process_guard` so inbound local control-pipe
+    ///    connections from the review process tree receive immediate kernel peer-PID 403.
+    /// 3. Pre-checks `mcpServerStatus/list`: MUST be supported and return empty list; otherwise
+    ///    shuts down the review client and fails closed (`external_write_tools_unisolated`).
+    pub(super) fn ensure_codex_client_for_role(
+        &mut self,
+        role: CodexClientRole,
+    ) -> Result<&CodexClient, HarnessError> {
+        match role {
+            CodexClientRole::Standard => self.ensure_codex_client(),
+            CodexClientRole::ReadOnlyReview => {
+                if self.context_runtime.codex_review_client.is_none() {
+                    let isolated_dir = self.context_data_dir().join("readonly-review-isolated");
+                    let _ = std::fs::create_dir_all(&isolated_dir);
+                    let mut client = if let Some(ref factory) = self.context_runtime.codex_review_factory {
+                        factory()?
+                    } else {
+                        let base_cfg = match &self.codex_mode {
+                            CoreCodexMode::Disabled => {
+                                return Err(HarnessError::new(
+                                    "readonly_isolation_unverified: 独立只读验收 Codex 适配器未启用（禁止回落普通客户端）",
+                                ));
+                            }
+                            CoreCodexMode::AutoDiscover { override_path } => {
+                                CodexLaunchConfig::discover(override_path.as_deref())?
+                            }
+                            CoreCodexMode::CustomLaunch(cfg) => cfg.clone(),
+                        };
+                        let hardened = CodexLaunchConfig::for_readonly_review(&base_cfg, &isolated_dir);
+                        CodexClient::spawn(&hardened, None)?
+                    };
+
+                    // Register OS ProcessJob into the control-pipe kernel peer-PID guard BEFORE init.
+                    if let Some(job) = client.job() {
+                        self.context_runtime.review_process_guard.register_job(job);
+                    }
+
+                    if let Err(err) = client.initialize() {
+                        let _ = client.shutdown(Duration::from_secs(2));
+                        self.context_runtime.review_process_guard.clear_jobs();
+                        return Err(err);
+                    }
+
+                    // Fail-closed external write-tool preflight gate (`mcpServerStatus/list` must be empty).
+                    match client.mcp_server_status_list() {
+                        Ok(servers) if servers.is_empty() => {}
+                        Ok(servers) => {
+                            let _ = client.shutdown(Duration::from_secs(2));
+                            self.context_runtime.review_process_guard.clear_jobs();
+                            return Err(HarnessError::new(format!(
+                                "external_write_tools_unisolated: 独立只读验收实例仍存在 {} 个外部 MCP 服务，已 fail-closed 阻断启动",
+                                servers.len()
+                            )));
+                        }
+                        Err(err) => {
+                            let _ = client.shutdown(Duration::from_secs(2));
+                            self.context_runtime.review_process_guard.clear_jobs();
+                            return Err(HarnessError::new(format!(
+                                "external_write_tools_unisolated: 独立只读验收实例不支持或未能完成 mcpServerStatus/list 隔离探测（{}），已 fail-closed 阻断启动",
+                                err.message
+                            )));
+                        }
+                    }
+
+                    self.context_runtime.codex_review_client = Some(client);
+                    self.sample_and_emit_memory();
+                }
+                Ok(self
+                    .context_runtime
+                    .codex_review_client
+                    .as_ref()
+                    .expect("codex review client present"))
+            }
+        }
+    }
+
+    /// Cleanly shuts down ONLY the `CodexClientRole::ReadOnlyReview` client and clears its role-scoped
+    /// state without disturbing the sibling `Standard` Codex client (`R3-P0-01`).
+    pub(super) fn shutdown_codex_review(&mut self) {
+        if let Some(mut client) = self.context_runtime.codex_review_client.take() {
+            let generation = client.connection_generation();
+            self.pending_turn_launches.cancel_generation(generation);
+            client.clear_pending_server_requests();
+            let _ = client.shutdown(Duration::from_secs(3));
+            self.context_runtime
+                .verified_strict_readonly_threads
+                .retain(|(_, g)| *g != generation);
+        }
+        self.context_runtime.review_process_guard.clear_jobs();
+        let review_native_ids: Vec<String> = self
+            .context_runtime
+            .attached_native_thread_meta
+            .iter()
+            .filter(|(_, (r, _))| *r == CodexClientRole::ReadOnlyReview)
+            .map(|(nid, _)| nid.clone())
+            .collect();
+        for nid in review_native_ids {
+            self.context_runtime.attached_native_thread_meta.remove(&nid);
+            self.attached_native_threads.remove(&nid);
+        }
+        let review_local_tids: Vec<String> = self
+            .context_runtime
+            .active_turn_roles
+            .iter()
+            .filter(|(_, r)| **r == CodexClientRole::ReadOnlyReview)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in review_local_tids {
+            self.context_runtime.active_turn_roles.remove(&tid);
+            self.active_turns.remove(&tid);
+            self.clear_child_turn_activity(&tid);
+        }
+        let review_req_ids: Vec<String> = self
+            .context_runtime
+            .pending_server_request_roles
+            .iter()
+            .filter(|(_, r)| **r == CodexClientRole::ReadOnlyReview)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in review_req_ids {
+            self.context_runtime.pending_server_request_roles.remove(&iid);
+            self.pending_server_requests.remove(&iid);
+        }
+    }
+
+    /// Spawns a dedicated background worker to compute the end-of-review workspace content
+    /// fingerprint (`10s / 64 MiB` bounded) without blocking `CoreWorker` or SQLite (`R3-P1-05`).
+    pub(super) fn spawn_review_end_fingerprint_and_finalize(
+        &mut self,
+        verification: DelegationVerificationRecord,
+        expected_frozen_turn_id: Option<String>,
+        expected_frozen_connection_gen: Option<i64>,
+    ) {
+        let tx = self.async_result_tx.clone();
+        let verification_id = verification.verification_id;
+        let review_thread_id = verification.review_thread_id.unwrap_or_default();
+        let cwd = PathBuf::from(&verification.execution_cwd);
+        let handle = thread::Builder::new()
+            .name("p4d-review-end-fp".to_string())
+            .spawn(move || {
+                let fp_res = crate::context::compute_workspace_content_fingerprint(&cwd);
+                let _ = tx.send(WorkerAsyncResult::ReviewEndFingerprintComputed {
+                    verification_id,
+                    review_thread_id,
+                    expected_frozen_turn_id,
+                    expected_frozen_connection_gen,
+                    fingerprint_result: fp_res,
+                });
+            });
+        if let Ok(h) = handle {
+            self.codex_dispatch_workers.push(h);
+        }
     }
 
     /// Reconciles the single-directory managed `p4d-delegation` skill on startup when enabled.

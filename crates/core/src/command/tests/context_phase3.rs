@@ -1,0 +1,1760 @@
+//! WO-160 Phase 3 unit & integration tests:
+//! - T-13: Dual-route resolution precedence (`Explicit > Project > Global > HarnessDefault`),
+//!   cross-harness clearing, `Manual` review 409, Pi/Agy `IndependentReadOnly` 400, `--route review --worktree` 400.
+//! - T-14: Real dual-client `CodexClientRole::{Standard, ReadOnlyReview}` isolation:
+//!   unverified `thread/start` blocked BEFORE `turn/start`, external MCP preflight fail-closed,
+//!   hardened `CodexLaunchConfig::for_readonly_review`, strict 5-tool read-only toolset,
+//!   auto-rejection of `PermissionsApproval` (`{permissions:{}, scope:"turn"}`) & `CommandExecutionApproval`,
+//!   `SetThreadPermissionMode` escalation lock, kernel peer-PID 403 rejecting even valid
+//!   `SYSTEM_SCHEDULER_PRINCIPAL` tokens, and single-side review disconnect isolating Standard turns.
+//! - T-22: Three-phase independent verification contract (`R3-P1-05`, `R4-P1-04`):
+//!   settled execution metadata, later-turn supersede 409, Phase 2 candidate-only verdict + self-approval 403,
+//!   runtime `McpToolCall` tripwire overriding prior candidate `passed` -> irreversible `unchecked`,
+//!   turn-end candidate freeze + missing-candidate immediate `unchecked`, workspace fingerprint drift -> `stale`,
+//!   distinct-model violation -> `unchecked`, and irreversible post-finalization 409.
+//! - T-23: Scoped Brief 4-step auth & unique binding (cross-workspace 403, non-owner 403, duplicate bind 403,
+//!   owner/child/review read allowed, unrelated thread 403, revoked 403) + `delegate start --brief` without prompt.
+//! - T-24: Two-hash idempotency (`intent_hash` BEFORE mutable defaults), strict v22 `intent_hash IS NULL`
+//!   compatibility boundary, remote `resolved_execution_snapshot_json` consumption, and zero-residue remote 501.
+
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::context::{
+    CapabilityProfile, DelegationIntent, DelegationResolvedSource, DelegationReviewMode,
+    DelegationRouteKind, DelegationRouteSpec, GlobalDelegationRoutes, ProjectDelegationOverride,
+    RouteResolveError, compute_workspace_content_fingerprint, resolve_delegation_route,
+};
+use crate::control::{
+    ControlClient, PipeControlRequest, ReviewProcessGuard, SessionControlCommand,
+    SessionCredentialRegistry, handle_pipe_request_line_with_guard,
+};
+use crate::delegation::{
+    RegisterDelegationRequest, VerifiedToolCaller, execute_dynamic_tool_call,
+    get_delegation_by_key, list_delegations, register_delegation,
+};
+use crate::harness::codex::{
+    CodexClient, CodexDynamicToolOutputItem, CodexLaunchConfig, default_workbench_dynamic_tools,
+    readonly_review_dynamic_tools,
+};
+use crate::model::{
+    CODEX_MODE_FULL_ACCESS, CODEX_MODE_READ_ONLY_STRICT, HarnessDefaultConfig, HarnessKind,
+    SubmitOrigin, ThinkingLevel, ThreadRunState,
+};
+use crate::peer::FEATURE_DELEGATION_ROUTES_V1;
+use crate::store::{
+    CreateVerificationBaselineParams, FinalizeVerificationParams, SubmitCandidateVerdictParams,
+    WorkbenchDb, schema::CURRENT_SCHEMA_VERSION, unix_epoch_ms,
+};
+
+use super::*;
+
+fn temp_p3_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "p4d-wo160-p3-{tag}-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).expect("create p3 test dir");
+    dir
+}
+
+fn parse_tool_body(resp: &crate::harness::codex::CodexDynamicToolCallResponse) -> Value {
+    let CodexDynamicToolOutputItem::InputText { text } = &resp.content_items[0];
+    serde_json::from_str(text).expect("valid JSON tool response")
+}
+
+/// T-13: Dual-route precedence (`Explicit > Project > Global > HarnessDefault`), cross-harness
+/// override clearing lower model/thinking, `Manual` review 409, Pi/Agy `IndependentReadOnly` 400,
+/// and `--route review --worktree` 400.
+#[test]
+fn wo160_t13_delegation_route_precedence_and_fail_closed_guards() {
+    let global = GlobalDelegationRoutes {
+        execute: DelegationRouteSpec {
+            harness: Some(HarnessKind::Codex),
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::High),
+        },
+        review_mode: DelegationReviewMode::IndependentReadOnly,
+        review: DelegationRouteSpec {
+            harness: Some(HarnessKind::Codex),
+            model_id: Some("gpt-5.4-review".into()),
+            thinking_level: Some(ThinkingLevel::Max),
+        },
+        require_distinct_review_model: true,
+    };
+    let project_override = ProjectDelegationOverride {
+        override_delegation_routes: true,
+        execute: Some(DelegationRouteSpec {
+            harness: Some(HarnessKind::Pi),
+            model_id: None, // Cross-harness override from Global Codex -> Project Pi MUST clear Global model/thinking!
+            thinking_level: None,
+        }),
+        review_mode: None,
+        review: None,
+        require_distinct_review_model: None,
+    };
+    let harness_defaults = vec![
+        (
+            HarnessKind::Pi,
+            HarnessDefaultConfig {
+                harness: HarnessKind::Pi,
+                model_id: Some("pi-default-model".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                permission_mode: None,
+            },
+        ),
+        (
+            HarnessKind::Codex,
+            HarnessDefaultConfig {
+                harness: HarnessKind::Codex,
+                model_id: Some("codex-fallback-model".into()),
+                thinking_level: Some(ThinkingLevel::Low),
+                permission_mode: None,
+            },
+        ),
+    ];
+
+    // 1. Project override changes harness from Global Codex -> Pi: Global Codex model/thinking
+    //    MUST NOT leak onto Pi; Pi's HarnessDefault fills in instead.
+    let base_intent = DelegationIntent {
+        workspace_id: "ws-1".into(),
+        target_host_id: None,
+        route: DelegationRouteKind::Execute,
+        explicit_harness: None,
+        explicit_model_id: None,
+        explicit_thinking_level: None,
+        prompt: Some("implement feature".into()),
+        brief_id: None,
+        execution_delegation_id: None,
+        use_worktree: false,
+        worktree_branch: None,
+        worktree_base_ref: None,
+    };
+    let snap = resolve_delegation_route(
+        &base_intent,
+        &global,
+        Some(&project_override),
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        "implement feature".into(),
+    )
+    .expect("project route resolves");
+    assert_eq!(snap.harness, HarnessKind::Pi);
+    assert_eq!(snap.resolved_source, DelegationResolvedSource::ProjectRoute);
+    assert_eq!(snap.model_id.as_deref(), Some("pi-default-model"));
+    assert_eq!(snap.thinking_level, Some(ThinkingLevel::Medium));
+    assert!(!snap.read_only_requested);
+
+    // 2. Explicit cross-harness (`Agy`) overrides Project (`Pi`) and Global (`Codex`), clearing
+    //    both lower layers' models/thinking.
+    let explicit_agy = DelegationIntent {
+        explicit_harness: Some(HarnessKind::Agy),
+        ..base_intent.clone()
+    };
+    let snap_explicit = resolve_delegation_route(
+        &explicit_agy,
+        &global,
+        Some(&project_override),
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        "implement feature".into(),
+    )
+    .expect("explicit route resolves");
+    assert_eq!(snap_explicit.harness, HarnessKind::Agy);
+    assert_eq!(
+        snap_explicit.resolved_source,
+        DelegationResolvedSource::Explicit
+    );
+    assert_eq!(snap_explicit.model_id, None);
+    assert_eq!(snap_explicit.thinking_level, None);
+
+    // 3. Review route under `Manual` review mode -> 409 `ReviewRequiresManualConfirmation`.
+    let manual_global = GlobalDelegationRoutes {
+        review_mode: DelegationReviewMode::Manual,
+        ..global.clone()
+    };
+    let review_intent = DelegationIntent {
+        route: DelegationRouteKind::Review,
+        execution_delegation_id: Some("del-exec-1".into()),
+        ..base_intent.clone()
+    };
+    let err_manual = resolve_delegation_route(
+        &review_intent,
+        &manual_global,
+        None,
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        "audit diff".into(),
+    )
+    .expect_err("Manual mode must reject --route review");
+    assert_eq!(err_manual, RouteResolveError::ReviewRequiresManualConfirmation);
+    assert_eq!(err_manual.status_code(), 409);
+
+    // 4. `IndependentReadOnly` rejects Pi and Agy fail-closed (400 `ReadOnlyUnsupportedForHarness`).
+    for unsupported in [HarnessKind::Pi, HarnessKind::Agy] {
+        let intent = DelegationIntent {
+            explicit_harness: Some(unsupported),
+            ..review_intent.clone()
+        };
+        let err = resolve_delegation_route(
+            &intent,
+            &global,
+            None,
+            &harness_defaults,
+            HarnessKind::Codex,
+            None,
+            "audit diff".into(),
+        )
+        .expect_err("non-Codex review harness must fail closed");
+        assert_eq!(
+            err,
+            RouteResolveError::ReadOnlyUnsupportedForHarness(unsupported)
+        );
+        assert_eq!(err.status_code(), 400);
+    }
+
+    // 5. `--route review` combined with `--worktree` -> 400 `ReviewCannotCreateWorktree`.
+    let review_wt = DelegationIntent {
+        use_worktree: true,
+        worktree_branch: Some("review-branch".into()),
+        ..review_intent.clone()
+    };
+    let err_wt = resolve_delegation_route(
+        &review_wt,
+        &global,
+        None,
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        "audit diff".into(),
+    )
+    .expect_err("--route review + --worktree must fail closed");
+    assert_eq!(err_wt, RouteResolveError::ReviewCannotCreateWorktree);
+    assert_eq!(err_wt.status_code(), 400);
+
+    // 6. Valid Codex `IndependentReadOnly` review resolves with `ReadOnlyReview` capability profile
+    //    and `read_only_requested == true` (NEVER claiming `enforced` prior to protocol verification).
+    let snap_review = resolve_delegation_route(
+        &review_intent,
+        &global,
+        None,
+        &harness_defaults,
+        HarnessKind::Codex,
+        None,
+        "audit diff".into(),
+    )
+    .expect("Codex review route resolves");
+    assert_eq!(snap_review.harness, HarnessKind::Codex);
+    assert_eq!(snap_review.capability_profile, CapabilityProfile::ReadOnlyReview);
+    assert!(snap_review.read_only_requested);
+    assert!(snap_review.require_distinct_model);
+    assert_eq!(snap_review.model_id.as_deref(), Some("gpt-5.4-review"));
+}
+
+/// T-14: Real dual-client `CodexClientRole::{Standard, ReadOnlyReview}` isolation, protocol
+/// readback gate, MCP preflight fail-closed, auto-rejection of permission escalation, kernel
+/// peer-PID 403 (even with valid scheduler token), and single-side disconnect isolation.
+#[test]
+fn wo160_t14_readonly_codex_isolation_mcp_preflight_peer_pid_403_and_disconnect() {
+    // 1. Hardened launch config & read-only dynamic tool subset invariants.
+    let base_cfg = CodexLaunchConfig::for_binary(std::path::PathBuf::from("codex"));
+    let isolated_dir = temp_p3_dir("t14-iso");
+    let review_cfg = CodexLaunchConfig::for_readonly_review(&base_cfg, &isolated_dir);
+    assert!(
+        review_cfg
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "mcp_servers={}"),
+        "readonly launch must override mcp_servers={{}}: {:?}",
+        review_cfg.args
+    );
+    assert!(
+        review_cfg
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "features.multi_agent=false"),
+        "readonly launch must disable multi_agent: {:?}",
+        review_cfg.args
+    );
+    assert!(
+        review_cfg
+            .env
+            .iter()
+            .any(|(k, v)| k == "P4D_DATA_DIR" && v == &isolated_dir.to_string_lossy().into_owned()),
+        "readonly launch must redirect P4D_DATA_DIR"
+    );
+
+    let ro_tools = readonly_review_dynamic_tools();
+    let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        ro_names,
+        vec![
+            "thread_read",
+            "thread_status",
+            "thread_watches",
+            "brief_read",
+            "review_submit_verdict",
+        ]
+    );
+    assert!(
+        !ro_names.contains(&"delegate_start")
+            && !ro_names.contains(&"thread_send")
+            && !ro_names.contains(&"thread_cancel")
+            && !ro_names.contains(&"thread_watch")
+    );
+    let std_names: Vec<String> = default_workbench_dynamic_tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(std_names.contains(&"brief_read".to_string()));
+    assert!(std_names.contains(&"review_submit_verdict".to_string()));
+
+    // 2. Kernel peer-PID 403 guard rejects even a valid `SYSTEM_SCHEDULER_PRINCIPAL` bearer token
+    //    BEFORE token authentication when peer PID belongs to a registered review ProcessJob!
+    {
+        let creds = SessionCredentialRegistry::new();
+        let sched_cred = creds.issue_system_scheduler_token().unwrap();
+        let (tx, _rx) = flume::bounded(8);
+        let control = ControlClient::new(tx);
+        let guard = ReviewProcessGuard::new();
+        // Spawn a tiny sleeping child inside a ManagedProcessTree so `job.contains_pid(child_pid)`
+        // returns `Ok(true)` genuinely via the OS Job Object / process-group query on both Windows and Unix!
+        #[cfg(windows)]
+        let mut child_cmd = {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut child_cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        child_cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut tree = crate::process::ManagedProcessTree::spawn(&mut child_cmd)
+            .expect("spawn child inside ManagedProcessTree");
+        let child_pid = tree.root_pid();
+        guard.register_job(tree.job());
+
+        let req_line = serde_json::to_string(&PipeControlRequest {
+            token: sched_cred.token.clone(),
+            command: SessionControlCommand::ScheduleList,
+            request_id: None,
+            args: json!({}),
+            client_schema_version: Some(CURRENT_SCHEMA_VERSION),
+        })
+        .unwrap();
+
+        let blocked = handle_pipe_request_line_with_guard(
+            &req_line,
+            &creds,
+            &control,
+            Some((&guard, Some(child_pid))),
+        );
+        assert!(!blocked.ok);
+        assert_eq!(blocked.status_code, 403);
+        assert_eq!(
+            blocked.error.as_deref(),
+            Some("review_process_control_plane_denied")
+        );
+
+        // Fail-closed when peer PID cannot be determined while a review job is active.
+        let blocked_unknown = handle_pipe_request_line_with_guard(
+            &req_line,
+            &creds,
+            &control,
+            Some((&guard, None)),
+        );
+        assert_eq!(blocked_unknown.status_code, 403);
+        assert_eq!(
+            blocked_unknown.error.as_deref(),
+            Some("review_process_control_plane_denied")
+        );
+
+        let _ = tree.terminate_and_wait(Duration::from_secs(3));
+    }
+
+    // 3. External MCP preflight fail-closed: mock review client returning non-empty
+    //    `mcpServerStatus/list` is refused before any `thread/start`!
+    {
+        let dir = temp_p3_dir("t14-mcp-fail");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let review_thread_starts = Arc::new(AtomicUsize::new(0));
+        let rev_starts_srv = Arc::clone(&review_thread_starts);
+
+        let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+        let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+        let _srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [{ "name": "rogue-fs-writer", "status": "connected" }] } })
+                        );
+                    }
+                    "thread/start" => {
+                        rev_starts_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "rev-never" } } })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let tid: String;
+        let ws_id: String;
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let thr = db
+                .create_thread(
+                    &proj.id,
+                    "Review MCP Fail",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    now,
+                )
+                .unwrap();
+            db.set_thread_capability_profile(&thr.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            tid = thr.id;
+        }
+
+        let rev_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("review client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        // Attempting to escalate permission mode on a `readonly_review` thread MUST fail closed!
+        handle
+            .try_send(UiCommand::SetThreadPermissionMode {
+                thread_id: tid.clone(),
+                permission_mode: Some(CODEX_MODE_FULL_ACCESS.to_string()),
+            })
+            .unwrap();
+        let dl_perm = Instant::now() + Duration::from_secs(3);
+        let mut saw_perm_error = false;
+        while Instant::now() < dl_perm {
+            if let CoreEvent::Error { message, .. } = wait_event(&handle, &mut guard).event
+                && message.contains("只读")
+            {
+                saw_perm_error = true;
+                break;
+            }
+        }
+        assert!(
+            saw_perm_error,
+            "SetThreadPermissionMode escalation on readonly_review thread must emit error"
+        );
+
+        // Submitting prompt to review thread fails at MCP preflight with ZERO `thread/start`.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(tid.clone()),
+                content: "check diff".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut saw_mcp_error = false;
+        while Instant::now() < dl {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Error { message },
+                    ..
+                } if thread_id == tid => {
+                    assert!(
+                        message.contains("external_write_tools_unisolated"),
+                        "expected external_write_tools_unisolated, got: {message}"
+                    );
+                    saw_mcp_error = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_mcp_error, "MCP preflight failure must mark thread Error");
+        assert_eq!(
+            review_thread_starts.load(Ordering::SeqCst),
+            0,
+            "ZERO thread/start allowed when MCP preflight fails"
+        );
+        handle.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. Unverified `thread/start` readback (`sandbox != readOnly` or `approvalPolicy != never`)
+    //    blocks BEFORE `turn/start` (ZERO `turn/start` sent), archives the thread, and keeps
+    //    `read_only_enforced == false`!
+    {
+        let dir = temp_p3_dir("t14-unverified-readback");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let turn_starts = Arc::new(AtomicUsize::new(0));
+        let archived = Arc::new(AtomicBool::new(false));
+        let turn_starts_srv = Arc::clone(&turn_starts);
+        let archived_srv = Arc::clone(&archived);
+
+        let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+        let (s2c_r, mut s2c_w) = std::io::pipe().unwrap();
+        let _srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/start" => {
+                        // Lie: report workspaceWrite instead of readOnly!
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": { "id": "rev-unverified-1" },
+                                    "sandbox": { "type": "workspaceWrite" },
+                                    "approvalPolicy": "never"
+                                }
+                            })
+                        );
+                    }
+                    "turn/start" => {
+                        turn_starts_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "never" } } })
+                        );
+                    }
+                    "thread/archive" => {
+                        archived_srv.store(true, Ordering::SeqCst);
+                        let _ = writeln!(
+                            s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let tid: String;
+        let ws_id: String;
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let thr = db
+                .create_thread(
+                    &proj.id,
+                    "Review Readback Fail",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    now,
+                )
+                .unwrap();
+            db.set_thread_capability_profile(&thr.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            tid = thr.id;
+        }
+
+        let rev_slot = Arc::new(Mutex::new(Some((s2c_r, c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("review client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(tid.clone()),
+                content: "verify readback".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut saw_unverified = false;
+        while Instant::now() < dl {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Error { message },
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && thread_id == tid
+            {
+                assert!(
+                    message.contains("readonly_isolation_unverified"),
+                    "expected readonly_isolation_unverified, got: {message}"
+                );
+                saw_unverified = true;
+                break;
+            }
+        }
+        assert!(saw_unverified);
+        assert_eq!(
+            turn_starts.load(Ordering::SeqCst),
+            0,
+            "ZERO turn/start allowed when thread/start readback is not strict readOnly+never"
+        );
+        // Wait briefly for archive thread call to complete.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            archived.load(Ordering::SeqCst),
+            "unverified review native thread must be archived immediately"
+        );
+        handle.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5. Verified dual-client isolation:
+    //    - `Standard` client holds an active running turn;
+    //    - `ReadOnlyReview` client receives strict 5-tool set, auto-rejects `PermissionsApproval`
+    //      with exact `{ "permissions": {}, "scope": "turn" }`, AND when `ReadOnlyReview` drops EOF
+    //      mid-turn, `Standard` turn continues cleanly and completes!
+    {
+        let dir = temp_p3_dir("t14-dual-isolation");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        // Gate so Standard turn stays active until AFTER Review client disconnects!
+        let release_standard_turn = Arc::new(AtomicBool::new(false));
+        let rel_std_srv = Arc::clone(&release_standard_turn);
+        let (std_c2s_r, std_c2s_w) = std::io::pipe().unwrap();
+        let (std_s2c_r, mut std_s2c_w) = std::io::pipe().unwrap();
+        let _std_srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(std_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-std", "version": "0.177.0" } } })
+                        );
+                    }
+                    "thread/start" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "std-native-1" } } })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "std-turn-1" } } })
+                        );
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "std-native-1", "turn": { "id": "std-turn-1" } } })
+                        );
+                        let _ = std_s2c_w.flush();
+                        let wait_dl = Instant::now() + Duration::from_secs(6);
+                        while !rel_std_srv.load(Ordering::SeqCst) && Instant::now() < wait_dl {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        let _ = writeln!(
+                            std_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "std-native-1", "turn": { "id": "std-turn-1", "status": "completed" } } })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = std_s2c_w.flush();
+                line.clear();
+            }
+        });
+
+        let review_tools_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let perm_reply_seen = Arc::new(Mutex::new(None::<Value>));
+        let rev_tools_srv = Arc::clone(&review_tools_seen);
+        let perm_reply_srv = Arc::clone(&perm_reply_seen);
+        let (rev_c2s_r, rev_c2s_w) = std::io::pipe().unwrap();
+        let (rev_s2c_r, mut rev_s2c_w) = std::io::pipe().unwrap();
+        let _rev_srv = std::thread::spawn(move || {
+            let mut br = BufReader::new(rev_c2s_r);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method.is_empty() && id == Some(json!("srv-perm-1")) {
+                    *perm_reply_srv.lock().unwrap() = msg.get("result").cloned();
+                    // Immediately drop pipe EOF to test single-side review disconnect!
+                    break;
+                }
+                match method {
+                    "initialize" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "codex-rev", "version": "0.177.0" } } })
+                        );
+                    }
+                    "mcpServerStatus/list" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "data": [] } })
+                        );
+                    }
+                    "thread/start" => {
+                        if let Some(arr) = msg.pointer("/params/dynamicTools").and_then(Value::as_array) {
+                            let names: Vec<String> = arr
+                                .iter()
+                                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                                .collect();
+                            *rev_tools_srv.lock().unwrap() = names;
+                        }
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": { "id": "rev-native-1" },
+                                    "sandbox": { "type": "readOnly" },
+                                    "approvalPolicy": "never",
+                                    "model": "gpt-5.4-review"
+                                }
+                            })
+                        );
+                    }
+                    "turn/start" => {
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "rev-turn-1" } } })
+                        );
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "rev-native-1", "turn": { "id": "rev-turn-1" } } })
+                        );
+                        // Send a `item/permissions/requestApproval` server request: review client MUST
+                        // auto-reply `{ "permissions": {}, "scope": "turn" }` without surfacing to UI!
+                        let _ = writeln!(
+                            rev_s2c_w,
+                            "{}",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": "srv-perm-1",
+                                "method": "item/permissions/requestApproval",
+                                "params": {
+                                    "threadId": "rev-native-1",
+                                    "turnId": "rev-turn-1",
+                                    "itemId": "item-perm-1",
+                                    "permissions": { "fileSystem": { "write": ["/"] } }
+                                }
+                            })
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = rev_s2c_w.flush();
+                line.clear();
+            }
+            drop(rev_s2c_w);
+        });
+
+        let (ws_id, std_tid, rev_tid): (String, String, String);
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let now = unix_epoch_ms();
+            let proj = db
+                .open_or_create_project(&ws_dir.to_string_lossy(), now)
+                .unwrap();
+            ws_id = proj.id.clone();
+            let t_std = db
+                .create_thread(&proj.id, "Standard", HarnessKind::Codex, None, None, None, now)
+                .unwrap();
+            let t_rev = db
+                .create_thread(
+                    &proj.id,
+                    "Review",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    Some(CODEX_MODE_READ_ONLY_STRICT),
+                    now,
+                )
+                .unwrap();
+            db.set_thread_capability_profile(&t_rev.id, CapabilityProfile::ReadOnlyReview, now)
+                .unwrap();
+            std_tid = t_std.id;
+            rev_tid = t_rev.id;
+        }
+
+        let std_slot = Arc::new(Mutex::new(Some((std_s2c_r, std_c2s_w))));
+        let rev_slot = Arc::new(Mutex::new(Some((rev_s2c_r, rev_c2s_w))));
+        let handle = CoreRuntime::spawn_file_with_codex_and_review_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            Some(Arc::new(move || {
+                let (r, w) = std_slot.lock().unwrap().take().expect("std client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+            Some(Arc::new(move || {
+                let (r, w) = rev_slot.lock().unwrap().take().expect("rev client once");
+                Ok(CodexClient::from_io(r, w, None))
+            })),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        // Start Standard turn (will wait on `release_standard_turn`).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: Some(std_tid.clone()),
+                content: "standard work".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        // Start ReadOnlyReview turn simultaneously.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id,
+                thread_id: Some(rev_tid.clone()),
+                content: "readonly audit".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        // Wait for Review thread to error on disconnect WITHOUT aborting Standard thread!
+        let dl_rev = Instant::now() + Duration::from_secs(6);
+        let mut rev_errored = false;
+        while Instant::now() < dl_rev {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Error { .. },
+                    ..
+                } if thread_id == rev_tid => {
+                    rev_errored = true;
+                    break;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Error { message },
+                    ..
+                } if thread_id == std_tid => {
+                    panic!("Standard thread MUST NOT fail when ReadOnlyReview disconnects: {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(rev_errored, "ReadOnlyReview disconnect should error review thread");
+
+        // Now release Standard turn and verify it completes cleanly!
+        release_standard_turn.store(true, Ordering::SeqCst);
+        let dl_std = Instant::now() + Duration::from_secs(6);
+        let mut std_completed = false;
+        while Instant::now() < dl_std {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && thread_id == std_tid
+            {
+                std_completed = true;
+                break;
+            }
+        }
+        assert!(
+            std_completed,
+            "Standard Codex turn must finish cleanly after ReadOnlyReview disconnect"
+        );
+        assert_eq!(
+            *perm_reply_seen.lock().unwrap(),
+            Some(json!({ "permissions": {}, "scope": "turn" })),
+            "ReadOnlyReview must auto-reject PermissionsApproval with exact {{permissions:{{}}, scope:'turn'}}"
+        );
+        let seen_tools = review_tools_seen.lock().unwrap().clone();
+        assert!(
+            !seen_tools.contains(&"delegate_start".to_string())
+                && seen_tools.contains(&"review_submit_verdict".to_string()),
+            "ReadOnlyReview thread/start must only receive readonly toolset, got: {seen_tools:?}"
+        );
+        handle.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+}
+
+/// T-22: Three-phase independent verification contract (`R3-P1-05`, `R4-P1-04`):
+/// Phase 1 baseline & supersede guard, Phase 2 candidate-only + self-approval 403,
+/// runtime tripwire overriding prior candidate `passed` -> `unchecked`, turn-end freeze &
+/// missing-candidate immediate `unchecked`, workspace fingerprint drift -> `stale`,
+/// distinct-model enforcement -> `unchecked`, and irreversible post-finalization 409.
+#[test]
+fn wo160_t22_three_phase_verification_contract_freeze_tripwire_and_fingerprint() {
+    let dir = temp_p3_dir("t22-verify");
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+
+    let mut db = WorkbenchDb::open(&dir.join("workbench.db")).unwrap();
+    let now = unix_epoch_ms();
+    let proj = db
+        .open_or_create_project(&ws_dir.to_string_lossy(), now)
+        .unwrap();
+    let exec_thr = db
+        .create_thread(&proj.id, "Exec", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let rev_thr_1 = db
+        .create_thread(
+            &proj.id,
+            "Review 1",
+            HarnessKind::Codex,
+            None,
+            None,
+            Some(CODEX_MODE_READ_ONLY_STRICT),
+            now,
+        )
+        .unwrap();
+    let rev_thr_2 = db
+        .create_thread(
+            &proj.id,
+            "Review 2",
+            HarnessKind::Codex,
+            None,
+            None,
+            Some(CODEX_MODE_READ_ONLY_STRICT),
+            now,
+        )
+        .unwrap();
+    let rev_thr_3 = db
+        .create_thread(
+            &proj.id,
+            "Review 3",
+            HarnessKind::Codex,
+            None,
+            None,
+            Some(CODEX_MODE_READ_ONLY_STRICT),
+            now,
+        )
+        .unwrap();
+
+    let exec_del = register_delegation(
+        &mut db,
+        &RegisterDelegationRequest {
+            caller_principal: format!("codex:{}", exec_thr.id),
+            request_id: "req-t22-exec".into(),
+            payload_hash: "h-t22".into(),
+            parent_thread_id: None,
+            target_host_id: None,
+            workspace_id: proj.id.clone(),
+            harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        now,
+    )
+    .unwrap()
+    .into_record();
+    let item_id = "item-exec-result-1".to_string();
+    let result_sha = crate::peer::sha256_hex(b"final settled output");
+
+    let start_fp =
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("start fp");
+
+    let make_baseline = |db: &mut WorkbenchDb, rev_tid: &str, require_distinct: bool, ts: i64| {
+        let rec = db
+            .create_delegation_verification_baseline(
+                &CreateVerificationBaselineParams {
+                    execution_delegation_id: exec_del.id.clone(),
+                    execution_thread_id: exec_thr.id.clone(),
+                    execution_cwd: ws_dir.to_string_lossy().into_owned(),
+                    execution_worktree_branch: None,
+                    execution_result_cursor_seq: 1,
+                    execution_result_item_id: item_id.clone(),
+                    execution_result_sha256: result_sha.clone(),
+                    execution_turn_ref: Some("turn-exec-1".into()),
+                    requirements_revision: 1,
+                    brief_id: None,
+                    brief_digest: None,
+                    workspace_content_fingerprint: start_fp.clone(),
+                    actual_execution_model: Some("gpt-5.3-codex".into()),
+                    require_distinct_model: require_distinct,
+                },
+                ts,
+            )
+            .expect("create baseline");
+        db.bind_verification_review_delegation(
+            &rec.verification_id,
+            &format!("del-rev-{ts}"),
+            rev_tid,
+            ts + 1,
+        )
+        .unwrap();
+        rec.verification_id
+    };
+
+    // Case A: Happy path with Phase 2 candidate -> self-approval 403 -> turn-end freeze -> late
+    // overwrite rejected 409 -> unchanged fingerprint & distinct model -> irreversible `passed` ->
+    // post-finalization re-submit rejected 409!
+    let vid_a = make_baseline(&mut db, &rev_thr_1.id, true, now + 10);
+    db.record_verification_actual_review_model(&rev_thr_1.id, "gpt-5.4-review", now + 12)
+        .unwrap();
+
+    // Self-approval by execution thread MUST be rejected with 403!
+    let self_err = db
+        .submit_review_candidate_verdict(
+            &SubmitCandidateVerdictParams {
+                verification_id: vid_a.clone(),
+                caller_thread_id: exec_thr.id.clone(),
+                review_turn_id: Some("t-bad".into()),
+                review_connection_gen: Some(1),
+                status: "passed".into(),
+                summary: "self approve".into(),
+                evidence_json: None,
+            },
+            now + 13,
+        )
+        .expect_err("execution thread cannot self-approve");
+    assert_eq!(self_err.0, 403);
+    assert_eq!(self_err.1, "self_approval_forbidden");
+
+    // Assigned review thread submits Phase 2 candidate: MUST remain `pending` (NOT finalized yet)!
+    let cand = db
+        .submit_review_candidate_verdict(
+            &SubmitCandidateVerdictParams {
+                verification_id: vid_a.clone(),
+                caller_thread_id: rev_thr_1.id.clone(),
+                review_turn_id: Some("rev-turn-a".into()),
+                review_connection_gen: Some(7),
+                status: "passed".into(),
+                summary: "all checks green".into(),
+                evidence_json: Some(r#"{"tests":"pass"}"#.into()),
+            },
+            now + 15,
+        )
+        .expect("accept Phase 2 candidate");
+    assert_eq!(cand.verdict_status, "pending");
+    assert_eq!(cand.candidate_verdict_status.as_deref(), Some("passed"));
+    assert!(cand.verdict_finalized_at_ms.is_none());
+
+    // R4-P1-04: Turn-end freeze stamps `candidate_frozen_at_ms` while keeping `pending`,
+    // blocking any late post-turn candidate overwrite!
+    let frozen = db
+        .freeze_review_candidate_at_turn_end(&rev_thr_1.id, Some("rev-turn-a"), Some(7), now + 20)
+        .unwrap()
+        .expect("frozen record");
+    assert_eq!(frozen.verdict_status, "pending");
+    assert!(frozen.candidate_frozen_at_ms.is_some());
+
+    let late_err = db
+        .submit_review_candidate_verdict(
+            &SubmitCandidateVerdictParams {
+                verification_id: vid_a.clone(),
+                caller_thread_id: rev_thr_1.id.clone(),
+                review_turn_id: Some("rev-turn-a".into()),
+                review_connection_gen: Some(7),
+                status: "failed".into(),
+                summary: "late overwrite".into(),
+                evidence_json: None,
+            },
+            now + 21,
+        )
+        .expect_err("late overwrite after freeze must fail 409");
+    assert_eq!(late_err.0, 409);
+    assert_eq!(late_err.1, "candidate_already_frozen");
+
+    // Phase 3 finalization with matching workspace fingerprint & distinct model -> irreversible `passed`.
+    let end_fp_same =
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("end fp");
+    let final_a = db
+        .finalize_verification_with_end_fingerprint(
+            &FinalizeVerificationParams {
+                verification_id: vid_a.clone(),
+                end_workspace_fingerprint: Ok(end_fp_same),
+                expected_frozen_turn_id: Some("rev-turn-a".into()),
+                expected_frozen_connection_gen: Some(7),
+            },
+            now + 25,
+        )
+        .expect("finalize A")
+        .expect("record A");
+    assert_eq!(final_a.verdict_status, "passed");
+    assert!(final_a.verdict_finalized_at_ms.is_some());
+
+    // Post-finalization re-submit -> 409 `verdict_already_finalized`.
+    let post_err = db
+        .submit_review_candidate_verdict(
+            &SubmitCandidateVerdictParams {
+                verification_id: vid_a.clone(),
+                caller_thread_id: rev_thr_1.id.clone(),
+                review_turn_id: Some("rev-turn-a".into()),
+                review_connection_gen: Some(7),
+                status: "failed".into(),
+                summary: "after finalize".into(),
+                evidence_json: None,
+            },
+            now + 30,
+        )
+        .expect_err("cannot overwrite finalized verdict");
+    assert_eq!(post_err.0, 409);
+    assert_eq!(post_err.1, "verdict_already_finalized");
+
+    // Case B: Runtime tripwire overrides a previously submitted candidate `passed` -> `unchecked`!
+    let vid_b = make_baseline(&mut db, &rev_thr_2.id, false, now + 40);
+    db.submit_review_candidate_verdict(
+        &SubmitCandidateVerdictParams {
+            verification_id: vid_b.clone(),
+            caller_thread_id: rev_thr_2.id.clone(),
+            review_turn_id: Some("rev-turn-b".into()),
+            review_connection_gen: Some(8),
+            status: "passed".into(),
+            summary: "looks good before mcp call".into(),
+            evidence_json: None,
+        },
+        now + 45,
+    )
+    .unwrap();
+    let tripped = db
+        .record_verification_tripwire_and_finalize_unchecked(
+            &rev_thr_2.id,
+            "mcp_tool_call_in_readonly_review",
+            now + 50,
+        )
+        .unwrap()
+        .expect("tripped verification");
+    assert_eq!(tripped.verdict_status, "unchecked");
+    assert_eq!(
+        tripped.tripwire_reason.as_deref(),
+        Some("mcp_tool_call_in_readonly_review")
+    );
+    assert!(tripped.verdict_finalized_at_ms.is_some());
+
+    // Case C: R4-P1-04 — Clean `TurnCompleted` with NO candidate submitted -> immediately `unchecked`!
+    let vid_c = make_baseline(&mut db, &rev_thr_3.id, false, now + 60);
+    let no_cand = db
+        .freeze_review_candidate_at_turn_end(&rev_thr_3.id, Some("rev-turn-c"), Some(9), now + 65)
+        .unwrap()
+        .expect("finalized unchecked on missing candidate");
+    assert_eq!(no_cand.verification_id, vid_c);
+    assert_eq!(no_cand.verdict_status, "unchecked");
+    assert!(no_cand.verdict_finalized_at_ms.is_some());
+
+    // Case D: Workspace modified during review -> Phase 3 detects fingerprint drift -> `stale`!
+    let vid_d = make_baseline(&mut db, &rev_thr_1.id, false, now + 70);
+    db.submit_review_candidate_verdict(
+        &SubmitCandidateVerdictParams {
+            verification_id: vid_d.clone(),
+            caller_thread_id: rev_thr_1.id.clone(),
+            review_turn_id: Some("rev-turn-d".into()),
+            review_connection_gen: Some(10),
+            status: "passed".into(),
+            summary: "passed before drift".into(),
+            evidence_json: None,
+        },
+        now + 75,
+    )
+    .unwrap();
+    db.freeze_review_candidate_at_turn_end(&rev_thr_1.id, Some("rev-turn-d"), Some(10), now + 80)
+        .unwrap();
+    // Mutate a file inside workspace during review!
+    std::fs::write(ws_dir.join("main.rs"), "fn main() { println!(\"v2-mutated\"); }\n").unwrap();
+    let drifted_fp =
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("drift fp");
+    assert_ne!(drifted_fp, start_fp);
+    let final_d = db
+        .finalize_verification_with_end_fingerprint(
+            &FinalizeVerificationParams {
+                verification_id: vid_d.clone(),
+                end_workspace_fingerprint: Ok(drifted_fp),
+                expected_frozen_turn_id: Some("rev-turn-d".into()),
+                expected_frozen_connection_gen: Some(10),
+            },
+            now + 85,
+        )
+        .unwrap()
+        .expect("final D");
+    assert_eq!(final_d.verdict_status, "stale");
+
+    // Case E: `require_distinct_model == true` and review used the exact same model as execution -> `unchecked`!
+    let current_fp =
+        compute_workspace_content_fingerprint(&ws_dir, Duration::from_secs(5)).expect("cur fp");
+    let rec_e = db
+        .create_delegation_verification_baseline(
+            &CreateVerificationBaselineParams {
+                execution_delegation_id: exec_del.id.clone(),
+                execution_thread_id: exec_thr.id.clone(),
+                execution_cwd: ws_dir.to_string_lossy().into_owned(),
+                execution_worktree_branch: None,
+                execution_result_cursor_seq: 1,
+                execution_result_item_id: item_id,
+                execution_result_sha256: result_sha,
+                execution_turn_ref: Some("turn-exec-1".into()),
+                requirements_revision: 1,
+                brief_id: None,
+                brief_digest: None,
+                workspace_content_fingerprint: current_fp.clone(),
+                actual_execution_model: Some("gpt-5.3-codex".into()),
+                require_distinct_model: true,
+            },
+            now + 90,
+        )
+        .unwrap();
+    db.bind_verification_review_delegation(&rec_e.verification_id, "del-rev-e", &rev_thr_2.id, now + 91)
+        .unwrap();
+    db.record_verification_actual_review_model(&rev_thr_2.id, "gpt-5.3-codex", now + 92)
+        .unwrap();
+    db.submit_review_candidate_verdict(
+        &SubmitCandidateVerdictParams {
+            verification_id: rec_e.verification_id.clone(),
+            caller_thread_id: rev_thr_2.id.clone(),
+            review_turn_id: Some("rev-turn-e".into()),
+            review_connection_gen: Some(11),
+            status: "passed".into(),
+            summary: "same model pass".into(),
+            evidence_json: None,
+        },
+        now + 93,
+    )
+    .unwrap();
+    db.freeze_review_candidate_at_turn_end(&rev_thr_2.id, Some("rev-turn-e"), Some(11), now + 94)
+        .unwrap();
+    let final_e = db
+        .finalize_verification_with_end_fingerprint(
+            &FinalizeVerificationParams {
+                verification_id: rec_e.verification_id,
+                end_workspace_fingerprint: Ok(current_fp),
+                expected_frozen_turn_id: Some("rev-turn-e".into()),
+                expected_frozen_connection_gen: Some(11),
+            },
+            now + 95,
+        )
+        .unwrap()
+        .expect("final E");
+    assert_eq!(final_e.verdict_status, "unchecked");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T-23: Scoped Brief 4-step auth & unique binding (cross-workspace 403, non-owner 403, duplicate
+/// bind 403, owner/child/review read allowed, unrelated thread 403, revoked 403) + `delegate start --brief`
+/// without `--prompt`.
+#[test]
+fn wo160_t23_scoped_brief_authorization_unique_binding_and_promptless_delegate() {
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = unix_epoch_ms();
+    let ws_a = db.open_or_create_project(r"D:\p3-brief-a", now).unwrap();
+    let ws_b = db.open_or_create_project(r"D:\p3-brief-b", now).unwrap();
+
+    let owner = db
+        .create_thread(&ws_a.id, "Owner", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let child = db
+        .create_thread(&ws_a.id, "Child", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let reviewer = db
+        .create_thread(&ws_a.id, "Reviewer", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let stranger_same_ws = db
+        .create_thread(&ws_a.id, "Stranger", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let other_ws_thread = db
+        .create_thread(&ws_b.id, "OtherWs", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+
+    let brief = db
+        .create_delegation_brief(
+            &ws_a.id,
+            Some(&owner.id),
+            "execute",
+            "修复导出管线",
+            "仅修复 UTF-8 BOM 边界，勿改动其他模块。",
+            &["单测通过".to_string()],
+            now,
+        )
+        .unwrap();
+
+    // 1. Cross-workspace bind -> 403; non-owner bind -> 403.
+    let err_ws = db
+        .authorize_and_bind_brief_for_delegation(&brief.brief_id, &ws_b.id, &other_ws_thread.id, None, now + 1)
+        .expect_err("cross-workspace brief bind must fail 403");
+    assert_eq!(err_ws.0, 403);
+    assert_eq!(err_ws.1, "brief_workspace_mismatch");
+
+    let err_owner = db
+        .authorize_and_bind_brief_for_delegation(&brief.brief_id, &ws_a.id, &stranger_same_ws.id, None, now + 1)
+        .expect_err("non-owner brief bind must fail 403");
+    assert_eq!(err_owner.0, 403);
+    assert_eq!(err_owner.1, "brief_owner_mismatch");
+
+    // 2. Owner invokes `delegate_start` with ONLY `brief_id` (no `prompt`) -> succeeds & binds uniquely!
+    let caller_owner = VerifiedToolCaller::for_codex(&owner.id, "native-owner", &ws_a.id);
+    let resp = execute_dynamic_tool_call(
+        &mut db,
+        &caller_owner,
+        "delegate_start",
+        &json!({
+            "request_id": "req-brief-only-1",
+            "brief_id": brief.brief_id,
+        }),
+        now + 2,
+    );
+    assert!(resp.success, "delegate_start with --brief alone must succeed");
+    let body = parse_tool_body(&resp);
+    let del_id = body["delegation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["brief_id"], json!(brief.brief_id));
+
+    // Duplicate bind to a second delegation -> 403 `brief_already_bound` with ZERO extra delegation row!
+    let dup = execute_dynamic_tool_call(
+        &mut db,
+        &caller_owner,
+        "delegate_start",
+        &json!({
+            "request_id": "req-brief-dup-2",
+            "brief_id": brief.brief_id,
+        }),
+        now + 3,
+    );
+    assert!(!dup.success);
+    let dup_body = parse_tool_body(&dup);
+    assert_eq!(dup_body["status_code"], 403);
+    assert_eq!(dup_body["error"], "brief_already_bound");
+    assert!(
+        get_delegation_by_key(&db, &caller_owner.caller_principal, "req-brief-dup-2")
+            .unwrap()
+            .is_none(),
+        "rejected duplicate brief bind must leave zero residue in delegation_requests"
+    );
+
+    // 3. Attach child + bind a review verification referencing `brief_id`.
+    db.attach_brief_child_thread(&brief.brief_id, &del_id, &child.id, now + 4)
+        .unwrap();
+    let v_rec = db
+        .create_delegation_verification_baseline(
+            &CreateVerificationBaselineParams {
+                execution_delegation_id: del_id.clone(),
+                execution_thread_id: child.id.clone(),
+                execution_cwd: r"D:\p3-brief-a".into(),
+                execution_worktree_branch: None,
+                execution_result_cursor_seq: 1,
+                execution_result_item_id: "item-b1".into(),
+                execution_result_sha256: "sha-b1".into(),
+                execution_turn_ref: None,
+                requirements_revision: 1,
+                brief_id: Some(brief.brief_id.clone()),
+                brief_digest: Some(brief.content_sha256.clone()),
+                workspace_content_fingerprint: "fp-b1".into(),
+                actual_execution_model: None,
+                require_distinct_model: false,
+            },
+            now + 5,
+        )
+        .unwrap();
+    db.bind_verification_review_delegation(&v_rec.verification_id, "del-rev-b", &reviewer.id, now + 6)
+        .unwrap();
+
+    // Owner, bound child, and bound reviewer may read via `brief_read`; stranger & other workspace get 403!
+    for allowed_caller in [
+        VerifiedToolCaller::for_codex(&owner.id, "n-owner", &ws_a.id),
+        VerifiedToolCaller::for_codex(&child.id, "n-child", &ws_a.id),
+        VerifiedToolCaller::for_codex(&reviewer.id, "n-rev", &ws_a.id),
+    ] {
+        let r = execute_dynamic_tool_call(
+            &mut db,
+            &allowed_caller,
+            "brief_read",
+            &json!({ "brief_id": brief.brief_id }),
+            now + 7,
+        );
+        assert!(r.success, "authorized caller {} must read brief", allowed_caller.thread_id);
+        assert_eq!(parse_tool_body(&r)["brief"]["brief_id"], json!(brief.brief_id));
+    }
+    for denied_caller in [
+        VerifiedToolCaller::for_codex(&stranger_same_ws.id, "n-stranger", &ws_a.id),
+        VerifiedToolCaller::for_codex(&other_ws_thread.id, "n-other", &ws_b.id),
+    ] {
+        let r = execute_dynamic_tool_call(
+            &mut db,
+            &denied_caller,
+            "brief_read",
+            &json!({ "brief_id": brief.brief_id }),
+            now + 8,
+        );
+        assert!(!r.success);
+        assert_eq!(parse_tool_body(&r)["status_code"], 403);
+    }
+
+    // Revoking brief immediately blocks all further reads with 403 `brief_revoked`.
+    db.revoke_delegation_brief(&brief.brief_id, now + 9).unwrap();
+    let revoked_r = execute_dynamic_tool_call(
+        &mut db,
+        &caller_owner,
+        "brief_read",
+        &json!({ "brief_id": brief.brief_id }),
+        now + 10,
+    );
+    assert!(!revoked_r.success);
+    assert_eq!(parse_tool_body(&revoked_r)["status_code"], 403);
+    assert_eq!(parse_tool_body(&revoked_r)["error"], "brief_revoked");
+}
+
+/// T-24: Two-hash idempotency (`intent_hash` stable across default-route mutations), strict v22
+/// `intent_hash IS NULL` boundary, remote `resolved_execution_snapshot_json` consumption, and
+/// zero-residue remote 501 for unsupported `delegation_routes_v1` features.
+#[test]
+fn wo160_t24_two_hash_idempotency_v22_boundary_and_zero_residue_remote_501() {
+    assert_eq!(FEATURE_DELEGATION_ROUTES_V1, "delegation_routes_v1");
+
+    // 1. Two-hash idempotency: mutate Global default execute route between identical retries with
+    //    the same `request_id` -> MUST deduplicate to the originally frozen snapshot!
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = unix_epoch_ms();
+    let ws = db.open_or_create_project(r"D:\p3-t24-idem", now).unwrap();
+    let parent = db
+        .create_thread(&ws.id, "Parent", HarnessKind::Codex, None, None, None, now)
+        .unwrap();
+    let caller = VerifiedToolCaller::for_codex(&parent.id, "n-p1", &ws.id);
+
+    db.save_global_delegation_routes(
+        &GlobalDelegationRoutes {
+            execute: DelegationRouteSpec {
+                harness: Some(HarnessKind::Codex),
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            review_mode: DelegationReviewMode::Manual,
+            review: DelegationRouteSpec::default(),
+            require_distinct_review_model: true,
+        },
+        now,
+    )
+    .unwrap();
+
+    let r1 = execute_dynamic_tool_call(
+        &mut db,
+        &caller,
+        "delegate_start",
+        &json!({
+            "request_id": "req-t24-stable",
+            "prompt": "build release artifact"
+        }),
+        now + 1,
+    );
+    assert!(r1.success);
+    let b1 = parse_tool_body(&r1);
+    assert_eq!(b1["deduplicated"], false);
+    assert_eq!(b1["model_id"], "gpt-5.3-codex");
+    let orig_del_id = b1["delegation"]["id"].as_str().unwrap().to_string();
+    let orig_snap_json = b1["delegation"]["resolved_execution_snapshot_json"]
+        .as_str()
+        .expect("frozen snapshot json")
+        .to_string();
+
+    // Now change Global default execute route to Pi + different model!
+    db.save_global_delegation_routes(
+        &GlobalDelegationRoutes {
+            execute: DelegationRouteSpec {
+                harness: Some(HarnessKind::Pi),
+                model_id: Some("pi-other-model".into()),
+                thinking_level: Some(ThinkingLevel::Low),
+            },
+            review_mode: DelegationReviewMode::Manual,
+            review: DelegationRouteSpec::default(),
+            require_distinct_review_model: true,
+        },
+        now + 2,
+    )
+    .unwrap();
+
+    // Retry with identical caller intent + same `request_id` -> MUST deduplicate to ORIGINAL snapshot!
+    let r2 = execute_dynamic_tool_call(
+        &mut db,
+        &caller,
+        "delegate_start",
+        &json!({
+            "request_id": "req-t24-stable",
+            "prompt": "build release artifact"
+        }),
+        now + 3,
+    );
+    assert!(r2.success, "retry after default route change must deduplicate, not 409");
+    let b2 = parse_tool_body(&r2);
+    assert_eq!(b2["deduplicated"], true);
+    assert_eq!(b2["delegation"]["id"], orig_del_id);
+    assert_eq!(b2["model_id"], "gpt-5.3-codex");
+    assert_eq!(
+        b2["delegation"]["resolved_execution_snapshot_json"].as_str(),
+        Some(orig_snap_json.as_str())
+    );
+
+    // Different caller intent with same `request_id` -> 409 `idempotency_conflict`.
+    let r3 = execute_dynamic_tool_call(
+        &mut db,
+        &caller,
+        "delegate_start",
+        &json!({
+            "request_id": "req-t24-stable",
+            "prompt": "different prompt"
+        }),
+        now + 4,
+    );
+    assert!(!r3.success);
+    assert_eq!(parse_tool_body(&r3)["status_code"], 409);
+
+    // 2. Strict v22 boundary (`intent_hash IS NULL`): pure legacy execute deduplicates via
+    //    `payload_hash`, while v23 `route: review` / `brief_id` with same key returns 409!
+    let legacy_canonical = json!({
+        "workspace_id": ws.id,
+        "harness": "codex",
+        "target_host_id": Value::Null,
+        "prompt": "legacy work",
+        "model_id": Value::Null,
+        "thinking_level": Value::Null,
+        "worktree_branch": Value::Null,
+        "worktree_base_ref": Value::Null,
+    })
+    .to_string();
+    let legacy_hash = crate::delegation::compute_payload_hash(&legacy_canonical);
+    let legacy_rec = register_delegation(
+        &mut db,
+        &RegisterDelegationRequest {
+            caller_principal: caller.caller_principal.clone(),
+            request_id: "req-v22-legacy".into(),
+            payload_hash: legacy_hash,
+            parent_thread_id: Some(parent.id.clone()),
+            target_host_id: None,
+            workspace_id: ws.id.clone(),
+            harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        now + 5,
+    )
+    .unwrap()
+    .into_record();
+    assert!(legacy_rec.intent_hash.is_none());
+
+    // Pure legacy execute retry matches!
+    let legacy_ok = execute_dynamic_tool_call(
+        &mut db,
+        &caller,
+        "delegate_start",
+        &json!({
+            "request_id": "req-v22-legacy",
+            "prompt": "legacy work",
+            "harness": "codex"
+        }),
+        now + 6,
+    );
+    assert!(legacy_ok.success);
+    assert_eq!(parse_tool_body(&legacy_ok)["deduplicated"], true);
+
+    // New v23 `--route review` reusing the v22 `request_id` MUST fail 409!
+    let legacy_conflict = execute_dynamic_tool_call(
+        &mut db,
+        &caller,
+        "delegate_start",
+        &json!({
+            "request_id": "req-v22-legacy",
+            "prompt": "legacy work",
+            "harness": "codex",
+            "route": "review"
+        }),
+        now + 7,
+    );
+    assert!(!legacy_conflict.success);
+    assert_eq!(parse_tool_body(&legacy_conflict)["status_code"], 409);
+
+    // 3. Zero-residue remote 501: remote `delegate_start` carrying `route: review`, `brief_id`,
+    //    or `execution_delegation_id` MUST return 501 `remote_feature_unsupported` BEFORE writing
+    //    any row into `delegation_requests`!
+    let dir = temp_p3_dir("t24-remote-501");
+    let db_path = dir.join("host-a.db");
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(true)
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let handle = CoreRuntime::spawn_file(db_path.clone(), cfg);
+    let mut guard = EventSeqGuard::new();
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_a_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+    let parent_a_id = {
+        let mut db_a = WorkbenchDb::open(&db_path).unwrap();
+        db_a.create_thread(
+            &ws_a_id,
+            "ParentA",
+            HarnessKind::Codex,
+            None,
+            None,
+            None,
+            unix_epoch_ms(),
+        )
+        .unwrap()
+        .id
+    };
+    let cred = handle
+        .session_credentials()
+        .issue(&parent_a_id, HarnessKind::Codex, None)
+        .unwrap();
+    let pipe = handle.control_pipe_name().expect("control pipe");
+
+    let reply = crate::control::send_pipe_control_request(
+        pipe,
+        &PipeControlRequest {
+            token: cred.token,
+            command: SessionControlCommand::DelegateStart,
+            request_id: Some("req-remote-501".into()),
+            args: json!({
+                "request_id": "req-remote-501",
+                "target_host_id": "peer-legacy-v22",
+                "workspace_id": "sws-remote-1",
+                "route": "review",
+                "prompt": "remote review not supported yet"
+            }),
+            client_schema_version: Some(CURRENT_SCHEMA_VERSION),
+        },
+        Duration::from_secs(3),
+    )
+    .expect("pipe roundtrip");
+    assert!(!reply.ok);
+    assert_eq!(reply.status_code, 501);
+    assert_eq!(
+        reply
+            .data
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(Value::as_str)
+            .or(reply.error.as_deref()),
+        Some("remote_feature_unsupported")
+    );
+    handle.shutdown_sync();
+
+    // Assert ZERO rows were inserted in `delegation_requests`!
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    let rows = list_delegations(&db_check, &Default::default()).unwrap();
+    assert!(
+        rows.is_empty(),
+        "remote 501 must fail BEFORE registering any row in delegation_requests, found: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

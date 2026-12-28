@@ -129,6 +129,7 @@ enum ScheduleCliAction {
 #[allow(clippy::large_enum_variant)]
 enum CliAction {
     Help,
+    SubcommandHelp(String),
     Version,
     Command {
         command_name: &'static str,
@@ -219,6 +220,10 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
     match parsed.action {
         CliAction::Help => {
             print_usage();
+            Ok(EXIT_OK)
+        }
+        CliAction::SubcommandHelp(text) => {
+            println!("{text}");
             Ok(EXIT_OK)
         }
         CliAction::Version => {
@@ -1661,20 +1666,14 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
         });
     }
 
+    let mut help_requested = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let arg = raw_args[i].as_str();
         match arg {
             "-h" | "--help" => {
-                return Ok(ParsedInvocation {
-                    pipe,
-                    token,
-                    format,
-                    watch_parent_pid,
-                    timeout_ms,
-                    warnings,
-                    action: CliAction::Help,
-                });
+                help_requested = true;
+                break;
             }
             "-V" | "--version" => {
                 return Ok(ParsedInvocation {
@@ -1755,14 +1754,36 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
         i += 1;
     }
 
-    if positional.len() < 2 {
-        return Err(CliError::usage(
-            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
-        ));
+    if help_requested {
+        let action = if let Some(group) = positional.first().map(String::as_str) {
+            let verb = positional.get(1).map(String::as_str);
+            subcommand_help_text(group, verb)
+                .map(CliAction::SubcommandHelp)
+                .unwrap_or(CliAction::Help)
+        } else {
+            CliAction::Help
+        };
+        return Ok(ParsedInvocation {
+            pipe,
+            token,
+            format,
+            watch_parent_pid,
+            timeout_ms,
+            warnings,
+            action,
+        });
     }
 
-    let group = positional[0].as_str();
-    let verb = positional[1].as_str();
+    // Single-token subcommand shorthand: `p4d-cli brief --id <id>` maps to `("brief", "read")`.
+    let (group, verb): (&str, &str) = if positional.len() == 1 && positional[0] == "brief" {
+        ("brief", "read")
+    } else if positional.len() < 2 {
+        return Err(CliError::usage(
+            "expected subcommand: delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
+        ));
+    } else {
+        (positional[0].as_str(), positional[1].as_str())
+    };
     let mut args_map = Map::new();
     let mut top_request_id: Option<String> = None;
 
@@ -1774,6 +1795,37 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 match k.as_str() {
                     "--prompt" => {
                         args_map.insert("prompt".into(), Value::String(val));
+                    }
+                    "--route" => {
+                        let normalized = val.trim().to_ascii_lowercase();
+                        if normalized != "execute" && normalized != "review" {
+                            return Err(CliError::usage(format!(
+                                "unsupported --route '{}' (expected 'execute' or 'review')",
+                                val.trim()
+                            )));
+                        }
+                        args_map.insert("route".into(), Value::String(normalized));
+                    }
+                    "--brief" | "--brief-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty brief ID"
+                            )));
+                        }
+                        args_map.insert("brief_id".into(), Value::String(trimmed.to_string()));
+                    }
+                    "--execution-delegation-id" | "--exec-delegation-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty delegation ID"
+                            )));
+                        }
+                        args_map.insert(
+                            "execution_delegation_id".into(),
+                            Value::String(trimmed.to_string()),
+                        );
                     }
                     "--request-id" => {
                         top_request_id = Some(val.clone());
@@ -1842,9 +1894,9 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     "'--base' / '--base-ref' requires '--worktree <branch>'",
                 ));
             }
-            if !args_map.contains_key("prompt") {
+            if !args_map.contains_key("prompt") && !args_map.contains_key("brief_id") {
                 return Err(CliError::usage(
-                    "'delegate start' requires --prompt <text>",
+                    "'delegate start' requires --prompt <text> or --brief <id>",
                 ));
             }
             if !args_map.contains_key("request_id") {
@@ -1862,6 +1914,129 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 action: CliAction::Command {
                     command_name: "delegate_start",
                     request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        ("brief", "read") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--id" | "--brief-id" | "--brief" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty brief ID"
+                            )));
+                        }
+                        args_map.insert("brief_id".into(), Value::String(trimmed.to_string()));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'brief'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("brief_id") {
+                return Err(CliError::usage("'brief' requires --id <brief_id>"));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "brief_read",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
+        ("review", "verdict") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--verification-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty verification ID"
+                            )));
+                        }
+                        args_map.insert(
+                            "verification_id".into(),
+                            Value::String(trimmed.to_string()),
+                        );
+                    }
+                    "--status" => {
+                        let normalized = val.trim().to_ascii_lowercase();
+                        if normalized != "passed" && normalized != "failed" {
+                            return Err(CliError::usage(format!(
+                                "unsupported --status '{}' (expected 'passed' or 'failed')",
+                                val.trim()
+                            )));
+                        }
+                        args_map.insert("status".into(), Value::String(normalized));
+                    }
+                    "--summary" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--summary' requires a non-empty summary",
+                            ));
+                        }
+                        args_map.insert("summary".into(), Value::String(trimmed.to_string()));
+                    }
+                    "--evidence-json" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--evidence-json' requires valid JSON",
+                            ));
+                        }
+                        serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                            CliError::usage(format!("invalid --evidence-json: {err}"))
+                        })?;
+                        args_map.insert(
+                            "evidence_json".into(),
+                            Value::String(trimmed.to_string()),
+                        );
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'review verdict'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("verification_id") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --verification-id <id>",
+                ));
+            }
+            if !args_map.contains_key("status") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --status passed|failed",
+                ));
+            }
+            if !args_map.contains_key("summary") {
+                return Err(CliError::usage(
+                    "'review verdict' requires --summary <text>",
+                ));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "review_submit_verdict",
+                    request_id: None,
                     args: args_map,
                 },
             })
@@ -2861,7 +3036,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             })
         }
         (g, v) => Err(CliError::usage(format!(
-            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
+            "unknown subcommand '{g} {v}' (expected delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
         ))),
     }
 }
@@ -3030,41 +3205,216 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
     Ok(val.clone())
 }
 
-fn usage_text() -> &'static str {
-    concat!(
+/// Single-source CLI subcommand help specification (`WO-160`).
+/// Drives both top-level `p4d-cli --help` and per-subcommand `<group> [<verb>] --help`,
+/// kept synchronized with `workbench_core::context::MANAGED_DELEGATION_SKILL_MD`.
+struct CliCommandHelpSpec {
+    group: &'static str,
+    verb: &'static str,
+    summary: &'static str,
+    usage_line: &'static str,
+    details: &'static str,
+}
+
+const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
+    CliCommandHelpSpec {
+        group: "delegate",
+        verb: "start",
+        summary: "Delegate a child execute or independent read-only review session",
+        usage_line: "delegate start [--prompt <text>] [--brief <id>] [--route execute|review] [--execution-delegation-id <id>] [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]",
+        details: "Requires at least one of --prompt <text> or --brief <id>.\nOmit --harness/--model/--thinking to use Pocket4D host-configured Execute / Review routes.\n--route review launches an isolated read-only Codex review session bound to --execution-delegation-id (cannot be combined with --worktree).",
+    },
+    CliCommandHelpSpec {
+        group: "brief",
+        verb: "read",
+        summary: "Read an authorized workspace-scoped task brief by ID",
+        usage_line: "brief --id <brief_id>",
+        details: "Also accepts 'brief read --id <brief_id>'. Only the brief owner thread, bound child thread, or bound review thread in the same workspace may read it.",
+    },
+    CliCommandHelpSpec {
+        group: "review",
+        verb: "verdict",
+        summary: "Submit a candidate verification verdict from an assigned read-only review session",
+        usage_line: "review verdict --verification-id <id> --status passed|failed --summary <text> [--evidence-json <json>]",
+        details: "Registers a candidate verdict during the active review turn. Finalization happens automatically on clean turn completion after verifying workspace fingerprints and read-only isolation.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "read",
+        summary: "Read a thread's settled result or paginated message history",
+        usage_line: "thread read --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]",
+        details: "Accepts bare thread IDs or thread:// / p4d://local/threads/ URIs.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "send",
+        summary: "Send a follow-up message to an existing thread",
+        usage_line: "thread send --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>",
+        details: "Queues or delivers a follow-up prompt to the specified local or remote thread.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "status",
+        summary: "Inspect delegation or thread status",
+        usage_line: "thread status [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]",
+        details: "Queries a single delegation/thread or lists recent delegations up to --limit.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "cancel",
+        summary: "Cancel a running delegation or thread",
+        usage_line: "thread cancel [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]",
+        details: "Requires at least one of --delegation-id, --request-id, or --thread-id.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "watch",
+        summary: "Register a durable lifecycle-bound watch on a target thread",
+        usage_line: "thread watch --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]",
+        details: "Watch stays armed until the target reaches a terminal state; registration returns immediately.",
+    },
+    CliCommandHelpSpec {
+        group: "thread",
+        verb: "watches",
+        summary: "List active or historical watches",
+        usage_line: "thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]",
+        details: "Lists watches filtered by target, notifier, or state.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "create",
+        summary: "Create a local scheduled task",
+        usage_line: "schedule create --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]",
+        details: "Dispatches to live desktop over control pipe when online, or writes offline SQLite + syncs OS scheduler.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "update",
+        summary: "Update an existing scheduled task",
+        usage_line: "schedule update --task-id <id> [--prompt <text>] [--workspace <id_or_path>] [--name <text>] [--daily|--workdays|--weekly --at|--every|--once|--cron ...] [--harness ...] [--model <id>|--clear-model] [--thinking <level>|--clear-thinking] [--permission <mode>|--clear-permission] [--fallback ...|--clear-fallbacks] [--fallback-on <csv>] [--enabled|--disabled] [--db-path <path>]",
+        details: "Updates task fields atomically and reconciles OS scheduler triggers.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "enable",
+        summary: "Enable a scheduled task",
+        usage_line: "schedule enable --task-id <id> [--db-path <path>]",
+        details: "Marks the task enabled and syncs its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "disable",
+        summary: "Disable a scheduled task",
+        usage_line: "schedule disable --task-id <id> [--db-path <path>]",
+        details: "Marks the task disabled and disables its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "delete",
+        summary: "Delete a scheduled task",
+        usage_line: "schedule delete --task-id <id> [--db-path <path>]",
+        details: "Removes the scheduled task from SQLite and unregisters its OS scheduler entry.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "run",
+        summary: "Run a scheduled task immediately",
+        usage_line: "schedule run --task-id <id> [--db-path <path>] [--headless-only] [--wait-timeout-secs <n>]",
+        details: "Dispatches live via desktop when online (version-checked) or runs standalone headless.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "trigger",
+        summary: "OS-scheduler trigger entrypoint for a scheduled task",
+        usage_line: "schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]",
+        details: "Invoked by OS Task Scheduler / launchd / cron.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "list",
+        summary: "List all scheduled tasks",
+        usage_line: "schedule list [--db-path <path>]",
+        details: "Returns all configured local scheduled tasks.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "status",
+        summary: "Inspect a scheduled task and its recent runs",
+        usage_line: "schedule status --task-id <id> [--db-path <path>]",
+        details: "Returns task configuration and up to 20 recent execution runs.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "sync",
+        summary: "Reconcile SQLite scheduled tasks with the OS scheduler",
+        usage_line: "schedule sync [--db-path <path>] [--dry-run]",
+        details: "Performs bidirectional OS scheduler synchronization.",
+    },
+];
+
+fn usage_text() -> String {
+    let mut out = String::from(concat!(
         "p4d-cli — local control CLI for 哆啦A梦的四次元口袋 (Pocket4D / p4d)\n\n",
         "USAGE:\n",
-        "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+        "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n",
+        "  p4d-cli <SUBCOMMAND> --help\n\n",
         "GLOBAL OPTIONS:\n",
         "  --pipe <name>            Named Pipe or Unix socket path (default: $P4D_CONTROL_PIPE)\n",
         "  --token <hex>            Session bearer token (default: $P4D_SESSION_TOKEN)\n",
         "  --format <json|compact>  Output format (default: json)\n",
         "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $P4D_PARENT_PID)\n",
         "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
-        "  -h, --help               Show this help\n",
+        "  -h, --help               Show this help (or subcommand help)\n",
         "  -V, --version            Show version\n\n",
         "SUBCOMMANDS:\n",
-        "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]\n",
-        "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
-        "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
-        "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
-        "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
-        "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--delegation-id <id>]\n",
-        "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n",
-        "  schedule create  --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]\n",
-        "  schedule update  --task-id <id> [--prompt <text>] [--workspace <id_or_path>] [--name <text>] [--daily|--workdays|--weekly --at|--every|--once|--cron ...] [--harness ...] [--model <id>|--clear-model] [--thinking <level>|--clear-thinking] [--permission <mode>|--clear-permission] [--fallback ...|--clear-fallbacks] [--fallback-on <csv>] [--enabled|--disabled] [--db-path <path>]\n",
-        "  schedule enable  --task-id <id> [--db-path <path>]\n",
-        "  schedule disable --task-id <id> [--db-path <path>]\n",
-        "  schedule delete  --task-id <id> [--db-path <path>]\n",
-        "  schedule run     --task-id <id> [--db-path <path>] [--headless-only] [--wait-timeout-secs <n>]\n",
-        "  schedule trigger --task-id <id> [--db-path <path>] [--run-id <id>] [--force] [--headless-only] [--wait-timeout-secs <n>]\n",
-        "  schedule list    [--db-path <path>]\n",
-        "  schedule status  --task-id <id> [--db-path <path>]\n",
-        "  schedule sync    [--db-path <path>] [--dry-run]\n\n",
-        "NOTES:\n",
+    ));
+    for spec in CLI_COMMAND_HELP_SPECS {
+        out.push_str("  ");
+        out.push_str(spec.usage_line);
+        out.push('\n');
+    }
+    out.push_str(concat!(
+        "\nNOTES:\n",
         "  Watch is asynchronous, durable, and lifecycle-bound (stays armed until the target reaches a terminal state\n",
         "  or is explicitly cancelled). Registration returns immediately; no timeout or periodic re-registration is required.\n"
-    )
+    ));
+    out
+}
+
+fn subcommand_help_text(group: &str, verb: Option<&str>) -> Option<String> {
+    let g = group.trim().to_ascii_lowercase();
+    let v = verb.map(|s| s.trim().to_ascii_lowercase());
+    let matches: Vec<&CliCommandHelpSpec> = CLI_COMMAND_HELP_SPECS
+        .iter()
+        .filter(|spec| {
+            spec.group == g
+                && match v.as_deref() {
+                    Some(vb) => spec.verb == vb,
+                    None => true,
+                }
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, spec) in matches.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "p4d-cli {} — {}\n\nUSAGE:\n  p4d-cli {}\n\nDETAILS:\n  {}\n",
+            if spec.group == "brief" {
+                "brief".to_string()
+            } else {
+                format!("{} {}", spec.group, spec.verb)
+            },
+            spec.summary,
+            spec.usage_line,
+            spec.details
+        ));
+    }
+    Some(out)
 }
 
 fn print_usage() {
@@ -4819,5 +5169,159 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo160_phase3_cli_single_source_help_and_new_subcommands() {
+        // 1. Single-source top-level and per-subcommand `--help`.
+        let top = usage_text();
+        assert!(top.contains("--route execute|review"));
+        assert!(top.contains("--brief <id>"));
+        assert!(top.contains("--execution-delegation-id <id>"));
+        assert!(top.contains("brief --id <brief_id>"));
+        assert!(top.contains("review verdict --verification-id <id>"));
+        assert!(!top.contains("--watch-timeout-ms"));
+        assert!(!top.contains("--ttl-ms"));
+
+        let del_help = parse_args(&to_args(&["delegate", "start", "--help"])).unwrap();
+        match del_help.action {
+            CliAction::SubcommandHelp(text) => {
+                assert!(text.contains("delegate start"));
+                assert!(text.contains("--route execute|review"));
+                assert!(text.contains("--brief <id>"));
+            }
+            other => panic!("expected SubcommandHelp, got {other:?}"),
+        }
+
+        let brief_help = parse_args(&to_args(&["brief", "--help"])).unwrap();
+        assert!(matches!(brief_help.action, CliAction::SubcommandHelp(ref t) if t.contains("brief --id")));
+
+        let rev_help = parse_args(&to_args(&["review", "verdict", "--help"])).unwrap();
+        assert!(matches!(rev_help.action, CliAction::SubcommandHelp(ref t) if t.contains("--verification-id")));
+
+        // 2. `delegate start --brief <id>` without `--prompt` + `--route review --execution-delegation-id`.
+        let del_brief_only = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--route",
+            "review",
+            "--brief",
+            "brief-123",
+            "--execution-delegation-id",
+            "del-exec-99",
+            "--request-id",
+            "req-rev-1",
+        ]))
+        .expect("delegate start with --brief alone must parse");
+        match del_brief_only.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(request_id.as_deref(), Some("req-rev-1"));
+                assert_eq!(args["route"], json!("review"));
+                assert_eq!(args["brief_id"], json!("brief-123"));
+                assert_eq!(args["execution_delegation_id"], json!("del-exec-99"));
+                assert!(args.get("prompt").is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Invalid --route rejected with EXIT_USAGE.
+        assert_eq!(
+            parse_args(&to_args(&[
+                "delegate",
+                "start",
+                "--prompt",
+                "x",
+                "--route",
+                "turbo",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+
+        // 3. `brief --id <id>` and `brief read --id <id>`.
+        for argv in [
+            vec!["brief", "--id", "brief-42"],
+            vec!["brief", "read", "--id", "brief-42"],
+        ] {
+            let parsed = parse_args(&to_args(&argv)).expect("parse brief");
+            match parsed.action {
+                CliAction::Command {
+                    command_name, args, ..
+                } => {
+                    assert_eq!(command_name, "brief_read");
+                    assert_eq!(args["brief_id"], json!("brief-42"));
+                }
+                other => panic!("unexpected brief action: {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_args(&to_args(&["brief"])).unwrap_err().exit_code,
+            EXIT_USAGE
+        );
+
+        // 4. `review verdict` valid & invalid cases.
+        let verdict = parse_args(&to_args(&[
+            "review",
+            "verdict",
+            "--verification-id",
+            "ver-7",
+            "--status",
+            "passed",
+            "--summary",
+            "clean diff",
+            "--evidence-json",
+            r#"{"files":2}"#,
+        ]))
+        .expect("parse review verdict");
+        match verdict.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "review_submit_verdict");
+                assert_eq!(args["verification_id"], json!("ver-7"));
+                assert_eq!(args["status"], json!("passed"));
+                assert_eq!(args["summary"], json!("clean diff"));
+                assert_eq!(args["evidence_json"], json!(r#"{"files":2}"#));
+            }
+            other => panic!("unexpected review verdict action: {other:?}"),
+        }
+        assert_eq!(
+            parse_args(&to_args(&[
+                "review",
+                "verdict",
+                "--verification-id",
+                "ver-7",
+                "--status",
+                "unchecked",
+                "--summary",
+                "cannot submit unchecked manually",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+
+        // 5. Synchronization check with `MANAGED_DELEGATION_SKILL_MD`.
+        let skill = workbench_core::context::MANAGED_DELEGATION_SKILL_MD;
+        for phrase in [
+            "p4d-cli delegate start",
+            "--route execute|review",
+            "--brief BRIEF_ID",
+            "--execution-delegation-id ID",
+            "p4d-cli brief --id BRIEF_ID",
+            "p4d-cli review verdict --verification-id ID --status passed|failed --summary TEXT",
+            "--worktree BRANCH [--base REF]",
+        ] {
+            assert!(
+                skill.contains(phrase),
+                "MANAGED_DELEGATION_SKILL_MD missing CLI phrase: {phrase}"
+            );
+        }
     }
 }

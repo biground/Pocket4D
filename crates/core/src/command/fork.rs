@@ -743,7 +743,8 @@ impl CoreWorker {
                 reason: "源 Codex 会话尚未建立原生会话 ID，已降级为摘录新建".to_string(),
             };
         };
-        if self.codex_factory.is_none() {
+        let role = self.codex_role_for_thread(&source.id);
+        if !self.has_codex_factory_for_role(role) {
             return NativeForkAttempt::Fallback {
                 reason: "Codex 适配器未启用，已降级为摘录新建".to_string(),
             };
@@ -766,14 +767,25 @@ impl CoreWorker {
             }
         }
 
-        let mode = self
-            .db
-            .get_thread_permission_mode(&source.id)
-            .ok()
-            .flatten()
-            .or_else(|| source.permission_mode.clone());
-        let policy = crate::model::codex_permission_policy(mode.as_deref());
-        let client = match self.ensure_codex_client() {
+        let policy = if role == CodexClientRole::ReadOnlyReview {
+            crate::model::codex_permission_policy(Some(
+                crate::model::CODEX_MODE_READ_ONLY_STRICT,
+            ))
+        } else {
+            let mode = self
+                .db
+                .get_thread_permission_mode(&source.id)
+                .ok()
+                .flatten()
+                .or_else(|| source.permission_mode.clone());
+            crate::model::codex_permission_policy(mode.as_deref())
+        };
+        let dynamic_tools = if role == CodexClientRole::ReadOnlyReview {
+            readonly_review_dynamic_tools()
+        } else {
+            default_workbench_dynamic_tools()
+        };
+        let client = match self.ensure_codex_client_for_role(role) {
             Ok(c) => c,
             Err(err) => {
                 return NativeForkAttempt::Fallback {
@@ -791,13 +803,23 @@ impl CoreWorker {
                 approval_policy: policy.approval_policy_owned(),
                 approvals_reviewer: policy.approvals_reviewer_owned(),
                 sandbox: policy.sandbox_start_owned(),
-                dynamic_tools: default_workbench_dynamic_tools(),
+                dynamic_tools,
             };
             return match client.thread_fork(&req) {
-                Ok(res) if !res.thread_id.trim().is_empty() => NativeForkAttempt::Native {
-                    native_session_id: res.thread_id,
-                    native_session_file: None,
-                },
+                Ok(res) if !res.thread_id.trim().is_empty() => {
+                    if role == CodexClientRole::ReadOnlyReview
+                        && !res.reported_permissions.is_strict_read_only()
+                    {
+                        let _ = client.thread_archive(&res.thread_id);
+                        return NativeForkAttempt::Fallback {
+                            reason: "只读验收原生分叉未返回强只读确认（sandbox=readOnly, approvalPolicy=never），已拒绝复用原生分叉".to_string(),
+                        };
+                    }
+                    NativeForkAttempt::Native {
+                        native_session_id: res.thread_id,
+                        native_session_file: None,
+                    }
+                }
                 Ok(_) => NativeForkAttempt::Fallback {
                     reason: "Codex thread/fork 返回空会话 ID，已降级为摘录新建".to_string(),
                 },
