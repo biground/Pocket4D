@@ -23,7 +23,7 @@ fn session_status_send_and_cancel_resolve_local_thread_uris() {
     };
     handle
         .try_send(UiCommand::CreateThread {
-            workspace_id,
+            workspace_id: workspace_id.clone(),
             title: "URI target".into(),
             harness: HarnessKind::Codex,
             model_id: None,
@@ -36,14 +36,29 @@ fn session_status_send_and_cancel_resolve_local_thread_uris() {
             break thread.id;
         }
     };
-    let call = |command, uri: &str| {
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id,
+            title: "URI peer sender".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let peer_id = loop {
+        if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+            break thread.id;
+        }
+    };
+    let call_from = |caller_id: &str, command, uri: &str| {
         let response = handle
             .control()
             .call(
                 ControlRequest::ExecuteSessionTool {
-                    caller_thread_id: id.clone(),
+                    caller_thread_id: caller_id.to_string(),
                     harness: HarnessKind::Codex,
-                    caller_principal: format!("codex:{id}"),
+                    caller_principal: format!("codex:{caller_id}"),
                     command,
                     arguments: serde_json::json!({"thread_id":uri, "message":"hello"}),
                 },
@@ -61,22 +76,32 @@ fn session_status_send_and_cancel_resolve_local_thread_uris() {
         format!("sb://local/threads/{id}"),
         format!("workbench://local/threads/{id}"),
     ] {
-        let status = call(SessionControlCommand::ThreadStatus, &uri);
+        let status = call_from(&id, SessionControlCommand::ThreadStatus, &uri);
         assert!(status.ok, "{:?}", status.body);
         assert_eq!(status.body["thread"]["id"], id);
-        let sent = call(SessionControlCommand::ThreadSend, &uri);
+        let sent = call_from(&peer_id, SessionControlCommand::ThreadSend, &uri);
         assert!(sent.ok, "{:?}", sent.body);
         assert_eq!(sent.body["thread_id"], id);
         assert!(sent.body["latest_seq"].is_i64());
-        let cancelled = call(SessionControlCommand::ThreadCancel, &uri);
+        let cancelled = call_from(&id, SessionControlCommand::ThreadCancel, &uri);
         assert!(cancelled.ok, "{:?}", cancelled.body);
         assert_eq!(cancelled.body["thread_id"], id);
     }
     assert_eq!(
-        call(SessionControlCommand::ThreadSend, "thread://").status_code,
+        call_from(
+            &id,
+            SessionControlCommand::ThreadSend,
+            &format!("thread://{id}")
+        )
+        .status_code,
+        403
+    );
+    assert_eq!(
+        call_from(&peer_id, SessionControlCommand::ThreadSend, "thread://").status_code,
         400
     );
-    let remote = call(
+    let remote = call_from(
+        &id,
         SessionControlCommand::ThreadStatus,
         &format!("thread://remote/{id}"),
     );
@@ -3893,4 +3918,704 @@ fn wo_093_b3_codex_parent_delegation_blocks_dirty_auto_and_propagates_canonical_
 
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn wo169_temp_db_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wo169-{tag}-{}-{}",
+        std::process::id(),
+        WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create wo169 temp dir");
+    dir
+}
+
+fn wo169_exec_session_tool(
+    handle: &CoreHandle,
+    caller_thread_id: &str,
+    command: SessionControlCommand,
+    arguments: serde_json::Value,
+) -> SessionToolReply {
+    let response = handle
+        .control()
+        .call(
+            ControlRequest::ExecuteSessionTool {
+                caller_thread_id: caller_thread_id.to_string(),
+                harness: HarnessKind::Codex,
+                caller_principal: format!("codex:{caller_thread_id}"),
+                command,
+                arguments,
+            },
+            Duration::from_secs(5),
+        )
+        .expect("ExecuteSessionTool call");
+    let ControlResponse::SessionToolResult(reply) = response else {
+        panic!("expected SessionToolResult");
+    };
+    reply
+}
+
+#[test]
+fn wo169_thread_send_allows_peer_sibling_cross_workspace_and_parent_to_child() {
+    let dir = wo169_temp_db_dir("allow");
+    let db_path = dir.join("workbench.sqlite");
+    let now = 1_720_000_000_000i64;
+
+    let (root_a, root_b, cross_ws_root, child_a1, child_a2, grandchild) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let ws_a = db
+            .open_or_create_project(r"D:\wo169-ws-a", now)
+            .expect("ws a");
+        let ws_b = db
+            .open_or_create_project(r"D:\wo169-ws-b", now + 1)
+            .expect("ws b");
+
+        let root_a = db
+            .create_thread(
+                &ws_a.id,
+                "Root A",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 2,
+            )
+            .expect("root a");
+        let root_b = db
+            .create_thread(
+                &ws_a.id,
+                "Root B",
+                HarnessKind::Pi,
+                None,
+                None,
+                None,
+                now + 3,
+            )
+            .expect("root b");
+        let cross_ws_root = db
+            .create_thread(
+                &ws_b.id,
+                "Cross WS Root",
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                now + 4,
+            )
+            .expect("cross ws root");
+        let child_a1 = db
+            .create_thread(
+                &ws_a.id,
+                "Child A1",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 5,
+            )
+            .expect("child a1");
+        let child_a2 = db
+            .create_thread(
+                &ws_a.id,
+                "Child A2",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 6,
+            )
+            .expect("child a2");
+        let grandchild = db
+            .create_thread(
+                &ws_a.id,
+                "Grandchild",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 7,
+            )
+            .expect("grandchild");
+
+        db.set_thread_lineage(&child_a1.id, Some(&root_a.id), Some("del-a1"), now + 8)
+            .expect("lineage child a1");
+        db.set_thread_lineage(&child_a2.id, Some(&root_a.id), Some("del-a2"), now + 9)
+            .expect("lineage child a2");
+        db.set_thread_lineage(&grandchild.id, Some(&child_a1.id), Some("del-gc"), now + 10)
+            .expect("lineage grandchild");
+
+        (
+            root_a.id,
+            root_b.id,
+            cross_ws_root.id,
+            child_a1.id,
+            child_a2.id,
+            grandchild.id,
+        )
+    };
+
+    let handle = CoreRuntime::spawn_file(
+        db_path.clone(),
+        CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        },
+    );
+
+    // 1. Same-workspace peer root -> peer root allowed.
+    let peer_reply = wo169_exec_session_tool(
+        &handle,
+        &root_a,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": root_b, "message": "peer hello" }),
+    );
+    assert!(
+        peer_reply.ok && peer_reply.status_code == 200,
+        "{:?}",
+        peer_reply.body
+    );
+    assert_eq!(peer_reply.body["thread_id"], root_b);
+    assert!(peer_reply.body["latest_seq"].is_i64());
+
+    // 2. Cross-workspace root -> other workspace root allowed.
+    let cross_ws_reply = wo169_exec_session_tool(
+        &handle,
+        &root_a,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({
+            "thread_id": format!("thread://{cross_ws_root}"),
+            "message": "cross-workspace hello"
+        }),
+    );
+    assert!(
+        cross_ws_reply.ok && cross_ws_reply.status_code == 200,
+        "{:?}",
+        cross_ws_reply.body
+    );
+    assert_eq!(cross_ws_reply.body["thread_id"], cross_ws_root);
+
+    // 3. Parent -> child and grandparent -> grandchild allowed.
+    let parent_to_child = wo169_exec_session_tool(
+        &handle,
+        &root_a,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": child_a1, "message": "parent to child" }),
+    );
+    assert!(
+        parent_to_child.ok && parent_to_child.status_code == 200,
+        "{:?}",
+        parent_to_child.body
+    );
+
+    let gp_to_gc = wo169_exec_session_tool(
+        &handle,
+        &root_a,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": grandchild, "message": "grandparent to grandchild" }),
+    );
+    assert!(
+        gp_to_gc.ok && gp_to_gc.status_code == 200,
+        "{:?}",
+        gp_to_gc.body
+    );
+
+    // 4. Sibling child -> sibling child allowed.
+    let sibling_reply = wo169_exec_session_tool(
+        &handle,
+        &child_a1,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": child_a2, "message": "sibling sync" }),
+    );
+    assert!(
+        sibling_reply.ok && sibling_reply.status_code == 200,
+        "{:?}",
+        sibling_reply.body
+    );
+
+    // 5. ThreadStatus remains strictly owner-scoped (peer root still gets 403).
+    let peer_status = wo169_exec_session_tool(
+        &handle,
+        &root_a,
+        SessionControlCommand::ThreadStatus,
+        serde_json::json!({ "thread_id": root_b }),
+    );
+    assert!(!peer_status.ok && peer_status.status_code == 403);
+
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen db");
+    for tid in [&root_b, &cross_ws_root, &child_a1, &child_a2, &grandchild] {
+        let tail = db.load_transcript_tail(tid, 10).expect("load tail");
+        assert_eq!(tail.items.len(), 1, "expected 1 persisted prompt in {tid}");
+    }
+    assert_eq!(
+        db.get_thread_lineage(&root_b)
+            .expect("root_b lineage")
+            .and_then(|l| l.parent_thread_id),
+        None,
+        "peer thread_send must not mutate target parent_thread_id"
+    );
+    assert_eq!(
+        db.get_thread_lineage(&cross_ws_root)
+            .expect("cross_ws_root lineage")
+            .and_then(|l| l.parent_thread_id),
+        None,
+        "cross-workspace thread_send must not mutate target parent_thread_id"
+    );
+    assert_eq!(
+        db.get_thread_lineage(&child_a2)
+            .expect("child_a2 lineage")
+            .and_then(|l| l.parent_thread_id)
+            .as_deref(),
+        Some(root_a.as_str()),
+        "sibling thread_send must preserve original parent_thread_id"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo169_thread_send_rejects_child_to_parent_grandchild_to_ancestor_and_self_send() {
+    let dir = wo169_temp_db_dir("forbid-ancestor-self");
+    let db_path = dir.join("workbench.sqlite");
+    let now = 1_720_000_100_000i64;
+
+    let (root, child, grandchild) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let ws = db
+            .open_or_create_project(r"D:\wo169-lineage", now)
+            .expect("ws");
+        let root = db
+            .create_thread(&ws.id, "Root", HarnessKind::Codex, None, None, None, now + 1)
+            .expect("root");
+        let child = db
+            .create_thread(
+                &ws.id,
+                "Child",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 2,
+            )
+            .expect("child");
+        let grandchild = db
+            .create_thread(
+                &ws.id,
+                "Grandchild",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 3,
+            )
+            .expect("grandchild");
+
+        db.set_thread_lineage(&child.id, Some(&root.id), Some("del-c"), now + 4)
+            .expect("lineage child");
+        db.set_thread_lineage(&grandchild.id, Some(&child.id), Some("del-g"), now + 5)
+            .expect("lineage grandchild");
+
+        (root.id, child.id, grandchild.id)
+    };
+
+    let handle = CoreRuntime::spawn_file(
+        db_path.clone(),
+        CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        },
+    );
+
+    let expected_ancestor_hint =
+        "子会话不能主动向父/祖先会话发消息，请由父会话通过 thread watch 监听完成事件";
+
+    // 1. Child -> direct parent rejected with 403 and clear Chinese explanation.
+    let child_to_parent = wo169_exec_session_tool(
+        &handle,
+        &child,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": root, "message": "report to parent" }),
+    );
+    assert!(!child_to_parent.ok);
+    assert_eq!(child_to_parent.status_code, 403);
+    assert_eq!(child_to_parent.body["error"], "ancestor_send_forbidden");
+    assert!(
+        child_to_parent.body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(expected_ancestor_hint),
+        "unexpected child->parent message: {:?}",
+        child_to_parent.body
+    );
+
+    // 2. Grandchild -> direct parent rejected with 403.
+    let gc_to_parent = wo169_exec_session_tool(
+        &handle,
+        &grandchild,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": child, "message": "grandchild to parent" }),
+    );
+    assert!(!gc_to_parent.ok);
+    assert_eq!(gc_to_parent.status_code, 403);
+    assert_eq!(gc_to_parent.body["error"], "ancestor_send_forbidden");
+
+    // 3. Grandchild -> grandparent (ancestor) rejected with 403.
+    let gc_to_root = wo169_exec_session_tool(
+        &handle,
+        &grandchild,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({
+            "thread_id": format!("thread://{root}"),
+            "message": "grandchild to grandparent"
+        }),
+    );
+    assert!(!gc_to_root.ok);
+    assert_eq!(gc_to_root.status_code, 403);
+    assert_eq!(gc_to_root.body["error"], "ancestor_send_forbidden");
+    assert!(
+        gc_to_root.body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(expected_ancestor_hint),
+        "unexpected grandchild->grandparent message: {:?}",
+        gc_to_root.body
+    );
+
+    // 4. Self-send rejected with 403 (both bare thread ID and canonical URI).
+    for target in [root.clone(), format!("thread://{root}")] {
+        let self_send = wo169_exec_session_tool(
+            &handle,
+            &root,
+            SessionControlCommand::ThreadSend,
+            serde_json::json!({ "thread_id": target, "message": "talk to myself" }),
+        );
+        assert!(!self_send.ok);
+        assert_eq!(self_send.status_code, 403);
+        assert_eq!(self_send.body["error"], "self_send_forbidden");
+    }
+
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen db");
+    for tid in [&root, &child, &grandchild] {
+        let tail = db.load_transcript_tail(tid, 10).expect("load tail");
+        assert!(
+            tail.items.is_empty(),
+            "rejected send must not persist transcript items into {tid}"
+        );
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo169_thread_send_enforces_readonly_review_isolation_local_remote_and_pipe() {
+    use crate::context::CapabilityProfile;
+    use crate::control::{PipeControlRequest, handle_pipe_request_line};
+    use crate::store::schema::CURRENT_SCHEMA_VERSION;
+
+    let dir = wo169_temp_db_dir("readonly-review");
+    let db_path = dir.join("workbench.sqlite");
+    let now = 1_720_000_200_000i64;
+
+    let (ro_thread, peer_thread, child_of_ro) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let ws = db
+            .open_or_create_project(r"D:\wo169-ro", now)
+            .expect("ws");
+        let ro_thread = db
+            .create_thread(
+                &ws.id,
+                "RO Review",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 1,
+            )
+            .expect("ro thread");
+        let peer_thread = db
+            .create_thread(&ws.id, "Peer", HarnessKind::Codex, None, None, None, now + 2)
+            .expect("peer thread");
+        let child_of_ro = db
+            .create_thread(
+                &ws.id,
+                "Child Of RO",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 3,
+            )
+            .expect("child of ro");
+
+        db.set_thread_capability_profile(&ro_thread.id, CapabilityProfile::ReadOnlyReview, now + 4)
+            .expect("lock readonly_review");
+        db.set_thread_lineage(&child_of_ro.id, Some(&ro_thread.id), None, now + 5)
+            .expect("lineage child of ro");
+
+        (ro_thread.id, peer_thread.id, child_of_ro.id)
+    };
+
+    let handle = CoreRuntime::spawn_file(
+        db_path.clone(),
+        CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        },
+    );
+
+    // 1. Direct control-plane `ThreadSend` from `readonly_review` to peer -> 403.
+    let to_peer = wo169_exec_session_tool(
+        &handle,
+        &ro_thread,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": peer_thread, "message": "ro to peer" }),
+    );
+    assert!(!to_peer.ok);
+    assert_eq!(to_peer.status_code, 403);
+    assert_eq!(to_peer.body["error"], "readonly_review_tool_forbidden");
+
+    // 2. Direct control-plane `ThreadSend` from `readonly_review` to child -> 403.
+    let to_child = wo169_exec_session_tool(
+        &handle,
+        &ro_thread,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": child_of_ro, "message": "ro to child" }),
+    );
+    assert!(!to_child.ok);
+    assert_eq!(to_child.status_code, 403);
+    assert_eq!(to_child.body["error"], "readonly_review_tool_forbidden");
+
+    // 3. Remote `ThreadSend` from `readonly_review` -> blocked with 403 BEFORE remote dispatch.
+    let to_remote = wo169_exec_session_tool(
+        &handle,
+        &ro_thread,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({
+            "host_id": "remote-peer-host",
+            "thread_id": "thr-remote-1",
+            "message": "ro to remote"
+        }),
+    );
+    assert!(!to_remote.ok);
+    assert_eq!(to_remote.status_code, 403);
+    assert_eq!(to_remote.body["error"], "readonly_review_tool_forbidden");
+
+    // 4. Named Pipe gate with `ReadOnlyReview` credential -> 403 before reaching CoreWorker.
+    let ro_cred = handle
+        .session_credentials()
+        .issue_with_capability_profile(
+            &ro_thread,
+            HarnessKind::Codex,
+            CapabilityProfile::ReadOnlyReview,
+            None,
+        )
+        .expect("issue ro cred");
+    let req_line = serde_json::to_string(&PipeControlRequest {
+        token: ro_cred.token,
+        command: SessionControlCommand::ThreadSend,
+        request_id: None,
+        args: serde_json::json!({ "thread_id": peer_thread, "message": "ro pipe send" }),
+        client_schema_version: Some(CURRENT_SCHEMA_VERSION),
+    })
+    .expect("serialize pipe request");
+    let pipe_resp =
+        handle_pipe_request_line(&req_line, handle.session_credentials(), handle.control());
+    assert!(!pipe_resp.ok);
+    assert_eq!(pipe_resp.status_code, 403);
+    assert_eq!(
+        pipe_resp.error.as_deref(),
+        Some("readonly_review_tool_forbidden")
+    );
+
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen db");
+    for tid in [&peer_thread, &child_of_ro] {
+        let tail = db.load_transcript_tail(tid, 10).expect("load tail");
+        assert!(
+            tail.items.is_empty(),
+            "readonly_review thread_send must never deliver messages to {tid}"
+        );
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo169_thread_send_handles_cyclic_parent_thread_id_without_infinite_loop() {
+    let dir = wo169_temp_db_dir("cyclic-lineage");
+    let db_path = dir.join("workbench.sqlite");
+    let now = 1_720_000_300_000i64;
+
+    let (cyc_a, cyc_b, tail, self_loop, unrelated) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let ws = db
+            .open_or_create_project(r"D:\wo169-cycle", now)
+            .expect("ws");
+        let cyc_a = db
+            .create_thread(
+                &ws.id,
+                "Cycle A",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 1,
+            )
+            .expect("cyc a");
+        let cyc_b = db
+            .create_thread(
+                &ws.id,
+                "Cycle B",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 2,
+            )
+            .expect("cyc b");
+        let tail = db
+            .create_thread(&ws.id, "Tail", HarnessKind::Codex, None, None, None, now + 3)
+            .expect("tail");
+        let self_loop = db
+            .create_thread(
+                &ws.id,
+                "Self Loop",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 4,
+            )
+            .expect("self loop");
+        let unrelated = db
+            .create_thread(
+                &ws.id,
+                "Unrelated",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now + 5,
+            )
+            .expect("unrelated");
+
+        // Construct malformed cycles: A <-> B, tail -> A -> B -> A, and self_loop -> self_loop.
+        db.set_thread_lineage(&cyc_a.id, Some(&cyc_b.id), None, now + 6)
+            .expect("cyc a -> b");
+        db.set_thread_lineage(&cyc_b.id, Some(&cyc_a.id), None, now + 7)
+            .expect("cyc b -> a");
+        db.set_thread_lineage(&tail.id, Some(&cyc_a.id), None, now + 8)
+            .expect("tail -> a");
+        db.set_thread_lineage(&self_loop.id, Some(&self_loop.id), None, now + 9)
+            .expect("self loop");
+
+        (cyc_a.id, cyc_b.id, tail.id, self_loop.id, unrelated.id)
+    };
+
+    let handle = CoreRuntime::spawn_file(
+        db_path.clone(),
+        CoreRuntimeConfig {
+            enable_control_pipe: false,
+            ..CoreRuntimeConfig::default()
+        },
+    );
+
+    // 1. Traversing 2-node cycle A <-> B toward unrelated peer terminates cleanly and succeeds.
+    let a_to_unrelated = wo169_exec_session_tool(
+        &handle,
+        &cyc_a,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": unrelated, "message": "from cycle a" }),
+    );
+    assert!(
+        a_to_unrelated.ok && a_to_unrelated.status_code == 200,
+        "{:?}",
+        a_to_unrelated.body
+    );
+
+    // 2. Tail into cycle -> unrelated peer terminates cleanly and succeeds.
+    let tail_to_unrelated = wo169_exec_session_tool(
+        &handle,
+        &tail,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": unrelated, "message": "from tail" }),
+    );
+    assert!(
+        tail_to_unrelated.ok && tail_to_unrelated.status_code == 200,
+        "{:?}",
+        tail_to_unrelated.body
+    );
+
+    // 3. Tail -> ancestor inside cycle (cyc_b) is detected and rejected with 403.
+    let tail_to_cyc_b = wo169_exec_session_tool(
+        &handle,
+        &tail,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": cyc_b, "message": "tail to ancestor in cycle" }),
+    );
+    assert!(!tail_to_cyc_b.ok);
+    assert_eq!(tail_to_cyc_b.status_code, 403);
+    assert_eq!(tail_to_cyc_b.body["error"], "ancestor_send_forbidden");
+
+    // 4. Self-loop node -> unrelated peer terminates cleanly and succeeds; self-send -> 403.
+    let self_loop_to_unrelated = wo169_exec_session_tool(
+        &handle,
+        &self_loop,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": unrelated, "message": "from self loop" }),
+    );
+    assert!(
+        self_loop_to_unrelated.ok && self_loop_to_unrelated.status_code == 200,
+        "{:?}",
+        self_loop_to_unrelated.body
+    );
+    let self_loop_to_self = wo169_exec_session_tool(
+        &handle,
+        &self_loop,
+        SessionControlCommand::ThreadSend,
+        serde_json::json!({ "thread_id": self_loop, "message": "self loop to self" }),
+    );
+    assert!(!self_loop_to_self.ok);
+    assert_eq!(self_loop_to_self.status_code, 403);
+    assert_eq!(self_loop_to_self.body["error"], "self_send_forbidden");
+
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen db");
+    let tail_items = db.load_transcript_tail(&unrelated, 10).expect("load unrelated");
+    assert_eq!(tail_items.items.len(), 3);
+    let cyc_b_items = db.load_transcript_tail(&cyc_b, 10).expect("load cyc_b");
+    assert!(cyc_b_items.items.is_empty());
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo169_managed_skill_digests_include_pre_wo169_version_and_thread_send_rule() {
+    use crate::context::{
+        MANAGED_DELEGATION_SKILL_MD, PREVIOUS_MANAGED_DIGESTS, current_skill_sha256,
+    };
+
+    const WO164_SKILL_SHA256: &str =
+        "0791cb676d5c2b3b233398f05396b51df89cd4b2f8c2fc38caf23cfaaff4f2de";
+
+    assert!(
+        PREVIOUS_MANAGED_DIGESTS.contains(&WO164_SKILL_SHA256),
+        "PREVIOUS_MANAGED_DIGESTS must retain pre-WO-169 managed SKILL.md digest"
+    );
+    assert_ne!(
+        current_skill_sha256(),
+        WO164_SKILL_SHA256,
+        "updated MANAGED_DELEGATION_SKILL_MD must have a distinct digest"
+    );
+    assert!(MANAGED_DELEGATION_SKILL_MD.contains("child-to-parent/ancestor"));
+    assert!(MANAGED_DELEGATION_SKILL_MD.contains("readonly_review"));
 }

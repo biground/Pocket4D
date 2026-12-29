@@ -21,6 +21,8 @@ pub const MANAGED_DELEGATION_SKILL_NAME: &str = "p4d-delegation";
 pub const PREVIOUS_MANAGED_DIGESTS: &[&str] = &[
     // WO-160 / v0.1.15 managed SKILL.md (LF normalized)
     "19655ecdd14d8f3fa95504a7bb8a6de2a9aab71df33d5b95609113475ff58ba0",
+    // WO-164 managed SKILL.md (LF normalized)
+    "0791cb676d5c2b3b233398f05396b51df89cd4b2f8c2fc38caf23cfaaff4f2de",
 ];
 
 /// Managed `SKILL.md` content kept strictly synchronized with `p4d-cli` single-source help specs.
@@ -81,6 +83,7 @@ p4d-cli thread cancel [--delegation-id ID] [--request-id ID] [--thread-id ID_OR_
   [--host ID] [--reason TEXT]
 ```
 - Watches are asynchronous, durable, and lifecycle-bound until the target reaches a terminal state.
+- `thread send` supports cross-session messaging (peer, cross-workspace, and parent-to-child threads), but forbids self-send, child-to-parent/ancestor sends (parents observe child completion via `thread watch`), and any send from `readonly_review` sessions.
 
 ### Propose Durable Facts or Credential Usage Guides (`context propose`)
 When the active thread has **Long-Session Optimization** enabled, proactively submit retention proposals for human approval via stdin JSON (Pi/Agy) or the `context_propose` dynamic tool (Codex):
