@@ -2909,23 +2909,62 @@ impl WorkbenchDb {
         let state = read_thread_context_state_in_conn(&tx, &receipt.thread_id)?;
         let current_eff =
             compute_effective_context_set_in_conn(&tx, &receipt.thread_id, Vec::new()).ok();
+        let has_newer_accepted: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM fact_delivery_receipts
+                WHERE thread_id = ?1
+                  AND receipt_id != ?2
+                  AND state = 'accepted'
+                  AND (created_at_ms > ?3 OR updated_at_ms > ?4)
+             )",
+            params![
+                &receipt.thread_id,
+                &receipt.receipt_id,
+                receipt.created_at_ms,
+                receipt.updated_at_ms,
+            ],
+            |row| row.get(0),
+        )?;
         let is_fresh = match (state.as_ref(), current_eff.as_ref()) {
             (Some(st), Some(eff)) => {
-                let sid_ok = match (
-                    st.native_session_id.as_deref().map(str::trim),
-                    receipt.native_session_id.as_deref().map(str::trim),
-                ) {
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
-                    (None, None) => true,
-                    _ => false,
+                let st_sid = st
+                    .native_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let rec_sid = receipt
+                    .native_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let sid_ok = match (st_sid, rec_sid) {
+                    (Some(a), Some(b)) => a == b,
+                    (Some(_), None) => false,
+                    (None, _) => true,
                 };
-                st.native_epoch == receipt.native_epoch
+                let revisions_ok = eff.thread_facts_revision == receipt.thread_facts_revision
+                    && eff.project_facts_revision == receipt.project_facts_revision
+                    && eff.project_profile_revision == receipt.project_profile_revision;
+                let digest_ok = if eff.effective_digest == receipt.effective_digest {
+                    true
+                } else if st.delivery_status == ContextDeliveryStatus::Unknown
+                    && !eff.project_deleted_notice
+                    && !eff.approval_stop_notice
+                {
+                    let mut eff_ids = eff.active_fact_ids();
+                    let mut rec_ids = receipt.fact_ids.clone();
+                    eff_ids.sort();
+                    rec_ids.sort();
+                    eff_ids == rec_ids
+                } else {
+                    false
+                };
+                !has_newer_accepted
+                    && st.native_epoch == receipt.native_epoch
                     && sid_ok
                     && st.compaction_generation == receipt.compaction_generation
-                    && eff.thread_facts_revision == receipt.thread_facts_revision
-                    && eff.project_facts_revision == receipt.project_facts_revision
-                    && eff.project_profile_revision == receipt.project_profile_revision
-                    && eff.effective_digest == receipt.effective_digest
+                    && revisions_ok
+                    && digest_ok
             }
             _ => false,
         };
@@ -2942,17 +2981,24 @@ impl WorkbenchDb {
                 let clear_stop = current_eff
                     .as_ref()
                     .is_some_and(|e| !e.approval_rule_enabled);
+                let rec_sid_non_empty = receipt
+                    .native_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 tx.execute(
                     "UPDATE thread_context_states
-                     SET delivered_facts_revision = ?1,
-                         delivered_project_facts_revision = ?2,
-                         delivered_project_profile_revision = ?3,
-                         delivered_effective_digest = ?4,
-                         approval_stop_pending = CASE WHEN ?5 != 0 THEN 0 ELSE approval_stop_pending END,
+                     SET native_session_id = COALESCE(native_session_id, ?1),
+                         delivered_facts_revision = ?2,
+                         delivered_project_facts_revision = ?3,
+                         delivered_project_profile_revision = ?4,
+                         delivered_effective_digest = ?5,
+                         approval_stop_pending = CASE WHEN ?6 != 0 THEN 0 ELSE approval_stop_pending END,
                          delivery_status = 'synced',
-                         updated_at_ms = ?6
-                     WHERE thread_id = ?7",
+                         updated_at_ms = ?7
+                     WHERE thread_id = ?8",
                     params![
+                        rec_sid_non_empty,
                         receipt.thread_facts_revision,
                         receipt.project_facts_revision,
                         receipt.project_profile_revision,
@@ -4598,7 +4644,7 @@ impl WorkbenchDb {
                 "UPDATE thread_context_states
                  SET approval_stop_pending = CASE WHEN ?1 != 0 THEN 1 ELSE approval_stop_pending END,
                      sidecar_synced_digest = NULL,
-                     delivery_status = CASE WHEN ?1 != 0 THEN 'pending' ELSE delivery_status END,
+                     delivery_status = CASE WHEN ?1 != 0 OR delivery_status = 'unknown' THEN 'pending' ELSE delivery_status END,
                      updated_at_ms = ?2
                  WHERE thread_id = ?3",
                 params![if had_delivered { 1_i64 } else { 0_i64 }, now_ms, thread_id],

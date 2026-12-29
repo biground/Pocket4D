@@ -1792,6 +1792,70 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
         "reconciling stale unknown receipt MUST NOT clobber newer delivered_effective_digest"
     );
 
+    // Positive Gap #3 check: a fresh unknown receipt on an unbound first-turn thread (`native_session_id = None`
+    // in `thread_context_states`) with unchanged revisions MUST still reconcile to `Accepted` & `Synced`.
+    let thr_fresh = db
+        .create_thread(&proj.id, "FreshUnknown", HarnessKind::Codex, None, None, None, now + 45)
+        .unwrap();
+    let eff_fresh_thr = db
+        .compute_effective_context_set_for_thread(&thr_fresh.id, Vec::new())
+        .unwrap();
+    let rec_fresh_unk = db
+        .stage_fact_delivery_receipt(
+            &StageFactReceiptParams {
+                receipt_id: Some("fdr-fresh-unknown".into()),
+                thread_id: thr_fresh.id.clone(),
+                native_epoch: 1,
+                native_session_id: Some("codex-first-turn-sid".into()),
+                attempt_id: "att-fresh-unk".into(),
+                connection_generation: Some(1),
+                compaction_generation: 0,
+                thread_facts_revision: eff_fresh_thr.thread_facts_revision,
+                project_facts_revision: eff_fresh_thr.project_facts_revision,
+                project_profile_revision: eff_fresh_thr.project_profile_revision,
+                effective_digest: eff_fresh_thr.effective_digest.clone(),
+                fact_ids: Vec::new(),
+                payload_sha256: sha256_hex(b"fresh-unk"),
+                payload_bytes: 9,
+                channel: "turn_prompt".into(),
+                request_ref: None,
+            },
+            now + 46,
+        )
+        .unwrap();
+    assert!(
+        db.mark_fact_delivery_receipt_dispatched(
+            &rec_fresh_unk.receipt_id,
+            Some("codex-first-turn-sid"),
+            Some(1),
+            None,
+            now + 47,
+        )
+        .unwrap()
+    );
+    assert!(
+        db.mark_fact_delivery_receipt_unknown(&rec_fresh_unk.receipt_id, now + 48)
+            .unwrap()
+    );
+    assert!(
+        db.reconcile_unknown_fact_receipt(&rec_fresh_unk.receipt_id, true, now + 49)
+            .unwrap()
+    );
+    assert_eq!(
+        db.get_fact_delivery_receipt(&rec_fresh_unk.receipt_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FactReceiptState::Accepted
+    );
+    assert_eq!(
+        db.get_thread_context_state(&thr_fresh.id)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        crate::store::ContextDeliveryStatus::Synced
+    );
+
     // Managed SKILL.md upgrade: PREVIOUS_MANAGED_DIGESTS contains v0.1.15 digest; known previous
     // digest auto-upgrades while user-modified file returns Conflict without overwriting.
     assert!(
