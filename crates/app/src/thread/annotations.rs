@@ -1128,6 +1128,10 @@ impl CachedMessageTextView {
         }
     }
 
+    fn pre_math_display_text(&self) -> &str {
+        self.source_mapping().pre_math_display_text()
+    }
+
     pub fn display_text(&self) -> &str {
         self.source_mapping().display_text()
     }
