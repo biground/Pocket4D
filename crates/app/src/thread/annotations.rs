@@ -24,7 +24,9 @@ use workbench_core::model::{
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::thread::math::{self, NormalizedMathMarkdown};
-use crate::thread::rich_markdown::{self, NormalizedFootnoteMarkdown};
+use crate::thread::rich_markdown::{
+    self, NormalizedFootnoteMarkdown, NormalizedSingleTildeMarkdown, SharedSingleTildeEscapeMap,
+};
 
 use crate::right_panel::files::{GitGroup, git_base, git_patch};
 
@@ -1045,6 +1047,8 @@ pub struct CachedMessageTextView {
     pub user_markdown: Option<UserMessageMarkdown>,
     pub footnote_normalized: Option<NormalizedFootnoteMarkdown>,
     pub math_normalized: Option<NormalizedMathMarkdown>,
+    pub single_tilde_normalized: Option<NormalizedSingleTildeMarkdown>,
+    pub single_tilde_escapes: SharedSingleTildeEscapeMap,
     pub is_streaming: bool,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
 }
@@ -1058,6 +1062,7 @@ struct SelectionSourceMapping<'a> {
     user_markdown: Option<&'a UserMessageMarkdown>,
     footnote_normalized: Option<&'a NormalizedFootnoteMarkdown>,
     math_normalized: Option<&'a NormalizedMathMarkdown>,
+    single_tilde_normalized: Option<&'a NormalizedSingleTildeMarkdown>,
 }
 
 impl<'a> SelectionSourceMapping<'a> {
@@ -1075,10 +1080,17 @@ impl<'a> SelectionSourceMapping<'a> {
         }
     }
 
-    fn display_text(&self) -> &'a str {
+    fn pre_single_tilde_display_text(&self) -> &'a str {
         match self.math_normalized {
             Some(math_md) => &math_md.display,
             None => self.pre_math_display_text(),
+        }
+    }
+
+    fn display_text(&self) -> &'a str {
+        match self.single_tilde_normalized {
+            Some(tilde_md) => &tilde_md.display,
+            None => self.pre_single_tilde_display_text(),
         }
     }
 
@@ -1091,18 +1103,27 @@ impl<'a> SelectionSourceMapping<'a> {
             Some(fn_md) => fn_md.raw_to_display_range(base_range),
             None => base_range,
         };
-        match self.math_normalized {
+        let math_range = match self.math_normalized {
             Some(math_md) => math_md.raw_to_display_range(fn_range),
             None => fn_range,
+        };
+        match self.single_tilde_normalized {
+            Some(tilde_md) => tilde_md.raw_to_display_range(math_range),
+            None => math_range,
         }
     }
 
     fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        let math_range = match self.single_tilde_normalized {
+            Some(tilde_md) => tilde_md
+                .display_to_raw_range(display_range, self.pre_single_tilde_display_text().len()),
+            None => display_range,
+        };
         let fn_range = match self.math_normalized {
             Some(math_md) => {
-                math_md.display_to_raw_range(display_range, self.pre_math_display_text().len())
+                math_md.display_to_raw_range(math_range, self.pre_math_display_text().len())
             }
-            None => display_range,
+            None => math_range,
         };
         let base_range = match self.footnote_normalized {
             Some(fn_md) => fn_md.display_to_raw_range(fn_range, self.base_display_text().len()),
@@ -1125,11 +1146,16 @@ impl CachedMessageTextView {
             user_markdown: self.user_markdown.as_ref(),
             footnote_normalized: self.footnote_normalized.as_ref(),
             math_normalized: self.math_normalized.as_ref(),
+            single_tilde_normalized: self.single_tilde_normalized.as_ref(),
         }
     }
 
     fn pre_math_display_text(&self) -> &str {
         self.source_mapping().pre_math_display_text()
+    }
+
+    fn pre_single_tilde_display_text(&self) -> &str {
+        self.source_mapping().pre_single_tilde_display_text()
     }
 
     pub fn display_text(&self) -> &str {
@@ -1149,13 +1175,20 @@ impl CachedMessageTextView {
 ///
 /// Keeps the zero-rebuild `TextViewState::push_str` hot path for ordinary prose and standard
 /// `$...$` formulas while upgrading cleanly to a full reparse whenever a streaming GFM table
-/// receives a newline (`WO-015`) or a streaming LaTeX delimiter (`\(...\)`, `\[...\]`, `$$...$$`,
-/// or stray currency `$` before a formula) alters normalized Markdown (`WO-161`).
+/// receives a newline (`WO-015`), a streaming LaTeX delimiter alters normalized Markdown
+/// (`WO-161`), or a single-tilde boundary changes (`WO-170`).
 fn apply_streaming_delta_to_entry(
     entry: &mut CachedMessageTextView,
     delta: &str,
     cx: &mut App,
 ) {
+    let prev_ended_with_sensitive = entry
+        .raw_content
+        .as_bytes()
+        .last()
+        .is_some_and(|&b| matches!(b, b'$' | b'\\'));
+    let prev_display_len = entry.display_text().len();
+
     entry.raw_content.push_str(delta);
     entry.linkified.display.push_str(delta);
     entry.footnote_normalized = None;
@@ -1163,35 +1196,79 @@ fn apply_streaming_delta_to_entry(
 
     let reparse_table = should_reparse_streaming_markdown_table(&entry.linkified.display, delta);
     let check_math = math::may_contain_latex_math(&entry.linkified.display)
-        && math::delta_may_affect_latex_math(delta);
+        && (math::delta_may_affect_latex_math(delta) || prev_ended_with_sensitive);
+
+    let mut math_recomputed = false;
+    let mut math_appended_cleanly = true;
 
     if check_math {
+        math_recomputed = true;
         let next_math = math::normalize_latex_markdown(&entry.linkified.display);
-        let next_display = match next_math.as_ref() {
+        let next_pre_tilde = match next_math.as_ref() {
             Some(m) => m.display.as_str(),
             None => entry.linkified.display.as_str(),
         };
-        let prev_plus_delta_matches = match entry.math_normalized.as_ref() {
+        math_appended_cleanly = match entry.math_normalized.as_ref() {
             Some(prev) => {
-                next_display.len() == prev.display.len() + delta.len()
-                    && next_display.starts_with(prev.display.as_str())
-                    && next_display.ends_with(delta)
+                next_pre_tilde.len() == prev.display.len() + delta.len()
+                    && next_pre_tilde.starts_with(prev.display.as_str())
+                    && next_pre_tilde.ends_with(delta)
             }
             None => next_math.is_none(),
         };
         entry.math_normalized = next_math;
-        if reparse_table || !prev_plus_delta_matches {
-            let owned = entry.display_text().to_string();
-            entry.state.update(cx, |tv, cx| {
-                force_full_reparse_text_view(tv, &owned, cx);
-            });
-            return;
-        }
     } else if let Some(math_md) = entry.math_normalized.as_mut() {
         math_md.display.push_str(delta);
     }
 
-    if reparse_table {
+    let pre_tilde_has_tilde = {
+        let pre_tilde = match entry.math_normalized.as_ref() {
+            Some(m) => m.display.as_str(),
+            None => entry.linkified.display.as_str(),
+        };
+        rich_markdown::may_contain_single_tilde(pre_tilde)
+    };
+    let check_tilde = (pre_tilde_has_tilde || entry.single_tilde_normalized.is_some())
+        && (math_recomputed
+            || prev_ended_with_sensitive
+            || rich_markdown::delta_may_affect_single_tilde(delta));
+
+    let mut tilde_appended_cleanly = true;
+    if check_tilde {
+        let next_tilde = {
+            let pre_tilde = match entry.math_normalized.as_ref() {
+                Some(m) => m.display.as_str(),
+                None => entry.linkified.display.as_str(),
+            };
+            rich_markdown::normalize_single_tilde_strikethrough(pre_tilde)
+        };
+        let next_display_str = match next_tilde.as_ref() {
+            Some(t) => t.display.as_str(),
+            None => match entry.math_normalized.as_ref() {
+                Some(m) => m.display.as_str(),
+                None => entry.linkified.display.as_str(),
+            },
+        };
+        tilde_appended_cleanly = if let Some(prev_tilde) = entry.single_tilde_normalized.as_ref() {
+            next_display_str.len() == prev_tilde.display.len() + delta.len()
+                && next_display_str.starts_with(prev_tilde.display.as_str())
+                && next_display_str.ends_with(delta)
+        } else {
+            next_tilde.is_none()
+                && math_appended_cleanly
+                && next_display_str.len() == prev_display_len + delta.len()
+                && next_display_str.ends_with(delta)
+        };
+        entry.single_tilde_normalized = next_tilde;
+        entry
+            .single_tilde_escapes
+            .sync(entry.single_tilde_normalized.as_ref());
+    } else if let Some(tilde_md) = entry.single_tilde_normalized.as_mut() {
+        tilde_md.display.push_str(delta);
+        entry.single_tilde_escapes.extend_display_len(delta.len());
+    }
+
+    if reparse_table || !math_appended_cleanly || !tilde_appended_cleanly {
         let owned = entry.display_text().to_string();
         entry.state.update(cx, |tv, cx| {
             force_full_reparse_text_view(tv, &owned, cx);
@@ -1674,9 +1751,14 @@ impl TranscriptTextViewCache {
                 None => next_user_md.display.as_str(),
             };
             let next_math = math::normalize_latex_markdown(pre_math);
-            let next_display = match next_math.as_ref() {
-                Some(m) => m.display.clone(),
-                None => pre_math.to_string(),
+            let pre_tilde = match next_math.as_ref() {
+                Some(m) => m.display.as_str(),
+                None => pre_math,
+            };
+            let next_single_tilde = rich_markdown::normalize_single_tilde_strikethrough(pre_tilde);
+            let next_display = match next_single_tilde.as_ref() {
+                Some(t) => t.display.clone(),
+                None => pre_tilde.to_string(),
             };
             let display_changed = next_display != entry.display_text();
             entry.raw_content = raw_content.to_string();
@@ -1685,6 +1767,10 @@ impl TranscriptTextViewCache {
             entry.user_markdown = Some(next_user_md);
             entry.footnote_normalized = next_footnote;
             entry.math_normalized = next_math;
+            entry.single_tilde_normalized = next_single_tilde;
+            entry
+                .single_tilde_escapes
+                .sync(entry.single_tilde_normalized.as_ref());
             if display_changed {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1701,10 +1787,18 @@ impl TranscriptTextViewCache {
             None => user_md.display.as_str(),
         };
         let math_normalized = math::normalize_latex_markdown(pre_math);
-        let initial_display = match math_normalized.as_ref() {
-            Some(m) => m.display.clone(),
-            None => pre_math.to_string(),
+        let pre_tilde = match math_normalized.as_ref() {
+            Some(m) => m.display.as_str(),
+            None => pre_math,
         };
+        let single_tilde_normalized =
+            rich_markdown::normalize_single_tilde_strikethrough(pre_tilde);
+        let initial_display = match single_tilde_normalized.as_ref() {
+            Some(t) => t.display.clone(),
+            None => pre_tilde.to_string(),
+        };
+        let single_tilde_escapes =
+            SharedSingleTildeEscapeMap::from_normalized(single_tilde_normalized.as_ref());
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1720,6 +1814,8 @@ impl TranscriptTextViewCache {
                 user_markdown: Some(user_md),
                 footnote_normalized,
                 math_normalized,
+                single_tilde_normalized,
+                single_tilde_escapes,
                 is_streaming: false,
                 applied_highlight_sig: Vec::new(),
             },
@@ -1781,6 +1877,12 @@ impl TranscriptTextViewCache {
                     rich_markdown::normalize_unreferenced_footnotes(&entry.linkified.display)
                 };
                 entry.math_normalized = math::normalize_latex_markdown(entry.pre_math_display_text());
+                entry.single_tilde_normalized = rich_markdown::normalize_single_tilde_strikethrough(
+                    entry.pre_single_tilde_display_text(),
+                );
+                entry
+                    .single_tilde_escapes
+                    .sync(entry.single_tilde_normalized.as_ref());
                 entry.applied_highlight_sig.clear();
                 let next_display = entry.display_text().to_string();
                 entry.state.update(cx, |tv, cx| {
@@ -1790,8 +1892,9 @@ impl TranscriptTextViewCache {
             }
 
             // Streaming append fast path: extend incrementally via `push_str`, except when a
-            // streaming GFM table receives a newline delta (`WO-015`) or a streaming LaTeX
-            // delimiter alters normalized Markdown (`WO-161`).
+            // streaming GFM table receives a newline delta (`WO-015`), a streaming LaTeX
+            // delimiter alters normalized Markdown (`WO-161`), or a single-tilde boundary changes
+            // (`WO-170`).
             if is_streaming
                 && entry.user_markdown.is_none()
                 && entry.linkified.edits.is_empty()
@@ -1819,9 +1922,14 @@ impl TranscriptTextViewCache {
                 None => next_linkified.display.as_str(),
             };
             let next_math = math::normalize_latex_markdown(pre_math);
-            let next_display = match next_math.as_ref() {
-                Some(m) => m.display.clone(),
-                None => pre_math.to_string(),
+            let pre_tilde = match next_math.as_ref() {
+                Some(m) => m.display.as_str(),
+                None => pre_math,
+            };
+            let next_single_tilde = rich_markdown::normalize_single_tilde_strikethrough(pre_tilde);
+            let next_display = match next_single_tilde.as_ref() {
+                Some(t) => t.display.clone(),
+                None => pre_tilde.to_string(),
             };
             let display_changed = next_display != entry.display_text();
             let force_reparse = was_streaming
@@ -1835,6 +1943,10 @@ impl TranscriptTextViewCache {
             entry.linkified = next_linkified;
             entry.footnote_normalized = next_footnote;
             entry.math_normalized = next_math;
+            entry.single_tilde_normalized = next_single_tilde;
+            entry
+                .single_tilde_escapes
+                .sync(entry.single_tilde_normalized.as_ref());
             if display_changed || force_reparse {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1860,10 +1972,18 @@ impl TranscriptTextViewCache {
             None => linkified.display.as_str(),
         };
         let math_normalized = math::normalize_latex_markdown(pre_math);
-        let initial_display = match math_normalized.as_ref() {
-            Some(m) => m.display.clone(),
-            None => pre_math.to_string(),
+        let pre_tilde = match math_normalized.as_ref() {
+            Some(m) => m.display.as_str(),
+            None => pre_math,
         };
+        let single_tilde_normalized =
+            rich_markdown::normalize_single_tilde_strikethrough(pre_tilde);
+        let initial_display = match single_tilde_normalized.as_ref() {
+            Some(t) => t.display.clone(),
+            None => pre_tilde.to_string(),
+        };
+        let single_tilde_escapes =
+            SharedSingleTildeEscapeMap::from_normalized(single_tilde_normalized.as_ref());
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1879,6 +1999,8 @@ impl TranscriptTextViewCache {
                 user_markdown: None,
                 footnote_normalized,
                 math_normalized,
+                single_tilde_normalized,
+                single_tilde_escapes,
                 is_streaming,
                 applied_highlight_sig: Vec::new(),
             },
@@ -1993,6 +2115,7 @@ impl TranscriptTextViewCache {
             let user_markdown = entry.user_markdown.as_ref();
             let footnote_normalized = entry.footnote_normalized.as_ref();
             let math_normalized = entry.math_normalized.as_ref();
+            let single_tilde_normalized = entry.single_tilde_normalized.as_ref();
             let applied = entry.state.update(cx, |tv, cx| {
                 let rendered = tv.rendered_text();
                 let mut highlights = Vec::with_capacity(desired.len());
@@ -2005,9 +2128,13 @@ impl TranscriptTextViewCache {
                         Some(fmd) => fmd.raw_to_display_range(base_range),
                         None => base_range,
                     };
-                    let display_range = match math_normalized {
+                    let math_range = match math_normalized {
                         Some(mmd) => mmd.raw_to_display_range(fn_range),
                         None => fn_range,
+                    };
+                    let display_range = match single_tilde_normalized {
+                        Some(tmd) => tmd.raw_to_display_range(math_range),
+                        None => math_range,
                     };
                     if let Some(rendered_range) = rendered.range_for_source(display_range) {
                         highlights.push(RangeHighlight::new(rendered_range, *color));
@@ -4823,6 +4950,7 @@ mod tests {
             user_markdown: None,
             footnote_normalized: None,
             math_normalized: None,
+            single_tilde_normalized: None,
         };
         let fallback_bounds = Bounds::new(point(px(240.), px(640.)), gpui::size(px(620.), px(420.)));
         let candidate = SelectionCandidate {
@@ -4905,6 +5033,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: false,
             primary_display_range: None,
@@ -4955,6 +5084,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             // Simulates off-screen click leaving `is_selecting == true` with no actual selection.
             primary_is_selecting: true,
@@ -4972,6 +5102,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: false,
             // Force a degenerate/empty display range so `display_to_raw_range` collapses.
@@ -5010,6 +5141,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: false,
             primary_display_range: None,
@@ -5042,6 +5174,7 @@ mod tests {
                 user_markdown: Some(&user_md),
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: false,
             primary_display_range: None,
@@ -5072,6 +5205,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: true,
             primary_display_range: None,
@@ -5098,6 +5232,7 @@ mod tests {
                 user_markdown: None,
                 footnote_normalized: None,
                 math_normalized: None,
+                single_tilde_normalized: None,
             },
             primary_is_selecting: false,
             primary_display_range: None,
@@ -5128,5 +5263,403 @@ mod tests {
         // Near top bar (`raw_y < 56.0`) flips cleanly below anchor without exceeding bottom edge.
         let (_, y_top, _) = compute_selection_action_pill_position(200.0, 70.0, 1280.0, 800.0);
         assert_eq!(y_top, 94.0);
+    }
+
+    #[test]
+    fn wo170_offset_mapping_and_wo167_annotation_fallback_roundtrip() {
+        // 1. Full 4-stage AssistantMessage mapping chain:
+        //    linkified (`[#1]`) -> unreferenced footnote (`[^orphan]:`) -> LaTeX (`\(a ~ b\)`) -> single-tilde (`2~3`, `4~6`).
+        let raw = concat!(
+            "针对 [#1] 携带节奏（完美贴合每 2~3 天 ~~旧方案~~ 4~6 份），",
+            "配合公式 \\(a ~ b\\) 与链接 https://example.com/~alice。\n\n",
+            "[^orphan]: 独立脚注每 7~8 天复盘一次。"
+        );
+        let linkified = linkify_annotation_anchors_markdown(raw, "msg-wo170", 2);
+        let footnote_norm =
+            rich_markdown::normalize_unreferenced_footnotes(&linkified.display)
+                .expect("unreferenced footnote normalized");
+        let math_norm =
+            math::normalize_latex_markdown(&footnote_norm.display).expect("math normalized");
+        let tilde_norm = rich_markdown::normalize_single_tilde_strikethrough(&math_norm.display)
+            .expect("single tilde normalized");
+
+        assert!(tilde_norm.display.contains(r"2\~3"));
+        assert!(tilde_norm.display.contains("~~旧方案~~"));
+        assert!(tilde_norm.display.contains(r"4\~6"));
+        assert!(tilde_norm.display.contains("$a ~ b$"));
+        assert!(tilde_norm.display.contains("https://example.com/~alice"));
+        assert!(tilde_norm.display.contains(r"7\~8"));
+
+        let mapping = SelectionSourceMapping {
+            raw_content: raw,
+            linkified: &linkified,
+            user_markdown: None,
+            footnote_normalized: Some(&footnote_norm),
+            math_normalized: Some(&math_norm),
+            single_tilde_normalized: Some(&tilde_norm),
+        };
+
+        for phrase in [
+            "携带节奏（完美贴合每 2~3 天 ~~旧方案~~ 4~6 份）",
+            "2~3 天",
+            "4~6 份",
+            "https://example.com/~alice",
+            "独立脚注每 7~8 天复盘一次。",
+        ] {
+            let start = raw.find(phrase).expect("phrase present in raw");
+            let end = start + phrase.len();
+            let disp = mapping.raw_to_display_range(start..end);
+            assert!(
+                mapping.display_text().is_char_boundary(disp.start)
+                    && mapping.display_text().is_char_boundary(disp.end)
+            );
+            assert_eq!(
+                mapping.display_to_raw_range(disp, ),
+                start..end,
+                "4-stage raw<->display roundtrip failed for {phrase:?}"
+            );
+        }
+
+        // 2. WO-167 fallback selection recovery when `gpui-base` returns `Unmapped` (`None`) on prose
+        //    containing `2~3`, `~~旧方案~~`, and `4~6`, plus mapped selection roundtrip.
+        let selected_plain = "携带节奏（完美贴合每 2~3 天 旧方案 4~6 份）";
+        let unmapped_cand = SelectionCandidate {
+            item_id: "msg-wo170",
+            is_streaming: false,
+            mapping,
+            primary_is_selecting: false,
+            primary_display_range: None,
+            primary_selected_text: selected_plain.to_string(),
+            primary_view_bounds: Some(Bounds::new(
+                point(px(200.), px(300.)),
+                gpui::size(px(500.), px(120.)),
+            )),
+            nested: Vec::new(),
+        };
+        let mut queried_display_ranges = Vec::new();
+        let recovered = assemble_annotatable_selection(
+            &[unmapped_cand],
+            selected_plain,
+            None,
+            |_, eff_disp| {
+                queried_display_ranges.push(eff_disp.clone());
+                Some(Bounds::new(
+                    point(px(320.), px(340.)),
+                    gpui::size(px(2.), px(20.)),
+                ))
+            },
+        )
+        .expect("WO-167 fallback must recover single-tilde prose range");
+        assert_eq!(
+            &raw[recovered.source_range.clone()],
+            "携带节奏（完美贴合每 2~3 天 ~~旧方案~~ 4~6 份）"
+        );
+        assert_eq!(
+            queried_display_ranges,
+            vec![
+                SelectionSourceMapping {
+                    raw_content: raw,
+                    linkified: &linkified,
+                    user_markdown: None,
+                    footnote_normalized: Some(&footnote_norm),
+                    math_normalized: Some(&math_norm),
+                    single_tilde_normalized: Some(&tilde_norm),
+                }
+                .raw_to_display_range(recovered.source_range.clone())
+            ]
+        );
+
+        // 3. Multi-line UserMessage with `<br>` blank lines + single-tilde ranges roundtrips cleanly.
+        let user_raw = "第一行：每 2~3 天\n\n\n第二行：带 4~6 份（保留 ~~旧方案~~）";
+        let user_md = format_user_message_markdown(user_raw);
+        let user_tilde = rich_markdown::normalize_single_tilde_strikethrough(&user_md.display)
+            .expect("user message single tilde normalized");
+        let empty_linkified = AnchorLinkifiedMarkdown::unchanged("");
+        let user_mapping = SelectionSourceMapping {
+            raw_content: user_raw,
+            linkified: &empty_linkified,
+            user_markdown: Some(&user_md),
+            footnote_normalized: None,
+            math_normalized: None,
+            single_tilde_normalized: Some(&user_tilde),
+        };
+        let tail = "带 4~6 份";
+        let tail_start = user_raw.find(tail).unwrap();
+        let tail_end = tail_start + tail.len();
+        let disp_tail = user_mapping.raw_to_display_range(tail_start..tail_end);
+        assert_eq!(&user_mapping.display_text()[disp_tail.clone()], r"带 4\~6 份");
+        assert_eq!(user_mapping.display_to_raw_range(disp_tail), tail_start..tail_end);
+    }
+
+    #[test]
+    fn wo170_headless_single_tilde_strikethrough_streaming_and_annotations() {
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let theme = GpuiTheme::new(ThemeMode::Light, FontConfig::detect(cx));
+
+            // 1. Confirm raw unnormalized bug in gpui-base (`gfm_strikethrough_single_tilde = true`):
+            //    without our preprocessor, `2~3 天带 4~6` consumes both `~` as strikethrough
+            //    delimiters so `~` disappears from rendered text (`23 天带 46`).
+            let repro = "携带节奏（完美贴合每 2~3 天带 4~6 份）：";
+            let raw_tv = cx.new(|cx| TextViewState::markdown(repro, cx));
+            let raw_rendered = raw_tv.read(cx).rendered_text();
+            assert_eq!(
+                raw_rendered.as_str(),
+                "携带节奏（完美贴合每 23 天带 46 份）：\n",
+                "unnormalized gpui-base ParseOptions::gfm() baseline must misparse single `~` as strikethrough"
+            );
+            let first_raw_tilde = repro.find('~').unwrap();
+            assert!(
+                raw_rendered
+                    .range_for_source(first_raw_tilde..first_raw_tilde + 1)
+                    .is_none(),
+                "consumed single-tilde strikethrough delimiter has no rendered character in raw parse"
+            );
+
+            // 2. With WO-170 preprocessing through `TranscriptTextViewCache::ensure_message`:
+            //    exact literal `~` preserved, both `\~` map to rendered `"~"`, and `raw_content` untouched.
+            let mut cache = TranscriptTextViewCache::default();
+            let tv_repro = cache.ensure_message("thr-wo170", "msg-repro", repro, false, 0, cx);
+            {
+                let tv = tv_repro.read(cx);
+                let rendered = tv.rendered_text();
+                assert_eq!(rendered.as_str(), format!("{repro}\n"));
+                let first_disp = cache
+                    .get("msg-repro")
+                    .unwrap()
+                    .raw_to_display_range(first_raw_tilde..first_raw_tilde + 1);
+                let first_rendered = rendered
+                    .range_for_source(first_disp)
+                    .expect("escaped single `~` must map to a literal rendered `~`");
+                assert_eq!(&rendered.as_str()[first_rendered], "~");
+            }
+            tv_repro.update(cx, |tv, cx| tv.select_all(cx));
+            assert_eq!(
+                tv_repro.read(cx).selected_text(),
+                format!("{repro}\n"),
+                "plain copy must preserve literal `~` with zero leaked backslashes"
+            );
+            assert_eq!(cache.get("msg-repro").unwrap().raw_content, repro);
+
+            // 3. Standard `~~删除线~~` preserved as strikethrough (`~~` delimiters consumed, inner text rendered).
+            let strike_raw = "保留 ~~删除线~~ 语法";
+            let tv_strike =
+                cache.ensure_message("thr-wo170", "msg-strike", strike_raw, false, 0, cx);
+            assert_eq!(cache.get("msg-strike").unwrap().display_text(), strike_raw);
+            {
+                let tv = tv_strike.read(cx);
+                let rendered = tv.rendered_text();
+                assert_eq!(rendered.as_str(), "保留 删除线 语法\n");
+                let open_dd = strike_raw.find("~~").unwrap();
+                assert!(
+                    rendered.range_for_source(open_dd..open_dd + 2).is_none(),
+                    "double-tilde strikethrough opening delimiter must be consumed by Delete node"
+                );
+                let inner_start = strike_raw.find("删除线").unwrap();
+                let inner_r = rendered
+                    .range_for_source(inner_start..inner_start + "删除线".len())
+                    .expect("strikethrough inner text must map cleanly");
+                assert_eq!(&rendered.as_str()[inner_r], "删除线");
+            }
+
+            // 4. Mixed scenario (`每 2~3 天 ~~旧方案~~ 4~6 份`): ONLY `~~旧方案~~` consumes `~~` as
+            //    strikethrough while both `2~3` and `4~6` render literal `~`.
+            let mixed_raw = "每 2~3 天 ~~旧方案~~ 4~6 份";
+            let tv_mixed = cache.ensure_message("thr-wo170", "msg-mixed", mixed_raw, false, 0, cx);
+            {
+                let entry = cache.get("msg-mixed").unwrap();
+                let tv = tv_mixed.read(cx);
+                let rendered = tv.rendered_text();
+                assert_eq!(rendered.as_str(), "每 2~3 天 旧方案 4~6 份\n");
+                let open_dd_disp = entry.display_text().find("~~").unwrap();
+                assert!(
+                    rendered
+                        .range_for_source(open_dd_disp..open_dd_disp + 2)
+                        .is_none(),
+                    "~~旧方案~~ delimiter must still parse as strikethrough in mixed prose"
+                );
+                let r1 = entry.raw_to_display_range(
+                    mixed_raw.find("2~3").unwrap()..mixed_raw.find("2~3").unwrap() + "2~3".len(),
+                );
+                let r2 = entry.raw_to_display_range(
+                    mixed_raw.find("4~6").unwrap()..mixed_raw.find("4~6").unwrap() + "4~6".len(),
+                );
+                assert_eq!(&rendered.as_str()[rendered.range_for_source(r1).unwrap()], "2~3");
+                assert_eq!(&rendered.as_str()[rendered.range_for_source(r2).unwrap()], "4~6");
+            }
+
+            // 5. Protected constructs (fenced code ```/~~~, inline code, math, URL/autolink, `\~`).
+            let protected_raw = concat!(
+                "正文每 2~3 天带 4~6 份，行内 `~/a~b`，链接 https://example.com/~alice 与 <https://example.com/~bob>，",
+                "已转义 7\\~8，公式 $a ~ b$。\n\n",
+                "```sh\ncd ~/work\necho 2~3\n```\n\n",
+                "~~~\n每 2~3 天\n~~~"
+            );
+            let tv_prot =
+                cache.ensure_message("thr-wo170", "msg-protected", protected_raw, false, 0, cx);
+            let prot_rendered = tv_prot.read(cx).rendered_text().as_str().to_string();
+            assert!(prot_rendered.contains("正文每 2~3 天带 4~6 份"));
+            assert!(prot_rendered.contains("~/a~b"));
+            assert!(prot_rendered.contains("https://example.com/~alice"));
+            assert!(prot_rendered.contains("https://example.com/~bob"));
+            assert!(prot_rendered.contains("已转义 7~8"));
+            assert!(prot_rendered.contains("cd ~/work"));
+            assert!(prot_rendered.contains("echo 2~3"));
+            assert!(prot_rendered.contains("每 2~3 天"));
+            assert!(!prot_rendered.contains(r"\~"));
+
+            // 6. User message (`ensure_user_message`), Callout, Nested GFM table + TableLightbox,
+            //    and Markdown FilePreview all render literal `~` with zero false strikethrough.
+            let user_raw = "计划：\n每 2~3 天带 4~6 份\n~~旧安排~~";
+            let tv_user = cache.ensure_user_message("thr-wo170", "user-wo170", user_raw, cx);
+            assert_eq!(
+                tv_user.read(cx).rendered_text().as_str(),
+                "计划：\n每 2~3 天带 4~6 份\n旧安排\n"
+            );
+
+            let table_raw = "| 节奏 | 方案 |\n| --- | --- |\n| 每 2~3 天 | 带 4~6 份 ~~旧方案~~ |";
+            let table_norm = rich_markdown::normalize_single_tilde_strikethrough(table_raw)
+                .expect("table single tilde normalized");
+            let tv_table = cx.new(|cx| TextViewState::markdown(&table_norm.display, cx));
+            let table_rendered = tv_table.read(cx).rendered_text().as_str().to_string();
+            assert!(table_rendered.contains("每 2~3 天"));
+            assert!(table_rendered.contains("带 4~6 份 旧方案"));
+            assert!(!table_rendered.contains(r"\~"));
+
+            let callout_raw = "> [!NOTE]\n> 携带节奏（每 2~3 天带 4~6 份）";
+            let callout_norm = rich_markdown::normalize_single_tilde_strikethrough(callout_raw)
+                .expect("callout single tilde normalized");
+            let tv_callout = cx.new(|cx| TextViewState::markdown(&callout_norm.display, cx));
+            let callout_rendered = tv_callout.read(cx).rendered_text().as_str().to_string();
+            assert!(callout_rendered.contains("携带节奏（每 2~3 天带 4~6 份）"));
+            assert!(!callout_rendered.contains(r"\~"));
+
+            let md_doc = workbench_core::model::FilePreviewDocument {
+                workspace_root: ".".into(),
+                relative_path: "plan.md".into(),
+                display_name: "plan.md".into(),
+                is_workspace_relative: true,
+                total_bytes: repro.len() as u64,
+                truncated: false,
+                content: workbench_core::model::FilePreviewContent::Markdown {
+                    raw_markdown: repro.into(),
+                },
+            };
+            let preview = crate::right_panel::files::CachedFilePreview::from_document(md_doc, cx);
+            assert_eq!(
+                preview
+                    .text_view
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .rendered_text()
+                    .as_str(),
+                format!("{repro}\n")
+            );
+            let preview_tail_start = repro.find("4~6 份").unwrap();
+            let preview_tail_end = preview_tail_start + "4~6 份".len();
+            assert!(preview.reveal_source_range(preview_tail_start..preview_tail_end, cx));
+
+            // 7. Streaming `push_stream_delta` across split `~`, split `~~`, and late-closed inline code.
+            let stream_chunks = [
+                "保留 ~",
+                "~旧方案~",
+                "~，每 2",
+                "~",
+                "3 天带 4",
+                "~6 份，路径 `~/a",
+                "` 结束。",
+            ];
+            let mut acc = stream_chunks[0].to_string();
+            let tv_stream = cache.ensure_message("thr-wo170", "msg-stream", &acc, true, 0, cx);
+            let stream_id = tv_stream.entity_id();
+            for chunk in &stream_chunks[1..] {
+                acc.push_str(chunk);
+                assert!(cache.push_stream_delta("msg-stream", chunk, cx));
+            }
+            let tv_stream_final =
+                cache.ensure_message("thr-wo170", "msg-stream", &acc, false, 0, cx);
+            assert_eq!(
+                tv_stream_final.entity_id(),
+                stream_id,
+                "streaming single-tilde normalization must keep the same Entity<TextViewState>"
+            );
+            assert_eq!(
+                tv_stream_final.read(cx).rendered_text().as_str(),
+                "保留 旧方案，每 2~3 天带 4~6 份，路径 ~/a 结束。\n"
+            );
+
+            // 8. Annotation range highlights & reveal_source_range align accurately across escaped `~`.
+            let target_after_tildes = "4~6 份";
+            let raw_start = repro.find(target_after_tildes).unwrap();
+            let raw_end = raw_start + target_after_tildes.len();
+            let disp_range = cache
+                .get("msg-repro")
+                .unwrap()
+                .raw_to_display_range(raw_start..raw_end);
+            assert_eq!(
+                cache
+                    .get("msg-repro")
+                    .unwrap()
+                    .display_to_raw_range(disp_range.clone()),
+                raw_start..raw_end
+            );
+            let rendered_slice = {
+                let tv = tv_repro.read(cx);
+                let rendered = tv.rendered_text();
+                let r = rendered
+                    .range_for_source(disp_range)
+                    .expect("escaped tilde source range must map onto rendered text");
+                rendered.as_str()[r].to_string()
+            };
+            assert_eq!(
+                rendered_slice, target_after_tildes,
+                "gpui-base source-to-rendered range must point to exact literal `4~6 份`"
+            );
+
+            let ann = DraftAnnotation::new(
+                "ann-wo170",
+                "msg-repro",
+                raw_start..raw_end,
+                target_after_tildes,
+                "核对份数范围",
+            );
+            let thread = sample_thread(
+                "thr-wo170",
+                vec![
+                    TranscriptItem::assistant("msg-repro", repro, "10:00", false),
+                    TranscriptItem::user("user-wo170", user_raw, "10:01"),
+                ],
+            );
+            cache.sync_range_highlights(
+                &thread,
+                std::slice::from_ref(&ann),
+                Some("ann-wo170"),
+                None,
+                &theme,
+                cx,
+            );
+            assert_eq!(
+                cache
+                    .get("msg-repro")
+                    .unwrap()
+                    .applied_highlight_sig
+                    .len(),
+                1,
+                "RangeHighlight after escaped single tildes must apply cleanly"
+            );
+            assert!(cache.reveal_source_range("msg-repro", raw_start..raw_end, cx));
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-170 GPUI verification must execute"
+        );
     }
 }

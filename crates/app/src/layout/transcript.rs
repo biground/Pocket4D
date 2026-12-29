@@ -780,6 +780,17 @@ impl WorkbenchShell {
             .unwrap_or_default()
     }
 
+    /// Returns the thread-safe synthetic single-tilde escape map for `item_id` (`WO-170`).
+    pub fn message_single_tilde_escapes(
+        &self,
+        item_id: &str,
+    ) -> Option<crate::thread::rich_markdown::SharedSingleTildeEscapeMap> {
+        self.transcript
+            .text_views
+            .get(item_id)
+            .map(|entry| entry.single_tilde_escapes.clone())
+    }
+
     /// Returns the per-thread key isolating the in-memory `/btw` collection queue (`WO-120A`).
     pub(super) fn active_btw_queue_key(&self) -> String {
         self.store

@@ -1900,36 +1900,44 @@ pub fn parse_callout_from_mdast_blockquote(
 
     let (kind, custom_title) = parse_callout_marker_line(first_line)?;
 
-    // Reconstruct inner body Markdown (everything after the marker line).
+    // Reconstruct inner body Markdown (everything after the marker line) and clean plain text
+    // from the parsed AST so cross-block copy never exposes Markdown escape sequences (`WO-170`).
+    let mut ast_plain_buf = String::new();
+    if let Some((_, rest)) = first_text.value.split_once('\n') {
+        ast_plain_buf.push_str(rest);
+    }
+    for child in first_para.children.iter().skip(1) {
+        collect_node_plain_text(child, &mut ast_plain_buf);
+    }
+    for child in blockquote.children.iter().skip(1) {
+        if !ast_plain_buf.is_empty() {
+            ast_plain_buf.push('\n');
+        }
+        collect_node_plain_text(child, &mut ast_plain_buf);
+    }
+    let ast_plain_body = ast_plain_buf.trim().to_string();
+
     let body_markdown = if let Some(raw) = raw_source {
         let stripped = strip_one_blockquote_level(raw);
         let mut lines = stripped.lines();
         let _marker_line = lines.next();
         lines.collect::<Vec<_>>().join("\n").trim().to_string()
     } else {
-        let mut buf = String::new();
-        if let Some((_, rest)) = first_text.value.split_once('\n') {
-            buf.push_str(rest);
-        }
-        for child in first_para.children.iter().skip(1) {
-            collect_node_plain_text(child, &mut buf);
-        }
-        for child in blockquote.children.iter().skip(1) {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            collect_node_plain_text(child, &mut buf);
-        }
-        buf.trim().to_string()
+        ast_plain_body.clone()
     };
 
     let title_str = custom_title
         .as_deref()
         .unwrap_or_else(|| kind.default_title());
-    let plain_text = if body_markdown.is_empty() {
+    let plain_body = if ast_plain_body.is_empty() {
+        body_markdown.as_str()
+    } else {
+        ast_plain_body.as_str()
+    };
+    let plain_text = if plain_body.is_empty() {
         title_str.to_string()
     } else {
-        format!("{title_str}\n{body_markdown}")
+        format!("{title_str}\n{plain_body}")
     };
 
     Some(ParsedCalloutBlock {
@@ -2013,6 +2021,7 @@ struct TitledCalloutPlugin {
     item_id: String,
     allow_anchor_links: bool,
     shell: Option<WeakEntity<WorkbenchShell>>,
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
 }
 
 impl MarkdownPlugin for TitledCalloutPlugin {
@@ -2032,10 +2041,19 @@ impl MarkdownPlugin for TitledCalloutPlugin {
         let mdast::Node::Blockquote(bq) = node else {
             return None;
         };
+        let span = node
+            .position()
+            .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
         let raw_src = parse_cx.node_source(node);
-        let parsed = parse_callout_from_mdast_blockquote(bq, raw_src)?;
+        let restored_src = raw_src.and_then(|src| {
+            self.single_tilde_escapes
+                .as_ref()
+                .and_then(|map| map.restore_node_source(span.clone(), src))
+        });
+        let clean_src = restored_src.as_deref().or(raw_src);
+        let parsed = parse_callout_from_mdast_blockquote(bq, clean_src)?;
         let plain = parsed.plain_text.clone();
-        let md = SharedString::from(raw_src.unwrap_or(parsed.plain_text.as_ref()).to_string());
+        let md = SharedString::from(clean_src.unwrap_or(parsed.plain_text.as_ref()).to_string());
         Some(
             MarkdownNode::new(WORKBENCH_CALLOUT_BLOCK_NAME, parsed)
                 .text(plain)
@@ -2060,7 +2078,9 @@ impl MarkdownPlugin for TitledCalloutPlugin {
 
         let span_key = node.source_range().map(|r| r.start as u64).unwrap_or(0);
         let block_key = SharedString::from(format!("msg-callout-{}-{span_key}", self.item_id));
-        let body_md = parsed.body_markdown.clone();
+        let body_md = normalize_single_tilde_strikethrough(parsed.body_markdown.as_ref())
+            .map(|norm| SharedString::from(norm.display))
+            .unwrap_or_else(|| parsed.body_markdown.clone());
 
         let state = window.use_keyed_state(
             ElementId::Name(SharedString::from(format!("{block_key}-state"))),
@@ -2410,6 +2430,858 @@ pub fn normalize_unreferenced_footnotes(raw: &str) -> Option<NormalizedFootnoteM
     })
 }
 
+// ============================================================================
+// Single-Tilde Strikethrough Guard (`WO-170`)
+// ============================================================================
+
+/// Lossless byte-offset edit record produced by [`normalize_single_tilde_strikethrough`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleTildeDisplayReplacement {
+    pub raw_start: usize,
+    pub raw_end: usize,
+    pub display_start: usize,
+    pub display_end: usize,
+}
+
+/// Lossless normalized Markdown escaping isolated single `~` characters (such as Chinese ranges
+/// `每 2~3 天带 4~6 份`) to `\~` so `gpui-base`'s `ParseOptions::gfm()` (`gfm_strikethrough_single_tilde = true`)
+/// never misparses them as strikethrough, while keeping standard `~~...~~` strikethrough,
+/// fenced/inline code, LaTeX math, URLs/autolinks, and already-escaped `\~` untouched (`WO-170`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedSingleTildeMarkdown {
+    pub display: String,
+    pub replacements: Vec<SingleTildeDisplayReplacement>,
+}
+
+impl NormalizedSingleTildeMarkdown {
+    fn raw_to_display_offset_inner(&self, raw_offset: usize, prefer_end: bool) -> usize {
+        let mut last_raw_end = 0usize;
+        let mut last_display_end = 0usize;
+        for rep in &self.replacements {
+            if raw_offset <= rep.raw_start {
+                return (last_display_end + (raw_offset - last_raw_end)).min(self.display.len());
+            }
+            if raw_offset < rep.raw_end {
+                let target = if prefer_end {
+                    rep.display_end
+                } else {
+                    rep.display_start
+                };
+                return target.min(self.display.len());
+            }
+            last_raw_end = rep.raw_end;
+            last_display_end = rep.display_end;
+        }
+        (last_display_end + raw_offset.saturating_sub(last_raw_end)).min(self.display.len())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn raw_to_display_offset(&self, raw_offset: usize) -> usize {
+        self.raw_to_display_offset_inner(raw_offset, false)
+    }
+
+    fn display_to_raw_offset_inner(
+        &self,
+        display_offset: usize,
+        raw_len: usize,
+        prefer_end: bool,
+    ) -> usize {
+        let mut last_raw_end = 0usize;
+        let mut last_display_end = 0usize;
+        for rep in &self.replacements {
+            if display_offset <= rep.display_start {
+                return (last_raw_end + (display_offset - last_display_end)).min(raw_len);
+            }
+            if display_offset < rep.display_end {
+                let target = if prefer_end {
+                    rep.raw_end
+                } else {
+                    rep.raw_start
+                };
+                return target.min(raw_len);
+            }
+            last_raw_end = rep.raw_end;
+            last_display_end = rep.display_end;
+        }
+        (last_raw_end + display_offset.saturating_sub(last_display_end)).min(raw_len)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn display_to_raw_offset(&self, display_offset: usize, raw_len: usize) -> usize {
+        self.display_to_raw_offset_inner(display_offset, raw_len, false)
+    }
+
+    pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        let start = self.raw_to_display_offset_inner(raw_range.start, false);
+        let end = self.raw_to_display_offset_inner(raw_range.end, true);
+        start..end.max(start)
+    }
+
+    pub fn display_to_raw_range(&self, display_range: Range<usize>, raw_len: usize) -> Range<usize> {
+        let start = self.display_to_raw_offset_inner(display_range.start, raw_len, false);
+        let end = self.display_to_raw_offset_inner(display_range.end, raw_len, true);
+        start..end.max(start)
+    }
+}
+
+/// Restores ONLY the synthetic `\~` escapes recorded in `replacements` within `display_span`
+/// back to literal `~`, leaving user-written literal `\~`, inline code `\~`, math, and URLs
+/// completely untouched (`WO-170`).
+pub fn restore_inserted_single_tildes(
+    node_source: &str,
+    display_span: Range<usize>,
+    replacements: &[SingleTildeDisplayReplacement],
+) -> Option<String> {
+    if replacements.is_empty()
+        || display_span.start >= display_span.end
+        || node_source.len() != display_span.len()
+    {
+        return None;
+    }
+    let start_ix = replacements.partition_point(|rep| rep.display_end <= display_span.start);
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+
+    for rep in &replacements[start_ix..] {
+        if rep.display_start >= display_span.end {
+            break;
+        }
+        if rep.display_start < display_span.start || rep.display_end > display_span.end {
+            continue;
+        }
+        let rel_start = rep.display_start - display_span.start;
+        let rel_end = rep.display_end - display_span.start;
+        if rel_start < cursor || node_source.get(rel_start..rel_end) != Some("\\~") {
+            return None;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(node_source.len()));
+        buf.push_str(&node_source[cursor..rel_start]);
+        buf.push('~');
+        cursor = rel_end;
+    }
+
+    let mut buf = out?;
+    buf.push_str(&node_source[cursor..]);
+    Some(buf)
+}
+
+#[derive(Debug, Default)]
+struct SingleTildeEscapeSnapshot {
+    display_len: usize,
+    replacements: Vec<SingleTildeDisplayReplacement>,
+}
+
+/// Thread-safe handle shared between `CachedMessageTextView` and background-safe Markdown block
+/// parsers (`Table`, `TitledCallout`, `FootnoteDefinition`) so `MarkdownNode::markdown` and
+/// `TableLightbox` "复制 Markdown" restore only our synthetic `\~` escapes back to `~` (`WO-170`).
+#[derive(Debug, Default, Clone)]
+pub struct SharedSingleTildeEscapeMap {
+    inner: Arc<Mutex<SingleTildeEscapeSnapshot>>,
+}
+
+impl SharedSingleTildeEscapeMap {
+    pub fn from_normalized(normalized: Option<&NormalizedSingleTildeMarkdown>) -> Self {
+        let map = Self::default();
+        map.sync(normalized);
+        map
+    }
+
+    pub fn sync(&self, normalized: Option<&NormalizedSingleTildeMarkdown>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(norm) = normalized {
+            guard.display_len = norm.display.len();
+            guard.replacements.clear();
+            guard.replacements.extend_from_slice(&norm.replacements);
+        } else {
+            guard.display_len = 0;
+            guard.replacements.clear();
+        }
+    }
+
+    pub fn extend_display_len(&self, delta_len: usize) {
+        if delta_len == 0 {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.replacements.is_empty() {
+            guard.display_len = guard.display_len.saturating_add(delta_len);
+        }
+    }
+
+    pub fn restore_node_source(
+        &self,
+        display_span: Option<Range<usize>>,
+        node_source: &str,
+    ) -> Option<String> {
+        let span = display_span?;
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.replacements.is_empty() || span.end > guard.display_len {
+            return None;
+        }
+        restore_inserted_single_tildes(node_source, span, &guard.replacements)
+    }
+}
+
+/// Zero-allocation fast-path gate for whether `text` contains any `~` byte (`WO-170`).
+pub fn may_contain_single_tilde(text: &str) -> bool {
+    text.as_bytes().contains(&b'~')
+}
+
+/// Returns `true` when a streaming delta could introduce a single `~`, merge a prior single `~`
+/// into `~~`/`~~~`, or open/close a code/math/autolink/link boundary affecting `~` escaping.
+pub fn delta_may_affect_single_tilde(delta: &str) -> bool {
+    delta
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'~' | b'`' | b'\n' | b'$' | b')' | b']' | b'>'))
+}
+
+fn line_bounds_for_tilde(bytes: &[u8], line_start: usize) -> (usize, usize) {
+    let mut i = line_start;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    let content_end = if i > line_start && bytes[i - 1] == b'\r' {
+        i - 1
+    } else {
+        i
+    };
+    let next_start = if i < bytes.len() { i + 1 } else { i };
+    (content_end, next_start)
+}
+
+fn strip_bq_and_indent_for_fence(mut line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            depth += 1;
+            line = after_gt;
+        } else {
+            return (depth, trimmed);
+        }
+    }
+}
+
+fn parse_tilde_scan_fence_open(line: &str) -> Option<(usize, u8, usize)> {
+    let (depth, trimmed) = strip_bq_and_indent_for_fence(line);
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((depth, first, len))
+}
+
+fn is_tilde_scan_fence_close(trimmed_inner: &str, ch: u8, open_len: usize) -> bool {
+    let len = trimmed_inner.bytes().take_while(|&b| b == ch).count();
+    len >= open_len
+        && trimmed_inner[len..]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+fn is_blank_line_after_nl(bytes: &[u8], nl_pos: usize) -> bool {
+    let mut j = nl_pos + 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+        j += 1;
+    }
+    j < bytes.len() && bytes[j] == b'\n'
+}
+
+fn find_inline_code_end_for_tilde(text: &str, content_start: usize, ticks: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = content_start;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if is_blank_line_after_nl(bytes, i) {
+                return None;
+            }
+            let next_line = i + 1;
+            let (line_end, _) = line_bounds_for_tilde(bytes, next_line);
+            if parse_tilde_scan_fence_open(&text[next_line..line_end]).is_some() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return Some(i + run);
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Checks for a Markdown link reference definition (`[label]: destination`) at line start
+/// (excluding footnote definitions `[^id]: ...`) and returns the exclusive byte end of its
+/// URL destination inside `raw` if present.
+fn find_link_ref_def_destination_end(raw: &str, line_start: usize, line_end: usize) -> Option<usize> {
+    let line = &raw[line_start..line_end];
+    let (_, trimmed) = strip_bq_and_indent_for_fence(line);
+    let rel_base = line.len() - trimmed.len();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[^") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        if bytes[i] == b'[' {
+            return None;
+        }
+        i += 1;
+    }
+    if i <= 1 || bytes.get(i) != Some(&b']') || bytes.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'<' {
+        let mut k = j + 1;
+        while k < bytes.len() && bytes[k] != b'>' {
+            if matches!(bytes[k], b'<' | b'\n' | b'\r') {
+                return None;
+            }
+            k += 1;
+        }
+        if k < bytes.len() && bytes[k] == b'>' {
+            return Some(line_start + rel_base + k + 1);
+        }
+        return None;
+    }
+    let dest_start = j;
+    while j < bytes.len() && !matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+        j += 1;
+    }
+    (j > dest_start).then_some(line_start + rel_base + j)
+}
+
+fn is_valid_autolink_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    if !(2..=32).contains(&bytes.len()) || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+/// Detects an angle-bracket autolink (`<https://...>`, `<mailto:...>`, `<user~1@host>`,
+/// `<~/path>`), HTML comment (`<!--...-->`), or inline HTML tag (`<a href="...~...">`) starting
+/// at `start` (`bytes[start] == b'<'`), returning the exclusive byte end if matched.
+///
+/// Rejects prose comparisons such as `x < 5 ... y > 10` or `a<b 且每 2~3 天，c>d`.
+fn find_angle_autolink_or_html_tag_end(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    if bytes.get(start) != Some(&b'<') || start + 2 >= bytes.len() {
+        return None;
+    }
+
+    // 1. HTML comment `<!-- ... -->`.
+    if raw[start..].starts_with("<!--")
+        && let Some(rel) = raw[start + 4..].find("-->")
+    {
+        return Some(start + 4 + rel + 3);
+    }
+
+    // 2. Angle-bracket autolink `<...>` with zero whitespace/control chars and no nested `<`.
+    {
+        let mut j = start + 1;
+        let mut valid_autolink_chars = true;
+        while j < bytes.len() && bytes[j] != b'>' {
+            let c = bytes[j];
+            if c <= 0x20 || c == 0x7f || c == b'<' {
+                valid_autolink_chars = false;
+                break;
+            }
+            j += 1;
+        }
+        if valid_autolink_chars && j < bytes.len() && bytes[j] == b'>' && j > start + 1 {
+            let inner = &raw[start + 1..j];
+            let is_uri = inner
+                .find(':')
+                .is_some_and(|colon| is_valid_autolink_scheme(&inner[..colon]));
+            let is_email = inner.find('@').is_some_and(|at| {
+                at > 0 && at + 1 < inner.len() && inner[at + 1..].contains('.')
+            });
+            let is_path_like = inner.contains('/') || inner.starts_with('~');
+            if is_uri || is_email || is_path_like {
+                return Some(j + 1);
+            }
+        }
+    }
+
+    // 3. Inline HTML tag (`<tag ...>` or `</tag>`): ASCII tag name + ASCII unquoted attribute
+    //    syntax (quotes may hold arbitrary URLs or text), never crossing blank lines.
+    let mut p = start + 1;
+    let is_closing = bytes[p] == b'/';
+    if is_closing {
+        p += 1;
+    }
+    if p >= bytes.len() || !bytes[p].is_ascii_alphabetic() {
+        return None;
+    }
+    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'-') {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    if bytes[p] == b'>' {
+        return Some(p + 1);
+    }
+    if is_closing {
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        return (bytes.get(p) == Some(&b'>')).then_some(p + 1);
+    }
+    if !matches!(bytes[p], b' ' | b'\t' | b'/') {
+        return None;
+    }
+
+    let mut quote: Option<u8> = None;
+    while p < bytes.len() {
+        let c = bytes[p];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == b'\n' && is_blank_line_after_nl(bytes, p) {
+                return None;
+            }
+            p += 1;
+            continue;
+        }
+        match c {
+            b'>' => return Some(p + 1),
+            b'"' | b'\'' => {
+                quote = Some(c);
+                p += 1;
+            }
+            b'<' => return None,
+            b'\n' => {
+                if is_blank_line_after_nl(bytes, p) {
+                    return None;
+                }
+                p += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'/' | b'=' | b':' | b'-' | b'_' | b'.' => {
+                p += 1;
+            }
+            _ if c.is_ascii_alphanumeric() => {
+                p += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Detects a bare URL (`http://`, `https://`, `ftp://`, `file://`, `mailto:`, `www.`) starting at
+/// `start`, returning its exclusive byte end. Stops at whitespace, ASCII delimiters, unbalanced
+/// `)` / `]`, `|`, and non-ASCII characters so trailing CJK punctuation or prose like
+/// `https://example.com/~alice（每 2~3 天）` never swallows `2~3`.
+fn find_bare_url_end(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let tail = &raw[start..];
+
+    let prev = start.checked_sub(1).map(|ix| bytes[ix]);
+    let prefix_len = if prev.is_none_or(|b| !b.is_ascii_alphanumeric()) {
+        if tail
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        {
+            Some(8)
+        } else if tail
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://") || p.eq_ignore_ascii_case(b"file://"))
+        {
+            Some(7)
+        } else if tail
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"ftp://"))
+        {
+            Some(6)
+        } else if tail
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
+        {
+            Some(7)
+        } else if prev.is_none_or(|b| !matches!(b, b'.' | b'/'))
+            && tail
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
+        {
+            Some(4)
+        } else {
+            None
+        }
+    } else {
+        None
+    }?;
+
+    let mut j = start + prefix_len;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while j < bytes.len() {
+        let c = bytes[j];
+        if c >= 0x80 || c <= 0x20 || c == 0x7f {
+            break;
+        }
+        match c {
+            b'<' | b'>' | b'"' | b'\'' | b'`' | b'{' | b'}' | b'|' | b'^' | b'\\' => break,
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+
+    if j <= start + prefix_len {
+        return None;
+    }
+    if prefix_len == 4 && !raw[start + 4..j].contains('.') {
+        return None;
+    }
+    Some(j)
+}
+
+/// When positioned at `](` of an inline Markdown link `[label](destination)`, returns the exclusive
+/// byte end of the URL destination token (e.g. `/~alice/doc.md`, `../~bak/a.md`, `path/a~b`) so
+/// relative link destinations containing `~` are never escaped, while ordinary prose such as
+/// `[步骤一](每 2~3 天带 4~6 份)` is left alone so `2~3` and `4~6` still get escaped.
+fn find_markdown_link_dest_token_end(raw: &str, close_bracket: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    if bytes.get(close_bracket) != Some(&b']') || bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut j = close_bracket + 2;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'<' {
+        let mut k = j + 1;
+        while k < bytes.len() && bytes[k] != b'>' {
+            if matches!(bytes[k], b'<' | b'\n' | b'\r') {
+                return None;
+            }
+            k += 1;
+        }
+        if k < bytes.len() && bytes[k] == b'>' {
+            let after_gt = k + 1;
+            let mut m = after_gt;
+            while m < bytes.len() && matches!(bytes[m], b' ' | b'\t') {
+                m += 1;
+            }
+            if matches!(bytes.get(m), Some(b')' | b'"' | b'\'')) {
+                return Some(after_gt);
+            }
+        }
+        return None;
+    }
+    let dest_start = j;
+    let mut paren_depth = 0usize;
+    while j < bytes.len() {
+        let c = bytes[j];
+        if c >= 0x80 || c <= 0x20 || c == 0x7f {
+            break;
+        }
+        match c {
+            b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii_punctuation() => {
+                j += 2;
+                continue;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if j == dest_start {
+        return None;
+    }
+    let dest = &raw[dest_start..j];
+    // Require destination to terminate cleanly with `)` or optional title (` "..."` / ` '...'`) + `)`.
+    let after = bytes.get(j).copied();
+    let valid_tail = match after {
+        Some(b')') => true,
+        Some(b' ' | b'\t') => {
+            let mut k = j;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            match bytes.get(k).copied() {
+                Some(b')') => true,
+                Some(q @ (b'"' | b'\'')) => {
+                    k += 1;
+                    let mut closed = false;
+                    while k < bytes.len() && !matches!(bytes[k], b'\n' | b'\r') {
+                        if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                            k += 2;
+                            continue;
+                        }
+                        if bytes[k] == q {
+                            k += 1;
+                            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                                k += 1;
+                            }
+                            closed = bytes.get(k) == Some(&b')');
+                            break;
+                        }
+                        k += 1;
+                    }
+                    closed
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if !valid_tail {
+        return None;
+    }
+    let looks_like_dest = dest.contains('/')
+        || dest.contains(':')
+        || dest.starts_with('~')
+        || dest.starts_with('#')
+        || dest.contains('.');
+    looks_like_dest.then_some(j)
+}
+
+/// Escapes isolated single `~` characters in prose to `\~` with lossless bidirectional UTF-8
+/// byte-offset tracking (`WO-170`), returning `None` on the zero-allocation fast path whenever no
+/// edits are required.
+///
+/// Strict invariants:
+/// - Consecutive `~` runs of length `>= 2` (`~~...~~` strikethrough, `~~~` fences) stay untouched;
+/// - Fenced code blocks (`` ``` `` and `~~~`), inline code spans (`` `...` ``), LaTeX math spans
+///   (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), URLs/autolinks (`http://`, `https://`, `<...>`,
+///   link destinations), and already-escaped `\~` are skipped verbatim;
+/// - Idempotent: calling this function again on its own `display` output always returns `None`.
+pub fn normalize_single_tilde_strikethrough(raw: &str) -> Option<NormalizedSingleTildeMarkdown> {
+    if !may_contain_single_tilde(raw) {
+        return None;
+    }
+
+    let bytes = raw.as_bytes();
+    let math_spans = math::scan_latex_math_spans(raw);
+    let mut math_ix = 0usize;
+
+    let mut display = String::with_capacity(raw.len() + 8);
+    let mut replacements: Vec<SingleTildeDisplayReplacement> = Vec::new();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    // Active fenced code block: `(blockquote_depth, fence_byte, open_len)`.
+    let mut active_fence: Option<(usize, u8, usize)> = None;
+
+    while i < bytes.len() {
+        while math_ix < math_spans.len() && math_spans[math_ix].range.start < i {
+            math_ix += 1;
+        }
+
+        if at_line_start {
+            let (line_end, next_line) = line_bounds_for_tilde(bytes, i);
+            let line = &raw[i..line_end];
+
+            if let Some((fence_bq_depth, fch, flen)) = active_fence {
+                let (cur_bq_depth, inner) = strip_bq_and_indent_for_fence(line);
+                if fence_bq_depth > 0 && cur_bq_depth < fence_bq_depth {
+                    active_fence = None;
+                } else {
+                    display.push_str(&raw[i..next_line]);
+                    if is_tilde_scan_fence_close(inner, fch, flen) {
+                        active_fence = None;
+                    }
+                    i = next_line;
+                    at_line_start = true;
+                    continue;
+                }
+            }
+
+            if let Some(fence) = parse_tilde_scan_fence_open(line) {
+                active_fence = Some(fence);
+                display.push_str(&raw[i..next_line]);
+                i = next_line;
+                at_line_start = true;
+                continue;
+            }
+
+            if let Some(dest_end) = find_link_ref_def_destination_end(raw, i, line_end) {
+                display.push_str(&raw[i..dest_end]);
+                i = dest_end;
+                at_line_start = false;
+                continue;
+            }
+
+            at_line_start = false;
+        }
+
+        // Skip validated LaTeX math spans verbatim (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`).
+        if let Some(span) = math_spans.get(math_ix)
+            && span.range.start == i
+        {
+            display.push_str(&raw[i..span.range.end]);
+            at_line_start = span.range.end > 0 && bytes[span.range.end - 1] == b'\n';
+            i = span.range.end;
+            math_ix += 1;
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'\n' {
+            display.push('\n');
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+
+        // Preserve CommonMark backslash escapes (`\~`, `\\`, `` \` ``, `\$`, `\<`, `\[`, ...).
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            display.push_str(&raw[i..i + 2]);
+            i += 2;
+            continue;
+        }
+
+        // Skip CommonMark inline code spans (`...`, ``...``, ...).
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if let Some(code_end) = find_inline_code_end_for_tilde(raw, i + ticks, ticks) {
+                display.push_str(&raw[i..code_end]);
+                at_line_start = code_end > 0 && bytes[code_end - 1] == b'\n';
+                i = code_end;
+            } else {
+                display.push_str(&raw[i..i + ticks]);
+                i += ticks;
+            }
+            continue;
+        }
+
+        // Skip angle-bracket autolinks (`<https://...>`, `<user~1@host>`), HTML comments, and HTML tags.
+        if b == b'<'
+            && let Some(tag_end) = find_angle_autolink_or_html_tag_end(raw, i)
+        {
+            display.push_str(&raw[i..tag_end]);
+            at_line_start = tag_end > 0 && bytes[tag_end - 1] == b'\n';
+            i = tag_end;
+            continue;
+        }
+
+        // Skip bare URLs (`http://`, `https://`, `ftp://`, `file://`, `mailto:`, `www.`).
+        if matches!(b, b'h' | b'H' | b'f' | b'F' | b'm' | b'M' | b'w' | b'W')
+            && let Some(url_end) = find_bare_url_end(raw, i)
+        {
+            display.push_str(&raw[i..url_end]);
+            i = url_end;
+            continue;
+        }
+
+        // Preserve relative/root-relative inline Markdown link destinations `[label](dest)`.
+        if b == b']'
+            && let Some(dest_end) = find_markdown_link_dest_token_end(raw, i)
+        {
+            display.push_str(&raw[i..dest_end]);
+            i = dest_end;
+            continue;
+        }
+
+        // Isolated single `~` -> `\~`; runs of `>= 2` tildes (`~~...~~`, `~~~`) stay verbatim.
+        if b == b'~' {
+            let run = bytes[i..].iter().take_while(|&&c| c == b'~').count();
+            if run >= 2 {
+                display.push_str(&raw[i..i + run]);
+                i += run;
+            } else {
+                let display_start = display.len();
+                display.push_str("\\~");
+                let display_end = display.len();
+                replacements.push(SingleTildeDisplayReplacement {
+                    raw_start: i,
+                    raw_end: i + 1,
+                    display_start,
+                    display_end,
+                });
+                i += 1;
+            }
+            continue;
+        }
+
+        if b < 0x80 {
+            display.push(b as char);
+            i += 1;
+        } else {
+            let ch = raw[i..].chars().next().expect("valid utf-8 char boundary");
+            display.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+
+    Some(NormalizedSingleTildeMarkdown {
+        display,
+        replacements,
+    })
+}
+
 /// Parsed standalone `mdast::Node::FootnoteDefinition` handled by [`FootnoteDefinitionPlugin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFootnoteDefinition {
@@ -2454,7 +3326,9 @@ pub fn parse_footnote_definition_node(
     })
 }
 
-struct FootnoteDefinitionPlugin;
+struct FootnoteDefinitionPlugin {
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
+}
 
 impl MarkdownPlugin for FootnoteDefinitionPlugin {
     fn is_block(&self) -> bool {
@@ -2470,11 +3344,20 @@ impl MarkdownPlugin for FootnoteDefinitionPlugin {
         node: &mdast::Node,
         parse_cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
+        let span = node
+            .position()
+            .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
         let raw_src = parse_cx.node_source(node);
-        let parsed = parse_footnote_definition_node(node, raw_src)?;
+        let restored_src = raw_src.and_then(|src| {
+            self.single_tilde_escapes
+                .as_ref()
+                .and_then(|map| map.restore_node_source(span.clone(), src))
+        });
+        let clean_src = restored_src.as_deref().or(raw_src);
+        let parsed = parse_footnote_definition_node(node, clean_src)?;
         let plain = SharedString::from(format!("[{}] {}", parsed.label, parsed.body_text));
         let md = SharedString::from(
-            raw_src
+            clean_src
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("[^{}]: {}", parsed.label, parsed.body_text)),
         );
@@ -2967,6 +3850,7 @@ pub fn attach_rich_markdown_extensions(
     allow_anchor_links: bool,
     available_width_px: f32,
     shell: Option<WeakEntity<WorkbenchShell>>,
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
 ) -> MarkdownExtensions {
     // 1. Native `block_surface` for all 5 GitHub Alerts (`> [!NOTE]` .. `> [!CAUTION]`)
     //    preserving inline selection, WO-050 range highlights, and WO-161 LaTeX math.
@@ -2984,13 +3868,16 @@ pub fn attach_rich_markdown_extensions(
             item_id: item_id.clone(),
             allow_anchor_links,
             shell: shell.clone(),
+            single_tilde_escapes: single_tilde_escapes.clone(),
         })
         .plugin(DiagramCodePlugin {
             item_id: item_id.clone(),
             available_width_px,
             shell: shell.clone(),
         })
-        .plugin(FootnoteDefinitionPlugin)
+        .plugin(FootnoteDefinitionPlugin {
+            single_tilde_escapes,
+        })
         .plugin(DiffCodePlugin { item_id, shell })
 }
 
@@ -3363,5 +4250,230 @@ diff --git a/src/app.rs b/src/app.rs
         );
         assert!(parse_diff_code_block(Some("patch"), sample_diff).is_some());
         assert!(parse_diff_code_block(Some("rust"), sample_diff).is_none());
+    }
+
+    #[test]
+    fn wo170_single_tilde_escape_rules_and_skips() {
+        // 1. Zero-allocation fast path on text without `~`.
+        assert!(!may_contain_single_tilde("普通中文正文，不含波浪号。"));
+        assert!(normalize_single_tilde_strikethrough("普通中文正文，不含波浪号。").is_none());
+
+        // 2. Repro sentence: isolated single `~` in Chinese numeric ranges escaped to `\~`.
+        let repro = "携带节奏（完美贴合每 2~3 天带 4~6 份）：";
+        let norm_repro = normalize_single_tilde_strikethrough(repro)
+            .expect("single-tilde Chinese range must be escaped");
+        assert_eq!(norm_repro.display, r"携带节奏（完美贴合每 2\~3 天带 4\~6 份）：");
+        assert_eq!(norm_repro.replacements.len(), 2);
+        // Strictly idempotent.
+        assert!(
+            normalize_single_tilde_strikethrough(&norm_repro.display).is_none(),
+            "normalizer must be strictly idempotent"
+        );
+
+        // 3. Standard double-tilde strikethrough & >= 2 tilde runs stay completely untouched.
+        assert!(normalize_single_tilde_strikethrough("这是 ~~删除线~~ 文本").is_none());
+        assert!(normalize_single_tilde_strikethrough("三个 ~~~波浪号~~~ 不动").is_none());
+
+        // 4. Mixed prose: single `~` escaped while `~~旧方案~~` stays intact.
+        let mixed = "每 2~3 天 ~~旧方案~~ 4~6 份";
+        let norm_mixed =
+            normalize_single_tilde_strikethrough(mixed).expect("mixed prose must escape single ~");
+        assert_eq!(norm_mixed.display, r"每 2\~3 天 ~~旧方案~~ 4\~6 份");
+        assert!(normalize_single_tilde_strikethrough(&norm_mixed.display).is_none());
+
+        // 5. Fenced code blocks (``` and ~~~, including blockquoted & indented) skipped verbatim.
+        let fenced_backtick = "```bash\ncd ~/work\necho 2~3\n```";
+        assert!(normalize_single_tilde_strikethrough(fenced_backtick).is_none());
+        let fenced_tilde = "~~~txt\n每 2~3 天带 4~6 份\n~~~";
+        assert!(normalize_single_tilde_strikethrough(fenced_tilde).is_none());
+        let fenced_then_prose = "> ~~~rust\n> let x = ~1;\n> ~~~\n\n每 2~3 天带 4~6 份";
+        let norm_fenced = normalize_single_tilde_strikethrough(fenced_then_prose)
+            .expect("prose after tilde fence must still be escaped");
+        assert_eq!(
+            norm_fenced.display,
+            "> ~~~rust\n> let x = ~1;\n> ~~~\n\n每 2\\~3 天带 4\\~6 份"
+        );
+
+        // 6. Inline code spans skipped verbatim (single/double backticks), unmatched backtick does not swallow prose.
+        let inline_code = "路径 `~/config` 与 ``2~3`` 不变，正文每 2~3 天带 4~6 份";
+        let norm_code = normalize_single_tilde_strikethrough(inline_code).unwrap();
+        assert_eq!(
+            norm_code.display,
+            r"路径 `~/config` 与 ``2~3`` 不变，正文每 2\~3 天带 4\~6 份"
+        );
+        let unmatched_tick = "这里的 ` 不是代码，每 2~3 天带 4~6 份";
+        assert_eq!(
+            normalize_single_tilde_strikethrough(unmatched_tick)
+                .unwrap()
+                .display,
+            r"这里的 ` 不是代码，每 2\~3 天带 4\~6 份"
+        );
+
+        // 7. LaTeX math ($...$, $$...$$, \(...\), \[...\]) skipped while currency $100~200 still escapes.
+        let math_doc =
+            "公式 $a ~ b$、$$c ~ d$$、\\(e ~ f\\)、\\[g ~ h\\] 不变，预算 $100~200，每 2~3 天";
+        let norm_math = normalize_single_tilde_strikethrough(math_doc).unwrap();
+        assert_eq!(
+            norm_math.display,
+            r"公式 $a ~ b$、$$c ~ d$$、\(e ~ f\)、\[g ~ h\] 不变，预算 $100\~200，每 2\~3 天"
+        );
+        let bq_math = "> $$\n> a ~ b\n> $$\n\n每 2~3 天";
+        assert_eq!(
+            normalize_single_tilde_strikethrough(bq_math).unwrap().display,
+            "> $$\n> a ~ b\n> $$\n\n每 2\\~3 天"
+        );
+
+        // 8. URLs, autolinks (<...>), Markdown link destinations, HTML tags skipped; prose < > not misclassified.
+        let url_doc = concat!(
+            "详见 https://example.com/~alice/a~b（每 2~3 天），",
+            "以及 http://127.0.0.1:8080/~dev 和 <https://example.com/~bob> 与 <user~1@example.com>，",
+            "[每 2~3 天更新](/~alice/doc.md) 和 [空格](<../my docs/~a.md>)，",
+            "<a href=\"https://example.com/~tag\">每 4~6 份</a>；",
+            "当 x < 5 时，每 2~3 天带 4~6 份，直到 y > 10。"
+        );
+        let norm_url = normalize_single_tilde_strikethrough(url_doc).unwrap();
+        assert_eq!(
+            norm_url.display,
+            concat!(
+                r"详见 https://example.com/~alice/a~b（每 2\~3 天），",
+                r"以及 http://127.0.0.1:8080/~dev 和 <https://example.com/~bob> 与 <user~1@example.com>，",
+                r"[每 2\~3 天更新](/~alice/doc.md) 和 [空格](<../my docs/~a.md>)，",
+                r#"<a href="https://example.com/~tag">每 4\~6 份</a>；"#,
+                r"当 x < 5 时，每 2\~3 天带 4\~6 份，直到 y > 10。"
+            )
+        );
+        assert!(normalize_single_tilde_strikethrough("[home]: /~alice/index.html").is_none());
+        // Footnote definitions are prose (not link reference defs), so ranges inside them DO escape.
+        assert_eq!(
+            normalize_single_tilde_strikethrough("[^1]: 每 2~3 天带 4~6 份")
+                .unwrap()
+                .display,
+            r"[^1]: 每 2\~3 天带 4\~6 份"
+        );
+
+        // 9. Already-escaped `\~` preserved untouched; `\\~` escapes the unescaped trailing `~`.
+        assert!(normalize_single_tilde_strikethrough(r"已转义 2\~3 与 4\~6").is_none());
+        assert!(normalize_single_tilde_strikethrough(r"三个反斜杠 \\\~ 不重复转义").is_none());
+        assert_eq!(
+            normalize_single_tilde_strikethrough(r"双反斜杠 \\~ 后的单波浪号")
+                .unwrap()
+                .display,
+            r"双反斜杠 \\\~ 后的单波浪号"
+        );
+    }
+
+    #[test]
+    fn wo170_single_tilde_bidirectional_offset_mapping_roundtrip() {
+        let raw = "携带节奏（完美贴合每 2~3 天 ~~旧方案~~ 4~6 份）：";
+        let norm = normalize_single_tilde_strikethrough(raw).expect("normalized");
+        assert_eq!(norm.display, r"携带节奏（完美贴合每 2\~3 天 ~~旧方案~~ 4\~6 份）：");
+
+        // Every UTF-8 char boundary in `raw` maps forward to a valid boundary in `display` and back identically.
+        for (raw_pos, _) in raw.char_indices().chain(std::iter::once((raw.len(), '\0'))) {
+            let disp_pos = norm.raw_to_display_offset(raw_pos);
+            assert!(
+                norm.display.is_char_boundary(disp_pos),
+                "display offset {disp_pos} for raw {raw_pos} must be a UTF-8 char boundary"
+            );
+            assert_eq!(
+                norm.display_to_raw_offset(disp_pos, raw.len()),
+                raw_pos,
+                "roundtrip mismatch at raw offset {raw_pos}"
+            );
+        }
+
+        // Verify range roundtrips before, across, between, and after escaped tildes.
+        for phrase in [
+            "携带节奏",
+            "2~3",
+            "每 2~3 天",
+            "~~旧方案~~",
+            "4~6 份",
+            "份）：",
+            raw,
+        ] {
+            let raw_start = raw.find(phrase).expect("phrase in raw");
+            let raw_end = raw_start + phrase.len();
+            let disp_range = norm.raw_to_display_range(raw_start..raw_end);
+            assert_eq!(
+                norm.display_to_raw_range(disp_range.clone(), raw.len()),
+                raw_start..raw_end,
+                "range roundtrip failed for {phrase:?}"
+            );
+            if !phrase.contains('~') || phrase == "~~旧方案~~" {
+                assert_eq!(&norm.display[disp_range], phrase);
+            }
+        }
+
+        // Titled callout AST plain text must not leak `\~` into clipboard copy text.
+        let callout_bq = mdast::Blockquote {
+            children: vec![mdast::Node::Paragraph(mdast::Paragraph {
+                children: vec![mdast::Node::Text(mdast::Text {
+                    value: "[!NOTE] 携带节奏\n每 2~3 天带 4~6 份".to_string(),
+                    position: None,
+                })],
+                position: None,
+            })],
+            position: None,
+        };
+        let parsed = parse_callout_from_mdast_blockquote(
+            &callout_bq,
+            Some("> [!NOTE] 携带节奏\n> 每 2\\~3 天带 4\\~6 份"),
+        )
+        .expect("titled callout parses");
+        assert_eq!(parsed.plain_text.as_ref(), "携带节奏\n每 2~3 天带 4~6 份");
+        assert_eq!(parsed.body_markdown.as_ref(), r"每 2\~3 天带 4\~6 份");
+    }
+
+    #[test]
+    fn wo170_shared_escape_map_restores_table_callout_and_footnote_markdown_losslessly() {
+        let raw_callout = concat!(
+            "> [!NOTE] 携带节奏\n",
+            "> 每 2~3 天带 4~6 份 ~~旧方案~~，原文 7\\~8，代码 `a\\~b`，双斜杠 \\\\~9"
+        );
+        let raw_footnote = "[^1]: 每 2~3 天复盘 4~6 次，原转义 7\\~8 与 `c\\~d`";
+        let raw_doc = format!("引文每 1~2 天。\n\n{raw_callout}\n\n{raw_footnote}");
+
+        let norm = normalize_single_tilde_strikethrough(&raw_doc)
+            .expect("doc with single tildes must normalize");
+        let escape_map = SharedSingleTildeEscapeMap::from_normalized(Some(&norm));
+
+        // 1. Titled callout source restores ONLY synthetic `\~` -> `~`, preserving user `7\~8`,
+        //    inline code `` `a\~b` ``, `\\~9`, and `~~旧方案~~`.
+        let c_start = norm.display.find("> [!NOTE]").unwrap();
+        let c_end = norm.display.find("\n\n[^1]:").unwrap();
+        let disp_callout = &norm.display[c_start..c_end];
+        assert!(disp_callout.contains(r"2\~3"));
+        let restored_callout = escape_map
+            .restore_node_source(Some(c_start..c_end), disp_callout)
+            .expect("callout source must restore synthetic \\~");
+        assert_eq!(restored_callout, raw_callout);
+
+        // 2. Footnote definition source restores ONLY synthetic `\~` -> `~`, preserving user `7\~8`
+        //    and inline code `` `c\~d` ``.
+        let f_start = norm.display.find("[^1]:").unwrap();
+        let f_end = norm.display.len();
+        let disp_footnote = &norm.display[f_start..f_end];
+        assert!(disp_footnote.contains(r"2\~3"));
+        let restored_footnote = escape_map
+            .restore_node_source(Some(f_start..f_end), disp_footnote)
+            .expect("footnote source must restore synthetic \\~");
+        assert_eq!(restored_footnote, raw_footnote);
+
+        // 3. Streaming append extends `display_len` cleanly without losing earlier restoration.
+        escape_map.extend_display_len(12);
+        assert_eq!(
+            escape_map
+                .restore_node_source(Some(f_start..f_end), disp_footnote)
+                .as_deref(),
+            Some(raw_footnote)
+        );
+
+        // 4. Stale / mismatched source bytes refuse to mutate and return None safely.
+        assert!(
+            escape_map
+                .restore_node_source(Some(f_start..f_end), &"x".repeat(disp_footnote.len()))
+                .is_none()
+        );
     }
 }
