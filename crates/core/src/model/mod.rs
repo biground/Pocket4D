@@ -165,7 +165,7 @@ pub use usage::{
 };
 
 /// Supported local agent harnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub enum HarnessKind {
     #[default]
     Codex,
