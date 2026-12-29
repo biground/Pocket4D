@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.15"><img alt="Latest Release · v0.1.15" src="https://img.shields.io/badge/Release-v0.1.15-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.15/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.15/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.15/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.16"><img alt="Latest Release · v0.1.16" src="https://img.shields.io/badge/Release-v0.1.16-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.16/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.16/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.16/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -48,16 +48,16 @@ Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，
 ## 核心能力
 
 - **跨引擎原地无缝接力** — 遇到限流卡可一键切至备用引擎重试，也可在对话中途原地切换 Codex / Pi / Agy 并保留旧引擎原生会话随时切回；侧栏以「一链一行」展示接力链路，顶部标签页原地换标。
-- **并行委派与无超时 Watch** — 子会话可继续派发任务，侧栏展示完整委派层级，Git worktree 可隔离并发改动。持久化 [Watch](./crates/core/src/watch) 移除墙钟超时限制并补齐三引擎全部异常终态结算，主监督在侧栏拥有独立的「监听中」状态；三引擎「从此处分叉」统一截断边界，不再泄漏后续消息。
+- **并行委派、跨会话通信与无超时 Watch** — 子会话可继续派发任务，侧栏展示完整委派层级，Git worktree 可隔离并发改动；支持同级与跨工作区主会话间通过 `thread send` 互通协作（仅禁子会话主动向父/祖先发消息、自发与只读审阅外发）。持久化 [Watch](./crates/core/src/watch) 移除墙钟超时限制并补齐三引擎全部异常终态结算，主监督在侧栏拥有独立的「监听中」状态；三引擎「从此处分叉」统一截断边界，不再泄漏后续消息。
 - **系统级定时任务、多引擎回退与 CLI CRUD** — 基于 Windows Task Scheduler、macOS `launchd` 与 Linux `systemd` / `crontab`（[`crates/core/src/schedule`](./crates/core/src/schedule)），应用关闭或系统重启后仍可按计划独立触发；支持多引擎回退链（按触发条件自动切备用引擎/模型/思考档位）、极简自适应创建/编辑弹窗（含保存确认防误操作守卫与回执归因）以及完整的 `p4d-cli schedule` 命令行 CRUD（`create` / `update` / `delete` / `list` / `status` / `trigger` / `sync`）；侧栏提供「定时任务」独立分区，正常运行静默、失败态强提示。
 - **桌面原生待办与通知直达** — 窗口失焦时弹出系统原生通知，任务栏实时显示待办角标计数；点击 `p4d-notify://` 通知即可直达对应主机、会话或审批卡片。
 - **桌面布局与置顶排序** — 设置窗口默认大小为 1200×800，可拖动边缘调整；置顶主会话保持固定顺序，支持侧栏手动拖拽重排并持久化。侧栏运行摘要与悬停提示各限一行，工具卡保留完整命令。
 - **统一输入坞与全量思考档位** — 切换引擎与模型、按模型实际能力展示并透传 Pi 与 Antigravity（`agy`）支持的全部思考档位（含 `xhigh` / `max` / `ultra` 等），新会话初始权限模式在首轮进程启动前即刻生效；支持编辑排队消息或拖入其他会话引用上下文，只有批注时也可按 `Enter` 提交，按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列立即发送或向运行中的任务追加纠偏指令（Steer）。
-- **[输入框智能预测](#输入框智能预测)** — 输入前缀后，输入框会在本地匹配常用历史短句和改动文件名，不消耗模型 Token。可另行开启主模型预测，在输入框为空时就看到建议的追问。
-- **右栏与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏。草稿纸可跨会话保存和复用正文与附件。调入草稿时，若输入框已有内容，可先另存再替换。
+- **[输入框智能预测](#输入框智能预测)** — 采用 `dsh-predict` 风格超轻旁路单轮调用在空闲主会话预测下一句指令（零工具、关闭思考、绝不向主会话注入 `[SB1]` 或拿历史输入充当假灰字）；可在「设置 → 引擎与模板」自由指定 Harness（自动优先 Pi / Pi / Codex / agy）与模型，并在「诊断 → 用量统计」独立列账查看预测 Token 与费用。
+- **右栏资源库与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏；会话资源库通过非阻塞异步探测自动隐藏缺失本机媒体文件，草稿纸可跨会话保存和复用正文与附件，调入草稿前若输入框已有内容可先另存再替换。
 - **聊天文件定位** — 点击聊天中的本地路径或 `file:///` 链接，右栏会展开「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外的文件仅提供手动定位或打开操作。
-- **引用、批注与侧栏解释** — 选中正文即可引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
-- **纯 Rust 真 LaTeX 数学公式渲染** — 原生解析正文行内与块级数学定界符（含 `$...$` / `$$...$$`），采用 STIX Two Math 渲染 2x HiDPI `RenderImage`（零 WebView），内置 128 条 LRU 缓存与 GPU 纹理自动回收；通过双向偏移映射兼容流式输出、选区与批注，并对引用块、表格与列表容器提供结构保护。
+- **引用、批注与侧栏解释** — 选中正文或嵌套表格内容即可稳定弹出操作气泡完成引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
+- **纯 Rust 富媒体与真 LaTeX 数学公式渲染** — 零 WebView 原生渲染体系：除基于 STIX Two Math 2x HiDPI `RenderImage`（128 条 LRU 与 GPU 纹理回收）的真 LaTeX 行内/块级公式外，完整支持 Mermaid 中文架构图（含灯箱放大与源码切换）、SVG 矢量块、GitHub Callouts、脚注防吞解析、Diff 语义着色与窄视口表格横向滚动防截断，并保持与流式输出、选区复制和批注定位兼容。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
 - **额度面板与消耗预测** — 480 px 图标化额度浮层统一展示 Antigravity 与 Codex 窗口卡片，带 2 px 时间基线刻度、按当前速率计算的耗尽倒计时或重置余量、本地费用反推，以及单行上下文、费用与真实活动流窗口 TPS 遥测；会话回收或重启后持久化保留最后采样与快照。
 - **后台看门狗巡检** — 默认以非终结停滞提醒方式自动发现长时间无进展的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
@@ -66,8 +66,8 @@ Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，
 - **Android 主题与会话列表** — 深色哑光石墨与浅色暖纸两套主题沿用桌面配色。首页默认只列主会话，在会话内展开「子会话」抽屉可查看委派层级、筛选「待处理」或查看当前工作区的「定时与自动」任务。
 - **Android 文件预览与下载** — 经[桌面端授权](#远程访问)后，可在应用内预览并下载图片、PDF、文本（含代码和 Markdown）及 HTML 文件。HTML 在禁用脚本和网络访问的沙箱中显示。
 - **外部 MCP 网关** — 通过 Streamable HTTP 接入 ChatGPT Dot、Claude Desktop、Cursor、n8n 等客户端。支持 MCP Events 的客户端可订阅消息、任务完成和待审批事件，无需轮询。
-- **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
-- **会话上下文注入与超长会话优化** — 本地会话默认关闭，点击输入框底部用量条最右侧的「超长会话优化」（底部栏与设置页已由「保养」统一升级）即可为当前会话开启。基于 SQLite Schema v23 原子迁移锁与备份，统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，提供 Antigravity 1x 额度保护、两阶段投递回执、跨引擎接力恢复、「必留事实」跨压缩保活、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏及极简三入口上下文 UI；点击 `?` 可查看当前阈值并进入设置。
+- **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度；左侧栏主机 Tab 自动隐藏手机端与不可控入站客户端（设置页保留完整管理）。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
+- **会话上下文注入与超长会话优化** — 本地会话默认关闭，点击输入框底部用量条最右侧的「超长会话优化」即可为当前会话开启。基于 SQLite Schema v24，统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，提供 Antigravity 1x 额度保护、两阶段投递回执、跨引擎接力恢复、「必留事实 / 凭证指引」主动审批卡与同一事件时间线去重取最新、人工直接纠正、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏及极简三入口上下文 UI；点击 `?` 可查看当前阈值并进入设置。
 - **长运行资源治理** — 桌面端限制视口外 Markdown 实体缓存，并将已完工的工具大载荷卸载至匿名临时文件；空闲子委派会话可自动提前回收，Antigravity 后台任务、双队列出队与跨轮执行计划均结合原生状态校验，避免长时间运行下的内存滞留与假运行积压。
 - **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
@@ -116,17 +116,17 @@ flowchart LR
 
 ## 安装
 
-> **v0.1.15 亮点**：修复桌面端「连接远程主机」消费 `p4dpair2` 分权限配对码无法真正配对（WO-162）——补齐桌面端异步远端握手，支持经 Relay 隧道与直连 mTLS 兑换、`issuer_fp` 证书固定与 `grant_digest` 常量时间核验、本地事务写库与信任同步，新增无 `ListThreads` 权限时的独立在线探测与自动上线，并完善设置页防重入、取消与脱敏状态机，完整兼容旧版 `p4dpair1` 与双桌面互配。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
+> **v0.1.16 亮点**：补全正文纯 Rust 富媒体渲染（Mermaid 中文架构图 + 灯箱/源码切换、SVG 矢量块、GitHub Callouts、脚注防吞、Diff 语义着色）并修复窄视口表格右侧截断（WO-163）；超长会话优化升级至 Schema v24，新增「必留事实 / 凭证指引」主动审批卡、同一事件时间线去重取最新与人工直接纠正（WO-164）；会话资源库改为非阻塞异步探测并自动隐藏缺失本机媒体文件（WO-165）；重构输入框预测为 `dsh-predict` 风格超轻旁路单轮调用，支持设置页自由指定 Harness/模型与用量统计独立列账，彻底停用 `[SB1]` 注入与历史假灰字（WO-166）；修复特定正文/嵌套表格选区 `Unmapped` 与下边界裁剪导致批注气泡不弹出（WO-167）；左侧栏主机 Tab 自动隐藏手机与不可控入站客户端并在设置页保留管理（WO-168）；放开跨会话 `thread send` 支持同级与跨工作区主会话通信，仅禁子发父/祖先、自发与只读审阅（WO-169）。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
 
-| 平台 | [v0.1.15 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.15) | 安装方式 |
+| 平台 | [v0.1.16 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.16) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-windows-x64-v0.1.15-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-windows-x64-v0.1.15.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d_0.1.15_amd64.deb) | `sudo apt install ./p4d_0.1.15_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-linux-x64-v0.1.15.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-macos-arm64-v0.1.15.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-macos-arm64-v0.1.15.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/p4d-android-arm64-v0.1.15.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-windows-x64-v0.1.16-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-windows-x64-v0.1.16.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d_0.1.16_amd64.deb) | `sudo apt install ./p4d_0.1.16_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-linux-x64-v0.1.16.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-macos-arm64-v0.1.16.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-macos-arm64-v0.1.16.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-android-arm64-v0.1.16.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.15/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
@@ -142,12 +142,11 @@ xattr -dr com.apple.quarantine /Applications/Pocket4D.app
 
 ### 输入框智能预测
 
-本地补全仅在输入前缀后显示灰字。在 **设置 → 外观与动效 → 输入框** 中可开启「主模型智能预测」（默认关闭）。主模型在用户发起的主会话中随回复生成追问建议，无需额外调用。启用预测的回合预计增加 **180–230 个输入 Token** 和 **50–90 个输出 Token**，实际用量取决于模型和候选长度。
+在 **设置 → 外观与动效 → 输入框** 或 **设置 → 引擎与模板** 中可按需开启「输入框下一句预测」（默认关闭）。该能力采用 `dsh-predict` 风格超轻旁路单轮调用，仅在空闲主会话中摘要近期上下文生成下一句建议：无工具、关闭思考、20 秒硬超时，并带 64 条 60 秒 LRU 缓存，输入、提交、切换会话或按 `Esc` 立即取消；不再向主会话注入 `[SB1]` 提示词后缀，也不再用历史输入充当假灰字（灰字仅展示真实模型预测，历史输入请使用 `↑` / `↓` 浏览；旧会话历史中残留的 `[SB1]` 标记仍会自动清洗）。
 
-- **切换** — 有多个候选时，点击 `1/3 ›` 切到下一条，或按 `Alt+[`、`Alt+]` 前后切换。模型候选按会话缓存，直到下一条消息发送成功。输入一半再全部删除，原来的灰字会立即恢复。
-- **接受与撤回** — 按 `Tab` 接受灰字，按一次 `Ctrl+Z` 即可撤回整次补全。输入法正在组词或 `@`、`/` 菜单打开时，补全不会接管 `Tab`。按 `Esc` 仅隐藏当前提示，修改输入后可再次显示。
-
-Codex、Pi 和 Agy 使用专用哨兵标记分隔预测内容。工作台在流式渲染前过滤预测内容，避免候选在正文中闪现。保存和回放会话时也会过滤。引擎原生 CLI 历史仍可能保留预测信息。
+- **自由指定引擎与模型** — 在 **设置 → 引擎与模板** 可自由指定预测所用的 Harness（`自动（优先 Pi）` / `Pi` / `Codex` / `agy`），并通过可搜索下拉或自定义输入绑定任意轻量模型。
+- **独立用量列账** — 预测产生的 Token 与费用写入独立的 `composer_prediction_usage` 表，并在 **设置 → 诊断 → 用量统计** 单独列账展示，不与主会话账单混淆。
+- **切换、接受与撤回** — 有多个候选时，点击 `1/3 ›` 或按 `Alt+[`、`Alt+]` 前后切换；模型候选按会话缓存，输入一半再全部删除可立即恢复本轮预测。按 `Tab` 接受灰字，按一次 `Ctrl+Z` 撤回整次补全；输入法组词与 `@`、`/` 菜单优先；按 `Esc` 隐藏当前轮预测直至下一轮对话。
 
 ### 远程访问
 
