@@ -1228,7 +1228,7 @@ pub fn is_closed_fenced_code_source(node_source: Option<&str>) -> bool {
         return false;
     };
 
-    let strip_prefix = |line: &str| -> &str {
+    fn strip_prefix(line: &str) -> &str {
         let mut rest = line;
         loop {
             let t = rest.trim_start_matches([' ', '\t']);
@@ -1238,7 +1238,7 @@ pub fn is_closed_fenced_code_source(node_source: Option<&str>) -> bool {
                 return t;
             }
         }
-    };
+    }
 
     let first = strip_prefix(first_raw);
     let Some(&fence_ch) = first.as_bytes().first() else {
@@ -3137,10 +3137,10 @@ mod tests {
     #[test]
     fn wo163_svg_block_rasterizes_and_rejects_oversized_or_invalid_safely() {
         // 1. Valid SVG with standard XML namespace + solid red rect verifies BGRA byte order.
-        let valid_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60">
+        let valid_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60">
             <rect x="4" y="4" width="112" height="52" rx="8" fill="#dc322f"/>
             <text x="60" y="36" text-anchor="middle" fill="#ffffff" font-size="16">中文矢量</text>
-        </svg>"#;
+        </svg>"##;
         assert!(validate_raw_svg_source(valid_svg).is_ok());
         assert!(!contains_external_svg_reference(valid_svg));
 
