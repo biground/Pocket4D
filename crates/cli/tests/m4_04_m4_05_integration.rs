@@ -101,8 +101,8 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
     let dir = temp_test_dir("m4-04-cli-pipe");
     let db_path = dir.join("workbench.sqlite");
 
-    // Seed workspace + caller thread (Pi) + unrelated thread (agy) + reference thread with transcript.
-    let (ws_id, caller_pi_tid, other_agy_tid, ref_tid) = {
+    // Seed workspace + caller thread (Pi) + unrelated peer thread (agy) + reference thread + child thread.
+    let (ws_id, caller_pi_tid, other_agy_tid, ref_tid, child_of_pi_tid) = {
         let mut db = WorkbenchDb::open(&db_path).expect("open db");
         let now = 1_700_000_000_000_i64;
         let ws = db
@@ -169,7 +169,21 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
             now + 5,
         )
         .expect("append streaming draft");
-        (ws.id, pi_thr.id, agy_thr.id, ref_thr.id)
+        let (child_thr, _, _) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "child of pi caller",
+                HarnessKind::Codex,
+                None,
+                None,
+                &user_origin,
+                now + 6,
+            )
+            .expect("create child thread");
+        db.set_thread_lineage(&child_thr.id, Some(&pi_thr.id), None, now + 6)
+            .expect("set child thread lineage");
+        (ws.id, pi_thr.id, agy_thr.id, ref_thr.id, child_thr.id)
     };
 
     let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
@@ -186,6 +200,10 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
         .session_credentials()
         .issue(&other_agy_tid, HarnessKind::Agy, None)
         .expect("issue agy bearer token");
+    let child_cred = handle
+        .session_credentials()
+        .issue(&child_of_pi_tid, HarnessKind::Codex, None)
+        .expect("issue child bearer token");
     assert_eq!(pi_cred.token.len(), 64);
 
     // 1. `delegate start` via real `workbench-cli.exe` succeeds and binds to verified caller token.
@@ -266,8 +284,23 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
     assert_eq!(code, 0, "thread read messages: {read_msgs}");
     assert_eq!(read_msgs["messages"].as_array().map(Vec::len), Some(2));
 
-    // 4. `thread send` on authorized thread persists new user turn.
+    // 4. `thread send` to a peer thread persists a new user turn; self-send is rejected with 403 (`WO-169`).
     let (code, send_json, _) = run_cli(
+        &pipe_name,
+        &pi_cred.token,
+        &[
+            "thread",
+            "send",
+            "--thread-id",
+            &other_agy_tid,
+            "--message",
+            "follow-up via workbench-cli",
+        ],
+    );
+    assert_eq!(code, 0, "thread send: {send_json}");
+    assert_eq!(send_json["thread_id"], json!(other_agy_tid));
+
+    let (code, self_send_json, _) = run_cli(
         &pipe_name,
         &pi_cred.token,
         &[
@@ -276,11 +309,11 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
             "--thread-id",
             &caller_pi_tid,
             "--message",
-            "follow-up via workbench-cli",
+            "self-send must be rejected",
         ],
     );
-    assert_eq!(code, 0, "thread send: {send_json}");
-    assert_eq!(send_json["thread_id"], json!(caller_pi_tid));
+    assert_eq!(code, 3);
+    assert_eq!(self_send_json["status_code"], json!(403));
 
     // 5. Anti-spoofing: smuggled `caller_thread_id` / `caller_principal` / `parent_thread_id`
     //    inside raw Named Pipe JSON request args MUST be ignored in favor of token identity.
@@ -323,7 +356,8 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
     assert_eq!(forged_json["status_code"], json!(401));
     assert_eq!(forged_json["error"], json!("invalid_token"));
 
-    // 7. Security: cross-session unauthorized query / send / cancel -> 403 Forbidden (exit code 3).
+    // 7. Security: cross-session unauthorized status / cancel -> 403 Forbidden (exit code 3);
+    //    peer `thread send` is allowed (`WO-169`), while child -> parent `thread send` is 403.
     let (code, x_del_status, _) = run_cli(
         &pipe_name,
         &agy_cred.token,
@@ -340,7 +374,7 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
     assert_eq!(code, 3);
     assert_eq!(x_thr_status["status_code"], json!(403));
 
-    let (code, x_send, _) = run_cli(
+    let (code, peer_send, _) = run_cli(
         &pipe_name,
         &agy_cred.token,
         &[
@@ -349,11 +383,27 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
             "--thread-id",
             &caller_pi_tid,
             "--message",
-            "unauthorized hijack",
+            "peer coordination message",
+        ],
+    );
+    assert_eq!(code, 0, "peer thread send must succeed: {peer_send}");
+    assert_eq!(peer_send["ok"], json!(true));
+    assert_eq!(peer_send["thread_id"], json!(caller_pi_tid));
+
+    let (code, child_to_parent_send, _) = run_cli(
+        &pipe_name,
+        &child_cred.token,
+        &[
+            "thread",
+            "send",
+            "--thread-id",
+            &caller_pi_tid,
+            "--message",
+            "child must not push to parent",
         ],
     );
     assert_eq!(code, 3);
-    assert_eq!(x_send["status_code"], json!(403));
+    assert_eq!(child_to_parent_send["status_code"], json!(403));
 
     let (code, x_cancel, _) = run_cli(
         &pipe_name,

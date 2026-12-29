@@ -52,6 +52,45 @@ impl CoreWorker {
         if !self.is_remote_tool_invocation(tool_name, arguments) {
             return Some(reply_tx);
         }
+        // WO-160 / WO-169: Enforce fail-closed `readonly_review` isolation strictly BEFORE
+        // remote dispatch so a read-only review thread can never invoke remote write/send tools.
+        if command != SessionControlCommand::ThreadRead {
+            match self.try_codex_role_for_thread(caller_thread_id) {
+                Ok(CodexClientRole::Standard) => {}
+                Ok(CodexClientRole::ReadOnlyReview) => {
+                    let reply = SessionToolReply::err(
+                        403,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 403,
+                            "error": "readonly_review_tool_forbidden",
+                            "message": format!(
+                                "只读验收会话（readonly_review）禁止调用远端写/派发工具 '{tool_name}'"
+                            ),
+                            "caller_thread_id": caller_thread_id,
+                            "caller_principal": caller_principal,
+                        }),
+                    );
+                    let _ = reply_tx.send(Ok(ControlResponse::SessionToolResult(reply)));
+                    return None;
+                }
+                Err(reason) => {
+                    let reply = SessionToolReply::err(
+                        403,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 403,
+                            "error": "readonly_isolation_unverified",
+                            "message": reason,
+                            "caller_thread_id": caller_thread_id,
+                            "caller_principal": caller_principal,
+                        }),
+                    );
+                    let _ = reply_tx.send(Ok(ControlResponse::SessionToolResult(reply)));
+                    return None;
+                }
+            }
+        }
         self.dispatch_remote_tool_async(
             &caller,
             tool_name,

@@ -1603,6 +1603,36 @@ impl CoreWorker {
             .unwrap_or((None, None))
     }
 
+    /// Returns `true` when `candidate_ancestor_id` appears along `descendant_thread_id`'s
+    /// persisted `parent_thread_id` delegation chain (`WO-169`).
+    ///
+    /// Tracks visited thread IDs so malformed cyclic `parent_thread_id` links terminate
+    /// cleanly without looping forever.
+    pub(super) fn is_ancestor_thread(
+        &self,
+        descendant_thread_id: &str,
+        candidate_ancestor_id: &str,
+    ) -> bool {
+        let mut visited = HashSet::new();
+        visited.insert(descendant_thread_id.to_string());
+        let mut current = descendant_thread_id.to_string();
+        while let Some(parent_id) = self
+            .thread_lineage(&current)
+            .0
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+        {
+            if parent_id.as_str() == candidate_ancestor_id {
+                return true;
+            }
+            if !visited.insert(parent_id.clone()) {
+                break;
+            }
+            current = parent_id;
+        }
+        false
+    }
+
     pub(super) fn is_caller_authorized_for_thread(
         &self,
         caller_thread_id: &str,
@@ -1895,6 +1925,39 @@ impl CoreWorker {
                 }
             }
             SessionControlCommand::ThreadSend => {
+                // WO-160 / WO-169: Enforce fail-closed `readonly_review` isolation before any
+                // argument or target lookup so read-only review sessions can never execute
+                // `thread_send` or probe target threads.
+                match self.try_codex_role_for_thread(caller_thread_id) {
+                    Ok(CodexClientRole::Standard) => {}
+                    Ok(CodexClientRole::ReadOnlyReview) => {
+                        return SessionToolReply::err(
+                            403,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 403,
+                                "error": "readonly_review_tool_forbidden",
+                                "message": "只读验收会话（readonly_review）禁止调用 thread_send",
+                                "caller_thread_id": caller_thread_id,
+                                "caller_principal": caller_principal,
+                            }),
+                        );
+                    }
+                    Err(reason) => {
+                        return SessionToolReply::err(
+                            403,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 403,
+                                "error": "readonly_isolation_unverified",
+                                "message": reason,
+                                "caller_thread_id": caller_thread_id,
+                                "caller_principal": caller_principal,
+                            }),
+                        );
+                    }
+                }
+
                 let target_tid = local_target.as_deref();
                 let message = arguments
                     .get("message")
@@ -1931,20 +1994,33 @@ impl CoreWorker {
                     );
                 };
 
-                if !self.is_caller_authorized_for_thread(
-                    caller_thread_id,
-                    caller_principal,
-                    target_tid,
-                ) {
+                // WO-169: Allow cross-session `thread_send` (peers, cross-workspace roots,
+                // parent -> child), while strictly rejecting self-send and child -> parent/ancestor
+                // sends along the `parent_thread_id` delegation chain.
+                if caller_thread_id == target_tid {
                     return SessionToolReply::err(
                         403,
                         serde_json::json!({
                             "ok": false,
                             "status_code": 403,
-                            "error": "forbidden",
+                            "error": "self_send_forbidden",
                             "message": format!(
-                                "caller '{caller_thread_id}' is not authorized to send to thread '{target_tid}'"
+                                "禁止向当前会话自身（'{caller_thread_id}'）发送消息"
                             ),
+                            "caller_thread_id": caller_thread_id,
+                            "caller_principal": caller_principal,
+                        }),
+                    );
+                }
+
+                if self.is_ancestor_thread(caller_thread_id, target_tid) {
+                    return SessionToolReply::err(
+                        403,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 403,
+                            "error": "ancestor_send_forbidden",
+                            "message": "子会话不能主动向父/祖先会话发消息，请由父会话通过 thread watch 监听完成事件",
                             "caller_thread_id": caller_thread_id,
                             "caller_principal": caller_principal,
                         }),
