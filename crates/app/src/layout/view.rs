@@ -1648,11 +1648,22 @@ impl WorkbenchShell {
         }
         // Trigger one re-render after mouse-up so the floating "添加批注" button appears
         // immediately next to a settled TextView selection (or hides when selection was cleared).
-        if TextSelection::has_selection(window, cx) || self.annotation_popover.is_some() {
+        let has_text_selection = TextSelection::has_selection(window, cx);
+        if has_text_selection || self.annotation_popover.is_some() {
             changed = true;
         }
         if changed {
             cx.notify();
+        }
+        // `TextSelectionLayer` wraps `WorkbenchShell` in `Root`, so its bubble-phase `MouseUp`
+        // (`state.end`) runs *after* `on_shell_mouse_up`. Schedule one deferred notify so the
+        // shell is guaranteed to re-inspect the settled selection after `is_selecting` clears
+        // (`WO-167`).
+        if has_text_selection {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
         }
     }
 }

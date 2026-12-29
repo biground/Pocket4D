@@ -755,6 +755,19 @@ pub fn attach_table_markdown_extensions(
                 )
             };
 
+            // Register the nested table `TextViewState` with `TranscriptTextViewCache` so
+            // selections inside GFM tables participate in annotation inspection and LRU
+            // protection even across thread switches (`WO-167`).
+            let reg_shell = shell.clone();
+            let reg_item_id = item_id.clone();
+            let reg_span = table.span.clone();
+            let reg_tv = tv_state.downgrade();
+            cx.defer(move |cx| {
+                let _ = reg_shell.update(cx, |this, _| {
+                    this.register_nested_message_text_view(&reg_item_id, reg_span, reg_tv);
+                });
+            });
+
             let table_font_px = theme
                 .typo
                 .ui_sm_size
