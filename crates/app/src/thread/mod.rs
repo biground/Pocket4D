@@ -4,6 +4,7 @@
 //! selection, whole-message copy, and bottom floating dock).
 
 pub mod annotations;
+pub mod context_proposals;
 pub mod handoff;
 pub mod math;
 pub mod prompt_rail;
@@ -2582,6 +2583,30 @@ pub fn render_thread_sheet(
                                         cx,
                                     ))
                                 })
+                                .when_some(
+                                    if active_remote.is_none() {
+                                        cx.try_global::<context_proposals::ActiveThreadProposalTrayGlobal>()
+                                            .cloned()
+                                            .filter(|g| g.visible)
+                                            .and_then(|g| {
+                                                context_proposals::render_context_proposal_tray(
+                                                    theme,
+                                                    &g.inspector,
+                                                    &g.tray,
+                                                    context_proposals::ProposalEditorInputs {
+                                                        key_input: &g.key_input,
+                                                        content_textarea: &g.content_textarea,
+                                                        actions_input: &g.actions_input,
+                                                        hint_input: &g.hint_input,
+                                                    },
+                                                    cx,
+                                                )
+                                            })
+                                    } else {
+                                        None
+                                    },
+                                    |dock, tray_el| dock.child(tray_el),
+                                )
                                 .child(render_composer_card(
                                     &theme.for_composer(),
                                     ComposerCardProps {

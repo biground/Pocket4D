@@ -1921,7 +1921,9 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Toggles long-session auto-maintenance for the active local thread only (`WO-127`).
+    /// Toggles long-session auto-maintenance for the active local thread only (`WO-127`, `WO-164`).
+    /// Waits for `CoreEvent::ThreadLongSessionEnabledUpdated` instead of optimistically mutating
+    /// local UI state so a preflight 4096 B budget rejection leaves the switch strictly accurate.
     pub fn toggle_active_thread_long_session(&mut self, cx: &mut Context<Self>) {
         if self.store.is_remote_composer_target() {
             return;
@@ -1930,8 +1932,6 @@ impl WorkbenchShell {
             return;
         };
         let next_enabled = !self.store.is_thread_long_session_enabled(&thread_id);
-        self.store
-            .apply_thread_long_session_enabled(thread_id.clone(), next_enabled);
         self.dispatch_core_command(UiCommand::SetThreadLongSessionEnabled {
             thread_id,
             enabled: next_enabled,
@@ -2059,6 +2059,415 @@ impl WorkbenchShell {
             "已撤销必留事实（待下一轮同步）",
             cx,
         );
+    }
+
+    fn next_context_operation_id(&mut self, prefix: &str) -> String {
+        let seq = self.next_context_op_seq;
+        self.next_context_op_seq = self.next_context_op_seq.saturating_add(1);
+        format!("{prefix}-{seq}")
+    }
+
+    pub(crate) fn toggle_proposal_tray_collapsed(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        self.proposal_trays
+            .entry(tid)
+            .or_default()
+            .toggle_tray_collapsed();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_proposal_card_expanded(
+        &mut self,
+        proposal_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        self.proposal_trays
+            .entry(tid)
+            .or_default()
+            .toggle_card_expanded(&proposal_id);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_proposal_superseded_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if let Some(tray) = self.proposal_trays.get_mut(&tid) {
+            tray.superseded_notice = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trigger_seamless_relay_for_thread(
+        &mut self,
+        thread_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_core_command(UiCommand::SeamlessRelayThread { thread_id });
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "正在执行无感换棒以注册主动审批工具…",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn quick_approve_proposal_as_fact(
+        &mut self,
+        proposal: workbench_core::context::ContextProposal,
+        scope: workbench_core::context::FactScopeKind,
+        cx: &mut Context<Self>,
+    ) {
+        let workbench_core::context::ContextProposalPayload::Fact {
+            ref topic_key,
+            fact_kind,
+            ref content,
+            ..
+        } = proposal.payload
+        else {
+            return;
+        };
+        let (active_facts, guides) = self
+            .thread_context_inspectors
+            .get(&proposal.thread_id)
+            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .unwrap_or((&[], &[]));
+        let expected_target =
+            crate::thread::context_proposals::resolve_quick_proposal_target(
+                &proposal,
+                Some(scope),
+                active_facts,
+                guides,
+            );
+        let operation_id = self.next_context_operation_id("ctx-prop");
+        self.proposal_trays
+            .entry(proposal.thread_id.clone())
+            .or_default()
+            .mark_saving(&proposal.proposal_id, operation_id.clone());
+        self.dispatch_core_command(UiCommand::ResolveContextProposal {
+            operation_id,
+            thread_id: proposal.thread_id,
+            proposal_id: proposal.proposal_id,
+            expected_proposal_seq: proposal.proposal_seq,
+            expected_target,
+            decision: workbench_core::context::ContextProposalDecision::KeepFact {
+                scope,
+                topic_key: topic_key.clone(),
+                fact_kind,
+                content: content.clone(),
+            },
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn quick_approve_proposal_as_credential_guide(
+        &mut self,
+        proposal: workbench_core::context::ContextProposal,
+        cx: &mut Context<Self>,
+    ) {
+        let workbench_core::context::ContextProposalPayload::CredentialGuide {
+            ref alias,
+            ref purpose,
+            ref allowed_actions,
+            ref usage_hint,
+            require_approval,
+        } = proposal.payload
+        else {
+            return;
+        };
+        let (active_facts, guides) = self
+            .thread_context_inspectors
+            .get(&proposal.thread_id)
+            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .unwrap_or((&[], &[]));
+        let expected_target =
+            crate::thread::context_proposals::resolve_quick_proposal_target(
+                &proposal,
+                None,
+                active_facts,
+                guides,
+            );
+        let operation_id = self.next_context_operation_id("ctx-prop");
+        self.proposal_trays
+            .entry(proposal.thread_id.clone())
+            .or_default()
+            .mark_saving(&proposal.proposal_id, operation_id.clone());
+        self.dispatch_core_command(UiCommand::ResolveContextProposal {
+            operation_id,
+            thread_id: proposal.thread_id,
+            proposal_id: proposal.proposal_id,
+            expected_proposal_seq: proposal.proposal_seq,
+            expected_target,
+            decision: workbench_core::context::ContextProposalDecision::RegisterCredentialGuide {
+                alias: alias.clone(),
+                purpose: purpose.clone(),
+                allowed_actions: allowed_actions.clone(),
+                usage_hint: usage_hint.clone(),
+                require_approval,
+            },
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn ignore_context_proposal(
+        &mut self,
+        proposal: workbench_core::context::ContextProposal,
+        cx: &mut Context<Self>,
+    ) {
+        let operation_id = self.next_context_operation_id("ctx-ign");
+        self.proposal_trays
+            .entry(proposal.thread_id.clone())
+            .or_default()
+            .mark_saving(&proposal.proposal_id, operation_id.clone());
+        self.dispatch_core_command(UiCommand::ResolveContextProposal {
+            operation_id,
+            thread_id: proposal.thread_id,
+            proposal_id: proposal.proposal_id,
+            expected_proposal_seq: proposal.proposal_seq,
+            expected_target: workbench_core::context::ExpectedContextTarget::Missing,
+            decision: workbench_core::context::ContextProposalDecision::Ignore,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_context_proposal(
+        &mut self,
+        proposal: workbench_core::context::ContextProposal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self
+            .proposal_trays
+            .entry(proposal.thread_id.clone())
+            .or_default()
+            .begin_edit(&proposal);
+        let key_text = if draft.is_credential_guide {
+            draft.alias.clone()
+        } else {
+            draft.topic_key.clone()
+        };
+        let body_text = if draft.is_credential_guide {
+            draft.purpose.clone()
+        } else {
+            draft.content.clone()
+        };
+        let actions_text = draft.allowed_actions_csv.clone();
+        let hint_text = draft.usage_hint.clone();
+        self.proposal_edit_key_input
+            .update(cx, |i, cx| i.set_value(key_text, window, cx));
+        self.proposal_edit_content_textarea
+            .update(cx, |ta, cx| ta.set_value(body_text, window, cx));
+        self.proposal_edit_actions_input
+            .update(cx, |i, cx| i.set_value(actions_text, window, cx));
+        self.proposal_edit_hint_input
+            .update(cx, |i, cx| i.set_value(hint_text, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn set_proposal_edit_is_credential_guide(
+        &mut self,
+        is_guide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(draft) = self
+            .proposal_trays
+            .get_mut(&tid)
+            .and_then(|t| t.active_edit.as_mut())
+        else {
+            return;
+        };
+        if draft.is_credential_guide == is_guide {
+            return;
+        }
+        draft.is_credential_guide = is_guide;
+        if is_guide {
+            if draft.alias.trim().is_empty() {
+                draft.alias = draft.topic_key.clone();
+            }
+            if draft.purpose.trim().is_empty() {
+                draft.purpose = draft.content.clone();
+            }
+            let a = draft.alias.clone();
+            let p = draft.purpose.clone();
+            self.proposal_edit_key_input
+                .update(cx, |i, cx| i.set_value(a, window, cx));
+            self.proposal_edit_content_textarea
+                .update(cx, |ta, cx| ta.set_value(p, window, cx));
+        } else {
+            if draft.topic_key.trim().is_empty() {
+                draft.topic_key = draft.alias.clone();
+            }
+            if draft.content.trim().is_empty() {
+                draft.content = draft.purpose.clone();
+            }
+            let k = draft.topic_key.clone();
+            let c = draft.content.clone();
+            self.proposal_edit_key_input
+                .update(cx, |i, cx| i.set_value(k, window, cx));
+            self.proposal_edit_content_textarea
+                .update(cx, |ta, cx| ta.set_value(c, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_proposal_edit_scope(
+        &mut self,
+        scope: workbench_core::context::FactScopeKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if let Some(draft) = self
+            .proposal_trays
+            .get_mut(&tid)
+            .and_then(|t| t.active_edit.as_mut())
+        {
+            draft.scope = scope;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_proposal_edit_fact_kind(
+        &mut self,
+        fact_kind: workbench_core::context::FactKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if let Some(draft) = self
+            .proposal_trays
+            .get_mut(&tid)
+            .and_then(|t| t.active_edit.as_mut())
+        {
+            draft.fact_kind = fact_kind;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_proposal_edit_require_approval(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if let Some(draft) = self
+            .proposal_trays
+            .get_mut(&tid)
+            .and_then(|t| t.active_edit.as_mut())
+        {
+            draft.require_approval = !draft.require_approval;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_edit_context_proposal(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if let Some(tray) = self.proposal_trays.get_mut(&tid) {
+            tray.cancel_edit();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_edited_context_proposal(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(draft) = self
+            .proposal_trays
+            .get(&tid)
+            .and_then(|t| t.active_edit.clone())
+        else {
+            return;
+        };
+        let (active_facts, guides) = self
+            .thread_context_inspectors
+            .get(&tid)
+            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .unwrap_or((&[], &[]));
+        let expected_target = draft.resolve_expected_target(active_facts, guides);
+        let decision = draft.to_decision();
+        let operation_id = self.next_context_operation_id("ctx-edit-prop");
+        self.proposal_trays
+            .entry(tid.clone())
+            .or_default()
+            .mark_saving(&draft.proposal_id, operation_id.clone());
+        self.dispatch_core_command(UiCommand::ResolveContextProposal {
+            operation_id,
+            thread_id: tid,
+            proposal_id: draft.proposal_id,
+            expected_proposal_seq: draft.proposal_seq,
+            expected_target,
+            decision,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_archived_fact(
+        &mut self,
+        fact: workbench_core::context::PinnedFact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = crate::thread::context_proposals::ArchivedFactEditState::from_fact(&fact);
+        let topic = state.topic_key.clone();
+        let content = state.content.clone();
+        self.archived_fact_edit = Some(state);
+        self.archived_fact_topic_input
+            .update(cx, |i, cx| i.set_value(topic, window, cx));
+        self.archived_fact_content_textarea
+            .update(cx, |ta, cx| ta.set_value(content, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn set_archived_fact_edit_kind(
+        &mut self,
+        fact_kind: workbench_core::context::FactKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(edit) = self.archived_fact_edit.as_mut() {
+            edit.fact_kind = fact_kind;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_edit_archived_fact(&mut self, cx: &mut Context<Self>) {
+        if self.archived_fact_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_edit_archived_fact(&mut self, cx: &mut Context<Self>) {
+        let Some(edit_snapshot) = self.archived_fact_edit.clone() else {
+            return;
+        };
+        let operation_id = self.next_context_operation_id("ctx-edit-fact");
+        if let Some(edit) = self.archived_fact_edit.as_mut() {
+            edit.mark_saving(operation_id.clone());
+        }
+        let topic_opt = {
+            let trimmed = edit_snapshot.topic_key.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        self.dispatch_core_command(UiCommand::UpdatePinnedFact {
+            operation_id,
+            fact_id: edit_snapshot.fact_id,
+            expected_revision: edit_snapshot.expected_revision,
+            topic_key: topic_opt,
+            fact_kind: edit_snapshot.fact_kind,
+            content: edit_snapshot.content,
+        });
+        cx.notify();
     }
 
     /// Resolves a user choice on the Composer secret paste-guard bar (`WO-160`, `T-15b`).

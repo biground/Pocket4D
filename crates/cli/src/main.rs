@@ -1658,6 +1658,30 @@ fn generate_default_request_id() -> String {
 }
 
 fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
+    parse_args_with_stdin(raw_args, None)
+}
+
+fn read_bounded_proposal_stdin(max_bytes: usize) -> Result<String, CliError> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    let mut handle = std::io::stdin().take((max_bytes as u64).saturating_add(1));
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|err| CliError::runtime(EXIT_ERROR, format!("read stdin for --json -: {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::usage(format!(
+            "proposal_too_large: stdin JSON payload exceeds {max_bytes} bytes limit"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| CliError::usage(format!("stdin --json - must be valid UTF-8: {err}")))
+}
+
+fn parse_args_with_stdin(
+    raw_args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<ParsedInvocation, CliError> {
     let mut pipe: Option<String> = None;
     let mut token: Option<String> = None;
     let mut format = OutputFormat::Json;
@@ -1792,7 +1816,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
         ("brief", "read")
     } else if positional.len() < 2 {
         return Err(CliError::usage(
-            "expected subcommand: delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
+            "expected subcommand: delegate start | brief | review verdict | context propose | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
         ));
     } else {
         (positional[0].as_str(), positional[1].as_str())
@@ -2053,6 +2077,123 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     args: args_map,
                 },
             })
+        }
+        ("context", "propose") => {
+            let mut json_spec: Option<String> = None;
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--json" => {
+                        if json_spec.is_some() {
+                            return Err(CliError::usage(
+                                "flag '--json' must not be specified more than once",
+                            ));
+                        }
+                        json_spec = Some(val);
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown or forbidden flag '{other}' for 'context propose' (only '--json -' is accepted; --db-path/--thread-id/--project-id/--host/--auto-approve are prohibited)"
+                        )));
+                    }
+                }
+            }
+            let raw_spec = json_spec.ok_or_else(|| {
+                CliError::usage("'context propose' requires --json - (reading UTF-8 JSON from stdin)")
+            })?;
+            let max_bytes = workbench_core::context::MAX_PROPOSAL_REQUEST_BYTES;
+            let raw_json = if raw_spec.trim() == "-" {
+                match stdin_override {
+                    Some(text) => {
+                        if text.len() > max_bytes {
+                            return Err(CliError::usage(format!(
+                                "proposal_too_large: stdin JSON payload exceeds {max_bytes} bytes limit"
+                            )));
+                        }
+                        text.to_string()
+                    }
+                    None => read_bounded_proposal_stdin(max_bytes)?,
+                }
+            } else {
+                if raw_spec.len() > max_bytes {
+                    return Err(CliError::usage(format!(
+                        "proposal_too_large: JSON payload exceeds {max_bytes} bytes limit"
+                    )));
+                }
+                raw_spec
+            };
+            let trimmed_json = raw_json.trim();
+            if trimmed_json.is_empty() {
+                return Err(CliError::usage(
+                    "'context propose --json' payload must not be empty",
+                ));
+            }
+            let parsed_val: Value = serde_json::from_str(trimmed_json).map_err(|err| {
+                CliError::usage(format!("invalid JSON for 'context propose': {err}"))
+            })?;
+            let mut obj = match parsed_val {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(CliError::usage(
+                        "'context propose' JSON payload must be a JSON object",
+                    ));
+                }
+            };
+            for forbidden_field in [
+                "db_path",
+                "thread_id",
+                "caller_thread_id",
+                "project_id",
+                "workspace_id",
+                "host_id",
+                "target_host_id",
+                "auto_approve",
+                "force",
+            ] {
+                if obj.contains_key(forbidden_field) {
+                    return Err(CliError::usage(format!(
+                        "forbidden field '{forbidden_field}' in 'context propose' payload"
+                    )));
+                }
+            }
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if kind != "fact" && kind != "credential_guide" {
+                return Err(CliError::usage(
+                    "'context propose' JSON requires \"kind\": \"fact\" | \"credential_guide\"",
+                ));
+            }
+            let req_id = obj
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(generate_default_request_id);
+            top_request_id = Some(req_id.clone());
+            obj.insert("request_id".into(), Value::String(req_id));
+
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "context_propose",
+                    request_id: top_request_id,
+                    args: obj,
+                },
+            })
+        }
+        ("context", forbidden @ ("approve" | "edit" | "revoke" | "resolve" | "force")) => {
+            Err(CliError::usage(format!(
+                "subcommand 'context {forbidden}' is forbidden for model sessions; only 'context propose --json -' is allowed"
+            )))
         }
         ("thread", "read") => {
             for (k, v) in flags {
@@ -3250,6 +3391,13 @@ const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
         summary: "Submit a candidate verification verdict from an assigned read-only review session",
         usage_line: "review verdict --verification-id <id> --status passed|failed --summary <text> [--evidence-json <json>]",
         details: "Registers a candidate verdict during the active review turn. Finalization happens automatically on clean turn completion after verifying workspace fingerprints and read-only isolation.",
+    },
+    CliCommandHelpSpec {
+        group: "context",
+        verb: "propose",
+        summary: "Submit a durable pinned-fact or metadata-only credential-guide proposal for human approval",
+        usage_line: "context propose --json -",
+        details: "Reads a UTF-8 JSON object (<= 8192 B) from stdin with kind='fact' (topic_key, scope, fact_kind, content) or kind='credential_guide' (alias, purpose, allowed_actions, usage_hint). Requires Long-Session Optimization enabled on the current thread; never includes plaintext secrets; never blocks waiting for approval.",
     },
     CliCommandHelpSpec {
         group: "thread",
@@ -5336,5 +5484,151 @@ mod tests {
                 "MANAGED_DELEGATION_SKILL_MD missing CLI phrase: {phrase}"
             );
         }
+    }
+
+    #[test]
+    fn wo164_cli_context_propose_parsing_validation_and_forbidden_subcommands() {
+        // 1. Single-source help & top-level usage include `context propose --json -`.
+        let top = usage_text();
+        assert!(top.contains("context propose --json -"));
+        let help = parse_args(&to_args(&["context", "propose", "--help"])).unwrap();
+        match help.action {
+            CliAction::SubcommandHelp(text) => {
+                assert!(text.contains("context propose"));
+                assert!(text.contains("--json -"));
+                assert!(text.contains("topic_key"));
+            }
+            other => panic!("expected SubcommandHelp, got {other:?}"),
+        }
+
+        // 2. Valid stdin JSON proposals (fact + credential_guide) & inline JSON.
+        let fact_stdin = r#"{"kind":"fact","topic_key":"dev.api.port","fact_kind":"task_constraint","content":"端口固定 8080","suggested_scope":"thread","request_id":"req-cli-1"}"#;
+        let parsed_fact = parse_args_with_stdin(
+            &to_args(&["context", "propose", "--json", "-"]),
+            Some(fact_stdin),
+        )
+        .expect("parse fact proposal from stdin");
+        match parsed_fact.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "context_propose");
+                assert_eq!(request_id.as_deref(), Some("req-cli-1"));
+                assert_eq!(args["kind"], json!("fact"));
+                assert_eq!(args["topic_key"], json!("dev.api.port"));
+                assert_eq!(args["suggested_scope"], json!("thread"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let cred_stdin = r#"{"kind":"credential_guide","alias":"gh-prod","purpose":"发布鉴权","allowed_actions":["read"],"usage_hint":"读取 $GH_TOKEN"}"#;
+        let parsed_cred = parse_args_with_stdin(
+            &to_args(&["context", "propose", "--json", "-"]),
+            Some(cred_stdin),
+        )
+        .expect("parse credential guide proposal from stdin");
+        match parsed_cred.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "context_propose");
+                assert!(
+                    request_id.as_deref().is_some_and(|s| !s.is_empty()),
+                    "missing request_id should auto-generate"
+                );
+                assert_eq!(args["kind"], json!("credential_guide"));
+                assert_eq!(args["alias"], json!("gh-prod"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let parsed_inline = parse_args(&to_args(&[
+            "context",
+            "propose",
+            "--json",
+            r#"{"kind":"fact","topic_key":"ci.os","fact_kind":"task_constraint","content":"Windows only","suggested_scope":"project"}"#,
+        ]))
+        .expect("parse inline JSON proposal");
+        assert!(matches!(
+            parsed_inline.action,
+            CliAction::Command {
+                command_name: "context_propose",
+                ..
+            }
+        ));
+
+        // 3. Forbidden write/approval subcommands strictly rejected with EXIT_USAGE.
+        for verb in ["approve", "edit", "revoke", "resolve", "force"] {
+            let err = parse_args(&to_args(&["context", verb])).unwrap_err();
+            assert_eq!(err.exit_code, EXIT_USAGE, "context {verb} must fail with EXIT_USAGE");
+            assert!(
+                err.message.contains("forbidden"),
+                "context {verb} error should mention forbidden, got: {}",
+                err.message
+            );
+        }
+
+        // 4. Forbidden flags and forbidden JSON privilege/scope fields rejected.
+        for bad_flag in [
+            "--db-path",
+            "--thread-id",
+            "--project-id",
+            "--host",
+            "--auto-approve",
+        ] {
+            let err = parse_args_with_stdin(
+                &to_args(&["context", "propose", "--json", "-", bad_flag, "x"]),
+                Some(fact_stdin),
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code, EXIT_USAGE, "flag {bad_flag} must be rejected");
+        }
+        for bad_field in [
+            "db_path",
+            "thread_id",
+            "caller_thread_id",
+            "project_id",
+            "workspace_id",
+            "host_id",
+            "target_host_id",
+            "auto_approve",
+            "force",
+        ] {
+            let payload = format!(
+                r#"{{"kind":"fact","topic_key":"k","fact_kind":"task_constraint","content":"c","{bad_field}":"injected"}}"#
+            );
+            let err = parse_args_with_stdin(
+                &to_args(&["context", "propose", "--json", "-"]),
+                Some(&payload),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.exit_code, EXIT_USAGE,
+                "JSON field {bad_field} must be rejected"
+            );
+        }
+
+        // 5. Oversized payload (> MAX_PROPOSAL_REQUEST_BYTES = 8192 B) rejected.
+        let huge = format!(
+            r#"{{"kind":"fact","topic_key":"k","fact_kind":"task_constraint","content":"{}"}}"#,
+            "A".repeat(workbench_core::context::MAX_PROPOSAL_REQUEST_BYTES + 16)
+        );
+        let err_huge = parse_args_with_stdin(
+            &to_args(&["context", "propose", "--json", "-"]),
+            Some(&huge),
+        )
+        .unwrap_err();
+        assert_eq!(err_huge.exit_code, EXIT_USAGE);
+        assert!(err_huge.message.contains("proposal_too_large"));
+
+        // 6. Managed skill doc stays synced with `p4d-cli context propose --json -`.
+        assert!(
+            workbench_core::context::MANAGED_DELEGATION_SKILL_MD
+                .contains("p4d-cli context propose --json -")
+        );
     }
 }

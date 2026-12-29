@@ -290,6 +290,13 @@ impl CoreWorker {
                                 Some(&prepared.native_tid),
                                 now,
                             );
+                            if client_role == CodexClientRole::Standard {
+                                let _ = self.db.record_codex_context_tool_sid(
+                                    &thread.id,
+                                    &prepared.native_tid,
+                                    now,
+                                );
+                            }
                             let _ = self.db.append_journal_event(
                                 Some(&thread.id),
                                 "codex.thread.started",

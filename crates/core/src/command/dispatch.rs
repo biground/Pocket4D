@@ -1882,11 +1882,29 @@ impl CoreWorker {
                     Some(CoreEvent::LongSessionPolicyUpdated(saved))
                 })
                 .map_err(|e| e.to_string()),
-            UiCommand::SetThreadLongSessionEnabled { thread_id, enabled } => self
-                .db
-                .set_thread_long_session_enabled(&thread_id, enabled, now)
-                .map(|enabled_list| {
+            UiCommand::SetThreadLongSessionEnabled { thread_id, enabled } => {
+                (|| -> Result<Option<CoreEvent>, String> {
+                    // WO-164 §4.3: Preflight 4096 B dynamic budget BEFORE enabling so the fixed
+                    // approval rule can never silently truncate user facts or leave UI desynced.
+                    if enabled {
+                        self.db
+                            .preflight_enable_long_session_budget(&thread_id)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let meta = self.db.get_thread_metadata(&thread_id, now).ok().flatten();
+                    if let Some(ref m) = meta
+                        && m.harness == HarnessKind::Pi
+                    {
+                        self.invalidate_active_pi_sidecar_step0(&thread_id, &m.workspace_id, now);
+                    }
+                    let enabled_list = self
+                        .db
+                        .set_thread_long_session_enabled(&thread_id, enabled, now)
+                        .map_err(|e| e.to_string())?;
                     self.long_session_enabled_threads = enabled_list.into_iter().collect();
+                    let _ = self
+                        .db
+                        .set_thread_approval_rule_toggle_state(&thread_id, enabled, now);
                     if !enabled {
                         let emit_normal = self.long_session_states.get_mut(&thread_id).map(|st| {
                             let was_non_normal = !matches!(st.phase, LongSessionPhase::Normal);
@@ -1904,9 +1922,24 @@ impl CoreWorker {
                             });
                         }
                     }
-                    Some(CoreEvent::ThreadLongSessionEnabledUpdated { thread_id, enabled })
-                })
-                .map_err(|e| e.to_string()),
+                    if let Some(ref m) = meta
+                        && m.harness == HarnessKind::Pi
+                    {
+                        self.refresh_live_pi_sidecars_after_tx(
+                            std::slice::from_ref(&thread_id),
+                            &m.workspace_id,
+                            now,
+                        );
+                    }
+                    if let Ok(snap) = self.build_thread_context_inspector_snapshot(&thread_id, now) {
+                        self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                    }
+                    Ok(Some(CoreEvent::ThreadLongSessionEnabledUpdated {
+                        thread_id,
+                        enabled,
+                    }))
+                })()
+            }
             UiCommand::SeamlessRelayThread { thread_id } => {
                 if self.execute_seamless_session_relay(&thread_id, now) {
                     Ok(None)
@@ -3248,6 +3281,271 @@ impl CoreWorker {
                     Ok(None)
                 }
             })(),
+            UiCommand::ResolveContextProposal {
+                operation_id,
+                thread_id,
+                proposal_id,
+                expected_proposal_seq,
+                expected_target,
+                decision,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let meta = self.db.get_thread_metadata(&thread_id, now).ok().flatten();
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) = match &decision {
+                    crate::context::ContextProposalDecision::Ignore => (Vec::new(), None),
+                    crate::context::ContextProposalDecision::KeepFact {
+                        scope: crate::context::FactScopeKind::Thread,
+                        ..
+                    } => {
+                        if let Some(ref m) = meta
+                            && m.harness == HarnessKind::Pi
+                        {
+                            self.invalidate_active_pi_sidecar_step0(&thread_id, &m.workspace_id, now);
+                            (vec![thread_id.clone()], Some(m.workspace_id.clone()))
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                    crate::context::ContextProposalDecision::KeepFact {
+                        scope: crate::context::FactScopeKind::Project,
+                        ..
+                    }
+                    | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. } => {
+                        if let Some(ref m) = meta {
+                            (
+                                self.invalidate_pi_sidecars_for_project_step0(&m.workspace_id, now),
+                                Some(m.workspace_id.clone()),
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    }
+                };
+                match self.db.resolve_context_proposal(
+                    crate::store::ResolveContextProposalParams {
+                        thread_id: thread_id.clone(),
+                        proposal_id,
+                        expected_proposal_seq,
+                        expected_target,
+                        decision: decision.clone(),
+                    },
+                    now,
+                ) {
+                    Ok(mut_res) => {
+                        if let Some(ref pid) = step0_pid {
+                            self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                        }
+                        for tid in &mut_res.affected_thread_ids {
+                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                            }
+                        }
+                        let is_project_mutation = matches!(
+                            decision,
+                            crate::context::ContextProposalDecision::KeepFact {
+                                scope: crate::context::FactScopeKind::Project,
+                                ..
+                            } | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. }
+                        );
+                        if is_project_mutation
+                            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
+                        {
+                            self.emit(ev);
+                        }
+                        Ok(Some(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: Some(thread_id),
+                            project_id: Some(mut_res.project_id),
+                            ok: true,
+                            error_code: None,
+                            message: None,
+                        }))
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&thread_id, now)
+                        {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                        self.emit(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: Some(thread_id),
+                            project_id: meta.map(|m| m.workspace_id),
+                            ok: false,
+                            error_code: Some(err.error_code().to_string()),
+                            message: Some(msg),
+                        });
+                        Ok(None)
+                    }
+                }
+            })(),
+            UiCommand::UpdatePinnedFact {
+                operation_id,
+                fact_id,
+                expected_revision,
+                topic_key,
+                fact_kind,
+                content,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let existing_fact = self.db.get_pinned_fact(&fact_id).ok().flatten();
+                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) =
+                    if let Some(ref existing) = existing_fact {
+                        match existing.scope_kind {
+                            crate::context::FactScopeKind::Thread => {
+                                if let Some(tid) = existing.thread_id.as_deref()
+                                    && let Ok(Some(meta)) = self.db.get_thread_metadata(tid, now)
+                                    && meta.harness == HarnessKind::Pi
+                                {
+                                    self.invalidate_active_pi_sidecar_step0(
+                                        tid,
+                                        &meta.workspace_id,
+                                        now,
+                                    );
+                                    (vec![tid.to_string()], Some(meta.workspace_id))
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                            crate::context::FactScopeKind::Project => {
+                                if let Some(pid) = existing.project_id.as_deref() {
+                                    (
+                                        self.invalidate_pi_sidecars_for_project_step0(pid, now),
+                                        Some(pid.to_string()),
+                                    )
+                                } else {
+                                    (Vec::new(), None)
+                                }
+                            }
+                        }
+                    } else {
+                        (Vec::new(), None)
+                    };
+                match self.db.update_pinned_fact_checked(
+                    &fact_id,
+                    expected_revision,
+                    topic_key.as_deref(),
+                    fact_kind,
+                    &content,
+                    now,
+                ) {
+                    Ok(mut_res) => {
+                        if let Some(ref pid) = step0_pid {
+                            self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+                        }
+                        for tid in &mut_res.affected_thread_ids {
+                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                            }
+                        }
+                        if existing_fact
+                            .as_ref()
+                            .is_some_and(|f| f.scope_kind == crate::context::FactScopeKind::Project)
+                            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
+                        {
+                            self.emit(ev);
+                        }
+                        Ok(Some(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: existing_fact.as_ref().and_then(|f| f.thread_id.clone()),
+                            project_id: Some(mut_res.project_id),
+                            ok: true,
+                            error_code: None,
+                            message: None,
+                        }))
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if let Some(tid) = existing_fact.as_ref().and_then(|f| f.thread_id.as_deref())
+                            && let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now)
+                        {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                        self.emit(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: existing_fact.as_ref().and_then(|f| f.thread_id.clone()),
+                            project_id: existing_fact.as_ref().and_then(|f| f.project_id.clone()),
+                            ok: false,
+                            error_code: Some(err.error_code().to_string()),
+                            message: Some(msg),
+                        });
+                        Ok(None)
+                    }
+                }
+            })(),
+            UiCommand::UpdateProjectCredentialGuide {
+                operation_id,
+                guide_id,
+                expected_revision,
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            } => (|| -> Result<Option<CoreEvent>, String> {
+                let existing_pid: Option<String> = self
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT project_id FROM project_credential_guides WHERE guide_id = ?1",
+                        rusqlite::params![&guide_id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                let step0_pi_tids = existing_pid
+                    .as_deref()
+                    .map(|pid| self.invalidate_pi_sidecars_for_project_step0(pid, now))
+                    .unwrap_or_default();
+                match self.db.update_project_credential_guide_checked(
+                    &guide_id,
+                    expected_revision,
+                    &alias,
+                    &purpose,
+                    &allowed_actions,
+                    &usage_hint,
+                    require_approval,
+                    now,
+                ) {
+                    Ok(mut_res) => {
+                        self.refresh_live_pi_sidecars_after_tx(
+                            &step0_pi_tids,
+                            &mut_res.project_id,
+                            now,
+                        );
+                        for tid in &mut_res.affected_thread_ids {
+                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                            }
+                        }
+                        if let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now) {
+                            self.emit(ev);
+                        }
+                        Ok(Some(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: None,
+                            project_id: Some(mut_res.project_id),
+                            ok: true,
+                            error_code: None,
+                            message: None,
+                        }))
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if let Some(ref pid) = existing_pid
+                            && let Ok(ev) = self.build_project_context_event(pid, now)
+                        {
+                            self.emit(ev);
+                        }
+                        self.emit(CoreEvent::ContextMutationResult {
+                            operation_id,
+                            thread_id: None,
+                            project_id: existing_pid,
+                            ok: false,
+                            error_code: Some(err.error_code().to_string()),
+                            message: Some(msg),
+                        });
+                        Ok(None)
+                    }
+                }
+            })(),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -3350,6 +3648,33 @@ impl CoreWorker {
             crate::context::FactBlockRenderOutcome::Rendered { byte_len, .. } => byte_len,
             crate::context::FactBlockRenderOutcome::Overflow { actual_bytes, .. } => actual_bytes,
         };
+        let pending_proposals = self
+            .db
+            .list_pending_context_proposals_for_thread(thread_id)
+            .map_err(|e| e.to_string())?;
+        let credential_guides = self
+            .db
+            .list_project_credential_guides(&meta.workspace_id, false)
+            .map_err(|e| e.to_string())?;
+        let approval_rule_enabled = self.is_long_session_enabled_for_thread(thread_id);
+        let context_proposal_tool_ready = match meta.harness {
+            HarnessKind::Pi | HarnessKind::Agy => true,
+            HarnessKind::Codex => {
+                let live_sid = meta
+                    .native_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match live_sid {
+                    None => true,
+                    Some(sid) => ctx_state
+                        .as_ref()
+                        .and_then(|s| s.codex_context_tool_sid.as_deref())
+                        .map(str::trim)
+                        == Some(sid),
+                }
+            }
+        };
         Ok(ThreadContextInspectorSnapshot {
             thread_id: thread_id.to_string(),
             workspace_id: meta.workspace_id,
@@ -3373,6 +3698,10 @@ impl CoreWorker {
             active_facts: eff.active_facts,
             active_facts_bytes,
             max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
+            approval_rule_enabled,
+            pending_proposals,
+            credential_guides,
+            context_proposal_tool_ready,
         })
     }
 

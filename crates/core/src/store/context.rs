@@ -3,19 +3,29 @@
 //! credential guides, scoped delegation briefs, and three-phase delegation verifications (`WO-160`).
 
 use std::collections::HashSet;
+use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{
-    CapabilityProfile, CredentialGuideSummary, EffectiveContextSet, FactKind, FactScopeKind,
-    FactStatus, FrozenPrefixRecord, GlobalDelegationRoutes, PinnedFact, ProjectDelegationOverride,
-    RevokedFactNotice, SecretSurface, ensure_no_managed_secret,
+    CONTEXT_APPROVAL_RULE_VERSION, CapabilityProfile, ContextProposal, ContextProposalDecision,
+    ContextProposalKind, ContextProposalPayload, ContextProposalStatus, CredentialGuideSummary,
+    EffectiveContextSet, ExpectedContextTarget, FactKind, FactScopeKind, FactStatus,
+    FrozenPrefixRecord, GlobalDelegationRoutes, MAX_PENDING_PROPOSALS_PER_THREAD,
+    MAX_PROPOSAL_CONTENT_BYTES, MAX_PROPOSALS_PER_WINDOW, PROPOSAL_RATE_LIMIT_WINDOW_MS,
+    PinnedFact, ProjectDelegationOverride, ProposalValidationError, RevokedFactNotice,
+    SecretSurface, canonical_proposal_payload_digest, ensure_no_managed_secret,
+    normalize_credential_guide_fields, normalize_model_proposal_payload, normalize_topic_key,
+    resolve_effective_facts,
 };
 use crate::model::HarnessKind;
 use crate::peer::sha256_hex;
 
-use super::{PREF_DELEGATION_ROUTES_JSON, StoreError, WorkbenchDb, next_unique_id};
+use super::{
+    PREF_DELEGATION_ROUTES_JSON, PREF_LONG_SESSION_ENABLED_THREADS_JSON, StoreError, WorkbenchDb,
+    next_unique_id,
+};
 
 /// Agy billing provenance classification (`default_agent_clean` vs `legacy_custom_prompt_unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -133,7 +143,170 @@ pub struct ThreadContextStateRecord {
     pub delivery_status: ContextDeliveryStatus,
     pub pending_relay_excerpt: Option<String>,
     pub pending_relay_epoch: Option<i64>,
+    #[serde(default)]
+    pub approval_stop_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_context_tool_sid: Option<String>,
     pub updated_at_ms: i64,
+}
+
+/// Structured error returned by WO-164 proposal and human-correction mutations, mapping 1:1
+/// onto the HTTP-style CLI / dynamic-tool error contract (§6.2).
+#[derive(Debug)]
+pub enum ContextMutationError {
+    InvalidProposal(String),
+    OptimizationDisabled(String),
+    ReadOnlyReviewForbidden(String),
+    SecretDetected(String),
+    NotFound(String),
+    StaleProposal(String),
+    RevisionConflict(String),
+    RequestIdConflict(String),
+    ProposalTooLarge(String),
+    BudgetExceeded(String),
+    RateLimitReached(String),
+    Store(StoreError),
+}
+
+impl ContextMutationError {
+    pub const fn status_code(&self) -> u16 {
+        match self {
+            Self::InvalidProposal(_) => 400,
+            Self::OptimizationDisabled(_)
+            | Self::ReadOnlyReviewForbidden(_)
+            | Self::SecretDetected(_) => 403,
+            Self::NotFound(_) => 404,
+            Self::StaleProposal(_)
+            | Self::RevisionConflict(_)
+            | Self::RequestIdConflict(_) => 409,
+            Self::ProposalTooLarge(_) => 413,
+            Self::BudgetExceeded(_) => 422,
+            Self::RateLimitReached(_) => 429,
+            Self::Store(_) => 500,
+        }
+    }
+
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidProposal(_) => "invalid_proposal",
+            Self::OptimizationDisabled(_) => "context_optimization_disabled",
+            Self::ReadOnlyReviewForbidden(_) => "readonly_review_tool_forbidden",
+            Self::SecretDetected(_) => "secret_detected",
+            Self::NotFound(_) => "not_found",
+            Self::StaleProposal(_) => "stale_proposal",
+            Self::RevisionConflict(_) => "revision_conflict",
+            Self::RequestIdConflict(_) => "request_id_conflict",
+            Self::ProposalTooLarge(_) => "proposal_too_large",
+            Self::BudgetExceeded(_) => "context_budget_exceeded",
+            Self::RateLimitReached(_) => "proposal_limit_reached",
+            Self::Store(_) => "store_error",
+        }
+    }
+}
+
+impl fmt::Display for ContextMutationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidProposal(m)
+            | Self::OptimizationDisabled(m)
+            | Self::ReadOnlyReviewForbidden(m)
+            | Self::SecretDetected(m)
+            | Self::NotFound(m)
+            | Self::StaleProposal(m)
+            | Self::RevisionConflict(m)
+            | Self::RequestIdConflict(m)
+            | Self::ProposalTooLarge(m)
+            | Self::BudgetExceeded(m)
+            | Self::RateLimitReached(m) => f.write_str(m),
+            Self::Store(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for ContextMutationError {}
+
+impl From<StoreError> for ContextMutationError {
+    fn from(value: StoreError) -> Self {
+        match value {
+            StoreError::NotFound(msg) => Self::NotFound(msg),
+            other => Self::Store(other),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ContextMutationError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sqlite(value))
+    }
+}
+
+impl From<serde_json::Error> for ContextMutationError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Store(StoreError::Json(value))
+    }
+}
+
+impl From<ProposalValidationError> for ContextMutationError {
+    fn from(value: ProposalValidationError) -> Self {
+        match value {
+            ProposalValidationError::Invalid(msg) => Self::InvalidProposal(msg),
+            ProposalValidationError::SecretDetected(err) => Self::SecretDetected(err.to_string()),
+        }
+    }
+}
+
+/// Parameters for creating or superseding a model-submitted context proposal (`WO-164`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposeContextParams {
+    pub thread_id: String,
+    pub project_id: String,
+    pub request_id: String,
+    pub payload: ContextProposalPayload,
+    pub source_item_id: Option<String>,
+    pub source_item_seq: Option<i64>,
+}
+
+/// Outcome of [`WorkbenchDb::propose_context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposeContextOutcome {
+    Pending {
+        proposal: ContextProposal,
+        superseded_count: usize,
+        affected_thread_ids: Vec<String>,
+    },
+    Duplicate {
+        proposal_id: String,
+        proposal_seq: i64,
+        status: ContextProposalStatus,
+    },
+    AlreadyActive {
+        superseded_count: usize,
+        affected_thread_ids: Vec<String>,
+    },
+    Suppressed {
+        reason: String,
+    },
+}
+
+/// Parameters for applying a human decision (approve with optional edits, or ignore) to a
+/// pending context proposal (`WO-164` §5.7 / §7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveContextProposalParams {
+    pub thread_id: String,
+    pub proposal_id: String,
+    pub expected_proposal_seq: i64,
+    pub expected_target: ExpectedContextTarget,
+    pub decision: ContextProposalDecision,
+}
+
+/// Outcome of a human proposal resolution or in-place archived fact/guide edit (`WO-164`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMutationResult {
+    pub project_id: String,
+    pub affected_thread_ids: Vec<String>,
+    pub resolved_fact: Option<PinnedFact>,
+    pub resolved_guide: Option<CredentialGuideSummary>,
+    pub superseded_proposal_ids: Vec<String>,
 }
 
 /// Persisted project context profile (`project_context_profiles`).
@@ -437,6 +610,43 @@ fn ensure_project_context_profile_in_tx(
     Ok(())
 }
 
+fn allocate_context_journal_seq_in_tx(
+    tx: &Transaction<'_>,
+    thread_id: Option<&str>,
+    event_type: &str,
+    payload: &serde_json::Value,
+    now_ms: i64,
+) -> Result<i64, StoreError> {
+    let encoded = serde_json::to_string(payload)?;
+    tx.execute(
+        "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![thread_id, event_type, encoded, now_ms],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn is_long_session_enabled_in_conn(conn: &Connection, thread_id: &str) -> Result<bool, StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_preferences WHERE key = ?1",
+            params![PREF_LONG_SESSION_ENABLED_THREADS_JSON],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) else {
+        return Ok(false);
+    };
+    Ok(list.iter().any(|id| id == thread_id))
+}
+
 fn read_pinned_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PinnedFact> {
     let scope_raw: String = row.get(1)?;
     let kind_raw: String = row.get(5)?;
@@ -456,6 +666,33 @@ fn read_pinned_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PinnedFact>
         superseded_by_fact_id: row.get(11)?,
         created_at_ms: row.get(12)?,
         updated_at_ms: row.get(13)?,
+        topic_key: row.get(14)?,
+        content_seq: row.get(15)?,
+    })
+}
+
+fn read_context_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextProposal> {
+    let payload_json: String = row.get(6)?;
+    let payload: ContextProposalPayload =
+        serde_json::from_str(&payload_json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
+    let status_raw: String = row.get(7)?;
+    Ok(ContextProposal {
+        proposal_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        project_id: row.get(2)?,
+        proposal_seq: row.get(3)?,
+        source_item_id: row.get(4)?,
+        source_item_seq: row.get(5)?,
+        payload,
+        status: ContextProposalStatus::from_code(&status_raw)
+            .unwrap_or(ContextProposalStatus::Expired),
+        created_at_ms: row.get(8)?,
     })
 }
 
@@ -474,7 +711,8 @@ fn read_thread_context_state_in_conn(
             delivered_effective_digest,
             sidecar_synced_epoch, sidecar_synced_native_session_id, sidecar_synced_digest,
             pi_last_leaf_id, native_prefix_invalidated_reason,
-            delivery_status, pending_relay_excerpt, pending_relay_epoch, updated_at_ms
+            delivery_status, pending_relay_excerpt, pending_relay_epoch, updated_at_ms,
+            approval_stop_pending, codex_context_tool_sid
          FROM thread_context_states
          WHERE thread_id = ?1",
         params![thread_id],
@@ -508,6 +746,8 @@ fn read_thread_context_state_in_conn(
                 pending_relay_excerpt: row.get(22)?,
                 pending_relay_epoch: row.get(23)?,
                 updated_at_ms: row.get(24)?,
+                approval_stop_pending: row.get::<_, i64>(25)? != 0,
+                codex_context_tool_sid: row.get(26)?,
             })
         },
     )
@@ -737,7 +977,21 @@ impl WorkbenchDb {
 
         let fact_id = next_unique_id("fact", now_ms);
         let byte_len = trimmed.len();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let content_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            thread_id,
+            "context.fact.added",
+            &serde_json::json!({
+                "fact_id": fact_id,
+                "scope_kind": scope_kind.code(),
+                "project_id": project_id,
+                "revision": 1,
+            }),
+            now_ms,
+        )?;
         match scope_kind {
             FactScopeKind::Thread => {
                 let tid = thread_id.unwrap();
@@ -777,8 +1031,9 @@ impl WorkbenchDb {
             "INSERT INTO pinned_facts (
                 fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, 'active', NULL, ?10, ?10)",
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, 'active', NULL, ?10, ?10, NULL, ?11)",
             params![
                 fact_id,
                 scope_kind.code(),
@@ -790,6 +1045,7 @@ impl WorkbenchDb {
                 source_item_id,
                 source_item_seq,
                 now_ms,
+                content_seq,
             ],
         )?;
         // WO-160 (P1-06): Write-time 4096 B rendered budget hard gate inside the transaction so
@@ -801,7 +1057,8 @@ impl WorkbenchDb {
             .ok_or_else(|| StoreError::NotFound(format!("pinned fact '{fact_id}'")))
     }
 
-    /// Updates an active pinned fact's text, incrementing its `revision` and scope revision (`T-18`).
+    /// Updates an active pinned fact's text, incrementing its `revision`, `content_seq`, and
+    /// scope revision (`T-18`, `WO-164`).
     pub fn update_pinned_fact(
         &mut self,
         fact_id: &str,
@@ -824,17 +1081,32 @@ impl WorkbenchDb {
             ));
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let content_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            existing.thread_id.as_deref(),
+            "context.fact.updated",
+            &serde_json::json!({
+                "fact_id": fact_id,
+                "scope_kind": existing.scope_kind.code(),
+                "revision": existing.revision + 1,
+            }),
+            now_ms,
+        )?;
         tx.execute(
             "UPDATE pinned_facts
              SET content = ?1,
                  byte_len = ?2,
                  revision = revision + 1,
-                 updated_at_ms = ?3
-             WHERE fact_id = ?4 AND status = 'active'",
+                 content_seq = ?3,
+                 updated_at_ms = ?4
+             WHERE fact_id = ?5 AND status = 'active'",
             params![
                 trimmed,
                 i64::try_from(trimmed.len()).unwrap_or(i64::MAX),
+                content_seq,
                 now_ms,
                 fact_id,
             ],
@@ -956,18 +1228,7 @@ impl WorkbenchDb {
 
     /// Reads one pinned fact by `fact_id`.
     pub fn get_pinned_fact(&self, fact_id: &str) -> Result<Option<PinnedFact>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
-                        content, byte_len, source_item_id, source_item_seq,
-                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
-                 FROM pinned_facts
-                 WHERE fact_id = ?1",
-                params![fact_id],
-                read_pinned_fact_row,
-            )
-            .optional()
-            .map_err(StoreError::from)
+        read_pinned_fact_in_conn(&self.conn, fact_id)
     }
 
     /// Lists pinned facts for a thread (optionally only `active`).
@@ -1107,18 +1368,33 @@ impl WorkbenchDb {
 
         let actions_json = serde_json::to_string(allowed_actions)?;
         let guide_id = next_unique_id("cguide", now_ms);
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_project_context_profile_in_tx(&tx, project_id, now_ms)?;
+        let content_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            None,
+            "context.credential_guide.upserted",
+            &serde_json::json!({
+                "project_id": project_id,
+                "alias": alias,
+            }),
+            now_ms,
+        )?;
         tx.execute(
             "INSERT INTO project_credential_guides (
                 guide_id, project_id, alias, purpose, allowed_actions_json,
-                usage_hint, require_approval, revoked_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)
+                usage_hint, require_approval, revision, content_seq,
+                revoked_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, NULL, ?9, ?9)
              ON CONFLICT(project_id, alias) DO UPDATE SET
                 purpose = excluded.purpose,
                 allowed_actions_json = excluded.allowed_actions_json,
                 usage_hint = excluded.usage_hint,
                 require_approval = excluded.require_approval,
+                revision = project_credential_guides.revision + 1,
+                content_seq = excluded.content_seq,
                 revoked_at_ms = NULL,
                 updated_at_ms = excluded.updated_at_ms",
             params![
@@ -1129,6 +1405,7 @@ impl WorkbenchDb {
                 actions_json,
                 usage_hint,
                 if require_approval { 1_i64 } else { 0_i64 },
+                content_seq,
                 now_ms,
             ],
         )?;
@@ -1147,6 +1424,7 @@ impl WorkbenchDb {
              WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
             params![now_ms, project_id],
         )?;
+        validate_project_context_budget_in_tx(&tx, project_id)?;
         tx.commit()?;
 
         let list = self.list_project_credential_guides(project_id, true)?;
@@ -1515,6 +1793,7 @@ impl WorkbenchDb {
             if changed == 0 {
                 ReceiptConfirmOutcome::Ignored
             } else {
+                let clear_stop_pending = !p.current_effective_set.approval_rule_enabled;
                 tx.execute(
                     "UPDATE thread_context_states
                      SET delivered_facts_revision = ?1,
@@ -1523,9 +1802,10 @@ impl WorkbenchDb {
                          delivered_effective_digest = ?4,
                          agy_bootstrap_delivered_epoch = CASE WHEN ?5 != 0 THEN ?6 ELSE agy_bootstrap_delivered_epoch END,
                          agy_bootstrap_delivered_generation = CASE WHEN ?5 != 0 THEN ?7 ELSE agy_bootstrap_delivered_generation END,
+                         approval_stop_pending = CASE WHEN ?8 != 0 THEN 0 ELSE approval_stop_pending END,
                          delivery_status = 'synced',
-                         updated_at_ms = ?8
-                     WHERE thread_id = ?9",
+                         updated_at_ms = ?9
+                     WHERE thread_id = ?10",
                     params![
                         receipt.thread_facts_revision,
                         receipt.project_facts_revision,
@@ -1534,6 +1814,7 @@ impl WorkbenchDb {
                         if p.agy_bootstrap_included { 1_i64 } else { 0_i64 },
                         receipt.native_epoch,
                         receipt.compaction_generation,
+                        if clear_stop_pending { 1_i64 } else { 0_i64 },
                         now_ms,
                         p.thread_id,
                     ],
@@ -1744,6 +2025,7 @@ impl WorkbenchDb {
                  sidecar_synced_digest = NULL,
                  pi_last_leaf_id = NULL,
                  native_prefix_invalidated_reason = NULL,
+                 codex_context_tool_sid = NULL,
                  delivery_status = 'pending',
                  pending_relay_excerpt = ?2,
                  pending_relay_epoch = CASE WHEN ?2 IS NOT NULL THEN ?1 ELSE NULL END,
@@ -2583,29 +2865,72 @@ impl WorkbenchDb {
     }
 
     /// Reconciles an `unknown` receipt once native readback proves whether the turn was accepted
-    /// or never reached the engine (`R3-P1-01`).
+    /// or never reached the engine (`R3-P1-01`, `WO-164` §2 Gap #3).
+    ///
+    /// Applies the same epoch, compaction_generation, and effective-context freshness gate as
+    /// normal two-phase receipt confirmation so stale reconciled receipts become `accepted_stale`
+    /// and NEVER clobber newer facts/revisions in `thread_context_states`.
     pub fn reconcile_unknown_fact_receipt(
         &mut self,
         receipt_id: &str,
         was_accepted: bool,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let next_state = if was_accepted { "accepted" } else { "failed" };
-        let tx = self.conn.transaction()?;
-        let info: Option<(String, i64, i64, i64, String)> = tx
-            .query_row(
-                "SELECT thread_id, thread_facts_revision, project_facts_revision,
-                        project_profile_revision, effective_digest
-                 FROM fact_delivery_receipts
-                 WHERE receipt_id = ?1 AND state = 'unknown'",
-                params![receipt_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()?;
-        let Some((tid, tf_rev, pf_rev, pp_rev, digest)) = info else {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(receipt) = read_fact_receipt_in_conn(&tx, receipt_id)? else {
             tx.commit()?;
             return Ok(false);
         };
+        if receipt.state != FactReceiptState::Unknown {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if !was_accepted {
+            let changed = tx.execute(
+                "UPDATE fact_delivery_receipts
+                 SET state = 'failed', updated_at_ms = ?1
+                 WHERE receipt_id = ?2 AND state = 'unknown'",
+                params![now_ms, receipt_id],
+            )?;
+            if changed > 0 {
+                tx.execute(
+                    "UPDATE thread_context_states
+                     SET delivery_status = 'pending', updated_at_ms = ?1
+                     WHERE thread_id = ?2",
+                    params![now_ms, receipt.thread_id],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(changed > 0);
+        }
+
+        let state = read_thread_context_state_in_conn(&tx, &receipt.thread_id)?;
+        let current_eff =
+            compute_effective_context_set_in_conn(&tx, &receipt.thread_id, Vec::new()).ok();
+        let is_fresh = match (state.as_ref(), current_eff.as_ref()) {
+            (Some(st), Some(eff)) => {
+                let sid_ok = match (
+                    st.native_session_id.as_deref().map(str::trim),
+                    receipt.native_session_id.as_deref().map(str::trim),
+                ) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                st.native_epoch == receipt.native_epoch
+                    && sid_ok
+                    && st.compaction_generation == receipt.compaction_generation
+                    && eff.thread_facts_revision == receipt.thread_facts_revision
+                    && eff.project_facts_revision == receipt.project_facts_revision
+                    && eff.project_profile_revision == receipt.project_profile_revision
+                    && eff.effective_digest == receipt.effective_digest
+            }
+            _ => false,
+        };
+
+        let next_state = if is_fresh { "accepted" } else { "accepted_stale" };
         let changed = tx.execute(
             "UPDATE fact_delivery_receipts
              SET state = ?1, updated_at_ms = ?2
@@ -2613,24 +2938,40 @@ impl WorkbenchDb {
             params![next_state, now_ms, receipt_id],
         )?;
         if changed > 0 {
-            if was_accepted {
+            if is_fresh {
+                let clear_stop = current_eff
+                    .as_ref()
+                    .is_some_and(|e| !e.approval_rule_enabled);
                 tx.execute(
                     "UPDATE thread_context_states
                      SET delivered_facts_revision = ?1,
                          delivered_project_facts_revision = ?2,
                          delivered_project_profile_revision = ?3,
                          delivered_effective_digest = ?4,
+                         approval_stop_pending = CASE WHEN ?5 != 0 THEN 0 ELSE approval_stop_pending END,
                          delivery_status = 'synced',
-                         updated_at_ms = ?5
-                     WHERE thread_id = ?6",
-                    params![tf_rev, pf_rev, pp_rev, digest, now_ms, tid],
+                         updated_at_ms = ?6
+                     WHERE thread_id = ?7",
+                    params![
+                        receipt.thread_facts_revision,
+                        receipt.project_facts_revision,
+                        receipt.project_profile_revision,
+                        receipt.effective_digest,
+                        if clear_stop { 1_i64 } else { 0_i64 },
+                        now_ms,
+                        receipt.thread_id,
+                    ],
                 )?;
             } else {
+                // Receipt was accepted on the wire, but newer facts/revisions already exist:
+                // keep `delivered_*` untouched and mark `delivery_status = 'pending'` so the next
+                // turn delivers the fresh authoritative effective set.
                 tx.execute(
                     "UPDATE thread_context_states
-                     SET delivery_status = 'pending', updated_at_ms = ?1
+                     SET delivery_status = CASE WHEN delivery_status = 'unknown' THEN 'pending' ELSE delivery_status END,
+                         updated_at_ms = ?1
                      WHERE thread_id = ?2",
-                    params![now_ms, tid],
+                    params![now_ms, receipt.thread_id],
                 )?;
             }
         }
@@ -3913,6 +4254,1730 @@ fn read_fact_receipt_in_conn(
     .map_err(StoreError::from)
 }
 
+fn read_pinned_fact_in_conn(
+    conn: &Connection,
+    fact_id: &str,
+) -> Result<Option<PinnedFact>, StoreError> {
+    conn.query_row(
+        "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
+         FROM pinned_facts
+         WHERE fact_id = ?1",
+        params![fact_id],
+        read_pinned_fact_row,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn read_credential_guide_by_id_in_conn(
+    conn: &Connection,
+    guide_id: &str,
+) -> Result<Option<(String, CredentialGuideSummary)>, StoreError> {
+    conn.query_row(
+        "SELECT project_id, guide_id, alias, purpose, allowed_actions_json, usage_hint,
+                require_approval, revision, content_seq, revoked_at_ms
+         FROM project_credential_guides
+         WHERE guide_id = ?1",
+        params![guide_id],
+        |row| {
+            let project_id: String = row.get(0)?;
+            let actions_json: String = row.get(4)?;
+            let allowed_actions: Vec<String> =
+                serde_json::from_str(&actions_json).unwrap_or_default();
+            Ok((
+                project_id,
+                CredentialGuideSummary {
+                    guide_id: row.get(1)?,
+                    alias: row.get(2)?,
+                    purpose: row.get(3)?,
+                    allowed_actions,
+                    usage_hint: row.get(5)?,
+                    require_approval: row.get::<_, i64>(6)? != 0,
+                    revision: row.get(7)?,
+                    content_seq: row.get(8)?,
+                    revoked_at_ms: row.get(9)?,
+                },
+            ))
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn find_active_fact_by_topic_in_conn(
+    conn: &Connection,
+    scope_kind: FactScopeKind,
+    thread_id: Option<&str>,
+    project_id: Option<&str>,
+    topic_key: &str,
+) -> Result<Option<PinnedFact>, StoreError> {
+    match scope_kind {
+        FactScopeKind::Thread => {
+            let Some(tid) = thread_id else {
+                return Ok(None);
+            };
+            conn.query_row(
+                "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                        topic_key, content_seq
+                 FROM pinned_facts
+                 WHERE scope_kind = 'thread'
+                   AND thread_id = ?1
+                   AND topic_key = ?2
+                   AND status = 'active'
+                 LIMIT 1",
+                params![tid, topic_key],
+                read_pinned_fact_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        }
+        FactScopeKind::Project => {
+            let Some(pid) = project_id else {
+                return Ok(None);
+            };
+            conn.query_row(
+                "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                        topic_key, content_seq
+                 FROM pinned_facts
+                 WHERE scope_kind = 'project'
+                   AND project_id = ?1
+                   AND topic_key = ?2
+                   AND status = 'active'
+                 LIMIT 1",
+                params![pid, topic_key],
+                read_pinned_fact_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        }
+    }
+}
+
+fn find_credential_guide_by_alias_in_conn(
+    conn: &Connection,
+    project_id: &str,
+    alias: &str,
+) -> Result<Option<CredentialGuideSummary>, StoreError> {
+    conn.query_row(
+        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint,
+                require_approval, revision, content_seq, revoked_at_ms
+         FROM project_credential_guides
+         WHERE project_id = ?1 AND alias = ?2
+         LIMIT 1",
+        params![project_id, alias],
+        |row| {
+            let actions_json: String = row.get(3)?;
+            let allowed_actions: Vec<String> =
+                serde_json::from_str(&actions_json).unwrap_or_default();
+            Ok(CredentialGuideSummary {
+                guide_id: row.get(0)?,
+                alias: row.get(1)?,
+                purpose: row.get(2)?,
+                allowed_actions,
+                usage_hint: row.get(4)?,
+                require_approval: row.get::<_, i64>(5)? != 0,
+                revision: row.get(6)?,
+                content_seq: row.get(7)?,
+                revoked_at_ms: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn supersede_pending_proposals_for_fact_scope_in_tx(
+    tx: &Transaction<'_>,
+    scope_kind: FactScopeKind,
+    thread_id: Option<&str>,
+    project_id: &str,
+    topic_key: &str,
+    exclude_proposal_id: Option<&str>,
+    superseded_by: Option<&str>,
+    now_ms: i64,
+) -> Result<(Vec<String>, Vec<String>), StoreError> {
+    let mut rows_found: Vec<(String, String)> = Vec::new();
+    match scope_kind {
+        FactScopeKind::Thread => {
+            if let Some(tid) = thread_id {
+                let mut stmt = tx.prepare(
+                    "SELECT proposal_id, thread_id
+                     FROM context_proposals
+                     WHERE status = 'pending'
+                       AND thread_id = ?1
+                       AND proposal_kind = 'fact'
+                       AND merge_key = ?2
+                       AND (?3 IS NULL OR proposal_id != ?3)",
+                )?;
+                let mapped = stmt.query_map(params![tid, topic_key, exclude_proposal_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in mapped {
+                    rows_found.push(r?);
+                }
+            }
+        }
+        FactScopeKind::Project => {
+            let mut stmt = tx.prepare(
+                "SELECT proposal_id, thread_id
+                 FROM context_proposals
+                 WHERE status = 'pending'
+                   AND proposal_kind = 'fact'
+                   AND merge_key = ?1
+                   AND (
+                       (?2 IS NOT NULL AND thread_id = ?2)
+                       OR (project_id = ?3 AND suggested_scope = 'project')
+                   )
+                   AND (?4 IS NULL OR proposal_id != ?4)",
+            )?;
+            let mapped = stmt.query_map(
+                params![topic_key, thread_id, project_id, exclude_proposal_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            for r in mapped {
+                rows_found.push(r?);
+            }
+        }
+    }
+
+    let mut ids = Vec::with_capacity(rows_found.len());
+    let mut affected_tids: Vec<String> = Vec::new();
+    for (pid, tid) in rows_found {
+        tx.execute(
+            "UPDATE context_proposals
+             SET status = 'superseded',
+                 superseded_by_proposal_id = ?1,
+                 updated_at_ms = ?2,
+                 resolved_at_ms = ?2
+             WHERE proposal_id = ?3 AND status = 'pending'",
+            params![superseded_by, now_ms, pid],
+        )?;
+        ids.push(pid);
+        if !affected_tids.contains(&tid) {
+            affected_tids.push(tid);
+        }
+    }
+    Ok((ids, affected_tids))
+}
+
+fn supersede_pending_proposals_for_credential_in_tx(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    alias: &str,
+    exclude_proposal_id: Option<&str>,
+    superseded_by: Option<&str>,
+    now_ms: i64,
+) -> Result<(Vec<String>, Vec<String>), StoreError> {
+    let rows_found: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT proposal_id, thread_id
+             FROM context_proposals
+             WHERE status = 'pending'
+               AND proposal_kind = 'credential_guide'
+               AND project_id = ?1
+               AND merge_key = ?2
+               AND (?3 IS NULL OR proposal_id != ?3)",
+        )?;
+        let mapped = stmt.query_map(params![project_id, alias, exclude_proposal_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in mapped {
+            out.push(r?);
+        }
+        out
+    };
+    let mut ids = Vec::with_capacity(rows_found.len());
+    let mut affected_tids: Vec<String> = Vec::new();
+    for (pid, tid) in rows_found {
+        tx.execute(
+            "UPDATE context_proposals
+             SET status = 'superseded',
+                 superseded_by_proposal_id = ?1,
+                 updated_at_ms = ?2,
+                 resolved_at_ms = ?2
+             WHERE proposal_id = ?3 AND status = 'pending'",
+            params![superseded_by, now_ms, pid],
+        )?;
+        ids.push(pid);
+        if !affected_tids.contains(&tid) {
+            affected_tids.push(tid);
+        }
+    }
+    Ok((ids, affected_tids))
+}
+
+impl WorkbenchDb {
+    /// Lists all `pending` context proposals for `thread_id`, newest (`proposal_seq DESC`) first (`WO-164`).
+    pub fn list_pending_context_proposals_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ContextProposal>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT proposal_id, thread_id, project_id, proposal_seq,
+                    source_item_id, source_item_seq, payload_json, status, created_at_ms
+             FROM context_proposals
+             WHERE thread_id = ?1 AND status = 'pending'
+             ORDER BY proposal_seq DESC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], read_context_proposal_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Expires all `pending` proposals on `thread_id` (e.g. when disabling long-session optimization).
+    pub fn expire_pending_context_proposals_for_thread(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE context_proposals
+             SET status = 'expired',
+                 updated_at_ms = ?1,
+                 resolved_at_ms = ?1
+             WHERE thread_id = ?2 AND status = 'pending'",
+            params![now_ms, thread_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Sets or clears the one-shot `approval_stop_pending` marker and marks context pending
+    /// when toggling long-session optimization (`WO-164` §4.3).
+    pub fn set_thread_approval_rule_toggle_state(
+        &mut self,
+        thread_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        let mut expired = 0usize;
+        if enabled {
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET approval_stop_pending = 0,
+                     sidecar_synced_digest = NULL,
+                     delivery_status = 'pending',
+                     updated_at_ms = ?1
+                 WHERE thread_id = ?2",
+                params![now_ms, thread_id],
+            )?;
+        } else {
+            expired = tx.execute(
+                "UPDATE context_proposals
+                 SET status = 'expired',
+                     updated_at_ms = ?1,
+                     resolved_at_ms = ?1
+                 WHERE thread_id = ?2 AND status = 'pending'",
+                params![now_ms, thread_id],
+            )?;
+            let had_delivered: bool = tx
+                .query_row(
+                    "SELECT delivered_effective_digest IS NOT NULL
+                     FROM thread_context_states
+                     WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET approval_stop_pending = CASE WHEN ?1 != 0 THEN 1 ELSE approval_stop_pending END,
+                     sidecar_synced_digest = NULL,
+                     delivery_status = CASE WHEN ?1 != 0 THEN 'pending' ELSE delivery_status END,
+                     updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![if had_delivered { 1_i64 } else { 0_i64 }, now_ms, thread_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    /// Preflights whether enabling the fixed approval rule on `thread_id` still fits within the
+    /// hard 4096 B dynamic context budget (`WO-164` §4.3).
+    pub fn preflight_enable_long_session_budget(
+        &self,
+        thread_id: &str,
+    ) -> Result<(), ContextMutationError> {
+        let mut eff = compute_effective_context_set_in_conn(&self.conn, thread_id, Vec::new())?;
+        eff.approval_rule_enabled = true;
+        eff.approval_rule_version = CONTEXT_APPROVAL_RULE_VERSION;
+        eff.approval_stop_notice = false;
+        eff.recompute_digest();
+        if let crate::context::FactBlockRenderOutcome::Overflow {
+            actual_bytes,
+            max_bytes,
+            over_by_bytes,
+        } = crate::context::render_dynamic_context_block(
+            &eff,
+            crate::context::MAX_PINNED_FACTS_BYTES,
+        ) {
+            return Err(ContextMutationError::BudgetExceeded(format!(
+                "开启超长会话优化固定审批规则后动态上下文超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分必留事实"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records the Codex native session ID that successfully registered the `context_propose`
+    /// dynamic tool during `thread/start` or `thread/fork` (`WO-164` §4.4).
+    pub fn record_codex_context_tool_sid(
+        &mut self,
+        thread_id: &str,
+        native_session_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let sid = native_session_id.trim();
+        if sid.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET codex_context_tool_sid = ?1,
+                 updated_at_ms = ?2
+             WHERE thread_id = ?3",
+            params![sid, now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically registers a model-submitted context retention proposal inside `BEGIN IMMEDIATE`
+    /// (`WO-164` §5.6), enforcing thread opt-in, capability isolation, secret scan, idempotency,
+    /// rate limiting, already-active check, ignore suppression, and timeline deduplication.
+    pub fn propose_context(
+        &mut self,
+        params_in: ProposeContextParams,
+        now_ms: i64,
+    ) -> Result<ProposeContextOutcome, ContextMutationError> {
+        let req_id = params_in.request_id.trim();
+        if req_id.is_empty() || req_id.len() > 128 {
+            return Err(ContextMutationError::InvalidProposal(
+                "request_id 不能为空且长度不得超过 128 B".into(),
+            ));
+        }
+        let normalized_payload = normalize_model_proposal_payload(params_in.payload)?;
+        let payload_json = serde_json::to_string(&normalized_payload)?;
+        let payload_digest = canonical_proposal_payload_digest(&normalized_payload);
+        let proposal_kind = normalized_payload.kind();
+        let merge_key = normalized_payload.merge_key().to_string();
+        let suggested_scope = normalized_payload.suggested_scope();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // 1. Verify caller thread, project ownership, capability_profile, and opt-in toggle.
+        let thread_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT project_id, capability_profile FROM threads WHERE id = ?1",
+                params![&params_in.thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((actual_project_id, cap_raw)) = thread_row else {
+            return Err(ContextMutationError::NotFound(format!(
+                "thread '{}' not found",
+                params_in.thread_id
+            )));
+        };
+        if actual_project_id != params_in.project_id {
+            return Err(ContextMutationError::InvalidProposal(
+                "提议目标 project_id 与调用会话归属不一致".into(),
+            ));
+        }
+        if CapabilityProfile::from_code(&cap_raw)
+            .unwrap_or_default()
+            .is_readonly_review()
+        {
+            return Err(ContextMutationError::ReadOnlyReviewForbidden(
+                "只读验收会话（readonly_review）禁止提交上下文保留建议".into(),
+            ));
+        }
+        if !is_long_session_enabled_in_conn(&tx, &params_in.thread_id)? {
+            return Err(ContextMutationError::OptimizationDisabled(
+                "当前会话未开启「超长会话优化」，已拒绝提交保留建议".into(),
+            ));
+        }
+
+        // 2. Check `(thread_id, request_id)` idempotency vs conflict (409).
+        let existing_by_req: Option<(String, i64, String, String)> = tx
+            .query_row(
+                "SELECT proposal_id, proposal_seq, status, payload_json
+                 FROM context_proposals
+                 WHERE thread_id = ?1 AND request_id = ?2",
+                params![&params_in.thread_id, req_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((existing_id, existing_seq, existing_status_raw, existing_payload_json)) =
+            existing_by_req
+        {
+            let existing_digest = serde_json::from_str::<ContextProposalPayload>(&existing_payload_json)
+                .map(|p| canonical_proposal_payload_digest(&p))
+                .unwrap_or_default();
+            if existing_digest == payload_digest {
+                tx.commit()?;
+                return Ok(ProposeContextOutcome::Duplicate {
+                    proposal_id: existing_id,
+                    proposal_seq: existing_seq,
+                    status: ContextProposalStatus::from_code(&existing_status_raw)
+                        .unwrap_or(ContextProposalStatus::Pending),
+                });
+            }
+            return Err(ContextMutationError::RequestIdConflict(format!(
+                "request_id '{req_id}' 已绑定其他内容，拒绝覆盖（请使用新的 request_id）"
+            )));
+        }
+
+        // 3. Stale source check: ignore strictly older source_item_seq than an already newer
+        //    proposal on the same thread + kind + merge_key.
+        if let Some(src_seq) = params_in.source_item_seq {
+            let max_seen_src_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(source_item_seq)
+                     FROM context_proposals
+                     WHERE thread_id = ?1
+                       AND proposal_kind = ?2
+                       AND merge_key = ?3
+                       AND source_item_seq IS NOT NULL",
+                    params![&params_in.thread_id, proposal_kind.code(), &merge_key],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(max_seq) = max_seen_src_seq
+                && src_seq < max_seq
+            {
+                tx.commit()?;
+                return Ok(ProposeContextOutcome::Suppressed {
+                    reason: format!(
+                        "stale_source_item_seq: {src_seq} < latest {max_seq}"
+                    ),
+                });
+            }
+        }
+
+        // 4. Check if identical content is ALREADY active in this thread's effective set.
+        //    Per §5.6: if already active, first supersede any obsolete pending cards for this key
+        //    and return `AlreadyActive` without creating an empty no-op approval card.
+        let eff = compute_effective_context_set_in_conn(&tx, &params_in.thread_id, Vec::new())?;
+        let is_already_active = match &normalized_payload {
+            ContextProposalPayload::Fact {
+                topic_key,
+                fact_kind,
+                content,
+                suggested_scope: scope,
+            } => eff.active_facts.iter().any(|f| {
+                f.topic_key.as_deref() == Some(topic_key.as_str())
+                    && f.scope_kind == *scope
+                    && f.fact_kind == *fact_kind
+                    && f.content == *content
+            }),
+            ContextProposalPayload::CredentialGuide {
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                ..
+            } => eff.credential_guides.iter().any(|g| {
+                g.revoked_at_ms.is_none()
+                    && g.alias == *alias
+                    && g.purpose == *purpose
+                    && g.allowed_actions == *allowed_actions
+                    && g.usage_hint == *usage_hint
+            }),
+        };
+        if is_already_active {
+            let (superseded_ids, mut affected_tids) = match proposal_kind {
+                ContextProposalKind::Fact => supersede_pending_proposals_for_fact_scope_in_tx(
+                    &tx,
+                    suggested_scope,
+                    Some(&params_in.thread_id),
+                    &actual_project_id,
+                    &merge_key,
+                    None,
+                    None,
+                    now_ms,
+                )?,
+                ContextProposalKind::CredentialGuide => {
+                    supersede_pending_proposals_for_credential_in_tx(
+                        &tx,
+                        &actual_project_id,
+                        &merge_key,
+                        None,
+                        None,
+                        now_ms,
+                    )?
+                }
+            };
+            if !superseded_ids.is_empty() && !affected_tids.contains(&params_in.thread_id) {
+                affected_tids.push(params_in.thread_id.clone());
+            }
+            tx.commit()?;
+            return Ok(ProposeContextOutcome::AlreadyActive {
+                superseded_count: superseded_ids.len(),
+                affected_thread_ids: affected_tids,
+            });
+        }
+
+        // 5. Check exact duplicate of an already-pending proposal on the same thread + key.
+        let existing_pending: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT proposal_id, proposal_seq, payload_json
+                 FROM context_proposals
+                 WHERE thread_id = ?1
+                   AND proposal_kind = ?2
+                   AND merge_key = ?3
+                   AND status = 'pending'
+                 LIMIT 1",
+                params![&params_in.thread_id, proposal_kind.code(), &merge_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((pid, pseq, pjson)) = existing_pending {
+            let existing_digest = serde_json::from_str::<ContextProposalPayload>(&pjson)
+                .map(|p| canonical_proposal_payload_digest(&p))
+                .unwrap_or_default();
+            if existing_digest == payload_digest {
+                tx.commit()?;
+                return Ok(ProposeContextOutcome::Duplicate {
+                    proposal_id: pid,
+                    proposal_seq: pseq,
+                    status: ContextProposalStatus::Pending,
+                });
+            }
+        }
+
+        // 6. Suppress exact re-submission of a recently ignored payload if no newer approved/edited
+        //    record has occurred since the ignore decision.
+        let latest_ignored: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT proposal_seq, payload_json
+                 FROM context_proposals
+                 WHERE thread_id = ?1
+                   AND proposal_kind = ?2
+                   AND merge_key = ?3
+                   AND status = 'ignored'
+                 ORDER BY proposal_seq DESC
+                 LIMIT 1",
+                params![&params_in.thread_id, proposal_kind.code(), &merge_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ignored_seq, ignored_json)) = latest_ignored {
+            let ignored_digest = serde_json::from_str::<ContextProposalPayload>(&ignored_json)
+                .map(|p| canonical_proposal_payload_digest(&p))
+                .unwrap_or_default();
+            if ignored_digest == payload_digest {
+                let newer_effective_seq: i64 = match proposal_kind {
+                    ContextProposalKind::Fact => eff
+                        .active_facts
+                        .iter()
+                        .filter(|f| f.topic_key.as_deref() == Some(merge_key.as_str()))
+                        .map(|f| f.content_seq)
+                        .max()
+                        .unwrap_or(0),
+                    ContextProposalKind::CredentialGuide => eff
+                        .credential_guides
+                        .iter()
+                        .filter(|g| g.alias == merge_key)
+                        .map(|g| g.content_seq)
+                        .max()
+                        .unwrap_or(0),
+                };
+                if newer_effective_seq <= ignored_seq {
+                    tx.commit()?;
+                    return Ok(ProposeContextOutcome::Suppressed {
+                        reason: "previously_ignored_identical_proposal".into(),
+                    });
+                }
+            }
+        }
+
+        // 7. Anti-spam rate limit & pending cap check (429).
+        let window_start = now_ms.saturating_sub(PROPOSAL_RATE_LIMIT_WINDOW_MS);
+        let recent_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM context_proposals
+             WHERE thread_id = ?1 AND created_at_ms >= ?2",
+            params![&params_in.thread_id, window_start],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(recent_count.max(0)).unwrap_or(0) >= MAX_PROPOSALS_PER_WINDOW {
+            return Err(ContextMutationError::RateLimitReached(format!(
+                "当前会话在 60 秒内提议过于频繁（上限 {MAX_PROPOSALS_PER_WINDOW} 次），请稍后再试"
+            )));
+        }
+
+        // 8. Allocate monotonic proposal_id and journal proposal_seq BEFORE superseding old pending rows.
+        let proposal_id = next_unique_id("cp", now_ms);
+        let proposal_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            Some(&params_in.thread_id),
+            "context.proposal.created",
+            &serde_json::json!({
+                "proposal_id": proposal_id,
+                "proposal_kind": proposal_kind.code(),
+                "merge_key": merge_key,
+                "suggested_scope": suggested_scope.code(),
+            }),
+            now_ms,
+        )?;
+
+        // 9. Supersede matching old pending proposals FIRST (before inserting new pending so
+        //    partial unique indexes `ux_context_proposals_pending_*` never conflict).
+        let (superseded_ids, mut affected_tids) = match proposal_kind {
+            ContextProposalKind::Fact => supersede_pending_proposals_for_fact_scope_in_tx(
+                &tx,
+                suggested_scope,
+                Some(&params_in.thread_id),
+                &actual_project_id,
+                &merge_key,
+                None,
+                Some(&proposal_id),
+                now_ms,
+            )?,
+            ContextProposalKind::CredentialGuide => {
+                supersede_pending_proposals_for_credential_in_tx(
+                    &tx,
+                    &actual_project_id,
+                    &merge_key,
+                    None,
+                    Some(&proposal_id),
+                    now_ms,
+                )?
+            }
+        };
+
+        // Check pending cap AFTER superseding same-key pending cards so updating an existing
+        // topic never gets falsely blocked by the distinct-pending cap.
+        let pending_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM context_proposals
+             WHERE thread_id = ?1 AND status = 'pending'",
+            params![&params_in.thread_id],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(pending_count.max(0)).unwrap_or(0) >= MAX_PENDING_PROPOSALS_PER_THREAD {
+            return Err(ContextMutationError::RateLimitReached(format!(
+                "当前会话待审提议已达上限（{MAX_PENDING_PROPOSALS_PER_THREAD} 条），请等待用户处理后再提交新主题"
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO context_proposals (
+                proposal_id, thread_id, project_id, request_id,
+                proposal_kind, merge_key, suggested_scope, payload_json,
+                source_item_id, source_item_seq, proposal_seq, status,
+                superseded_by_proposal_id, resolved_kind, resolved_scope,
+                resolved_record_id, resolved_revision,
+                created_at_ms, updated_at_ms, resolved_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, 'pending',
+                NULL, NULL, NULL,
+                NULL, NULL,
+                ?12, ?12, NULL
+             )",
+            params![
+                proposal_id,
+                params_in.thread_id,
+                actual_project_id,
+                req_id,
+                proposal_kind.code(),
+                merge_key,
+                suggested_scope.code(),
+                payload_json,
+                params_in.source_item_id,
+                params_in.source_item_seq,
+                proposal_seq,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+
+        if !affected_tids.contains(&params_in.thread_id) {
+            affected_tids.push(params_in.thread_id.clone());
+        }
+        Ok(ProposeContextOutcome::Pending {
+            proposal: ContextProposal {
+                proposal_id,
+                thread_id: params_in.thread_id,
+                project_id: actual_project_id,
+                proposal_seq,
+                source_item_id: params_in.source_item_id,
+                source_item_seq: params_in.source_item_seq,
+                payload: normalized_payload,
+                status: ContextProposalStatus::Pending,
+                created_at_ms: now_ms,
+            },
+            superseded_count: superseded_ids.len(),
+            affected_thread_ids: affected_tids,
+        })
+    }
+
+    /// Atomically applies a human approval (with optional inline edits) or ignore decision to a
+    /// pending proposal inside `BEGIN IMMEDIATE` (`WO-164` §5.7 / §7.1).
+    pub fn resolve_context_proposal(
+        &mut self,
+        params_in: ResolveContextProposalParams,
+        now_ms: i64,
+    ) -> Result<ContextMutationResult, ContextMutationError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing_prop: Option<ContextProposal> = tx
+            .query_row(
+                "SELECT proposal_id, thread_id, project_id, proposal_seq,
+                        source_item_id, source_item_seq, payload_json, status, created_at_ms
+                 FROM context_proposals
+                 WHERE proposal_id = ?1",
+                params![&params_in.proposal_id],
+                read_context_proposal_row,
+            )
+            .optional()?;
+        let Some(prop) = existing_prop else {
+            return Err(ContextMutationError::StaleProposal(format!(
+                "提议 '{}' 不存在或已失效",
+                params_in.proposal_id
+            )));
+        };
+        if prop.thread_id != params_in.thread_id
+            || prop.status != ContextProposalStatus::Pending
+            || prop.proposal_seq != params_in.expected_proposal_seq
+        {
+            return Err(ContextMutationError::StaleProposal(format!(
+                "提议 '{}' 已被更新或处理（当前状态={}，seq={}），请刷新后基于最新卡片操作",
+                prop.proposal_id,
+                prop.status.code(),
+                prop.proposal_seq
+            )));
+        }
+
+        let project_id = prop.project_id.clone();
+
+        match params_in.decision {
+            ContextProposalDecision::Ignore => {
+                let changed = tx.execute(
+                    "UPDATE context_proposals
+                     SET status = 'ignored',
+                         updated_at_ms = ?1,
+                         resolved_at_ms = ?1
+                     WHERE proposal_id = ?2
+                       AND proposal_seq = ?3
+                       AND status = 'pending'",
+                    params![now_ms, &prop.proposal_id, params_in.expected_proposal_seq],
+                )?;
+                if changed != 1 {
+                    return Err(ContextMutationError::StaleProposal(
+                        "提议已被并发处理，忽略操作取消".into(),
+                    ));
+                }
+                let _ = allocate_context_journal_seq_in_tx(
+                    &tx,
+                    Some(&prop.thread_id),
+                    "context.proposal.ignored",
+                    &serde_json::json!({
+                        "proposal_id": prop.proposal_id,
+                        "proposal_seq": prop.proposal_seq,
+                    }),
+                    now_ms,
+                )?;
+                tx.commit()?;
+                Ok(ContextMutationResult {
+                    project_id,
+                    affected_thread_ids: vec![prop.thread_id],
+                    resolved_fact: None,
+                    resolved_guide: None,
+                    superseded_proposal_ids: Vec::new(),
+                })
+            }
+            ContextProposalDecision::KeepFact {
+                scope,
+                topic_key,
+                fact_kind,
+                content,
+            } => {
+                let norm_key = normalize_topic_key(&topic_key)?;
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
+                    return Err(ContextMutationError::InvalidProposal(
+                        "必留事实内容不能为空".into(),
+                    ));
+                }
+                if trimmed.len() > MAX_PROPOSAL_CONTENT_BYTES {
+                    return Err(ContextMutationError::InvalidProposal(format!(
+                        "必留事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
+                    )));
+                }
+                ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
+                    .map_err(|err| ContextMutationError::SecretDetected(err.to_string()))?;
+
+                let (tid_opt, pid_opt) = match scope {
+                    FactScopeKind::Thread => (Some(prop.thread_id.as_str()), None),
+                    FactScopeKind::Project => (None, Some(project_id.as_str())),
+                };
+
+                // Guard against newer pending proposals for the final target key.
+                let has_newer_pending: bool = match scope {
+                    FactScopeKind::Thread => tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM context_proposals
+                            WHERE status = 'pending'
+                              AND thread_id = ?1
+                              AND proposal_kind = 'fact'
+                              AND merge_key = ?2
+                              AND proposal_seq > ?3
+                         )",
+                        params![&prop.thread_id, &norm_key, prop.proposal_seq],
+                        |row| row.get(0),
+                    )?,
+                    FactScopeKind::Project => tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM context_proposals
+                            WHERE status = 'pending'
+                              AND project_id = ?1
+                              AND proposal_kind = 'fact'
+                              AND suggested_scope = 'project'
+                              AND merge_key = ?2
+                              AND proposal_seq > ?3
+                         )",
+                        params![&project_id, &norm_key, prop.proposal_seq],
+                        |row| row.get(0),
+                    )?,
+                };
+                if has_newer_pending {
+                    return Err(ContextMutationError::StaleProposal(format!(
+                        "主题 '{norm_key}' 已有更新的待审提议，请基于最新卡片确认"
+                    )));
+                }
+
+                // Optimistic concurrency target check (`ExpectedContextTarget`).
+                let active_existing = find_active_fact_by_topic_in_conn(
+                    &tx,
+                    scope,
+                    tid_opt,
+                    pid_opt,
+                    &norm_key,
+                )?;
+                match (&params_in.expected_target, &active_existing) {
+                    (ExpectedContextTarget::Missing, None) => {}
+                    (
+                        ExpectedContextTarget::Existing {
+                            record_id,
+                            revision,
+                        },
+                        Some(existing),
+                    ) if existing.fact_id == *record_id && existing.revision == *revision => {}
+                    (ExpectedContextTarget::Missing, Some(existing)) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "目标作用域下主题 '{}' 已存在生效记录（{} · v{}），请刷新预览后再确认覆盖",
+                            norm_key, existing.fact_id, existing.revision
+                        )));
+                    }
+                    (ExpectedContextTarget::Existing { .. }, None) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "主题 '{}' 的原目标记录已被撤销或变更，请刷新预览后再确认",
+                            norm_key
+                        )));
+                    }
+                    (
+                        ExpectedContextTarget::Existing { revision, .. },
+                        Some(existing),
+                    ) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "主题 '{}' 已被更新至 v{}（预期 v{}），请刷新后重试",
+                            norm_key, existing.revision, revision
+                        )));
+                    }
+                }
+
+                // Compute next monotonic revision across all historical rows for `(scope, owner, topic_key)`.
+                let max_hist_rev: i64 = match scope {
+                    FactScopeKind::Thread => tx.query_row(
+                        "SELECT COALESCE(MAX(revision), 0)
+                         FROM pinned_facts
+                         WHERE scope_kind = 'thread'
+                           AND thread_id = ?1
+                           AND topic_key = ?2",
+                        params![&prop.thread_id, &norm_key],
+                        |row| row.get(0),
+                    )?,
+                    FactScopeKind::Project => tx.query_row(
+                        "SELECT COALESCE(MAX(revision), 0)
+                         FROM pinned_facts
+                         WHERE scope_kind = 'project'
+                           AND project_id = ?1
+                           AND topic_key = ?2",
+                        params![&project_id, &norm_key],
+                        |row| row.get(0),
+                    )?,
+                };
+                let next_revision = max_hist_rev.saturating_add(1);
+                let new_fact_id = next_unique_id("fact", now_ms);
+                let content_seq = allocate_context_journal_seq_in_tx(
+                    &tx,
+                    Some(&prop.thread_id),
+                    "context.proposal.approved_fact",
+                    &serde_json::json!({
+                        "proposal_id": prop.proposal_id,
+                        "new_fact_id": new_fact_id,
+                        "scope": scope.code(),
+                        "topic_key": norm_key,
+                        "revision": next_revision,
+                    }),
+                    now_ms,
+                )?;
+
+                // Atomically supersede existing active fact in same scope before inserting the new active row.
+                if let Some(ref old_fact) = active_existing {
+                    let superseded_rows = tx.execute(
+                        "UPDATE pinned_facts
+                         SET status = 'superseded',
+                             superseded_by_fact_id = ?1,
+                             updated_at_ms = ?2
+                         WHERE fact_id = ?3
+                           AND status = 'active'
+                           AND revision = ?4",
+                        params![new_fact_id, now_ms, &old_fact.fact_id, old_fact.revision],
+                    )?;
+                    if superseded_rows != 1 {
+                        return Err(ContextMutationError::RevisionConflict(
+                            "原生效事实被并发修改，已中止覆盖".into(),
+                        ));
+                    }
+                }
+
+                tx.execute(
+                    "INSERT INTO pinned_facts (
+                        fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                        content, byte_len, source_item_id, source_item_seq,
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                        topic_key, content_seq
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10,
+                        'active', NULL, ?11, ?11,
+                        ?12, ?13
+                     )",
+                    params![
+                        new_fact_id,
+                        scope.code(),
+                        tid_opt,
+                        pid_opt,
+                        next_revision,
+                        fact_kind.code(),
+                        trimmed,
+                        i64::try_from(trimmed.len()).unwrap_or(i64::MAX),
+                        prop.source_item_id,
+                        prop.source_item_seq,
+                        now_ms,
+                        norm_key,
+                        content_seq,
+                    ],
+                )?;
+
+                match scope {
+                    FactScopeKind::Thread => {
+                        ensure_thread_context_state_in_tx(&tx, &prop.thread_id, now_ms)?;
+                        tx.execute(
+                            "UPDATE thread_context_states
+                             SET thread_facts_revision = thread_facts_revision + 1,
+                                 sidecar_synced_digest = NULL,
+                                 delivery_status = 'pending',
+                                 updated_at_ms = ?1
+                             WHERE thread_id = ?2",
+                            params![now_ms, &prop.thread_id],
+                        )?;
+                    }
+                    FactScopeKind::Project => {
+                        ensure_project_context_profile_in_tx(&tx, &project_id, now_ms)?;
+                        tx.execute(
+                            "UPDATE project_context_profiles
+                             SET project_facts_revision = project_facts_revision + 1,
+                                 updated_at_ms = ?1
+                             WHERE project_id = ?2",
+                            params![now_ms, &project_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE thread_context_states
+                             SET sidecar_synced_digest = NULL,
+                                 delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                                 updated_at_ms = ?1
+                             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+                            params![now_ms, &project_id],
+                        )?;
+                    }
+                }
+
+                // Hard 4096 B rendered budget check inside tx (rolls back on overflow!).
+                validate_pinned_fact_budget_in_tx(&tx, scope, tid_opt, pid_opt).map_err(|err| {
+                    match err {
+                        StoreError::InvalidInput(msg) => ContextMutationError::BudgetExceeded(msg),
+                        other => ContextMutationError::Store(other),
+                    }
+                })?;
+
+                let changed = tx.execute(
+                    "UPDATE context_proposals
+                     SET status = 'approved',
+                         resolved_kind = 'fact',
+                         resolved_scope = ?1,
+                         resolved_record_id = ?2,
+                         resolved_revision = ?3,
+                         updated_at_ms = ?4,
+                         resolved_at_ms = ?4
+                     WHERE proposal_id = ?5
+                       AND proposal_seq = ?6
+                       AND status = 'pending'",
+                    params![
+                        scope.code(),
+                        new_fact_id,
+                        next_revision,
+                        now_ms,
+                        &prop.proposal_id,
+                        params_in.expected_proposal_seq,
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(ContextMutationError::StaleProposal(
+                        "提议状态已被并发变更，已回滚本次批准".into(),
+                    ));
+                }
+
+                // Supersede any other pending proposals targeting the same final scope + topic_key.
+                let (superseded_ids, mut affected_tids) =
+                    supersede_pending_proposals_for_fact_scope_in_tx(
+                        &tx,
+                        scope,
+                        Some(&prop.thread_id),
+                        &project_id,
+                        &norm_key,
+                        Some(&prop.proposal_id),
+                        Some(&prop.proposal_id),
+                        now_ms,
+                    )?;
+                let resolved_fact = read_pinned_fact_in_conn(&tx, &new_fact_id)?;
+                tx.commit()?;
+
+                if !affected_tids.contains(&prop.thread_id) {
+                    affected_tids.push(prop.thread_id);
+                }
+                Ok(ContextMutationResult {
+                    project_id,
+                    affected_thread_ids: affected_tids,
+                    resolved_fact,
+                    resolved_guide: None,
+                    superseded_proposal_ids: superseded_ids,
+                })
+            }
+            ContextProposalDecision::RegisterCredentialGuide {
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            } => {
+                let (norm_alias, norm_purpose, norm_actions, norm_hint, eff_approval) =
+                    normalize_credential_guide_fields(
+                        &alias,
+                        &purpose,
+                        &allowed_actions,
+                        &usage_hint,
+                        require_approval,
+                        false,
+                    )?;
+
+                let has_newer_pending: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM context_proposals
+                        WHERE status = 'pending'
+                          AND project_id = ?1
+                          AND proposal_kind = 'credential_guide'
+                          AND merge_key = ?2
+                          AND proposal_seq > ?3
+                     )",
+                    params![&project_id, &norm_alias, prop.proposal_seq],
+                    |row| row.get(0),
+                )?;
+                if has_newer_pending {
+                    return Err(ContextMutationError::StaleProposal(format!(
+                        "凭证别名 '{norm_alias}' 已有更新的待审提议，请基于最新卡片确认"
+                    )));
+                }
+
+                let existing_row =
+                    find_credential_guide_by_alias_in_conn(&tx, &project_id, &norm_alias)?;
+                let active_existing = existing_row
+                    .as_ref()
+                    .filter(|g| g.revoked_at_ms.is_none());
+                match (&params_in.expected_target, active_existing) {
+                    (ExpectedContextTarget::Missing, None) => {}
+                    (
+                        ExpectedContextTarget::Existing {
+                            record_id,
+                            revision,
+                        },
+                        Some(existing),
+                    ) if existing.guide_id == *record_id && existing.revision == *revision => {}
+                    (ExpectedContextTarget::Missing, Some(existing)) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "凭证别名 '{}' 已存在生效指引（{} · v{}），请刷新预览后再确认覆盖",
+                            norm_alias, existing.guide_id, existing.revision
+                        )));
+                    }
+                    (ExpectedContextTarget::Existing { .. }, None) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "凭证别名 '{}' 的原指引已被撤销，请刷新预览后再确认",
+                            norm_alias
+                        )));
+                    }
+                    (ExpectedContextTarget::Existing { revision, .. }, Some(existing)) => {
+                        return Err(ContextMutationError::RevisionConflict(format!(
+                            "凭证别名 '{}' 已被更新至 v{}（预期 v{}），请刷新后重试",
+                            norm_alias, existing.revision, revision
+                        )));
+                    }
+                }
+
+                ensure_project_context_profile_in_tx(&tx, &project_id, now_ms)?;
+                let actions_json = serde_json::to_string(&norm_actions)?;
+                let (guide_id, next_revision) = if let Some(ref existing) = existing_row {
+                    (existing.guide_id.clone(), existing.revision.saturating_add(1))
+                } else {
+                    (next_unique_id("cguide", now_ms), 1_i64)
+                };
+                let content_seq = allocate_context_journal_seq_in_tx(
+                    &tx,
+                    Some(&prop.thread_id),
+                    "context.proposal.approved_credential_guide",
+                    &serde_json::json!({
+                        "proposal_id": prop.proposal_id,
+                        "guide_id": guide_id,
+                        "alias": norm_alias,
+                        "revision": next_revision,
+                    }),
+                    now_ms,
+                )?;
+
+                if existing_row.is_some() {
+                    tx.execute(
+                        "UPDATE project_credential_guides
+                         SET purpose = ?1,
+                             allowed_actions_json = ?2,
+                             usage_hint = ?3,
+                             require_approval = ?4,
+                             revision = ?5,
+                             content_seq = ?6,
+                             revoked_at_ms = NULL,
+                             updated_at_ms = ?7
+                         WHERE guide_id = ?8",
+                        params![
+                            norm_purpose,
+                            actions_json,
+                            norm_hint,
+                            if eff_approval { 1_i64 } else { 0_i64 },
+                            next_revision,
+                            content_seq,
+                            now_ms,
+                            guide_id,
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO project_credential_guides (
+                            guide_id, project_id, alias, purpose, allowed_actions_json,
+                            usage_hint, require_approval, revision, content_seq,
+                            revoked_at_ms, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, NULL, ?9, ?9)",
+                        params![
+                            guide_id,
+                            project_id,
+                            norm_alias,
+                            norm_purpose,
+                            actions_json,
+                            norm_hint,
+                            if eff_approval { 1_i64 } else { 0_i64 },
+                            content_seq,
+                            now_ms,
+                        ],
+                    )?;
+                }
+
+                tx.execute(
+                    "UPDATE project_context_profiles
+                     SET guides_revision = guides_revision + 1,
+                         updated_at_ms = ?1
+                     WHERE project_id = ?2",
+                    params![now_ms, &project_id],
+                )?;
+                tx.execute(
+                    "UPDATE thread_context_states
+                     SET sidecar_synced_digest = NULL,
+                         delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                         updated_at_ms = ?1
+                     WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+                    params![now_ms, &project_id],
+                )?;
+
+                validate_project_context_budget_in_tx(&tx, &project_id).map_err(|err| match err {
+                    StoreError::InvalidInput(msg) => ContextMutationError::BudgetExceeded(msg),
+                    other => ContextMutationError::Store(other),
+                })?;
+
+                let changed = tx.execute(
+                    "UPDATE context_proposals
+                     SET status = 'approved',
+                         resolved_kind = 'credential_guide',
+                         resolved_scope = 'project',
+                         resolved_record_id = ?1,
+                         resolved_revision = ?2,
+                         updated_at_ms = ?3,
+                         resolved_at_ms = ?3
+                     WHERE proposal_id = ?4
+                       AND proposal_seq = ?5
+                       AND status = 'pending'",
+                    params![
+                        guide_id,
+                        next_revision,
+                        now_ms,
+                        &prop.proposal_id,
+                        params_in.expected_proposal_seq,
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(ContextMutationError::StaleProposal(
+                        "提议状态已被并发变更，已回滚本次登记".into(),
+                    ));
+                }
+
+                let (superseded_ids, mut affected_tids) =
+                    supersede_pending_proposals_for_credential_in_tx(
+                        &tx,
+                        &project_id,
+                        &norm_alias,
+                        Some(&prop.proposal_id),
+                        Some(&prop.proposal_id),
+                        now_ms,
+                    )?;
+                let resolved_guide =
+                    find_credential_guide_by_alias_in_conn(&tx, &project_id, &norm_alias)?;
+                tx.commit()?;
+
+                if !affected_tids.contains(&prop.thread_id) {
+                    affected_tids.push(prop.thread_id);
+                }
+                Ok(ContextMutationResult {
+                    project_id,
+                    affected_thread_ids: affected_tids,
+                    resolved_fact: None,
+                    resolved_guide,
+                    superseded_proposal_ids: superseded_ids,
+                })
+            }
+        }
+    }
+
+    /// Optimistic-locked in-place human correction of an active archived `PinnedFact` (`WO-164` §7.1).
+    ///
+    /// Preserves `fact_id`, checks `status = 'active' AND revision = expected_revision`,
+    /// scans secrets, allocates a new `content_seq`, bumps scope revision, validates the 4096 B
+    /// rendered budget, and automatically supersedes stale pending proposals on matching topic keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pinned_fact_checked(
+        &mut self,
+        fact_id: &str,
+        expected_revision: i64,
+        topic_key: Option<&str>,
+        fact_kind: FactKind,
+        content: &str,
+        now_ms: i64,
+    ) -> Result<ContextMutationResult, ContextMutationError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(ContextMutationError::InvalidProposal(
+                "必留事实内容不能为空".into(),
+            ));
+        }
+        if trimmed.len() > MAX_PROPOSAL_CONTENT_BYTES {
+            return Err(ContextMutationError::InvalidProposal(format!(
+                "必留事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
+            )));
+        }
+        ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
+            .map_err(|err| ContextMutationError::SecretDetected(err.to_string()))?;
+
+        let norm_topic_key = match topic_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(normalize_topic_key(raw)?),
+            None => None,
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(existing) = read_pinned_fact_in_conn(&tx, fact_id)? else {
+            return Err(ContextMutationError::NotFound(format!(
+                "pinned fact '{fact_id}' not found"
+            )));
+        };
+        if existing.status != FactStatus::Active {
+            return Err(ContextMutationError::InvalidProposal(
+                "仅生效中（active）的必留事实允许原地编辑，已撤销或已替换记录不可直接修改".into(),
+            ));
+        }
+        if existing.revision != expected_revision {
+            return Err(ContextMutationError::RevisionConflict(format!(
+                "该必留事实已被其他操作修改至 v{}（预期 v{}），请刷新后重试",
+                existing.revision, expected_revision
+            )));
+        }
+
+        // Check topic_key collision with another active fact in the same scope.
+        if let Some(ref new_key) = norm_topic_key
+            && let Some(other) = find_active_fact_by_topic_in_conn(
+                &tx,
+                existing.scope_kind,
+                existing.thread_id.as_deref(),
+                existing.project_id.as_deref(),
+                new_key,
+            )?
+            && other.fact_id != existing.fact_id
+        {
+            return Err(ContextMutationError::RevisionConflict(format!(
+                "同作用域下主题 '{}' 已存在另一条生效记录（{} · v{}），请改用不同主题键或先撤销冲突记录",
+                new_key, other.fact_id, other.revision
+            )));
+        }
+
+        let project_id = match existing.scope_kind {
+            FactScopeKind::Project => existing.project_id.clone().unwrap_or_default(),
+            FactScopeKind::Thread => {
+                let tid = existing.thread_id.as_deref().unwrap_or_default();
+                tx.query_row(
+                    "SELECT project_id FROM threads WHERE id = ?1",
+                    params![tid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_default()
+            }
+        };
+
+        let content_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            existing.thread_id.as_deref(),
+            "context.fact.edited_in_place",
+            &serde_json::json!({
+                "fact_id": fact_id,
+                "scope_kind": existing.scope_kind.code(),
+                "topic_key": norm_topic_key,
+                "revision": existing.revision + 1,
+            }),
+            now_ms,
+        )?;
+
+        let changed = tx.execute(
+            "UPDATE pinned_facts
+             SET content = ?1,
+                 byte_len = ?2,
+                 fact_kind = ?3,
+                 topic_key = ?4,
+                 revision = revision + 1,
+                 content_seq = ?5,
+                 updated_at_ms = ?6
+             WHERE fact_id = ?7
+               AND status = 'active'
+               AND revision = ?8",
+            params![
+                trimmed,
+                i64::try_from(trimmed.len()).unwrap_or(i64::MAX),
+                fact_kind.code(),
+                norm_topic_key.as_deref(),
+                content_seq,
+                now_ms,
+                fact_id,
+                expected_revision,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(ContextMutationError::RevisionConflict(
+                "必留事实在保存期间被并发修改，已取消写入".into(),
+            ));
+        }
+
+        match existing.scope_kind {
+            FactScopeKind::Thread => {
+                if let Some(ref tid) = existing.thread_id {
+                    ensure_thread_context_state_in_tx(&tx, tid, now_ms)?;
+                    tx.execute(
+                        "UPDATE thread_context_states
+                         SET thread_facts_revision = thread_facts_revision + 1,
+                             sidecar_synced_digest = NULL,
+                             delivery_status = 'pending',
+                             updated_at_ms = ?1
+                         WHERE thread_id = ?2",
+                        params![now_ms, tid],
+                    )?;
+                }
+            }
+            FactScopeKind::Project => {
+                if let Some(ref pid) = existing.project_id {
+                    ensure_project_context_profile_in_tx(&tx, pid, now_ms)?;
+                    tx.execute(
+                        "UPDATE project_context_profiles
+                         SET project_facts_revision = project_facts_revision + 1,
+                             updated_at_ms = ?1
+                         WHERE project_id = ?2",
+                        params![now_ms, pid],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_context_states
+                         SET sidecar_synced_digest = NULL,
+                             delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                             updated_at_ms = ?1
+                         WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+                        params![now_ms, pid],
+                    )?;
+                }
+            }
+        }
+
+        validate_pinned_fact_budget_in_tx(
+            &tx,
+            existing.scope_kind,
+            existing.thread_id.as_deref(),
+            existing.project_id.as_deref(),
+        )
+        .map_err(|err| match err {
+            StoreError::InvalidInput(msg) => ContextMutationError::BudgetExceeded(msg),
+            other => ContextMutationError::Store(other),
+        })?;
+
+        // Automatically supersede any earlier pending proposals on old or new topic_key.
+        let mut superseded_ids = Vec::new();
+        let mut affected_tids = Vec::new();
+        let mut keys_to_clear: Vec<&str> = Vec::new();
+        if let Some(ref old_k) = existing.topic_key {
+            keys_to_clear.push(old_k.as_str());
+        }
+        if let Some(ref new_k) = norm_topic_key
+            && !keys_to_clear.contains(&new_k.as_str())
+        {
+            keys_to_clear.push(new_k.as_str());
+        }
+        for key in keys_to_clear {
+            let (s_ids, a_tids) = supersede_pending_proposals_for_fact_scope_in_tx(
+                &tx,
+                existing.scope_kind,
+                existing.thread_id.as_deref(),
+                &project_id,
+                key,
+                None,
+                None,
+                now_ms,
+            )?;
+            superseded_ids.extend(s_ids);
+            for tid in a_tids {
+                if !affected_tids.contains(&tid) {
+                    affected_tids.push(tid);
+                }
+            }
+        }
+        if let Some(ref tid) = existing.thread_id
+            && !affected_tids.contains(tid)
+        {
+            affected_tids.push(tid.clone());
+        }
+
+        let updated_fact = read_pinned_fact_in_conn(&tx, fact_id)?;
+        tx.commit()?;
+
+        Ok(ContextMutationResult {
+            project_id,
+            affected_thread_ids: affected_tids,
+            resolved_fact: updated_fact,
+            resolved_guide: None,
+            superseded_proposal_ids: superseded_ids,
+        })
+    }
+
+    /// Optimistic-locked in-place human correction of an active `project_credential_guides` row
+    /// strictly by `(guide_id, expected_revision)` (`WO-164` §7.1).
+    ///
+    /// Preserves `guide_id` even when `alias` is renamed (preventing duplicate cards), runs secret
+    /// scanning, increments row `revision` + `guides_revision`, checks rendered 4096 B budget,
+    /// and supersedes stale pending credential proposals for old & new aliases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project_credential_guide_checked(
+        &mut self,
+        guide_id: &str,
+        expected_revision: i64,
+        alias: &str,
+        purpose: &str,
+        allowed_actions: &[String],
+        usage_hint: &str,
+        require_approval: bool,
+        now_ms: i64,
+    ) -> Result<ContextMutationResult, ContextMutationError> {
+        let (norm_alias, norm_purpose, norm_actions, norm_hint, eff_approval) =
+            normalize_credential_guide_fields(
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+                false,
+            )?;
+        let actions_json = serde_json::to_string(&norm_actions)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some((project_id, existing)) = read_credential_guide_by_id_in_conn(&tx, guide_id)?
+        else {
+            return Err(ContextMutationError::NotFound(format!(
+                "credential guide '{guide_id}' not found"
+            )));
+        };
+        if existing.revoked_at_ms.is_some() {
+            return Err(ContextMutationError::InvalidProposal(
+                "已撤销的凭证指引不可直接原地编辑".into(),
+            ));
+        }
+        if existing.revision != expected_revision {
+            return Err(ContextMutationError::RevisionConflict(format!(
+                "凭证指引 '{}' 已被修改至 v{}（预期 v{}），请刷新后重试",
+                existing.alias, existing.revision, expected_revision
+            )));
+        }
+
+        if norm_alias != existing.alias
+            && let Some(other) =
+                find_credential_guide_by_alias_in_conn(&tx, &project_id, &norm_alias)?
+            && other.guide_id != existing.guide_id
+        {
+            return Err(ContextMutationError::RevisionConflict(format!(
+                "凭证别名 '{}' 已被该项目内其他记录（{} · v{}）占用，请更换别名",
+                norm_alias, other.guide_id, other.revision
+            )));
+        }
+
+        ensure_project_context_profile_in_tx(&tx, &project_id, now_ms)?;
+        let content_seq = allocate_context_journal_seq_in_tx(
+            &tx,
+            None,
+            "context.credential_guide.edited_in_place",
+            &serde_json::json!({
+                "guide_id": guide_id,
+                "project_id": project_id,
+                "alias": norm_alias,
+                "revision": existing.revision + 1,
+            }),
+            now_ms,
+        )?;
+
+        let changed = tx.execute(
+            "UPDATE project_credential_guides
+             SET alias = ?1,
+                 purpose = ?2,
+                 allowed_actions_json = ?3,
+                 usage_hint = ?4,
+                 require_approval = ?5,
+                 revision = revision + 1,
+                 content_seq = ?6,
+                 updated_at_ms = ?7
+             WHERE guide_id = ?8
+               AND revoked_at_ms IS NULL
+               AND revision = ?9",
+            params![
+                norm_alias,
+                norm_purpose,
+                actions_json,
+                norm_hint,
+                if eff_approval { 1_i64 } else { 0_i64 },
+                content_seq,
+                now_ms,
+                guide_id,
+                expected_revision,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(ContextMutationError::RevisionConflict(
+                "凭证指引在保存期间被并发修改，已取消写入".into(),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE project_context_profiles
+             SET guides_revision = guides_revision + 1,
+                 updated_at_ms = ?1
+             WHERE project_id = ?2",
+            params![now_ms, &project_id],
+        )?;
+        tx.execute(
+            "UPDATE thread_context_states
+             SET sidecar_synced_digest = NULL,
+                 delivery_status = CASE WHEN delivery_status = 'synced' THEN 'pending' ELSE delivery_status END,
+                 updated_at_ms = ?1
+             WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?2)",
+            params![now_ms, &project_id],
+        )?;
+
+        validate_project_context_budget_in_tx(&tx, &project_id).map_err(|err| match err {
+            StoreError::InvalidInput(msg) => ContextMutationError::BudgetExceeded(msg),
+            other => ContextMutationError::Store(other),
+        })?;
+
+        let mut superseded_ids = Vec::new();
+        let mut affected_tids = Vec::new();
+        for alias_key in [&existing.alias, &norm_alias] {
+            let (s_ids, a_tids) = supersede_pending_proposals_for_credential_in_tx(
+                &tx,
+                &project_id,
+                alias_key,
+                None,
+                None,
+                now_ms,
+            )?;
+            superseded_ids.extend(s_ids);
+            for tid in a_tids {
+                if !affected_tids.contains(&tid) {
+                    affected_tids.push(tid);
+                }
+            }
+        }
+
+        let updated_guide = read_credential_guide_by_id_in_conn(&tx, guide_id)?.map(|(_, g)| g);
+        tx.commit()?;
+
+        Ok(ContextMutationResult {
+            project_id,
+            affected_thread_ids: affected_tids,
+            resolved_fact: None,
+            resolved_guide: updated_guide,
+            superseded_proposal_ids: superseded_ids,
+        })
+    }
+}
+
 fn list_pinned_facts_for_thread_in_conn(
     conn: &Connection,
     thread_id: &str,
@@ -3921,14 +5986,16 @@ fn list_pinned_facts_for_thread_in_conn(
     let sql = if active_only {
         "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
          FROM pinned_facts
          WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
          ORDER BY created_at_ms ASC, fact_id ASC"
     } else {
         "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
          FROM pinned_facts
          WHERE scope_kind = 'thread' AND thread_id = ?1
          ORDER BY created_at_ms ASC, fact_id ASC"
@@ -3950,14 +6017,16 @@ fn list_pinned_facts_for_project_in_conn(
     let sql = if active_only {
         "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
          FROM pinned_facts
          WHERE scope_kind = 'project' AND project_id = ?1 AND status = 'active'
          ORDER BY created_at_ms ASC, fact_id ASC"
     } else {
         "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
          FROM pinned_facts
          WHERE scope_kind = 'project' AND project_id = ?1
          ORDER BY created_at_ms ASC, fact_id ASC"
@@ -3977,12 +6046,14 @@ fn list_project_credential_guides_in_conn(
     include_revoked: bool,
 ) -> Result<Vec<CredentialGuideSummary>, StoreError> {
     let sql = if include_revoked {
-        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
+        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint,
+                require_approval, revision, content_seq, revoked_at_ms
          FROM project_credential_guides
          WHERE project_id = ?1
          ORDER BY revoked_at_ms IS NOT NULL ASC, alias ASC"
     } else {
-        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint, require_approval, revoked_at_ms
+        "SELECT guide_id, alias, purpose, allowed_actions_json, usage_hint,
+                require_approval, revision, content_seq, revoked_at_ms
          FROM project_credential_guides
          WHERE project_id = ?1 AND revoked_at_ms IS NULL
          ORDER BY alias ASC"
@@ -3998,7 +6069,9 @@ fn list_project_credential_guides_in_conn(
             allowed_actions,
             usage_hint: row.get(4)?,
             require_approval: row.get::<_, i64>(5)? != 0,
-            revoked_at_ms: row.get(6)?,
+            revision: row.get(6)?,
+            content_seq: row.get(7)?,
+            revoked_at_ms: row.get(8)?,
         })
     })?;
     let mut out = Vec::new();
@@ -4070,7 +6143,8 @@ pub(crate) fn inherit_pinned_facts_for_fork_in_tx(
         let mut stmt = tx.prepare(
             "SELECT fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                     content, byte_len, source_item_id, source_item_seq,
-                    status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                    status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                    topic_key, content_seq
              FROM pinned_facts
              WHERE scope_kind = 'thread'
                AND thread_id = ?1
@@ -4093,8 +6167,9 @@ pub(crate) fn inherit_pinned_facts_for_fork_in_tx(
             "INSERT INTO pinned_facts (
                 fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                 content, byte_len, source_item_id, source_item_seq,
-                status, superseded_by_fact_id, created_at_ms, updated_at_ms
-             ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9)",
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                topic_key, content_seq
+             ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9, ?10, ?11)",
             params![
                 new_fact_id,
                 target_thread_id,
@@ -4105,6 +6180,8 @@ pub(crate) fn inherit_pinned_facts_for_fork_in_tx(
                 f.source_item_id,
                 f.source_item_seq,
                 now_ms,
+                f.topic_key,
+                f.content_seq,
             ],
         )?;
         copied += 1;
@@ -4147,6 +6224,9 @@ pub(crate) fn compute_project_preflight_context_set_in_conn(
         thread_facts_revision: 0,
         project_facts_revision,
         project_profile_revision,
+        approval_rule_enabled: false,
+        approval_rule_version: 0,
+        approval_stop_notice: false,
         active_facts,
         revoked_fact_notices: Vec::new(),
         project_conventions_delta,
@@ -4158,6 +6238,46 @@ pub(crate) fn compute_project_preflight_context_set_in_conn(
     };
     set.recompute_digest();
     Ok(set)
+}
+
+fn validate_project_context_budget_in_tx(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<(), StoreError> {
+    let proj_eff = compute_project_preflight_context_set_in_conn(conn, project_id)?;
+    if let crate::context::FactBlockRenderOutcome::Overflow {
+        actual_bytes,
+        max_bytes,
+        over_by_bytes,
+    } = crate::context::render_dynamic_context_block(
+        &proj_eff,
+        crate::context::MAX_PINNED_FACTS_BYTES,
+    ) {
+        return Err(StoreError::InvalidInput(format!(
+            "项目级动态上下文渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分事实/凭证指引后重试"
+        )));
+    }
+    let mut stmt =
+        conn.prepare("SELECT id FROM threads WHERE project_id = ?1 AND archived_at_ms IS NULL")?;
+    let tids: Vec<String> = stmt
+        .query_map(params![project_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for tid in tids {
+        let eff = compute_effective_context_set_in_conn(conn, &tid, Vec::new())?;
+        if let crate::context::FactBlockRenderOutcome::Overflow {
+            actual_bytes,
+            max_bytes,
+            over_by_bytes,
+        } = crate::context::render_dynamic_context_block(
+            &eff,
+            crate::context::MAX_PINNED_FACTS_BYTES,
+        ) {
+            return Err(StoreError::InvalidInput(format!(
+                "项目级上下文更新将导致会话 '{tid}' 动态上下文超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分事实/凭证指引"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_pinned_fact_budget_in_tx(
@@ -4186,40 +6306,7 @@ fn validate_pinned_fact_budget_in_tx(
         }
         FactScopeKind::Project => {
             if let Some(pid) = project_id {
-                let proj_eff = compute_project_preflight_context_set_in_conn(conn, pid)?;
-                if let crate::context::FactBlockRenderOutcome::Overflow {
-                    actual_bytes,
-                    max_bytes,
-                    over_by_bytes,
-                } = crate::context::render_dynamic_context_block(
-                    &proj_eff,
-                    crate::context::MAX_PINNED_FACTS_BYTES,
-                ) {
-                    return Err(StoreError::InvalidInput(format!(
-                        "项目级必留事实渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分必留事实后重试"
-                    )));
-                }
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM threads WHERE project_id = ?1 AND archived_at_ms IS NULL",
-                )?;
-                let tids: Vec<String> = stmt
-                    .query_map(params![pid], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for tid in tids {
-                    let eff = compute_effective_context_set_in_conn(conn, &tid, Vec::new())?;
-                    if let crate::context::FactBlockRenderOutcome::Overflow {
-                        actual_bytes,
-                        max_bytes,
-                        over_by_bytes,
-                    } = crate::context::render_dynamic_context_block(
-                        &eff,
-                        crate::context::MAX_PINNED_FACTS_BYTES,
-                    ) {
-                        return Err(StoreError::InvalidInput(format!(
-                            "新增/更新项目级必留事实将导致会话 '{tid}' 必留事实块超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分事实"
-                        )));
-                    }
-                }
+                validate_project_context_budget_in_tx(conn, pid)?;
             }
         }
     }
@@ -4253,32 +6340,43 @@ pub(crate) fn compute_effective_context_set_in_conn(
         .and_then(|s| s.native_prefix_invalidated_reason.as_deref())
         == Some("project_deleted");
 
-    let mut active_facts = list_pinned_facts_for_project_in_conn(conn, &project_id, true)?;
-    active_facts.extend(list_pinned_facts_for_thread_in_conn(conn, thread_id, true)?);
+    let approval_rule_enabled = is_long_session_enabled_in_conn(conn, thread_id)?;
+    let approval_rule_version = if approval_rule_enabled {
+        CONTEXT_APPROVAL_RULE_VERSION
+    } else {
+        0
+    };
+    let approval_stop_notice =
+        !approval_rule_enabled && ctx_state.as_ref().is_some_and(|s| s.approval_stop_pending);
+
+    let all_project_facts = list_pinned_facts_for_project_in_conn(conn, &project_id, false)?;
+    let all_thread_facts = list_pinned_facts_for_thread_in_conn(conn, thread_id, false)?;
+    // WO-164 §5.8: Unified cross-scope timeline merge by `(content_seq, updated_at_ms, fact_id)`.
+    let active_facts = resolve_effective_facts(&all_project_facts, &all_thread_facts);
 
     let mut revoked_fact_notices = Vec::new();
-    for f in list_pinned_facts_for_project_in_conn(conn, &project_id, false)? {
+    for f in &all_project_facts {
         if f.status == FactStatus::Revoked {
             let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
                 s.delivered_project_facts_revision >= project_facts_revision
                     && s.delivery_status == ContextDeliveryStatus::Synced
             });
             revoked_fact_notices.push(RevokedFactNotice {
-                fact_id: f.fact_id,
+                fact_id: f.fact_id.clone(),
                 scope_kind: FactScopeKind::Project,
                 updated_at_ms: f.updated_at_ms,
                 already_confirmed,
             });
         }
     }
-    for f in list_pinned_facts_for_thread_in_conn(conn, thread_id, false)? {
+    for f in &all_thread_facts {
         if f.status == FactStatus::Revoked {
             let already_confirmed = ctx_state.as_ref().is_some_and(|s| {
                 s.delivered_facts_revision >= thread_facts_revision
                     && s.delivery_status == ContextDeliveryStatus::Synced
             });
             revoked_fact_notices.push(RevokedFactNotice {
-                fact_id: f.fact_id,
+                fact_id: f.fact_id.clone(),
                 scope_kind: FactScopeKind::Thread,
                 updated_at_ms: f.updated_at_ms,
                 already_confirmed,
@@ -4318,6 +6416,9 @@ pub(crate) fn compute_effective_context_set_in_conn(
         thread_facts_revision,
         project_facts_revision,
         project_profile_revision,
+        approval_rule_enabled,
+        approval_rule_version,
+        approval_stop_notice,
         active_facts,
         revoked_fact_notices,
         project_conventions_delta,

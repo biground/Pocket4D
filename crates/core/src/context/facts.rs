@@ -9,8 +9,13 @@
 //!   an otherwise-fitting active set over `max_bytes`, revocation notices automatically compact to
 //!   `[已撤销: id1, id2]` or evict oldest already-confirmed notices.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::context::proposals::{
+    CONTEXT_APPROVAL_FIXED_RULE_TEXT, CONTEXT_APPROVAL_STOP_NOTICE_TEXT,
+};
 use crate::peer::sha256_hex;
 
 /// Ownership scope of a durable pinned fact.
@@ -115,6 +120,10 @@ pub struct PinnedFact {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+    #[serde(default)]
+    pub content_seq: i64,
     pub revision: i64,
     pub fact_kind: FactKind,
     pub content: String,
@@ -143,6 +152,10 @@ pub struct RevokedFactNotice {
     pub already_confirmed: bool,
 }
 
+fn default_guide_revision() -> i64 {
+    1
+}
+
 /// Metadata-only credential usage guide projected dynamically (NEVER carries plaintext secret values).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialGuideSummary {
@@ -154,6 +167,10 @@ pub struct CredentialGuideSummary {
     #[serde(default)]
     pub usage_hint: String,
     pub require_approval: bool,
+    #[serde(default = "default_guide_revision")]
+    pub revision: i64,
+    #[serde(default)]
+    pub content_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at_ms: Option<i64>,
 }
@@ -166,6 +183,15 @@ pub struct EffectiveContextSet {
     pub thread_facts_revision: i64,
     pub project_facts_revision: i64,
     pub project_profile_revision: i64,
+    /// Host-generated fixed approval rule active iff long-session optimization is enabled (`WO-164`).
+    #[serde(default)]
+    pub approval_rule_enabled: bool,
+    /// Monotonic version of the active fixed approval rule (`0` when disabled).
+    #[serde(default)]
+    pub approval_rule_version: i64,
+    /// One-shot stop notice emitted once after disabling long-session optimization (`WO-164`).
+    #[serde(default)]
+    pub approval_stop_notice: bool,
     pub active_facts: Vec<PinnedFact>,
     #[serde(default)]
     pub revoked_fact_notices: Vec<RevokedFactNotice>,
@@ -185,6 +211,88 @@ pub struct EffectiveContextSet {
     pub effective_digest: String,
 }
 
+/// Cross-scope timeline merge for a single thread's visible project + thread facts (`WO-164` §5.8).
+///
+/// Guarantees:
+/// - For any non-empty `topic_key`, project and thread facts compete strictly by their monotonic
+///   journal timeline order `(content_seq, updated_at_ms, fact_id)` — at most ONE authoritative
+///   version enters `active_facts`.
+/// - `FactStatus::Revoked` rows participate as tombstones at their preserved `content_seq` so
+///   revoking a newer override never resurrects an older contradictory fact from the other scope,
+///   and revoking an already-shadowed older fact never clobbers a newer override.
+/// - `FactStatus::Superseded` rows are ignored (replaced within their own scope).
+/// - Legacy v23 facts with `topic_key == None` are retained independently when `Active`.
+pub fn resolve_effective_facts(
+    all_project_facts: &[PinnedFact],
+    all_thread_facts: &[PinnedFact],
+) -> Vec<PinnedFact> {
+    let mut legacy_project: Vec<PinnedFact> = Vec::new();
+    let mut legacy_thread: Vec<PinnedFact> = Vec::new();
+    let mut latest_by_topic: BTreeMap<String, &PinnedFact> = BTreeMap::new();
+
+    for fact in all_project_facts.iter().chain(all_thread_facts.iter()) {
+        if fact.status == FactStatus::Superseded {
+            continue;
+        }
+        match fact
+            .topic_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            None => {
+                if fact.status == FactStatus::Active {
+                    match fact.scope_kind {
+                        FactScopeKind::Project => legacy_project.push(fact.clone()),
+                        FactScopeKind::Thread => legacy_thread.push(fact.clone()),
+                    }
+                }
+            }
+            Some(topic_key) => {
+                let candidate_order = (fact.content_seq, fact.updated_at_ms, fact.fact_id.as_str());
+                match latest_by_topic.get(topic_key) {
+                    Some(existing) => {
+                        let existing_order = (
+                            existing.content_seq,
+                            existing.updated_at_ms,
+                            existing.fact_id.as_str(),
+                        );
+                        if candidate_order > existing_order {
+                            latest_by_topic.insert(topic_key.to_string(), fact);
+                        }
+                    }
+                    None => {
+                        latest_by_topic.insert(topic_key.to_string(), fact);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut project_winners = legacy_project;
+    let mut thread_winners = legacy_thread;
+    for winner in latest_by_topic.into_values() {
+        if winner.status == FactStatus::Active {
+            match winner.scope_kind {
+                FactScopeKind::Project => project_winners.push(winner.clone()),
+                FactScopeKind::Thread => thread_winners.push(winner.clone()),
+            }
+        }
+    }
+    project_winners.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.fact_id.cmp(&b.fact_id))
+    });
+    thread_winners.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.fact_id.cmp(&b.fact_id))
+    });
+    project_winners.extend(thread_winners);
+    project_winners
+}
+
 impl EffectiveContextSet {
     /// Recomputes and populates `effective_digest` deterministically from all canonical fields.
     pub fn recompute_digest(&mut self) {
@@ -195,10 +303,30 @@ impl EffectiveContextSet {
             thread_facts_revision: i64,
             project_facts_revision: i64,
             project_profile_revision: i64,
-            active_facts: Vec<(&'a str, &'static str, i64, &'static str, &'a str)>,
+            approval_rule_enabled: bool,
+            approval_rule_version: i64,
+            approval_stop_notice: bool,
+            active_facts: Vec<(
+                &'a str,
+                &'static str,
+                Option<&'a str>,
+                i64,
+                i64,
+                &'static str,
+                &'a str,
+            )>,
             revoked_ids: Vec<&'a str>,
             project_conventions_delta: Option<&'a str>,
-            credential_guides: Vec<(&'a str, &'a str, &'a [String], &'a str, bool, Option<i64>)>,
+            credential_guides: Vec<(
+                &'a str,
+                &'a str,
+                &'a [String],
+                &'a str,
+                bool,
+                i64,
+                i64,
+                Option<i64>,
+            )>,
             worktree_forbid_delta: &'a [String],
             project_deleted_notice: bool,
             revoked_all: bool,
@@ -210,6 +338,9 @@ impl EffectiveContextSet {
             thread_facts_revision: self.thread_facts_revision,
             project_facts_revision: self.project_facts_revision,
             project_profile_revision: self.project_profile_revision,
+            approval_rule_enabled: self.approval_rule_enabled,
+            approval_rule_version: self.approval_rule_version,
+            approval_stop_notice: self.approval_stop_notice,
             active_facts: self
                 .active_facts
                 .iter()
@@ -217,6 +348,8 @@ impl EffectiveContextSet {
                     (
                         f.fact_id.as_str(),
                         f.scope_kind.code(),
+                        f.topic_key.as_deref(),
+                        f.content_seq,
                         f.revision,
                         f.fact_kind.code(),
                         f.content.as_str(),
@@ -239,6 +372,8 @@ impl EffectiveContextSet {
                         g.allowed_actions.as_slice(),
                         g.usage_hint.as_str(),
                         g.require_approval,
+                        g.revision,
+                        g.content_seq,
                         g.revoked_at_ms,
                     )
                 })
@@ -255,10 +390,12 @@ impl EffectiveContextSet {
         self.active_facts.iter().map(|f| f.fact_id.clone()).collect()
     }
 
-    /// Returns `true` when there is any active fact, policy delta, guide, or invalidation notice
-    /// that must be communicated to the model.
+    /// Returns `true` when there is any active fact, fixed approval rule, policy delta, guide,
+    /// or invalidation notice that must be communicated to the model.
     pub fn has_renderable_content(&self) -> bool {
-        !self.active_facts.is_empty()
+        self.approval_rule_enabled
+            || self.approval_stop_notice
+            || !self.active_facts.is_empty()
             || !self.revoked_fact_notices.is_empty()
             || self.revoked_all
             || self.project_deleted_notice
@@ -296,6 +433,14 @@ fn render_body(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
 
+    // 1. Host fixed approval rule (or one-shot disable notice) — highest priority (`WO-164` §4.3).
+    if set.approval_rule_enabled {
+        parts.push(CONTEXT_APPROVAL_FIXED_RULE_TEXT.to_string());
+    } else if set.approval_stop_notice {
+        parts.push(CONTEXT_APPROVAL_STOP_NOTICE_TEXT.to_string());
+    }
+
+    // 2. Project invalidation, conventions delta, and worktree policy delta.
     if set.project_deleted_notice {
         parts.push("[项目已移除，原项目约定与凭据指引已失效]".to_string());
     }
@@ -316,6 +461,7 @@ fn render_body(
         ));
     }
 
+    // 3. Current metadata-only credential usage guides.
     let active_guides: Vec<&CredentialGuideSummary> = set
         .credential_guides
         .iter()
@@ -346,8 +492,8 @@ fn render_body(
                 format!("；用法: {}", g.usage_hint.trim())
             };
             lines.push(format!(
-                "- [{}] {}（{}）{}{}",
-                g.alias, g.purpose, approval, actions, hint
+                "- [{}|v{}] {}（{}）{}{}",
+                g.alias, g.revision, g.purpose, approval, actions, hint
             ));
         }
         if !revoked_guides.is_empty() {
@@ -357,28 +503,48 @@ fn render_body(
         parts.push(lines.join("\n"));
     }
 
+    // 4. Merged authoritative active pinned facts (`WO-164` §5.8).
     if !set.active_facts.is_empty() {
         let mut lines = Vec::with_capacity(set.active_facts.len() + 1);
-        lines.push("### 必留事实（请严格遵守，不可遗忘）".to_string());
+        lines.push(
+            "### 必留事实（当前有效最新版本，同主题以本次为准，历史冲突不再适用）".to_string(),
+        );
         for fact in &set.active_facts {
             let scope = match fact.scope_kind {
                 FactScopeKind::Project => "项目",
                 FactScopeKind::Thread => "会话",
             };
-            lines.push(format!(
-                "- [{}|{}|{}|v{}] {}",
-                fact.fact_id,
-                scope,
-                fact.fact_kind.short_label(),
-                fact.revision,
-                fact.content
-            ));
+            if let Some(topic) = fact
+                .topic_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                lines.push(format!(
+                    "- [{} | {} | {} | v{}] {}",
+                    topic,
+                    scope,
+                    fact.fact_kind.short_label(),
+                    fact.revision,
+                    fact.content
+                ));
+            } else {
+                lines.push(format!(
+                    "- [{}|{}|{}|v{}] {}",
+                    fact.fact_id,
+                    scope,
+                    fact.fact_kind.short_label(),
+                    fact.revision,
+                    fact.content
+                ));
+            }
         }
         parts.push(lines.join("\n"));
     } else if set.revoked_all {
         parts.push("[必留事实已清空：此前钉住的必留事实均已撤销，不再约束本轮]".to_string());
     }
 
+    // 5. Revocation notices.
     match revoked_mode {
         RevokedRenderMode::Full(notices) if !notices.is_empty() => {
             let ids: Vec<&str> = notices.iter().map(|n| n.fact_id.as_str()).collect();

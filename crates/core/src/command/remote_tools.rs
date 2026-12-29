@@ -35,6 +35,7 @@ impl CoreWorker {
             | SessionControlCommand::ThreadWatches
             | SessionControlCommand::BriefRead
             | SessionControlCommand::ReviewSubmitVerdict
+            | SessionControlCommand::ContextPropose
             | SessionControlCommand::ScheduleTrigger
             | SessionControlCommand::ScheduleCreate
             | SessionControlCommand::ScheduleUpdate

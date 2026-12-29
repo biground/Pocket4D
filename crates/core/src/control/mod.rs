@@ -67,6 +67,7 @@ pub enum SessionControlCommand {
     ThreadWatches,
     BriefRead,
     ReviewSubmitVerdict,
+    ContextPropose,
     ScheduleTrigger,
     ScheduleCreate,
     ScheduleUpdate,

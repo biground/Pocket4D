@@ -19,11 +19,12 @@ pub mod search;
 
 pub use context::{
     AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
-    ContextDeliveryStatus, ContextObservabilityMode, CreateVerificationBaselineParams,
-    DelegationBriefRecord, DelegationVerificationRecord, FactDeliveryReceiptRecord,
-    FactReceiptState, FinalizeVerificationParams, PiCompactionReconcileOutcome,
-    ProjectContextProfileRecord, ReceiptConfirmOutcome, StageFactReceiptParams,
-    SubmitCandidateVerdictParams, ThreadContextStateRecord,
+    ContextDeliveryStatus, ContextMutationError, ContextMutationResult, ContextObservabilityMode,
+    CreateVerificationBaselineParams, DelegationBriefRecord, DelegationVerificationRecord,
+    FactDeliveryReceiptRecord, FactReceiptState, FinalizeVerificationParams,
+    PiCompactionReconcileOutcome, ProjectContextProfileRecord, ProposeContextOutcome,
+    ProposeContextParams, ReceiptConfirmOutcome, ResolveContextProposalParams,
+    StageFactReceiptParams, SubmitCandidateVerdictParams, ThreadContextStateRecord,
 };
 
 pub use handoff::{

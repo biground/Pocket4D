@@ -55,7 +55,8 @@ fn seed_v22_db_on_disk(db_path: &std::path::Path, now_ms: i64) {
     // so we have an authentic v22 DB layout with all v1..v22 tables & columns.
     crate::store::schema::migrate(&mut conn, now_ms).expect("bootstrap base schema");
     conn.execute_batch(
-        "DROP TABLE IF EXISTS delegation_verifications;
+        "DROP TABLE IF EXISTS context_proposals;
+         DROP TABLE IF EXISTS delegation_verifications;
          DROP TABLE IF EXISTS delegation_briefs;
          DROP TABLE IF EXISTS project_credential_guides;
          DROP TABLE IF EXISTS project_context_profiles;
@@ -103,22 +104,24 @@ fn wo160_schema_v23_migration_concurrency_batch_backup_and_legacy_isolation() {
     let root = unique_temp_dir("t01-schema-v23");
     let now = unix_epoch_ms();
 
-    // 1. Brand-new empty DB initializes directly to v23 with NO pre-v23 backup files created.
+    let pre_backup_marker = format!(".pre-v{CURRENT_SCHEMA_VERSION}.");
+
+    // 1. Brand-new empty DB initializes directly to current schema with NO pre-migration backup files created.
     let fresh_dir = root.join("fresh");
     let fresh_db_path = fresh_dir.join("workbench.db");
     {
         let db = WorkbenchDb::open(&fresh_db_path).expect("open brand-new empty DB");
         assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 23);
+        assert!(CURRENT_SCHEMA_VERSION >= 23);
     }
     let fresh_backups: Vec<_> = std::fs::read_dir(&fresh_dir)
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".pre-v23."))
+        .filter(|e| e.file_name().to_string_lossy().contains(&pre_backup_marker))
         .collect();
     assert!(
         fresh_backups.is_empty(),
-        "brand-new empty DB must skip legacy pre-v23 backup, found: {fresh_backups:?}"
+        "brand-new empty DB must skip legacy pre-migration backup, found: {fresh_backups:?}"
     );
 
     // 2. Legacy v22 desktop running (`schedule-endpoint.json` with alive PID & missing schema_version)
@@ -183,7 +186,7 @@ fn wo160_schema_v23_migration_concurrency_batch_backup_and_legacy_isolation() {
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".pre-v23.") && name.ends_with(".bak"))
+        .filter(|name| name.contains(&pre_backup_marker) && name.ends_with(".bak"))
         .collect();
     assert_eq!(
         bak_files.len(),
@@ -254,7 +257,7 @@ fn wo160_schema_v23_migration_concurrency_batch_backup_and_legacy_isolation() {
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".pre-v23.") && name.ends_with(".bak"))
+        .filter(|name| name.contains(&pre_backup_marker) && name.ends_with(".bak"))
         .collect();
     assert_eq!(
         bak_files_after.len(),
@@ -262,24 +265,25 @@ fn wo160_schema_v23_migration_concurrency_batch_backup_and_legacy_isolation() {
         "second upgrade batch must create a distinct backup file, got: {bak_files_after:?}"
     );
 
-    // 5. Forward version guard: v24 database is rejected with SQLITE_MISMATCH on open & open_readonly.
-    let future_db_path = root.join("future-v24.db");
+    // 5. Forward version guard: future database (CURRENT_SCHEMA_VERSION + 1) is rejected on open & open_readonly.
+    let future_ver = CURRENT_SCHEMA_VERSION + 1;
+    let future_db_path = root.join(format!("future-v{future_ver}.db"));
     {
         let db = WorkbenchDb::open(&future_db_path).unwrap();
         db.conn()
             .execute(
-                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (24, '024_future', ?1)",
-                params![now],
+                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+                params![future_ver, format!("{future_ver:03}_future"), now],
             )
             .unwrap();
     }
     assert!(
         WorkbenchDb::open(&future_db_path).is_err(),
-        "v23 binary must reject v24 database on open"
+        "binary must reject future v{future_ver} database on open"
     );
     assert!(
         WorkbenchDb::open_readonly(&future_db_path).is_err(),
-        "v23 binary must reject v24 database on open_readonly"
+        "binary must reject future v{future_ver} database on open_readonly"
     );
 
     // 6. Control pipe bidirectional schema version negotiation (HTTP 426 on missing/mismatched version).

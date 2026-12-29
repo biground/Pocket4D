@@ -1816,6 +1816,9 @@ impl CoreWorker {
                 );
                 session_reply_from_dynamic_tool_response(resp)
             }
+            SessionControlCommand::ContextPropose => {
+                self.handle_context_propose(&caller, arguments, now)
+            }
             SessionControlCommand::ThreadStatus => {
                 if let Some(target_tid) = local_target.as_deref() {
                     let Some(meta) = self.db.get_thread_metadata(target_tid, now).ok().flatten()

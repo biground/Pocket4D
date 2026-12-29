@@ -339,6 +339,23 @@ impl CoreWorker {
             } else {
                 self.handle_thread_watch_tool(&caller, &req.arguments, now)
             }
+        } else if req.tool.trim() == "context_propose" {
+            if role == CodexClientRole::ReadOnlyReview {
+                CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "readonly_review_tool_forbidden",
+                    "message": "只读验收会话禁止调用 context_propose",
+                    "caller_thread_id": caller.thread_id,
+                }))
+            } else {
+                let reply = self.handle_context_propose(&caller, &req.arguments, now);
+                if reply.ok {
+                    CodexDynamicToolCallResponse::ok_json(&reply.body)
+                } else {
+                    CodexDynamicToolCallResponse::err_json(&reply.body)
+                }
+            }
         } else {
             let base = crate::delegation::tools::execute_dynamic_tool_call_with_review_binding(
                 &mut self.db,

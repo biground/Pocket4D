@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::context::{
     AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL, AGY_FIRST_TURN_BOOTSTRAP_WITH_SKILL,
-    CONTEXT_TEMPLATE_VERSION, EnvelopeMeta, FactBlockRenderOutcome, FrozenPrefixInput,
-    FrozenPrefixRecord, MAX_PINNED_FACTS_BYTES, PI_SIDECAR_SCHEMA_VERSION, PiContextSidecarPayload,
+    CONTEXT_TEMPLATE_VERSION, ContextProposalPayload, EnvelopeMeta, FactBlockRenderOutcome,
+    FactKind, FactScopeKind, FrozenPrefixInput, FrozenPrefixRecord, MAX_PINNED_FACTS_BYTES,
+    MAX_PROPOSAL_REQUEST_BYTES, PI_SIDECAR_SCHEMA_VERSION, PiContextSidecarPayload,
     compute_canonical_prefix, default_managed_skill_root, ensure_managed_delegation_skill,
     ensure_managed_pi_guard_extension, invalidate_pi_sidecar_before_tx, materialize_pi_prefix_file,
     publish_pi_sidecar_after_tx, read_pi_sidecar, render_dynamic_context_block, sidecar_path_for,
@@ -22,8 +23,8 @@ use crate::model::{
 use crate::peer::sha256_hex;
 use crate::store::{
     ConfirmFactReceiptParams, ContextDeliveryStatus, ContextObservabilityMode,
-    DelegationVerificationRecord, FactDeliveryReceiptRecord, ReceiptConfirmOutcome,
-    StageFactReceiptParams,
+    DelegationVerificationRecord, FactDeliveryReceiptRecord, ProposeContextOutcome,
+    ProposeContextParams, ReceiptConfirmOutcome, StageFactReceiptParams,
 };
 
 use super::*;
@@ -1684,6 +1685,375 @@ impl CoreWorker {
             if rec.clears_relay_excerpt {
                 let _ = self.db.clear_pending_relay_excerpt(thread_id, now);
             }
+            if let Ok(snap) = self.build_thread_context_inspector_snapshot(thread_id, now) {
+                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+            }
+        }
+    }
+
+    /// Unified Core handler for model-submitted context proposals across both `p4d-cli context
+    /// propose` (Pi / Agy) and Codex `context_propose` dynamic tool (`WO-164` §6.2).
+    pub(super) fn handle_context_propose(
+        &mut self,
+        caller: &VerifiedToolCaller,
+        arguments: &serde_json::Value,
+        now: i64,
+    ) -> SessionToolReply {
+        let approx_bytes = serde_json::to_vec(arguments).map_or(usize::MAX, |b| b.len());
+        if approx_bytes > MAX_PROPOSAL_REQUEST_BYTES {
+            return SessionToolReply::err(
+                413,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 413,
+                    "error": "proposal_too_large",
+                    "message": format!(
+                        "提议请求体超出 {} B 上限（当前 {} B）",
+                        MAX_PROPOSAL_REQUEST_BYTES, approx_bytes
+                    ),
+                    "caller_thread_id": caller.thread_id,
+                }),
+            );
+        }
+
+        let Some(obj) = arguments.as_object() else {
+            return SessionToolReply::err(
+                400,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "invalid_proposal",
+                    "message": "提议参数必须为 JSON 对象",
+                    "caller_thread_id": caller.thread_id,
+                }),
+            );
+        };
+
+        let request_id = obj
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(request_id) = request_id else {
+            return SessionToolReply::err(
+                400,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "invalid_proposal",
+                    "message": "缺少非空字符串字段 'request_id'",
+                    "caller_thread_id": caller.thread_id,
+                }),
+            );
+        };
+
+        let kind_raw = obj
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+
+        let source_item_id = obj
+            .get("source_item_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source_item_seq = obj
+            .get("source_item_seq")
+            .and_then(serde_json::Value::as_i64);
+
+        let payload = match kind_raw {
+            "fact" => {
+                let Some(topic_key) = obj
+                    .get("topic_key")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_proposal",
+                            "message": "fact 提议缺少字符串字段 'topic_key'",
+                            "caller_thread_id": caller.thread_id,
+                        }),
+                    );
+                };
+                let Some(content) = obj
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_proposal",
+                            "message": "fact 提议缺少字符串字段 'content'",
+                            "caller_thread_id": caller.thread_id,
+                        }),
+                    );
+                };
+                let suggested_scope = match obj
+                    .get("scope")
+                    .or_else(|| obj.get("suggested_scope"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    None => FactScopeKind::Thread,
+                    Some(raw) => match FactScopeKind::from_code(raw) {
+                        Some(s) => s,
+                        None => {
+                            return SessionToolReply::err(
+                                400,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "status_code": 400,
+                                    "error": "invalid_proposal",
+                                    "message": format!("不支持的 scope '{raw}'（仅允许 thread 或 project）"),
+                                    "caller_thread_id": caller.thread_id,
+                                }),
+                            );
+                        }
+                    },
+                };
+                let fact_kind = match obj
+                    .get("fact_kind")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    None => FactKind::TaskConstraint,
+                    Some(raw) => match FactKind::from_code(raw) {
+                        Some(k) => k,
+                        None => {
+                            return SessionToolReply::err(
+                                400,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "status_code": 400,
+                                    "error": "invalid_proposal",
+                                    "message": format!(
+                                        "不支持的 fact_kind '{raw}'（允许 user_verbatim / task_constraint / acceptance_criteria / progress_checkpoint）"
+                                    ),
+                                    "caller_thread_id": caller.thread_id,
+                                }),
+                            );
+                        }
+                    },
+                };
+                ContextProposalPayload::Fact {
+                    topic_key,
+                    fact_kind,
+                    content,
+                    suggested_scope,
+                }
+            }
+            "credential_guide" => {
+                if let Some(raw_scope) = obj
+                    .get("scope")
+                    .or_else(|| obj.get("suggested_scope"))
+                    .and_then(serde_json::Value::as_str)
+                    && !raw_scope.trim().eq_ignore_ascii_case("project")
+                {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_proposal",
+                            "message": "credential_guide 提议作用域固定为 project，禁止指定为 thread",
+                            "caller_thread_id": caller.thread_id,
+                        }),
+                    );
+                }
+                let Some(alias) = obj
+                    .get("alias")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_proposal",
+                            "message": "credential_guide 提议缺少字符串字段 'alias'",
+                            "caller_thread_id": caller.thread_id,
+                        }),
+                    );
+                };
+                let Some(purpose) = obj
+                    .get("purpose")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_proposal",
+                            "message": "credential_guide 提议缺少字符串字段 'purpose'",
+                            "caller_thread_id": caller.thread_id,
+                        }),
+                    );
+                };
+                let allowed_actions = match obj.get("allowed_actions") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return SessionToolReply::err(
+                                    400,
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "status_code": 400,
+                                        "error": "invalid_proposal",
+                                        "message": "allowed_actions 数组元素必须均为字符串",
+                                        "caller_thread_id": caller.thread_id,
+                                    }),
+                                );
+                            };
+                            out.push(s.to_string());
+                        }
+                        out
+                    }
+                    Some(_) => {
+                        return SessionToolReply::err(
+                            400,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 400,
+                                "error": "invalid_proposal",
+                                "message": "allowed_actions 必须为字符串数组",
+                                "caller_thread_id": caller.thread_id,
+                            }),
+                        );
+                    }
+                };
+                let usage_hint = obj
+                    .get("usage_hint")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                ContextProposalPayload::CredentialGuide {
+                    alias,
+                    purpose,
+                    allowed_actions,
+                    usage_hint,
+                    // Model proposals always default to require_approval = true (`WO-164` §6.1).
+                    require_approval: true,
+                }
+            }
+            other => {
+                return SessionToolReply::err(
+                    400,
+                    serde_json::json!({
+                        "ok": false,
+                        "status_code": 400,
+                        "error": "invalid_proposal",
+                        "message": format!(
+                            "不支持的 kind '{other}'（仅允许 'fact' 或 'credential_guide'）"
+                        ),
+                        "caller_thread_id": caller.thread_id,
+                    }),
+                );
+            }
+        };
+
+        // Fast fail-closed opt-in check matching `CoreWorker::is_long_session_enabled_for_thread`.
+        if !self.is_long_session_enabled_for_thread(&caller.thread_id) {
+            return SessionToolReply::err(
+                403,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 403,
+                    "error": "context_optimization_disabled",
+                    "message": "当前会话未开启「超长会话优化」，已拒绝提交保留建议",
+                    "caller_thread_id": caller.thread_id,
+                }),
+            );
+        }
+
+        match self.db.propose_context(
+            ProposeContextParams {
+                thread_id: caller.thread_id.clone(),
+                project_id: caller.workspace_id.clone(),
+                request_id,
+                payload,
+                source_item_id,
+                source_item_seq,
+            },
+            now,
+        ) {
+            Ok(ProposeContextOutcome::Pending {
+                proposal,
+                superseded_count,
+                affected_thread_ids,
+            }) => {
+                for tid in &affected_thread_ids {
+                    if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                        self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                    }
+                }
+                SessionToolReply::ok(serde_json::json!({
+                    "ok": true,
+                    "status": "pending",
+                    "proposal_id": proposal.proposal_id,
+                    "proposal_seq": proposal.proposal_seq,
+                    "superseded_count": superseded_count,
+                    "requires_human_approval": true,
+                }))
+            }
+            Ok(ProposeContextOutcome::Duplicate {
+                proposal_id,
+                proposal_seq,
+                status,
+            }) => SessionToolReply::ok(serde_json::json!({
+                "ok": true,
+                "status": "duplicate",
+                "proposal_id": proposal_id,
+                "proposal_seq": proposal_seq,
+                "proposal_status": status.code(),
+                "requires_human_approval": status == crate::context::ContextProposalStatus::Pending,
+            })),
+            Ok(ProposeContextOutcome::AlreadyActive {
+                superseded_count,
+                affected_thread_ids,
+            }) => {
+                for tid in &affected_thread_ids {
+                    if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                        self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                    }
+                }
+                SessionToolReply::ok(serde_json::json!({
+                    "ok": true,
+                    "status": "already_active",
+                    "superseded_count": superseded_count,
+                    "requires_human_approval": false,
+                }))
+            }
+            Ok(ProposeContextOutcome::Suppressed { reason }) => SessionToolReply::ok(
+                serde_json::json!({
+                    "ok": true,
+                    "status": "suppressed",
+                    "reason": reason,
+                    "requires_human_approval": false,
+                }),
+            ),
+            Err(err) => SessionToolReply::err(
+                err.status_code(),
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": err.status_code(),
+                    "error": err.error_code(),
+                    "message": err.to_string(),
+                    "caller_thread_id": caller.thread_id,
+                }),
+            ),
         }
     }
 

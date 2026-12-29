@@ -1001,10 +1001,11 @@ impl WorkbenchDb {
                         resume_tid,
                     ],
                 )?;
-                // WO-160 (P1-05): Synchronize latest active thread-scoped pinned facts and
-                // revocations from current chain head (`source_thread_id`) into `resume_tid`
-                // inside this transaction while preserving `resume_tid`'s existing native SID,
-                // `native_epoch`, `agy_billing_provenance`, and `capability_profile`.
+                // WO-160 (P1-05) & WO-164 (§2 Gap #2): Synchronize latest active thread-scoped
+                // pinned facts and revocations from current chain head (`source_thread_id`) into
+                // `resume_tid` inside this transaction, matching by `topic_key` (when set) or
+                // `(fact_kind, content)` (for legacy rows), and preserving `revision`, `topic_key`,
+                // and `content_seq` without resetting revision to 1.
                 tx.execute(
                     "INSERT OR IGNORE INTO thread_context_states (
                         thread_id, native_epoch, compaction_generation,
@@ -1014,9 +1015,20 @@ impl WorkbenchDb {
                      ) VALUES (?1, 1, 0, 0, 0, 0, 0, 'pending', ?2)",
                     params![resume_tid, now_ms],
                 )?;
-                let source_active_facts: Vec<(String, String, i64, Option<String>, Option<i64>)> = {
+                #[allow(clippy::type_complexity)]
+                let source_active_facts: Vec<(
+                    String,
+                    String,
+                    i64,
+                    Option<String>,
+                    Option<i64>,
+                    i64,
+                    Option<String>,
+                    i64,
+                )> = {
                     let mut stmt = tx.prepare(
-                        "SELECT fact_kind, content, byte_len, source_item_id, source_item_seq
+                        "SELECT fact_kind, content, byte_len, source_item_id, source_item_seq,
+                                revision, topic_key, content_seq
                          FROM pinned_facts
                          WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'
                          ORDER BY created_at_ms ASC, fact_id ASC",
@@ -1028,13 +1040,24 @@ impl WorkbenchDb {
                             row.get::<_, i64>(2)?,
                             row.get::<_, Option<String>>(3)?,
                             row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, i64>(7)?,
                         ))
                     })?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
-                let resume_active_facts: Vec<(String, String, String)> = {
+                #[allow(clippy::type_complexity)]
+                let resume_active_facts: Vec<(
+                    String,
+                    String,
+                    String,
+                    i64,
+                    Option<String>,
+                    i64,
+                )> = {
                     let mut stmt = tx.prepare(
-                        "SELECT fact_id, fact_kind, content
+                        "SELECT fact_id, fact_kind, content, revision, topic_key, content_seq
                          FROM pinned_facts
                          WHERE scope_kind = 'thread' AND thread_id = ?1 AND status = 'active'",
                     )?;
@@ -1043,48 +1066,84 @@ impl WorkbenchDb {
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)?,
                         ))
                     })?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
-                let source_keys: std::collections::HashSet<(String, String)> = source_active_facts
+                let source_exact: std::collections::HashSet<(
+                    Option<String>,
+                    String,
+                    String,
+                    i64,
+                    i64,
+                )> = source_active_facts
                     .iter()
-                    .map(|(k, c, _, _, _)| (k.clone(), c.clone()))
+                    .map(|(k, c, _, _, _, rev, tk, cseq)| {
+                        (tk.clone(), k.clone(), c.clone(), *rev, *cseq)
+                    })
                     .collect();
-                let mut resume_keys: std::collections::HashSet<(String, String)> =
-                    std::collections::HashSet::new();
+                let source_topics: std::collections::HashSet<String> = source_active_facts
+                    .iter()
+                    .filter_map(|(_, _, _, _, _, _, tk, _)| tk.clone())
+                    .collect();
+                let mut resume_exact: std::collections::HashSet<(
+                    Option<String>,
+                    String,
+                    String,
+                    i64,
+                    i64,
+                )> = std::collections::HashSet::new();
                 let mut synced_fact_changes = 0usize;
-                for (fact_id, kind, content) in resume_active_facts {
-                    if source_keys.contains(&(kind.clone(), content.clone())) {
-                        resume_keys.insert((kind, content));
+                for (fact_id, kind, content, rev, tk, cseq) in resume_active_facts {
+                    let key = (tk.clone(), kind, content, rev, cseq);
+                    if source_exact.contains(&key) {
+                        resume_exact.insert(key);
                     } else {
+                        let next_status = if tk
+                            .as_deref()
+                            .is_some_and(|t| source_topics.contains(t))
+                        {
+                            "superseded"
+                        } else {
+                            "revoked"
+                        };
                         tx.execute(
                             "UPDATE pinned_facts
-                             SET status = 'revoked', updated_at_ms = ?1
-                             WHERE fact_id = ?2 AND status = 'active'",
-                            params![now_ms, fact_id],
+                             SET status = ?1, updated_at_ms = ?2
+                             WHERE fact_id = ?3 AND status = 'active'",
+                            params![next_status, now_ms, fact_id],
                         )?;
                         synced_fact_changes += 1;
                     }
                 }
-                for (kind, content, byte_len, src_item_id, src_item_seq) in source_active_facts {
-                    if resume_keys.insert((kind.clone(), content.clone())) {
+                for (kind, content, byte_len, src_item_id, src_item_seq, rev, tk, cseq) in
+                    source_active_facts
+                {
+                    let key = (tk.clone(), kind.clone(), content.clone(), rev, cseq);
+                    if resume_exact.insert(key) {
                         let new_fact_id = next_unique_id("fact", now_ms);
                         tx.execute(
                             "INSERT INTO pinned_facts (
                                 fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                                 content, byte_len, source_item_id, source_item_seq,
-                                status, superseded_by_fact_id, created_at_ms, updated_at_ms
-                             ) VALUES (?1, 'thread', ?2, NULL, 1, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?8)",
+                                status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                                topic_key, content_seq
+                             ) VALUES (?1, 'thread', ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, ?9, ?9, ?10, ?11)",
                             params![
                                 new_fact_id,
                                 resume_tid,
+                                rev,
                                 kind,
                                 content,
                                 byte_len,
                                 src_item_id,
                                 src_item_seq,
                                 now_ms,
+                                tk,
+                                cseq,
                             ],
                         )?;
                         synced_fact_changes += 1;
@@ -1177,12 +1236,14 @@ impl WorkbenchDb {
                     "INSERT INTO pinned_facts (
                         fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
                         content, byte_len, source_item_id, source_item_seq,
-                        status, superseded_by_fact_id, created_at_ms, updated_at_ms
+                        status, superseded_by_fact_id, created_at_ms, updated_at_ms,
+                        topic_key, content_seq
                      )
                      SELECT
                         fact_id || '-h-' || ?1, 'thread', ?2, NULL, revision, fact_kind,
                         content, byte_len, source_item_id, source_item_seq,
-                        'active', NULL, ?3, ?3
+                        'active', NULL, ?3, ?3,
+                        topic_key, content_seq
                      FROM pinned_facts
                      WHERE scope_kind = 'thread' AND thread_id = ?4 AND status = 'active'",
                     params![now_ms, &new_tid, now_ms, &p.source_thread_id],

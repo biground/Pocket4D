@@ -1282,6 +1282,14 @@ impl SettingsSnapshot {
                 out.loaded_project_context_id = Some(project_id);
                 out.changed = true;
             }
+            SettingsEvent::ContextMutationResult {
+                operation_id,
+                ok,
+                message,
+            } => {
+                out.context_mutation_result = Some((operation_id, ok, message));
+                out.changed = true;
+            }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit =
                     operation == "SetPeerRelayUrl" || operation == "SetPeerRelayConfig";
@@ -1327,6 +1335,7 @@ pub struct SettingsEventApplyResult {
     pub feedback: Option<(bool, String)>,
     pub lock_feedback_keys: Vec<String>,
     pub loaded_project_context_id: Option<String>,
+    pub context_mutation_result: Option<(String, bool, Option<String>)>,
 }
 
 /// Targeted lightweight events forwarded from the main window's sole `CoreEvent` subscriber
@@ -1413,6 +1422,11 @@ pub enum SettingsEvent {
         project_id: String,
         state: ProjectContextSettingsState,
     },
+    ContextMutationResult {
+        operation_id: String,
+        ok: bool,
+        message: Option<String>,
+    },
     OperationError {
         operation: String,
         message: String,
@@ -1467,7 +1481,8 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::CodexRateLimitsUpdated(_)
         | CoreEvent::QuotaBackcalcUpdated(_)
         | CoreEvent::GlobalDelegationRoutesUpdated(_)
-        | CoreEvent::ProjectContextLoaded { .. } => true,
+        | CoreEvent::ProjectContextLoaded { .. }
+        | CoreEvent::ContextMutationResult { .. } => true,
         CoreEvent::Error { operation, .. } => {
             matches!(
                 operation.as_str(),
@@ -1511,6 +1526,9 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "RevokeProjectCredentialGuide"
                     | "AddPinnedFact"
                     | "RevokePinnedFact"
+                    | "ResolveContextProposal"
+                    | "UpdatePinnedFact"
+                    | "UpdateProjectCredentialGuide"
             ) || extract_remote_error_host_id(operation).is_some()
         }
         _ => false,
@@ -1710,6 +1728,16 @@ pub fn filter_core_event_for_settings(
                 credential_guides: credential_guides.clone(),
                 project_facts: project_facts.clone(),
             },
+        }),
+        CoreEvent::ContextMutationResult {
+            operation_id,
+            ok,
+            message,
+            ..
+        } => Some(SettingsEvent::ContextMutationResult {
+            operation_id: operation_id.clone(),
+            ok: *ok,
+            message: message.clone(),
         }),
         CoreEvent::Error { operation, message } => {
             if let Some(host_id) = extract_remote_error_host_id(operation) {

@@ -18,10 +18,11 @@ use gpui::{
     MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
     Window, canvas, div, fill, point, prelude::FluentBuilder, px, size, svg,
 };
+use gpui_component::input::{Input, Textarea};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::command::ThreadContextInspectorSnapshot;
-use workbench_core::context::{CapabilityProfile, FactScopeKind};
+use workbench_core::context::{CapabilityProfile, FactKind, FactScopeKind};
 use workbench_core::model::{
     AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, LongSessionPhase,
     LongSessionPolicyConfig, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot, TurnMetrics,
@@ -34,6 +35,7 @@ use workbench_core::theme::{SignalPriority, ThemeMode};
 use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+use crate::thread::context_proposals::{ArchivedFactEditorGlobal, wo164_ui_font_px};
 
 /// Which session-bottom detail popover is currently open (`WO-010`, `WO-127`, `WO-160`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +107,20 @@ impl ComposerContextFactsState {
     }
 
     pub fn capsule_label(&self) -> String {
-        format!(
-            "必留 {} · 第 {} 代",
-            self.inspector.active_facts.len(),
-            self.inspector.compaction_generation.max(0)
-        )
+        if self.inspector.pending_proposals.is_empty() {
+            format!(
+                "必留 {} · 第 {} 代",
+                self.inspector.active_facts.len(),
+                self.inspector.compaction_generation.max(0)
+            )
+        } else {
+            format!(
+                "必留 {} · 待审 {} · 第 {} 代",
+                self.inspector.active_facts.len(),
+                self.inspector.pending_proposals.len(),
+                self.inspector.compaction_generation.max(0)
+            )
+        }
     }
 }
 
@@ -2027,6 +2038,36 @@ fn detail_section_heading(theme: &GpuiTheme, title: &'static str) -> impl IntoEl
         .child(title)
 }
 
+fn context_facts_detail_row(
+    theme: &GpuiTheme,
+    font_px: Pixels,
+    label: impl Into<String>,
+    value: impl Into<String>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .py(px(2.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(font_px)
+                .text_color(theme.text_muted)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .text_size(font_px)
+                .text_color(theme.text)
+                .truncate()
+                .child(value.into()),
+        )
+}
+
 fn detail_row(theme: &GpuiTheme, label: impl Into<String>, value: impl Into<String>) -> impl IntoElement {
     div()
         .w_full()
@@ -2339,6 +2380,7 @@ fn render_context_facts_popover_body(
     state: &ComposerContextFactsState,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let font_px = wo164_ui_font_px(theme);
     let insp = &state.inspector;
     let active_tab = state.active_tab;
     let status_label = honest_delivery_status_label(insp.delivery_status);
@@ -2355,18 +2397,93 @@ fn render_context_facts_popover_body(
         .unwrap_or_else(|| "尚未确认".to_string());
     let show_agy_legacy_relay = insp.harness == HarnessKind::Agy
         && insp.agy_billing_provenance == AgyBillingProvenance::LegacyCustomPromptUnknown;
+    let show_codex_tool_upgrade = insp.approval_rule_enabled
+        && insp.harness == HarnessKind::Codex
+        && !insp.context_proposal_tool_ready;
+    let archived_editor = cx.try_global::<ArchivedFactEditorGlobal>().cloned();
 
     let tab_body: gpui::AnyElement = if active_tab == ContextFactsPopoverTab::PinnedFacts {
         let tid_for_rev = insp.thread_id.clone();
         let pid_for_rev = insp.workspace_id.clone();
         let budget_text = format!(
-            "预算：{} / {} B · 压缩代次：第 {} 代",
+            "预算：{} / {} B · 压缩代次：第 {} 代{}",
             insp.active_facts_bytes,
             insp.max_facts_bytes,
-            insp.compaction_generation.max(0)
+            insp.compaction_generation.max(0),
+            if insp.pending_proposals.is_empty() {
+                String::new()
+            } else {
+                format!(" · 待审 {} 条", insp.pending_proposals.len())
+            }
         );
         let facts = insp.active_facts.clone();
         let is_empty = facts.is_empty();
+        let tid_relay = insp.thread_id.clone();
+        let fixed_rule_banner = insp.approval_rule_enabled.then(|| {
+            div()
+                .id("wo164-fixed-rule-locked-card")
+                .p(px(10.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.brand.opacity(0.45))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::ShieldCheck.path())
+                                .size(px(15.))
+                                .text_color(theme.brand),
+                        )
+                        .child(
+                            div()
+                                .text_size(font_px)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("系统固定规则（已锁定 · 跟随超长会话优化开关）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(font_px)
+                        .text_color(theme.text_muted)
+                        .child("模型识别关键事实或凭证用法时会弹出非阻塞审批卡，需您批准后生效；关闭「超长会话优化」即停用该规则（已批准事实保持不变）。"),
+                )
+                .when(show_codex_tool_upgrade, |box_el| {
+                    let tid_btn = tid_relay.clone();
+                    box_el.child(
+                        div()
+                            .id("btn-wo164-popover-codex-relay")
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(theme.brand)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.trigger_seamless_relay_for_thread(tid_btn.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(font_px)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.brand_fg)
+                                    .child("换棒以启用旧 Codex 主动审批工具"),
+                            ),
+                    )
+                })
+        });
+
         let fact_rows: Vec<gpui::AnyElement> = facts
             .into_iter()
             .enumerate()
@@ -2380,9 +2497,179 @@ fn render_context_facts_popover_body(
                     (fact.scope_kind == FactScopeKind::Thread).then(|| tid_for_rev.clone());
                 let pid_opt =
                     (fact.scope_kind == FactScopeKind::Project).then(|| pid_for_rev.clone());
+                let is_editing_this = archived_editor
+                    .as_ref()
+                    .and_then(|g| g.active_edit.as_ref())
+                    .is_some_and(|e| e.fact_id == fact.fact_id);
+
+                if is_editing_this
+                    && let Some(ref editor_global) = archived_editor
+                    && let Some(ref edit_state) = editor_global.active_edit
+                {
+                    let is_saving = edit_state.saving_op_id.is_some();
+                    let current_kind = edit_state.fact_kind;
+                    let err_opt = edit_state.error_message.clone();
+                    return div()
+                        .id(SharedString::from(format!("ctx-fact-edit-item-{idx}")))
+                        .p(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.brand)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(font_px)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(format!(
+                                    "原地纠正 [{scope_tag} · v{} → v{}]",
+                                    edit_state.expected_revision,
+                                    edit_state.expected_revision + 1
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(
+                                    [
+                                        (FactKind::TaskConstraint, "约束"),
+                                        (FactKind::UserVerbatim, "原话"),
+                                        (FactKind::AcceptanceCriteria, "验收标准"),
+                                        (FactKind::ProgressCheckpoint, "检查点"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(k_i, (k, lbl))| {
+                                        let active = current_kind == k;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-ctx-fact-edit-kind-{idx}-{k_i}"
+                                            )))
+                                            .h(px(30.))
+                                            .px(px(8.))
+                                            .rounded(theme.r_chip)
+                                            .bg(if active {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.inset
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_archived_fact_edit_kind(k, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(font_px)
+                                                    .text_color(if active {
+                                                        theme.brand
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(lbl),
+                                            )
+                                    }),
+                                ),
+                        )
+                        .child(Input::new(&editor_global.topic_input).text_size(font_px))
+                        .child(Textarea::new(&editor_global.content_textarea).text_size(font_px))
+                        .when_some(err_opt, |col, err| {
+                            col.child(
+                                div()
+                                    .text_size(font_px)
+                                    .text_color(theme.signal_error_ink)
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-ctx-fact-edit-save-{idx}"
+                                        )))
+                                        .h(px(32.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.brand)
+                                        .when(!is_saving, |b| {
+                                            b.cursor_pointer().hover(|s| s.opacity(0.9))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !is_saving {
+                                                this.commit_edit_archived_fact(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.brand_fg)
+                                                .child(if is_saving { "保存中…" } else { "保存纠正" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-ctx-fact-edit-cancel-{idx}"
+                                        )))
+                                        .h(px(32.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.inset)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_edit_archived_fact(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.text)
+                                                .child("取消"),
+                                        ),
+                                ),
+                        )
+                        .into_any_element();
+                }
+
+                let fact_for_edit = fact.clone();
+                let header_label = match fact
+                    .topic_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(tk) => format!(
+                        "[{tk} · {scope_tag} · {} · v{}]",
+                        fact.fact_kind.short_label(),
+                        fact.revision
+                    ),
+                    None => format!(
+                        "[{scope_tag} · {} · v{}]",
+                        fact.fact_kind.short_label(),
+                        fact.revision
+                    ),
+                };
+
                 div()
                     .id(SharedString::from(format!("ctx-fact-item-{idx}")))
-                    .p(px(8.))
+                    .p(px(10.))
                     .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
@@ -2398,51 +2685,89 @@ fn render_context_facts_popover_body(
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(font_px)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
-                                    .child(format!("[{scope_tag} · v{}]", fact.revision)),
+                                    .child(header_label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(font_px)
                                     .text_color(theme.text)
                                     .child(fact.content),
                             ),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("btn-revoke-fact-{idx}")))
-                            .h(px(26.))
-                            .px(px(6.))
-                            .rounded(theme.r_chip)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .gap(px(3.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.revoke_pinned_fact(
-                                    fid.clone(),
-                                    tid_opt.clone(),
-                                    pid_opt.clone(),
-                                    cx,
-                                );
-                            }))
+                            .gap(px(4.))
                             .child(
-                                svg()
-                                    .path(IconName::PinOff.path())
-                                    .size(px(12.))
-                                    .text_color(theme.signal_error_ink),
+                                div()
+                                    .id(SharedString::from(format!("btn-edit-fact-{idx}")))
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_chip)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_edit_archived_fact(
+                                            fact_for_edit.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Pencil.path())
+                                            .size(px(14.))
+                                            .text_color(theme.text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(font_px)
+                                            .text_color(theme.text)
+                                            .child("纠正"),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.signal_error_ink)
-                                    .child("撤销"),
+                                    .id(SharedString::from(format!("btn-revoke-fact-{idx}")))
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_chip)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.revoke_pinned_fact(
+                                            fid.clone(),
+                                            tid_opt.clone(),
+                                            pid_opt.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::PinOff.path())
+                                            .size(px(14.))
+                                            .text_color(theme.signal_error_ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(font_px)
+                                            .text_color(theme.signal_error_ink)
+                                            .child("撤销"),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -2452,20 +2777,21 @@ fn render_context_facts_popover_body(
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 div()
-                    .text_size(px(theme.typo.caption_size))
+                    .text_size(font_px)
                     .text_color(theme.text_muted)
                     .child(budget_text),
             )
+            .when_some(fixed_rule_banner, |col, card| col.child(card))
             .when(is_empty, |col| {
                 col.child(
                     div()
                         .py(px(12.))
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(font_px)
                         .text_color(theme.text_faint)
-                        .child("当前暂无必留事实。悬停任意消息点击「必留」即可钉住关键约束，跨越压缩自动保活。"),
+                        .child("当前暂无必留事实。悬停任意消息点击「必留」，或在开启超长会话优化后通过主动审批卡保留关键约束。"),
                 )
             })
             .children(fact_rows)
@@ -2481,10 +2807,19 @@ fn render_context_facts_popover_body(
                 "旧会话（曾附自定义系统提示，倍率未知）"
             }
         };
+        let approval_rule_label = if insp.approval_rule_enabled {
+            if insp.context_proposal_tool_ready {
+                "已启用（系统固定规则生效中）"
+            } else {
+                "已启用（旧 Codex 需换棒激活工具）"
+            }
+        } else {
+            "未启用（打开「超长会话优化」自动开启）"
+        };
         let relay_card = show_agy_legacy_relay.then(|| {
             div()
                 .mt(px(4.))
-                .p(px(8.))
+                .p(px(10.))
                 .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
@@ -2498,14 +2833,14 @@ fn render_context_facts_popover_body(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(font_px)
                         .text_color(theme.signal_pending_ink)
                         .child("检测到升级前的旧 Agy 会话，建议接力至纯净默认 Agent 会话。"),
                 )
                 .child(
                     div()
                         .id("btn-ctx-agy-legacy-relay")
-                        .h(px(28.))
+                        .h(px(32.))
                         .px(px(10.))
                         .rounded(theme.r_control)
                         .bg(theme.brand)
@@ -2518,7 +2853,7 @@ fn render_context_facts_popover_body(
                         }))
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(font_px)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.brand_fg)
                                 .child("以默认 Agent 接力"),
@@ -2528,24 +2863,57 @@ fn render_context_facts_popover_body(
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(detail_row(theme, "同步状态", status_label))
+            .gap(px(6.))
+            .child(context_facts_detail_row(theme, font_px, "同步状态", status_label))
             .child(
                 div()
-                    .text_size(px(theme.typo.caption_size))
+                    .text_size(font_px)
                     .text_color(theme.text_muted)
                     .child(status_tip),
             )
-            .child(detail_row(
+            .child(context_facts_detail_row(
                 theme,
+                font_px,
+                "主动审批规则",
+                approval_rule_label,
+            ))
+            .child(context_facts_detail_row(
+                theme,
+                font_px,
+                "待审提议",
+                format!("{} 条", insp.pending_proposals.len()),
+            ))
+            .child(context_facts_detail_row(
+                theme,
+                font_px,
                 "压缩代次",
                 format!("第 {} 代", insp.compaction_generation.max(0)),
             ))
-            .child(detail_row(theme, "冻结前缀摘要", short_prefix))
-            .child(detail_row(theme, "最近确认摘要", short_digest))
-            .child(detail_row(theme, "能力边界", cap_label))
+            .child(context_facts_detail_row(
+                theme,
+                font_px,
+                "冻结前缀摘要",
+                short_prefix,
+            ))
+            .child(context_facts_detail_row(
+                theme,
+                font_px,
+                "最近确认摘要",
+                short_digest,
+            ))
+            .child(context_facts_detail_row(
+                theme,
+                font_px,
+                "能力边界",
+                cap_label,
+            ))
             .when(insp.harness == HarnessKind::Agy, |col| {
-                col.child(detail_row(theme, "Agy 来源标记", agy_prov_label))
+                col.child(context_facts_detail_row(
+                    theme,
+                    font_px,
+                    "Agy 来源标记",
+                    agy_prov_label,
+                ))
             })
             .when_some(relay_card, |col, card| col.child(card))
             .into_any_element()
@@ -2567,7 +2935,7 @@ fn render_context_facts_popover_body(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.ui_size))
+                        .text_size(font_px)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
                         .child("必留事实与本轮上下文"),
@@ -2577,12 +2945,12 @@ fn render_context_facts_popover_body(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(6.))
                         .child(
                             div()
                                 .id("btn-ctx-facts-tab-facts")
-                                .h(px(26.))
-                                .px(px(8.))
+                                .h(px(30.))
+                                .px(px(10.))
                                 .rounded(theme.r_chip)
                                 .bg(if active_tab == ContextFactsPopoverTab::PinnedFacts {
                                     theme.accent_soft
@@ -2600,7 +2968,7 @@ fn render_context_facts_popover_body(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(font_px)
                                         .text_color(
                                             if active_tab == ContextFactsPopoverTab::PinnedFacts {
                                                 theme.brand
@@ -2614,8 +2982,8 @@ fn render_context_facts_popover_body(
                         .child(
                             div()
                                 .id("btn-ctx-facts-tab-inspector")
-                                .h(px(26.))
-                                .px(px(8.))
+                                .h(px(30.))
+                                .px(px(10.))
                                 .rounded(theme.r_chip)
                                 .bg(if active_tab == ContextFactsPopoverTab::TurnContext {
                                     theme.accent_soft
@@ -2633,7 +3001,7 @@ fn render_context_facts_popover_body(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(font_px)
                                         .text_color(
                                             if active_tab == ContextFactsPopoverTab::TurnContext {
                                                 theme.brand
