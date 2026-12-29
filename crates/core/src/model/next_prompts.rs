@@ -1,6 +1,15 @@
-//! Per-message SB1 framing. Filtering always runs, even without a request.
-use super::transcript::{is_fence_close, parse_fence_open};
+//! Sideband composer next-prompt prediction (`WO-166`) plus legacy SB1 sanitization.
+//!
+//! Legacy `[SB1]` wire injection is permanently retired on new turns; `strip_prediction_instruction`
+//! and `sanitize_complete` / `PredictionFilter` remain active solely to clean historical logs.
+use std::collections::VecDeque;
+
+use super::HarnessKind;
+use super::transcript::{
+    TranscriptItem, is_fence_close, is_system_watch_wake_message, parse_fence_open,
+};
 use crate::store::{ThreadCreationMeta, ThreadLineage};
+#[cfg(test)]
 use ring::rand::{SecureRandom, SystemRandom};
 
 const OPEN: &str = "⟦SB1:";
@@ -9,12 +18,26 @@ const MAX_BYTES: usize = 1024;
 const INSTRUCTION_START: &str = "\n\n[SB1]\n";
 const INSTRUCTION_END: &str = "\n[/SB1]";
 
+/// Default number of tail user/assistant lines included in sideband prediction context (`WO-166`).
+pub const DEFAULT_PREDICTION_MAX_CONTEXT_MESSAGES: usize = 8;
+/// Default character cap per conversation line (`WO-166`, 70% head + 25% tail clipping).
+pub const DEFAULT_PREDICTION_MAX_MESSAGE_CHARS: usize = 600;
+/// Default target length hint in characters/words for one predicted instruction (`WO-166`).
+pub const DEFAULT_PREDICTION_MAX_SUGGESTION_CHARS: usize = 32;
+/// Hard wall-clock timeout (ms) for one sideband prediction invocation (`WO-166`).
+pub const DEFAULT_PREDICTION_TIMEOUT_MS: u64 = 20_000;
+/// Bounded LRU cache capacity for sideband composer predictions (`WO-166`).
+pub const DEFAULT_PREDICTION_CACHE_LIMIT: usize = 64;
+/// Cache TTL (ms) for sideband composer predictions (`WO-166`).
+pub const DEFAULT_PREDICTION_CACHE_TTL_MS: i64 = 60_000;
+
 pub(crate) struct PredictionRequest {
     pub nonce: String,
     pub user_item_id: String,
     pub user_item_seq: i64,
 }
 
+#[cfg(test)]
 impl PredictionRequest {
     pub fn new(user_item_id: &str, user_item_seq: i64) -> Option<Self> {
         let mut bytes = [0; 8];
@@ -31,6 +54,27 @@ impl PredictionRequest {
     }
 }
 
+/// Authoritative eligibility gate for sideband composer prediction (`WO-166`):
+/// only user-initiated top-level threads (never delegated children, scheduled tasks,
+/// automations, read-only review threads, or actively running/busy threads).
+pub(crate) fn sideband_prediction_eligible(
+    meta: &ThreadCreationMeta,
+    lineage: &ThreadLineage,
+    db_confirmed_delegated_child: bool,
+    busy_or_pending: bool,
+    is_readonly_review: bool,
+) -> bool {
+    meta.creation_origin.is_user_initiated()
+        && meta.automation_id.is_none()
+        && meta.automation_run_id.is_none()
+        && lineage.parent_thread_id.is_none()
+        && lineage.delegation_request_id.is_none()
+        && !db_confirmed_delegated_child
+        && !busy_or_pending
+        && !is_readonly_review
+}
+
+#[cfg(test)]
 pub(crate) fn eligible(
     requested_by_user: bool,
     meta: &ThreadCreationMeta,
@@ -40,18 +84,368 @@ pub(crate) fn eligible(
     content: &str,
 ) -> bool {
     requested_by_user
-        && meta.creation_origin.is_user_initiated()
-        && meta.automation_id.is_none()
-        && meta.automation_run_id.is_none()
-        && lineage.parent_thread_id.is_none()
-        && lineage.delegation_request_id.is_none()
-        && !db_confirmed_delegated_child
-        && !steer_or_compacting
+        && sideband_prediction_eligible(
+            meta,
+            lineage,
+            db_confirmed_delegated_child,
+            steer_or_compacting,
+            false,
+        )
         && !content.split_whitespace().next().is_some_and(|first| {
             first
                 .strip_prefix('/')
                 .is_some_and(|name| !super::slash::has_command_path_separator(name))
         })
+}
+
+/// Clips one message to `limit` Unicode scalar values keeping 70% head + ` … ` + 25% tail,
+/// matching `dsh-predict`'s `clip()` helper (`WO-166`).
+pub fn clip_prediction_message(text: &str, limit: usize) -> String {
+    if limit == 0 {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_owned();
+    }
+    let head = ((limit as f64 * 0.7).floor() as usize).max(1);
+    let tail = ((limit as f64 * 0.25).floor() as usize).max(1);
+    if limit < 6 || head.saturating_add(tail).saturating_add(3) >= chars.len() {
+        return chars.into_iter().take(limit).collect();
+    }
+    let mut out = String::with_capacity(limit.saturating_mul(3));
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
+    out.push_str(" … ");
+    for ch in &chars[chars.len() - tail..] {
+        out.push(*ch);
+    }
+    out
+}
+
+/// Renders the tail of a conversation transcript as compact role-labelled lines aligned with
+/// `dsh-predict`'s `buildTranscript()` (`WO-166`):
+/// - At most `max_messages` (default 8) tail user/assistant messages;
+/// - Each message clipped to `<= max_message_chars` (default 600) with 70% head + 25% tail;
+/// - Deduplicated tool call names attached as `（调用工具：...）`;
+/// - Optional working directory prefix `工作目录：<cwd>`.
+/// Returns an empty string when no user/assistant conversation content exists.
+pub fn build_prediction_transcript(
+    items: &[TranscriptItem],
+    cwd: Option<&str>,
+    max_messages: usize,
+    max_message_chars: usize,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut pending_assistant_texts: Vec<String> = Vec::new();
+    let mut pending_assistant_tools: Vec<String> = Vec::new();
+
+    let flush_assistant = |lines: &mut Vec<String>,
+                           texts: &mut Vec<String>,
+                           tools: &mut Vec<String>| {
+        let joined = texts.join("\n");
+        let text = joined.trim();
+        if text.is_empty() && tools.is_empty() {
+            texts.clear();
+            tools.clear();
+            return;
+        }
+        let clipped = clip_prediction_message(text, max_message_chars);
+        let tool_note = if tools.is_empty() {
+            String::new()
+        } else {
+            format!("（调用工具：{}）", tools.join("、"))
+        };
+        lines.push(format!("助手: {clipped}{tool_note}"));
+        texts.clear();
+        tools.clear();
+    };
+
+    for item in items {
+        match item {
+            TranscriptItem::UserMessage { content, .. } => {
+                flush_assistant(
+                    &mut lines,
+                    &mut pending_assistant_texts,
+                    &mut pending_assistant_tools,
+                );
+                if is_system_watch_wake_message(content) {
+                    continue;
+                }
+                let cleaned =
+                    sanitize_complete(&strip_prediction_instruction(content), None).visible_text;
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                lines.push(format!(
+                    "用户: {}",
+                    clip_prediction_message(trimmed, max_message_chars)
+                ));
+            }
+            TranscriptItem::AssistantMessage { content, .. } => {
+                let cleaned = sanitize_complete(content, None).visible_text;
+                let trimmed = cleaned.trim();
+                if !trimmed.is_empty() {
+                    pending_assistant_texts.push(trimmed.to_owned());
+                }
+            }
+            TranscriptItem::ToolCall(tool) => {
+                let name = tool.tool_name.trim();
+                if !name.is_empty() && !pending_assistant_tools.iter().any(|t| t == name) {
+                    pending_assistant_tools.push(name.to_owned());
+                }
+            }
+            TranscriptItem::Interaction { .. } | TranscriptItem::SystemNotice { .. } => {}
+        }
+    }
+    flush_assistant(
+        &mut lines,
+        &mut pending_assistant_texts,
+        &mut pending_assistant_tools,
+    );
+
+    if lines.is_empty() {
+        return String::new();
+    }
+    let keep = max_messages.max(1);
+    let start = lines.len().saturating_sub(keep);
+    let tail = &lines[start..];
+    let where_line = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|dir| format!("工作目录：{dir}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{where_line}对话尾部：\n{}\n\n请只输出用户的下一条指令；没有就什么都不输出。",
+        tail.join("\n")
+    )
+}
+
+/// Concise system prompt for one sideband composer prediction call (`WO-166`, aligned with `dsh-predict`).
+pub fn build_prediction_system_prompt(max_suggestion_chars: usize) -> String {
+    let limit = max_suggestion_chars.max(8);
+    [
+        "你是一个编码智能体的「下一步指令预测器」。".to_string(),
+        "阅读给出的对话尾部，预测用户此刻最可能直接发送的下一条指令。".to_string(),
+        String::new(),
+        "规则：".to_string(),
+        "- 使用对话本身的语言（对话以中文为主就用中文，以英文为主就用英文）。".to_string(),
+        format!("- 只输出一条指令：具体、可执行，不超过 {limit} 个汉字或 {limit} 个英文单词。"),
+        "- 只输出指令本身：不要引号、不要编号、不要句末句号、不要解释、不要换行。".to_string(),
+        "- 给出紧接着的下一步：运行或验证、修复报错、补充测试、继续实现、调整样式、打开结果。"
+            .to_string(),
+        "- 不要复述用户上一句，也不要给出与当前任务无关的通用建议。".to_string(),
+        "- 只要对话里有具体的任务上下文，就给出你认为最可能的一条指令。".to_string(),
+        "- 对话里没有具体任务（例如只有问候、闲聊、或话题刚结束）时，什么都不要输出，不要编造任务。"
+            .to_string(),
+        "- 不要输出 NONE、无、N/A 之类的占位字样。".to_string(),
+    ]
+    .join("\n")
+}
+
+fn strip_leading_list_marker(input: &str) -> &str {
+    let mut s = input.trim_start();
+    loop {
+        let prev = s;
+        if let Some(rest) = s.strip_prefix(|c: char| matches!(c, '-' | '*' | '•')) {
+            s = rest.trim_start();
+            continue;
+        }
+        // Strip ordered list markers such as `1. `, `2、`, `3) `, `4）`.
+        let digit_bytes = s
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_bytes > 0 {
+            let after_digits = &s[digit_bytes..];
+            if let Some(rest) = after_digits.strip_prefix(|c: char| matches!(c, '.' | '、' | ')' | '）'))
+            {
+                s = rest.trim_start();
+                continue;
+            }
+        }
+        if s.len() == prev.len() {
+            break;
+        }
+    }
+    s
+}
+
+/// Cleans a raw sideband prediction response into at most one editable instruction (`WO-166`).
+///
+/// Strips numbering/bullets, outer quotes/brackets, trailing sentence periods, and rejects
+/// placeholder tokens (`NONE`, `N/A`, `无`, `没有`, `无法预测`, etc.).
+pub fn clean_prediction_suggestion(raw: &str, max_suggestion_chars: usize) -> Option<String> {
+    const QUOTE_CHARS: &[char] = &[
+        '"', '\'', '“', '”', '‘', '’', '`', '「', '」', '《', '》',
+    ];
+    let sanitized = sanitize_complete(raw, None).visible_text;
+    let first_line = sanitized
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut value = strip_leading_list_marker(first_line)
+        .trim_matches(QUOTE_CHARS)
+        .trim()
+        .to_owned();
+    // Strip one more layer in case quotes wrapped a bullet (e.g. `"1. 跑测试"`).
+    value = strip_leading_list_marker(&value)
+        .trim_matches(QUOTE_CHARS)
+        .trim()
+        .to_owned();
+    while value.ends_with('。') {
+        value.pop();
+    }
+    if value.ends_with('.') && !value.ends_with("..") {
+        value.pop();
+    }
+    let trimmed = value.trim_matches(QUOTE_CHARS).trim();
+    if trimmed.is_empty()
+        || trimmed.contains(OPEN)
+        || trimmed.contains(CLOSE)
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    let lower = trimmed
+        .trim_end_matches(['.', '。', '!', '！'])
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "" | "none"
+            | "n/a"
+            | "na"
+            | "null"
+            | "empty"
+            | "nothing"
+            | "无"
+            | "没有"
+            | "暂无"
+            | "无法预测"
+            | "什么都不输出"
+            | "不输出"
+            | "空回复"
+            | "空"
+    ) {
+        return None;
+    }
+    let cap = max_suggestion_chars.saturating_mul(3).max(8);
+    let out: String = trimmed.chars().take(cap).collect();
+    let out = out.trim().to_owned();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Cache key indexing one sideband composer prediction entry (`WO-166`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PredictionCacheKey {
+    pub thread_id: String,
+    pub last_item_seq: i64,
+    pub harness: HarnessKind,
+    pub model_id: String,
+}
+
+impl PredictionCacheKey {
+    pub fn new(
+        thread_id: impl Into<String>,
+        last_item_seq: i64,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            last_item_seq,
+            harness,
+            model_id: model_id.map(str::trim).unwrap_or_default().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PredictionCacheEntry {
+    suggestion: Option<String>,
+    stored_at_ms: i64,
+}
+
+/// Bounded 64-entry LRU cache with 60s TTL for sideband composer predictions (`WO-166`).
+#[derive(Debug, Clone)]
+pub struct PredictionResultCache {
+    capacity: usize,
+    ttl_ms: i64,
+    entries: VecDeque<(PredictionCacheKey, PredictionCacheEntry)>,
+}
+
+impl Default for PredictionResultCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_PREDICTION_CACHE_LIMIT,
+            DEFAULT_PREDICTION_CACHE_TTL_MS,
+        )
+    }
+}
+
+impl PredictionResultCache {
+    pub fn new(capacity: usize, ttl_ms: i64) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl_ms: ttl_ms.max(0),
+            entries: VecDeque::with_capacity(capacity.clamp(1, 128)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up `key` at `now_ms`. Promotes live hits to MRU; evicts expired hits.
+    pub fn get(&mut self, key: &PredictionCacheKey, now_ms: i64) -> Option<Option<String>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, entry) = self.entries.remove(pos)?;
+        if now_ms.saturating_sub(entry.stored_at_ms) >= self.ttl_ms {
+            return None;
+        }
+        let result = entry.suggestion.clone();
+        self.entries.push_back((k, entry));
+        Some(result)
+    }
+
+    /// Stores one prediction outcome (including `None` when the model declined) and evicts any
+    /// older `last_item_seq` entries belonging to the same thread plus LRU overflow above capacity.
+    pub fn put(&mut self, key: PredictionCacheKey, suggestion: Option<String>, now_ms: i64) {
+        self.entries.retain(|(existing, _)| {
+            existing != &key
+                && !(existing.thread_id == key.thread_id
+                    && existing.last_item_seq < key.last_item_seq)
+        });
+        self.entries.push_back((
+            key,
+            PredictionCacheEntry {
+                suggestion,
+                stored_at_ms: now_ms,
+            },
+        ));
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+        }
+    }
+
+    pub fn invalidate_thread(&mut self, thread_id: &str) {
+        self.entries
+            .retain(|(existing, _)| existing.thread_id != thread_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 fn valid_nonce(s: &str) -> bool {
@@ -759,5 +1153,147 @@ mod tests {
         meta.automation_id = None;
         meta.automation_run_id = Some("r".into());
         assert!(!eligible(true, &meta, &root, false, false, "问题"));
+    }
+
+    #[test]
+    fn wo166_transcript_slice_and_clean_suggestion_match_dsh_predict_rules() {
+        use super::super::cards::{ToolCallRecord, ToolPayload, ToolStatus};
+        use crate::theme::ToolCategory;
+
+        // 1. 70% head + 25% tail clipping preserves UTF-8 boundaries and caps at <= 600 chars.
+        let long_cn = format!("{}{}{}", "甲".repeat(450), "中".repeat(200), "尾".repeat(200));
+        let clipped = clip_prediction_message(&long_cn, DEFAULT_PREDICTION_MAX_MESSAGE_CHARS);
+        assert!(clipped.chars().count() <= DEFAULT_PREDICTION_MAX_MESSAGE_CHARS);
+        assert!(clipped.starts_with(&"甲".repeat(420)));
+        assert!(clipped.contains(" … "));
+        assert!(clipped.ends_with(&"尾".repeat(150)));
+        assert_eq!(
+            clip_prediction_message("短消息", DEFAULT_PREDICTION_MAX_MESSAGE_CHARS),
+            "短消息"
+        );
+
+        // 2. Build transcript slices to tail 8 messages, skips system wake messages, cleans legacy
+        //    [SB1] markers, attaches deduplicated tool names, and prepends cwd.
+        let mut items = Vec::new();
+        for i in 1..=6 {
+            items.push(TranscriptItem::user(
+                format!("u-{i}"),
+                format!("第 {i} 轮问题"),
+                "t",
+            ));
+            items.push(TranscriptItem::assistant(
+                format!("a-{i}"),
+                format!("第 {i} 轮回复"),
+                "t",
+                false,
+            ));
+        }
+        items.push(TranscriptItem::user(
+            "u-wake",
+            "[workbench thread watch] wake",
+            "t-wake",
+        ));
+        items.push(TranscriptItem::user(
+            "u-7",
+            format!("请检查构建{}", build_prediction_instruction(NONCE)),
+            "t",
+        ));
+        items.push(TranscriptItem::ToolCall(ToolCallRecord {
+            id: "tc-1".into(),
+            category: ToolCategory::Read,
+            tool_name: "read_file".into(),
+            summary: "read Cargo.toml".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Text { detail: "ok".into() },
+            expanded: false,
+        }));
+        items.push(TranscriptItem::ToolCall(ToolCallRecord {
+            id: "tc-2".into(),
+            category: ToolCategory::Read,
+            tool_name: "read_file".into(),
+            summary: "read again".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Text { detail: "ok".into() },
+            expanded: false,
+        }));
+        items.push(TranscriptItem::ToolCall(ToolCallRecord {
+            id: "tc-3".into(),
+            category: ToolCategory::Exec,
+            tool_name: "run_command".into(),
+            summary: "cargo test".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Text { detail: "ok".into() },
+            expanded: false,
+        }));
+        items.push(TranscriptItem::assistant(
+            "a-7",
+            format!("构建日志已分析完毕\n{FRAME}"),
+            "t",
+            false,
+        ));
+
+        let transcript = build_prediction_transcript(
+            &items,
+            Some(r"C:\repo\pocket4d"),
+            DEFAULT_PREDICTION_MAX_CONTEXT_MESSAGES,
+            DEFAULT_PREDICTION_MAX_MESSAGE_CHARS,
+        );
+        assert!(transcript.starts_with("工作目录：C:\\repo\\pocket4d\n\n对话尾部：\n"));
+        assert!(!transcript.contains("第 1 轮问题"), "tail 8 must drop oldest turns");
+        assert!(!transcript.contains("第 3 轮问题"), "tail 8 must drop oldest turns");
+        assert!(transcript.contains("用户: 第 4 轮问题"));
+        assert!(transcript.contains("用户: 请检查构建"));
+        assert!(transcript.contains("助手: 构建日志已分析完毕（调用工具：read_file、run_command）"));
+        assert!(!transcript.contains("SB1"), "legacy SB1 markers must be stripped");
+        assert!(!transcript.contains("workbench thread watch"));
+
+        // 3. System prompt embeds suggestion char limit and no-placeholder rules.
+        let sys = build_prediction_system_prompt(DEFAULT_PREDICTION_MAX_SUGGESTION_CHARS);
+        assert!(sys.contains("不超过 32 个汉字或 32 个英文单词"));
+        assert!(sys.contains("不要输出 NONE、无、N/A 之类的占位字样"));
+
+        // 4. clean_prediction_suggestion handles Chinese/English stripping and rejects NONE/N/A/无.
+        assert_eq!(
+            clean_prediction_suggestion("  \n1. \"运行 wo166 回归测试。\"\n多余解释", 32).as_deref(),
+            Some("运行 wo166 回归测试")
+        );
+        assert_eq!(
+            clean_prediction_suggestion("- `Run unit tests for auth module.`", 32).as_deref(),
+            Some("Run unit tests for auth module")
+        );
+        assert_eq!(
+            clean_prediction_suggestion("2）「检查 src/lib.rs 报错」", 32).as_deref(),
+            Some("检查 src/lib.rs 报错")
+        );
+        assert_eq!(
+            clean_prediction_suggestion("cd ..", 32).as_deref(),
+            Some("cd ..")
+        );
+        for rejected in [
+            "",
+            "   \n  ",
+            "NONE",
+            "none",
+            "\"N/A\"",
+            "- 无。",
+            "没有",
+            "无法预测",
+            "什么都不输出",
+            "不输出",
+            "空回复",
+            "空",
+        ] {
+            assert_eq!(
+                clean_prediction_suggestion(rejected, 32),
+                None,
+                "placeholder {rejected:?} must be rejected"
+            );
+        }
     }
 }

@@ -1406,6 +1406,11 @@ impl WorkbenchShell {
         if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
             self.predictions.draft_changed(owner, &text);
         }
+        if !text.is_empty()
+            && let Some(active_tid) = self.store.active_thread_id.clone()
+        {
+            self.cancel_composer_prediction_for(Some(active_tid));
+        }
         if !self.editor_matches_target() {
             // Windows can commit the outgoing editor's marked range after navigation.
             // Keep the final text with the owner, including an empty workspace draft.
@@ -1467,9 +1472,6 @@ impl WorkbenchShell {
                 cx.notify();
             }
             return;
-        }
-        if !text.is_empty() {
-            self.refresh_local_predictions();
         }
         let payload = self.store.set_draft_text(active_key.as_deref(), text);
         if self.core_handle.is_some() {
@@ -2888,59 +2890,103 @@ impl WorkbenchShell {
             .unwrap_or_else(|| format!("empty::{}", self.store.active_workspace_id))
     }
 
-    pub(super) fn refresh_local_predictions(&mut self) {
-        use workbench_core::model::{ToolPayload, is_watch_wake_prompt_text};
+    pub(super) fn cancel_composer_prediction_for(&mut self, thread_id: Option<String>) {
+        match thread_id.as_deref() {
+            Some(tid) => self
+                .predictions
+                .set_pending(tid, false, Instant::now()),
+            None => self.predictions.clear_all_pending(),
+        }
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CancelComposerPrediction { thread_id });
+        }
+    }
 
-        if self.store.remote_new_thread_draft.is_some()
+    /// Triggers an out-of-band `dsh-predict` composer prediction when all strict eligibility &
+    /// empty-unobstructed-composer gates pass (`WO-166`).
+    pub(super) fn maybe_request_composer_prediction(
+        &mut self,
+        thread_id: &str,
+        on_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::theme::prompt_prediction_enabled(cx) || self.core_handle.is_none() {
+            return;
+        }
+        if self.store.active_remote_thread.is_some()
             || self.store.viewing_archived_thread.is_some()
+            || self.store.active_thread_id.as_deref() != Some(thread_id)
+            || WorkbenchStore::is_optimistic_thread_id(thread_id)
         {
             return;
         }
-        let key = self.editor_key();
-        let thread = self.store.active_display_thread();
-        // Bound the scan even for long tool-only turns. Never clone diff hunks or touch Git.
-        let recent = thread
-            .into_iter()
-            .flat_map(|t| t.transcript.iter().rev().take(96));
-        let history = recent.clone().filter_map(|item| match item {
-            TranscriptItem::UserMessage { content, .. }
-                if content.len() <= 256 && !is_watch_wake_prompt_text(content) =>
-            {
-                Some(content.as_str())
-            }
-            _ => None,
+        let Some(thread) = self.store.active_thread() else {
+            return;
+        };
+        if thread.id != thread_id
+            || !matches!(thread.state, ThreadRunState::Idle | ThreadRunState::Completed)
+            || thread.is_child_thread()
+            || thread.has_pending_interactions()
+            || self.store.is_scheduled_task_thread(thread_id)
+            || !thread
+                .transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::AssistantMessage { .. }))
+        {
+            return;
+        }
+        let editor = self.composer_textarea.read(cx);
+        if editor.is_composing() || !editor.value().is_empty() {
+            return;
+        }
+        let draft_key = Some(thread_id);
+        if !self.store.draft_images_for(draft_key).is_empty()
+            || !self.store.draft_files_for(draft_key).is_empty()
+            || !self.store.draft_references_for(draft_key).is_empty()
+            || !self.store.draft_annotations_for(draft_key).is_empty()
+            || self.active_confirmed_slash_command().is_some()
+            || self.has_blocking_modal_overlay(cx)
+            || self.composer_menu.is_some()
+            || self.editing_user_message.is_some()
+        {
+            return;
+        }
+        if self.is_mention_menu_open(cx) || self.is_slash_menu_open(cx) {
+            return;
+        }
+        if on_focus
+            && let Some(last_seq) = self.predictions.latest_seq(thread_id)
+            && !self.predictions.needs_sideband_for_seq(thread_id, last_seq)
+        {
+            return;
+        }
+        let harness = crate::theme::prompt_prediction_harness(cx);
+        let model_id = crate::theme::prompt_prediction_model(cx);
+        self.dispatch_core_command(UiCommand::RequestComposerPrediction {
+            thread_id: thread_id.to_owned(),
+            harness,
+            model_id,
         });
-        let changes = thread.into_iter().flat_map(|t| t.turn_changes.iter());
-        let tools = recent
-            .filter_map(|item| {
-                if let TranscriptItem::ToolCall(tool) = item
-                    && tool.status.is_succeeded()
-                    && let ToolPayload::Diff { files } = &tool.payload
-                {
-                    Some(files.iter())
-                } else {
-                    None
-                }
-            })
-            .flatten();
-        let workspace = self
-            .store
-            .threads
-            .iter()
-            .take(32)
-            .filter(|t| {
-                !self.store.is_remote_composer_target()
-                    && t.workspace_id == self.store.active_workspace_id
-                    && Some(&t.id) != self.store.active_thread_id.as_ref()
-            })
-            .flat_map(|t| t.turn_changes.iter());
-        let paths = changes
-            .chain(tools)
-            .chain(workspace)
-            .take(64)
-            .filter(|file| file.confirmed)
-            .map(|file| file.path.as_str());
-        self.predictions.refresh_local(&key, history, paths);
+    }
+
+    pub(super) fn on_composer_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(tid) = self.store.active_thread_id.clone() {
+            self.maybe_request_composer_prediction(&tid, true, cx);
+        }
+    }
+
+    pub(crate) fn accept_visible_prediction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(suggestion) = self.visible_prediction(window, cx) else {
+            return false;
+        };
+        self.composer_textarea.update(cx, |textarea, cx| {
+            textarea.insert(suggestion.suffix, window, cx);
+        });
+        true
     }
 
     fn prediction_input(
@@ -3442,14 +3488,12 @@ impl WorkbenchShell {
             let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
-            // Core distinguishes raw slash commands from absolute paths.
-            let request_next_prompts = crate::theme::prompt_prediction_enabled(cx)
-                && !self.is_active_thread_running_for_queue()
-                && !self
-                    .store
-                    .active_thread()
-                    .is_some_and(ThreadSummary::is_child_thread)
-                && confirmed_slash.is_none();
+            // WO-166: New turns never request inline `[SB1]` suffix injection;
+            // sideband prediction runs on turn completion and cancels immediately on submit.
+            let request_next_prompts = false;
+            if let Some(ref tid) = thread_id {
+                self.cancel_composer_prediction_for(Some(tid.clone()));
+            }
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             let references = draft_payload.references;
             let annotations = draft_payload.annotations;
@@ -4002,13 +4046,19 @@ impl WorkbenchShell {
         } else {
             None
         };
-        let desired = if suggestion.is_some() && draft.is_empty() {
+        let now = Instant::now();
+        let predicting = suggestion.is_none()
+            && draft.is_empty()
+            && self.prediction_input(&draft, window, cx).can_show()
+            && self.predictions.show_pending(&key, now);
+        let desired = if (suggestion.is_some() || predicting) && draft.is_empty() {
             ""
         } else {
             build_composer_placeholder(is_running, queued_count)
         };
         cx.set_global(ComposerPredictionView {
-            tail: self.predictions.show_tail(&key, Instant::now()),
+            tail: self.predictions.show_tail(&key, now),
+            predicting,
             key,
             suggestion,
             ..Default::default()
@@ -4577,7 +4627,6 @@ impl WorkbenchShell {
             .switch_editor(owner, snapshot.selections());
         let key = self.store.active_composer_draft_key();
         let draft = self.store.draft_for(key.as_deref());
-        let refresh_predictions = !draft.is_empty();
         // Even equal strings need an undo boundary when the editor changes owner.
         if restore.is_some() || snapshot.value().as_ref() != draft {
             let sync_rows = if self.last_composer_max_rows >= 2 {
@@ -4596,9 +4645,6 @@ impl WorkbenchShell {
                     input.set_selected_range(draft.len()..draft.len(), cx);
                 }
             });
-        }
-        if refresh_predictions {
-            self.refresh_local_predictions();
         }
     }
 
@@ -5234,10 +5280,7 @@ impl WorkbenchShell {
             cx.stop_propagation();
             return;
         }
-        if let Some(suggestion) = self.visible_prediction(window, cx) {
-            self.composer_textarea.update(cx, |textarea, cx| {
-                textarea.insert(suggestion.suffix, window, cx);
-            });
+        if self.accept_visible_prediction(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -5338,10 +5381,13 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        if self.visible_prediction(window, cx).is_some() {
+        let pred_key = self.editor_key();
+        if self.visible_prediction(window, cx).is_some() || self.predictions.is_pending(&pred_key) {
             let draft = self.composer_textarea.read(cx).value();
-            let key = self.editor_key();
-            self.predictions.dismiss(&key, &draft);
+            self.predictions.dismiss(&pred_key, &draft);
+            if let Some(active_tid) = self.store.active_thread_id.clone() {
+                self.cancel_composer_prediction_for(Some(active_tid));
+            }
             cx.stop_propagation();
             cx.notify();
         }
@@ -5659,6 +5705,16 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("right")
+            && self.accept_visible_prediction(window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
         if mods.alt
             && !mods.control

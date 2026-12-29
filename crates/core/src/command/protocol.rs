@@ -1044,6 +1044,18 @@ pub enum UiCommand {
     CancelBtwSideExplain {
         request_id: String,
     },
+    /// Requests an isolated, lightweight `dsh-predict`-style sideband next-prompt prediction (`WO-166`).
+    /// Runs without tools/MCP, with thinking off/lowest, 20s hard timeout, and 64-entry LRU cache.
+    RequestComposerPrediction {
+        thread_id: String,
+        harness: Option<HarnessKind>,
+        model_id: Option<String>,
+    },
+    /// Immediately cancels any in-flight sideband composer prediction for `thread_id`
+    /// (or all threads when `thread_id` is `None`) (`WO-166`).
+    CancelComposerPrediction {
+        thread_id: Option<String>,
+    },
     /// Updates Pocket4D external MCP gateway settings and hot-reloads the listener (`WO-137A`).
     ConfigureMcpBridge {
         enabled: Option<bool>,
@@ -1285,6 +1297,8 @@ impl UiCommand {
             Self::SaveQuotaBackcalcSamples { .. } => "SaveQuotaBackcalcSamples",
             Self::AskBtwSideExplain { .. } => "AskBtwSideExplain",
             Self::CancelBtwSideExplain { .. } => "CancelBtwSideExplain",
+            Self::RequestComposerPrediction { .. } => "RequestComposerPrediction",
+            Self::CancelComposerPrediction { .. } => "CancelComposerPrediction",
             Self::ConfigureMcpBridge { .. } => "ConfigureMcpBridge",
             Self::RotateMcpBridgeToken => "RotateMcpBridgeToken",
             Self::RemoveMcpBridgeSubscription { .. } => "RemoveMcpBridgeSubscription",
@@ -1392,6 +1406,21 @@ pub enum CoreEvent {
     PredictionTailPending {
         thread_id: String,
         pending: bool,
+    },
+    /// Indicates whether an isolated sideband composer prediction call is currently running (`WO-166`).
+    ComposerPredictionPending {
+        thread_id: String,
+        last_item_seq: i64,
+        pending: bool,
+    },
+    /// Result of one isolated sideband composer prediction call (`WO-166`).
+    ComposerPredictionReady {
+        thread_id: String,
+        last_item_seq: i64,
+        suggestion: Option<String>,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        cached: bool,
     },
     WatchdogStatusUpdated {
         alerts: Vec<WatchdogAlertEntry>,

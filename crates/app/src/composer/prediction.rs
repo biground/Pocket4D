@@ -1,4 +1,7 @@
 //! Suggestions are per editor owner, independent of the persisted draft and undo buffer.
+//!
+//! WO-166 invariant: ghost text displays ONLY real model predictions — NEVER falls back to
+//! historical user input or changed file paths (user input history belongs solely to ↑/↓ browsing).
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -6,6 +9,8 @@ use workbench_core::command::CoreEvent;
 use workbench_core::model::TranscriptItem;
 
 pub(crate) const TAIL_DELAY: Duration = Duration::from_millis(400);
+/// Show a lightweight pending indicator only when sideband prediction latency exceeds 160ms (`WO-166`).
+pub(crate) const PENDING_INDICATOR_DELAY: Duration = Duration::from_millis(160);
 
 #[derive(Default)]
 pub(crate) struct ComposerPredictions {
@@ -15,15 +20,18 @@ pub(crate) struct ComposerPredictions {
 #[derive(Default)]
 struct PredictionCache {
     round: Option<(i64, String)>,
+    latest_seq: Option<i64>,
     timeline_truncated: bool,
     model_candidates: Vec<String>,
-    local_candidates: Vec<String>,
-    // Filtered indices are transient. Remember positions in the original ranked lists.
+    // Filtered indices are transient. Remember positions in the original ranked list.
     preferred_model: usize,
     current_model: usize,
-    current_local: usize,
-    dismissed_text: Option<String>,
+    /// When `true`, `Esc` completely hides this round's prediction until a newer round arrives (`WO-166`).
+    dismissed_round: bool,
     tail_since: Option<Instant>,
+    pending_since: Option<Instant>,
+    /// Tracks the latest `last_item_seq` that settled (hit or empty) for sideband prediction.
+    settled_sideband_seq: Option<i64>,
 }
 
 impl PredictionCache {
@@ -31,6 +39,9 @@ impl PredictionCache {
         self.model_candidates.clear();
         self.current_model = 0;
         self.preferred_model = 0;
+        self.dismissed_round = false;
+        self.pending_since = None;
+        self.settled_sideband_seq = None;
     }
 }
 
@@ -107,18 +118,31 @@ impl ComposerPredictions {
                     .is_none_or(|(last, item)| seq > *last || (can_rewind && id != item))
                 {
                     cache.round = Some((seq, id.into()));
+                    cache.latest_seq = Some(seq);
                     cache.timeline_truncated = false;
                     cache.clear_model();
                     cache.tail_since = None;
                 }
             }
+            CoreEvent::TranscriptItemAppended { thread_id, item }
+            | CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+                let cache = self.by_thread.entry(thread_id.clone()).or_default();
+                cache.latest_seq = Some(
+                    cache
+                        .latest_seq
+                        .map_or(item.item_seq, |prev| prev.max(item.item_seq)),
+                );
+            }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page }
                 if thread.id == tail_page.thread_id && !tail_page.has_newer =>
             {
+                let cache = self.by_thread.entry(thread.id.clone()).or_default();
+                if let Some(latest) = tail_page.latest_seq {
+                    cache.latest_seq = Some(latest);
+                }
                 // A paginated tail can omit older messages. Only mark a missing round
                 // if it was in or beyond the loaded range. Keep the user's choice until success.
-                if let Some(cache) = self.by_thread.get_mut(&thread.id)
-                    && let Some((seq, id)) = &cache.round
+                if let Some((seq, id)) = &cache.round
                     && (!tail_page.has_more
                         || tail_page.earliest_seq.is_some_and(|first| first <= *seq))
                     && !tail_page.items.iter().any(|entry| entry.item.id() == id)
@@ -135,6 +159,9 @@ impl ComposerPredictions {
                 // Bootstrap a reopened thread from a confirmed tail, never from a
                 // prediction, an older page or an in-progress edit's truncation.
                 let cache = self.by_thread.entry(thread.id.clone()).or_default();
+                if let Some(latest) = tail_page.latest_seq {
+                    cache.latest_seq = Some(latest);
+                }
                 if cache.round.is_none()
                     && let Some(user) = tail_page
                         .items
@@ -152,6 +179,7 @@ impl ComposerPredictions {
             }
             CoreEvent::TurnStopped { updated_thread, .. } => {
                 self.set_tail(&updated_thread.id, false, Instant::now());
+                self.set_pending(&updated_thread.id, false, Instant::now());
             }
             CoreEvent::ThreadArchived {
                 archived_thread_ids,
@@ -174,6 +202,59 @@ impl ComposerPredictions {
                 .is_some_and(|(last, item)| seq == *last && id == item)
         {
             cache.model_candidates = candidates;
+            cache.current_model = 0;
+            cache.preferred_model = 0;
+        }
+    }
+
+    /// Applies one isolated sideband prediction result keyed by `last_item_seq` (`WO-166`).
+    pub fn ready_sideband(&mut self, key: &str, last_item_seq: i64, suggestion: Option<String>) {
+        let cache = self.by_thread.entry(key.into()).or_default();
+        cache.pending_since = None;
+        if cache.timeline_truncated {
+            return;
+        }
+        if let Some(cur) = cache.latest_seq
+            && last_item_seq < cur
+        {
+            return;
+        }
+        let same_seq = cache.latest_seq == Some(last_item_seq);
+        cache.latest_seq = Some(last_item_seq);
+        cache.settled_sideband_seq = Some(last_item_seq);
+        if same_seq && cache.dismissed_round {
+            return;
+        }
+        if !same_seq {
+            cache.dismissed_round = false;
+        }
+        cache.model_candidates = suggestion
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
+        cache.current_model = 0;
+        cache.preferred_model = 0;
+    }
+
+    pub fn latest_seq(&self, key: &str) -> Option<i64> {
+        self.by_thread.get(key).and_then(|c| c.latest_seq)
+    }
+
+    /// Returns `true` when focusing an empty composer should trigger an on-demand sideband
+    /// prediction for `(key, last_item_seq)` (`WO-166`).
+    pub fn needs_sideband_for_seq(&self, key: &str, last_item_seq: i64) -> bool {
+        match self.by_thread.get(key) {
+            None => true,
+            Some(cache) => {
+                if cache.pending_since.is_some() {
+                    return false;
+                }
+                if cache.dismissed_round && cache.latest_seq == Some(last_item_seq) {
+                    return false;
+                }
+                cache.settled_sideband_seq != Some(last_item_seq)
+            }
         }
     }
 
@@ -185,12 +266,8 @@ impl ComposerPredictions {
 
     pub fn rekey(&mut self, from: &str, to: &str) {
         if let Some(cache) = self.by_thread.remove(from) {
-            // The real thread can already have a receipt, while the provisional
-            // editor owns the user's newer local selection and Esc snapshot.
             if let Some(real) = self.by_thread.get_mut(to) {
-                real.local_candidates = cache.local_candidates;
-                real.current_local = cache.current_local;
-                real.dismissed_text = cache.dismissed_text;
+                real.dismissed_round = cache.dismissed_round;
             } else {
                 self.by_thread.insert(to.into(), cache);
             }
@@ -227,88 +304,64 @@ impl ComposerPredictions {
             .is_some_and(|since| now.duration_since(since) >= TAIL_DELAY)
     }
 
-    pub fn dismiss(&mut self, key: &str, draft: &str) {
-        if let Some(cache) = self.by_thread.get_mut(key) {
-            cache.dismissed_text = Some(draft.into());
+    pub fn set_pending(&mut self, key: &str, pending: bool, now: Instant) {
+        if pending {
+            self.by_thread
+                .entry(key.into())
+                .or_default()
+                .pending_since
+                .get_or_insert(now);
+        } else if let Some(cache) = self.by_thread.get_mut(key) {
+            cache.pending_since = None;
         }
+    }
+
+    pub fn clear_all_pending(&mut self) {
+        for cache in self.by_thread.values_mut() {
+            cache.pending_since = None;
+        }
+    }
+
+    pub fn is_pending(&self, key: &str) -> bool {
+        self.by_thread
+            .get(key)
+            .is_some_and(|c| c.pending_since.is_some())
+    }
+
+    pub fn show_pending(&self, key: &str, now: Instant) -> bool {
+        self.by_thread
+            .get(key)
+            .and_then(|c| c.pending_since)
+            .is_some_and(|since| now.duration_since(since) >= PENDING_INDICATOR_DELAY)
+    }
+
+    /// `Esc` completely hides this round's prediction until a newer round arrives (`WO-166`).
+    pub fn dismiss(&mut self, key: &str, _draft: &str) {
+        let cache = self.by_thread.entry(key.into()).or_default();
+        cache.dismissed_round = true;
+        cache.pending_since = None;
     }
 
     pub fn draft_changed(&mut self, key: &str, draft: &str) {
-        if let Some(cache) = self.by_thread.get_mut(key) {
-            if cache.dismissed_text.as_deref() != Some(draft) {
-                cache.dismissed_text = None;
-            }
-            if draft.is_empty() {
-                cache.current_model = cache.preferred_model;
-                cache.current_local = 0;
-            }
-        }
-    }
-
-    /// History is newest first, so a stable frequency sort breaks ties by recency.
-    pub fn refresh_local<'a>(
-        &mut self,
-        key: &str,
-        history: impl IntoIterator<Item = &'a str>,
-        paths: impl IntoIterator<Item = &'a str>,
-    ) {
-        let mut phrases: Vec<(&str, usize)> = Vec::new();
-        for text in history.into_iter().take(24) {
-            if text.len() > 256 {
-                continue;
-            }
-            let text = text.trim();
-            if text.is_empty() || text.chars().count() > 64 || text.chars().any(char::is_control) {
-                continue;
-            }
-            if let Some((_, count)) = phrases.iter_mut().find(|(s, _)| *s == text) {
-                *count += 1;
-            } else {
-                phrases.push((text, 1));
-            }
-        }
-        phrases.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        let mut local: Vec<_> = phrases.into_iter().map(|(s, _)| s).collect();
-        for path in paths.into_iter().take(32) {
-            if path.len() > 512 || path.chars().any(char::is_control) {
-                continue;
-            }
-            for value in [path, path.rsplit(['/', '\\']).next().unwrap_or(path)] {
-                if !value.is_empty() && !local.contains(&value) {
-                    local.push(value);
-                }
-            }
-        }
-        let cache = self.by_thread.entry(key.into()).or_default();
-        if !cache
-            .local_candidates
-            .iter()
-            .map(String::as_str)
-            .eq(local.iter().copied())
+        if let Some(cache) = self.by_thread.get_mut(key)
+            && draft.is_empty()
         {
-            cache.current_local = 0;
-            cache.local_candidates = local.into_iter().map(str::to_owned).collect();
+            cache.current_model = cache.preferred_model;
         }
     }
 
     /// A zero step projects the current choice. Only explicit cycling changes the preference.
+    /// Strictly displays real model predictions only — NEVER historical user input (`WO-166`).
     pub fn suggestion(&mut self, key: &str, draft: &str, step: isize) -> Option<Suggestion> {
         self.draft_changed(key, draft);
         let cache = self.by_thread.get_mut(key)?;
-        if cache.dismissed_text.as_deref() == Some(draft) {
+        if cache.dismissed_round {
             return None;
         }
         let matches =
             |candidate: &String| candidate.len() > draft.len() && candidate.starts_with(draft);
-        let model = cache.model_candidates.iter().any(matches);
-        let (candidates, current) = if model {
-            (&cache.model_candidates, &mut cache.current_model)
-        } else if !draft.is_empty() {
-            (&cache.local_candidates, &mut cache.current_local)
-        } else {
-            return None;
-        };
-        let filtered: Vec<_> = candidates
+        let filtered: Vec<_> = cache
+            .model_candidates
             .iter()
             .enumerate()
             .filter(|(_, value)| matches(value))
@@ -318,14 +371,17 @@ impl ComposerPredictions {
         if total == 0 {
             return None;
         }
-        let position = filtered.iter().position(|i| *i == *current).unwrap_or(0);
+        let position = filtered
+            .iter()
+            .position(|i| *i == cache.current_model)
+            .unwrap_or(0);
         let index = (position as isize + step).rem_euclid(total as isize) as usize;
-        *current = filtered[index];
-        if model && step != 0 && total > 1 {
-            cache.preferred_model = *current;
+        cache.current_model = filtered[index];
+        if step != 0 && total > 1 {
+            cache.preferred_model = cache.current_model;
         }
         Some(Suggestion {
-            suffix: candidates[*current][draft.len()..].into(),
+            suffix: cache.model_candidates[cache.current_model][draft.len()..].into(),
             index,
             total,
         })
@@ -435,18 +491,22 @@ mod tests {
     }
 
     #[test]
-    fn escape_snapshot_survives_switch_but_expires_on_real_edit() {
+    fn escape_completely_hides_round_until_next_round() {
         let mut p = populated();
         p.dismiss("a", "");
         p.observe_lifecycle(&receipt("b", "b1", 1, "b"));
         p.ready("b", "b1", 1, vec!["另一个会话".into()]);
         assert_eq!(suffix(&mut p, "b", "").as_deref(), Some("另一个会话"));
         assert_eq!(suffix(&mut p, "a", ""), None);
-        assert_eq!(suffix(&mut p, "a", "先").as_deref(), Some("补回归测试"));
-        p.dismiss("a", "先");
         assert_eq!(suffix(&mut p, "a", "先"), None);
-        assert_eq!(suffix(&mut p, "a", "").as_deref(), Some("先补回归测试"));
-        assert_eq!(suffix(&mut p, "a", "先").as_deref(), Some("补回归测试"));
+        // Typing and deleting back to empty still stays hidden for the dismissed round.
+        p.draft_changed("a", "临时输入");
+        p.draft_changed("a", "");
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        // Next round restores prediction cleanly.
+        p.observe_lifecycle(&receipt("a", "u2", 12, "a"));
+        p.ready_sideband("a", 13, Some("运行单元测试".into()));
+        assert_eq!(suffix(&mut p, "a", "").as_deref(), Some("运行单元测试"));
     }
 
     #[test]
@@ -470,11 +530,9 @@ mod tests {
         let mut p = populated();
         let now = Instant::now();
         p.set_tail("a", true, now);
-        p.refresh_local("a", ["检查本地日志"], []);
         p.observe_lifecycle(&receipt("a", "edited", 10, "__edit_rerun__"));
         assert_eq!(suffix(&mut p, "a", ""), None);
         assert!(!p.show_tail("a", now + TAIL_DELAY));
-        assert_eq!(suffix(&mut p, "a", "检查").as_deref(), Some("本地日志"));
         p.ready("a", "u1", 10, vec!["旧消息".into()]);
         assert_eq!(suffix(&mut p, "a", ""), None);
         p.ready("a", "edited", 10, vec!["重跑建议".into()]);
@@ -589,22 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_confirmation_preserves_local_and_esc_without_losing_real_watermark() {
-        let mut p = ComposerPredictions::default();
-        p.refresh_local("temp", ["检查输入框"], ["src/main.rs"]);
-        p.dismiss("temp", "检");
-        p.observe_lifecycle(&receipt("real", "real-user", 7, "real"));
-        p.rekey("temp", "real");
-        p.ready("real", "old", 4, vec!["错误候选".into()]);
-        assert_eq!(suffix(&mut p, "real", "检"), None);
-        assert_eq!(suffix(&mut p, "real", "检查").as_deref(), Some("输入框"));
-        assert_eq!(suffix(&mut p, "real", ""), None);
-        assert_eq!(suffix(&mut p, "temp", "main"), None);
-        p.ready("real", "real-user", 7, vec!["正确候选".into()]);
-        assert_eq!(suffix(&mut p, "real", "").as_deref(), Some("正确候选"));
-    }
-
-    #[test]
     fn alt_brackets_cycle_without_claiming_arrow_keys() {
         assert_eq!(alt_cycle_step("["), Some(-1));
         assert_eq!(alt_cycle_step("]"), Some(1));
@@ -613,37 +655,15 @@ mod tests {
     }
 
     #[test]
-    fn local_history_and_changed_paths_only_complete_nonempty_prefixes() {
-        let mut p = ComposerPredictions::default();
-        p.refresh_local(
-            "a",
-            ["先看日志", "先跑测试", "先跑测试", "多行\n内容"],
-            ["crates/app/src/lib.rs", r"src\main.rs"],
-        );
-        assert_eq!(suffix(&mut p, "a", ""), None);
-        assert_eq!(suffix(&mut p, "a", "先").as_deref(), Some("跑测试"));
-        assert_eq!(suffix(&mut p, "a", "多行"), None);
-        assert_eq!(suffix(&mut p, "a", "lib").as_deref(), Some(".rs"));
-        assert_eq!(suffix(&mut p, "a", "main").as_deref(), Some(".rs"));
-        assert_eq!(
-            suffix(&mut p, "a", "crates/").as_deref(),
-            Some("app/src/lib.rs")
-        );
-        assert_eq!(suffix(&mut p, "b", "先"), None);
-    }
-
-    #[test]
-    fn model_wins_and_opt_out_clears_all_threads_but_preserves_local() {
+    fn opt_out_clears_all_threads_without_history_fallback() {
         let mut p = populated();
-        p.refresh_local("a", ["先看本地日志"], ["src/example.rs"]);
         p.observe_lifecycle(&receipt("b", "b1", 1, "b"));
         p.ready("b", "b1", 1, vec!["其他模型建议".into()]);
         assert_eq!(suffix(&mut p, "a", "先").as_deref(), Some("补回归测试"));
-        assert_eq!(suffix(&mut p, "a", "example").as_deref(), Some(".rs"));
         p.clear_model_candidates();
         assert_eq!(suffix(&mut p, "a", ""), None);
         assert_eq!(suffix(&mut p, "b", ""), None);
-        assert_eq!(suffix(&mut p, "a", "先").as_deref(), Some("看本地日志"));
+        assert_eq!(suffix(&mut p, "a", "先"), None);
     }
 
     #[test]
@@ -715,5 +735,84 @@ mod tests {
         ] {
             assert!(!blocked.can_accept("剩余后缀", true));
         }
+    }
+
+    #[test]
+    fn wo166_composer_never_shows_history_as_ghost_and_restores_on_delete_to_empty() {
+        let mut p = ComposerPredictions::default();
+        // 1. Thread has historical user turns (seq 1..3), but NO model prediction yet:
+        //    empty box AND non-empty prefixes MUST NEVER fall back to historical user text.
+        p.observe_lifecycle(&CoreEvent::ThreadSelected {
+            thread: thread("a"),
+            tail_page: tail_page(false),
+            draft: None,
+            usage: None,
+        });
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        assert_eq!(suffix(&mut p, "a", "第一"), None);
+        assert_eq!(suffix(&mut p, "a", "第二"), None);
+        assert!(p.needs_sideband_for_seq("a", 3));
+
+        // 2. Pending indicator obeys 160ms threshold (hidden before 160ms, visible at >= 160ms).
+        let t0 = Instant::now();
+        p.set_pending("a", true, t0);
+        assert!(p.is_pending("a"));
+        assert!(!p.show_pending("a", t0 + Duration::from_millis(159)));
+        assert!(p.show_pending("a", t0 + PENDING_INDICATOR_DELAY));
+        assert!(!p.needs_sideband_for_seq("a", 3));
+
+        // 3. Real sideband model prediction arrives -> displayed in empty box.
+        p.ready_sideband("a", 3, Some("运行单元测试验证修复".into()));
+        assert!(!p.is_pending("a"));
+        assert!(!p.needs_sideband_for_seq("a", 3));
+        assert_eq!(
+            suffix(&mut p, "a", "").as_deref(),
+            Some("运行单元测试验证修复")
+        );
+
+        // 4. Typing non-matching text hides ghost without evicting; deleting back to empty
+        //    immediately restores the cached round suggestion from memory.
+        assert_eq!(suffix(&mut p, "a", "先看日志"), None);
+        assert_eq!(
+            suffix(&mut p, "a", "").as_deref(),
+            Some("运行单元测试验证修复")
+        );
+        // Typing matching prefix continues inline completion cleanly.
+        assert_eq!(
+            suffix(&mut p, "a", "运行").as_deref(),
+            Some("单元测试验证修复")
+        );
+
+        // 5. Tab / RightArrow acceptance requires focused unobstructed caret and painted ghost.
+        let ok = PredictionInput {
+            focused: true,
+            owner_matches: true,
+            single_caret: true,
+            at_end: true,
+            ..Default::default()
+        };
+        assert!(ok.can_accept("运行单元测试验证修复", true));
+        assert!(!PredictionInput { popup: true, ..ok }.can_accept("运行单元测试验证修复", true));
+
+        // 6. Esc completely hides this round's prediction (even after typing & deleting to empty).
+        p.dismiss("a", "");
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        p.draft_changed("a", "改一句");
+        p.draft_changed("a", "");
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        assert!(!p.needs_sideband_for_seq("a", 3));
+
+        // 7. A newer round (seq 5) resets dismissal and shows fresh prediction.
+        p.observe_lifecycle(&receipt("a", "u2", 4, "a"));
+        assert_eq!(suffix(&mut p, "a", ""), None);
+        p.ready_sideband("a", 5, Some("提交变更并汇报".into()));
+        assert_eq!(
+            suffix(&mut p, "a", "").as_deref(),
+            Some("提交变更并汇报")
+        );
+
+        // 8. Empty/declined prediction clears ghost cleanly without falling back to history.
+        p.ready_sideband("a", 6, None);
+        assert_eq!(suffix(&mut p, "a", ""), None);
     }
 }

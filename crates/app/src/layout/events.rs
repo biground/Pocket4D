@@ -890,9 +890,6 @@ impl WorkbenchShell {
                 }
                 self.store
                     .apply_turn_changes_updated(&thread_id, changes, false);
-                if is_active {
-                    self.refresh_local_predictions();
-                }
                 // Never steal an open right-panel tab when new changes arrive; only update the
                 // initial collapsed default if the panel is hidden and unpinned.
                 if is_active
@@ -1194,6 +1191,9 @@ impl WorkbenchShell {
                     self.dispatch_dequeued_local(&thread_id, item, window, cx);
                 } else {
                     self.sync_composer_placeholder(window, cx);
+                    if prev_was_running && state == ThreadRunState::Completed {
+                        self.maybe_request_composer_prediction(&thread_id, false, cx);
+                    }
                 }
                 if state == ThreadRunState::Completed
                     && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
@@ -1311,6 +1311,46 @@ impl WorkbenchShell {
                     .detach();
                 }
                 !pending
+            }
+            CoreEvent::ComposerPredictionPending {
+                thread_id,
+                last_item_seq: _,
+                pending,
+            } => {
+                use crate::composer::prediction::PENDING_INDICATOR_DELAY;
+                self.predictions
+                    .set_pending(&thread_id, pending, std::time::Instant::now());
+                if pending {
+                    let tid = thread_id.clone();
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(PENDING_INDICATOR_DELAY).await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this
+                                .predictions
+                                .show_pending(&tid, std::time::Instant::now())
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                !pending && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            }
+            CoreEvent::ComposerPredictionReady {
+                thread_id,
+                last_item_seq,
+                suggestion,
+                ..
+            } => {
+                if !crate::theme::prompt_prediction_enabled(cx)
+                    || !self.store.threads.iter().any(|t| t.id == thread_id)
+                {
+                    return false;
+                }
+                self.predictions
+                    .ready_sideband(&thread_id, last_item_seq, suggestion);
+                self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
             }
             CoreEvent::StreamTextDelta {
                 thread_id,
@@ -2428,7 +2468,6 @@ impl WorkbenchShell {
                     .store
                     .apply_remote_thread_changes_loaded(&host_id, &thread_id, changes);
                 if applied {
-                    self.refresh_local_predictions();
                     self.right_files.panel.changes_revision =
                         self.right_files.panel.changes_revision.saturating_add(1);
                 }

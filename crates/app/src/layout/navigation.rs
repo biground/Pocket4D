@@ -2782,6 +2782,9 @@ impl WorkbenchShell {
         self.workspace_context_menu = None;
         self.thread_context_menu = None;
         self.flush_pending_draft_save();
+        if let Some(prev_tid) = self.store.active_thread_id.clone() {
+            self.cancel_composer_prediction_for(Some(prev_tid));
+        }
         if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
@@ -2839,6 +2842,9 @@ impl WorkbenchShell {
         self.workspace_context_menu = None;
         self.thread_context_menu = None;
         self.flush_pending_draft_save();
+        if let Some(prev_tid) = self.store.active_thread_id.clone() {
+            self.cancel_composer_prediction_for(Some(prev_tid));
+        }
         if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
@@ -3144,6 +3150,9 @@ impl WorkbenchShell {
                         .focus_interaction_in_active_thread(thread, target_id);
                 }
             } else {
+                if let Some(prev) = prev_thread_id.clone() {
+                    self.cancel_composer_prediction_for(Some(prev));
+                }
                 self.staged_handoff = None;
                 self.return_dual_choice = None;
                 self.rate_limit_backup_dropdown_open = false;
