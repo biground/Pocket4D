@@ -1,6 +1,9 @@
+use std::ops::Range;
 use std::time::Duration;
 
-use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Point, Window, point, px};
+use gpui::{
+    AppContext as _, ClipboardItem, Context, Entity, Pixels, Point, WeakEntity, Window, point, px,
+};
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
@@ -753,6 +756,19 @@ impl WorkbenchShell {
             anchor_max_index,
             cx,
         )
+    }
+
+    /// Registers a nested selectable `TextViewState` (such as an inline GFM table or titled
+    /// callout body) owned by `item_id` so selection inspection covers it (`WO-167`).
+    pub fn register_nested_message_text_view(
+        &mut self,
+        item_id: &str,
+        span: Option<Range<usize>>,
+        state: WeakEntity<TextViewState>,
+    ) {
+        self.transcript
+            .text_views
+            .register_nested_text_view(item_id, span, state);
     }
 
     /// Returns distinct 1-based anchor indices referenced in a finalized assistant message.

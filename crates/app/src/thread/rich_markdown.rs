@@ -2085,6 +2085,17 @@ impl MarkdownPlugin for TitledCalloutPlugin {
             state.read(cx).text_view.clone()
         };
 
+        if let Some(reg_shell) = self.shell.clone() {
+            let reg_item_id = self.item_id.clone();
+            let reg_span = node.source_range();
+            let reg_tv = tv_state.downgrade();
+            cx.defer(move |cx| {
+                let _ = reg_shell.update(cx, |this, _| {
+                    this.register_nested_message_text_view(&reg_item_id, reg_span, reg_tv);
+                });
+            });
+        }
+
         let mut inner_tv = TextView::new(&tv_state)
             .selectable(true)
             .scrollable(false)

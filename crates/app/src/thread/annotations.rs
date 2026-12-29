@@ -8,7 +8,8 @@ use std::ops::Range;
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder as _, px, svg,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, point,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{ElementExt as _, GlobalState, TextSelection};
 use gpui_component::input::{Input, InputState};
@@ -1048,60 +1049,95 @@ pub struct CachedMessageTextView {
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
 }
 
-impl CachedMessageTextView {
-    fn base_display_text(&self) -> &str {
-        match &self.user_markdown {
+/// Pure source-to-display mapping view borrowed from [`CachedMessageTextView`] so selection
+/// resolution and fallback range recovery share the exact same implementation in runtime and tests
+/// (`WO-167`).
+struct SelectionSourceMapping<'a> {
+    raw_content: &'a str,
+    linkified: &'a AnchorLinkifiedMarkdown,
+    user_markdown: Option<&'a UserMessageMarkdown>,
+    footnote_normalized: Option<&'a NormalizedFootnoteMarkdown>,
+    math_normalized: Option<&'a NormalizedMathMarkdown>,
+}
+
+impl<'a> SelectionSourceMapping<'a> {
+    fn base_display_text(&self) -> &'a str {
+        match self.user_markdown {
             Some(user_md) => &user_md.display,
             None => &self.linkified.display,
         }
     }
 
-    fn pre_math_display_text(&self) -> &str {
-        match &self.footnote_normalized {
+    fn pre_math_display_text(&self) -> &'a str {
+        match self.footnote_normalized {
             Some(fn_md) => &fn_md.display,
             None => self.base_display_text(),
         }
     }
 
-    pub fn display_text(&self) -> &str {
-        match &self.math_normalized {
+    fn display_text(&self) -> &'a str {
+        match self.math_normalized {
             Some(math_md) => &math_md.display,
             None => self.pre_math_display_text(),
         }
     }
 
-    pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
-        let base_range = match &self.user_markdown {
+    fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        let base_range = match self.user_markdown {
             Some(user_md) => user_md.raw_to_display_range(raw_range),
             None => self.linkified.raw_to_display_range(raw_range),
         };
-        let fn_range = match &self.footnote_normalized {
+        let fn_range = match self.footnote_normalized {
             Some(fn_md) => fn_md.raw_to_display_range(base_range),
             None => base_range,
         };
-        match &self.math_normalized {
+        match self.math_normalized {
             Some(math_md) => math_md.raw_to_display_range(fn_range),
             None => fn_range,
         }
     }
 
-    pub fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
-        let fn_range = match &self.math_normalized {
+    fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        let fn_range = match self.math_normalized {
             Some(math_md) => {
                 math_md.display_to_raw_range(display_range, self.pre_math_display_text().len())
             }
             None => display_range,
         };
-        let base_range = match &self.footnote_normalized {
+        let base_range = match self.footnote_normalized {
             Some(fn_md) => fn_md.display_to_raw_range(fn_range, self.base_display_text().len()),
             None => fn_range,
         };
-        match &self.user_markdown {
+        match self.user_markdown {
             Some(user_md) => user_md.display_to_raw_range(base_range, self.raw_content.len()),
             None => self
                 .linkified
                 .display_to_raw_range(base_range, self.raw_content.len()),
         }
+    }
+}
+
+impl CachedMessageTextView {
+    fn source_mapping(&self) -> SelectionSourceMapping<'_> {
+        SelectionSourceMapping {
+            raw_content: &self.raw_content,
+            linkified: &self.linkified,
+            user_markdown: self.user_markdown.as_ref(),
+            footnote_normalized: self.footnote_normalized.as_ref(),
+            math_normalized: self.math_normalized.as_ref(),
+        }
+    }
+
+    pub fn display_text(&self) -> &str {
+        self.source_mapping().display_text()
+    }
+
+    pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        self.source_mapping().raw_to_display_range(raw_range)
+    }
+
+    pub fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        self.source_mapping().display_to_raw_range(display_range)
     }
 }
 
@@ -1436,6 +1472,13 @@ pub fn resolve_numbered_assistant_annotations(
 
 const TEXT_VIEW_CAPACITY: usize = 64;
 
+/// Weakly tracked nested selectable `TextViewState` mounted inside a custom Markdown block
+/// (such as an inline GFM table or titled callout) for a cached message (`WO-167`).
+struct NestedMessageTextView {
+    span: Option<Range<usize>>,
+    state: WeakEntity<TextViewState>,
+}
+
 /// Per-active-thread cache of `Entity<TextViewState>` instances.
 ///
 /// Strictly evicted whenever switching threads (in lockstep with
@@ -1445,6 +1488,7 @@ const TEXT_VIEW_CAPACITY: usize = 64;
 pub struct TranscriptTextViewCache {
     active_thread_id: Option<String>,
     entries: HashMap<String, CachedMessageTextView>,
+    nested_views: HashMap<String, Vec<NestedMessageTextView>>,
     clock: u64,
     protected_items: HashSet<String>,
 }
@@ -1464,11 +1508,34 @@ impl TranscriptTextViewCache {
         self.entries.get(item_id)
     }
 
+    /// Registers a nested selectable `TextViewState` (inline GFM table / titled callout body)
+    /// owned by `item_id` so `inspect_annotatable_selection` and LRU protection account for it
+    /// (`WO-167`). Automatically prunes dropped entities and deduplicates by `EntityId`.
+    pub fn register_nested_text_view(
+        &mut self,
+        item_id: &str,
+        span: Option<Range<usize>>,
+        state: WeakEntity<TextViewState>,
+    ) {
+        let target_id = state.entity_id();
+        let views = self.nested_views.entry(item_id.to_string()).or_default();
+        views.retain(|existing| existing.state.upgrade().is_some());
+        if let Some(existing) = views
+            .iter_mut()
+            .find(|existing| existing.state.entity_id() == target_id)
+        {
+            existing.span = span;
+        } else {
+            views.push(NestedMessageTextView { span, state });
+        }
+    }
+
     /// Releases every cached `Entity<TextViewState>` when switching threads (or entering empty
     /// state), guaranteeing zero leaks across repeated thread switches (`V3-11`).
     pub fn evict_for_thread_switch(&mut self, next_thread_id: Option<String>) -> usize {
         let evicted = self.entries.len();
         self.entries.clear();
+        self.nested_views.clear();
         self.protected_items.clear();
         self.active_thread_id = next_thread_id;
         evicted
@@ -1480,7 +1547,12 @@ impl TranscriptTextViewCache {
             self.evict_for_thread_switch(Some(thread.id.clone()));
             return;
         }
-        let mut remaining: HashSet<&str> = self.entries.keys().map(String::as_str).collect();
+        let mut remaining: HashSet<&str> = self
+            .entries
+            .keys()
+            .chain(self.nested_views.keys())
+            .map(String::as_str)
+            .collect();
         for item in thread.transcript.iter().rev() {
             remaining.remove(item.id());
             if remaining.is_empty() {
@@ -1490,11 +1562,14 @@ impl TranscriptTextViewCache {
         let stale: Vec<_> = remaining.into_iter().map(str::to_owned).collect();
         for id in stale {
             self.entries.remove(&id);
+            self.nested_views.remove(&id);
         }
     }
 
     // A long selection may temporarily exceed the budget. Never detach a view
-    // participating in a selection, live stream, annotation or search jump.
+    // participating in a selection (including `Unmapped` or nested-table selections),
+    // live stream, annotation or search jump. Do not pin an unselected off-screen view
+    // merely because of a stale `is_selecting` flag (`WO-167`).
     fn trim(&mut self, limit: usize, cx: &App) {
         while self.entries.len() > limit {
             let candidate = self
@@ -1505,12 +1580,24 @@ impl TranscriptTextViewCache {
                         return false;
                     }
                     let view = entry.state.read(cx);
-                    !view.is_selecting() && view.selected_source_range().is_none()
+                    let has_primary_selection = view.selected_source_range().is_some()
+                        || !view.selected_text().trim().is_empty();
+                    let has_nested_selection = self.nested_views.get(*id).is_some_and(|views| {
+                        views.iter().any(|nested| {
+                            nested.state.upgrade().is_some_and(|entity| {
+                                let nv = entity.read(cx);
+                                nv.selected_source_range().is_some()
+                                    || !nv.selected_text().trim().is_empty()
+                            })
+                        })
+                    });
+                    !has_primary_selection && !has_nested_selection
                 })
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(id, _)| id.clone());
             let Some(id) = candidate else { break };
             self.entries.remove(&id);
+            self.nested_views.remove(&id);
         }
     }
 
@@ -1961,11 +2048,14 @@ impl TranscriptTextViewCache {
         })
     }
 
-    /// Inspects the current window-level `TextSelection` across cached `TextViewState`s in
-    /// document order and returns an [`AnnotatableSelection`] if and only if:
-    /// - A non-empty selection exists and pointer dragging has settled (`!is_selecting()`);
+    /// Inspects the current window-level `TextSelection` across cached `TextViewState`s (and any
+    /// nested selectable table/callout views) in document order and returns an
+    /// [`AnnotatableSelection`] if and only if:
+    /// - A non-empty selection exists and pointer dragging has settled on every participating view;
     /// - Every participating message is finalized (`!is_streaming`);
-    /// - At least one participating message exposes a valid `selected_source_range()`.
+    /// - At least one participating message resolves to a valid raw Markdown source range (via
+    ///   `selected_source_range()` or the `WO-167` Markdown-aware fallback matcher when `gpui-base`
+    ///   reports `SourceRangeSelection::Unmapped` or `display_to_raw_range` collapses).
     pub fn inspect_annotatable_selection(
         &self,
         thread: &ThreadSummary,
@@ -1979,14 +2069,12 @@ impl TranscriptTextViewCache {
             return None;
         }
 
-        // Wait until the drag gesture ends before showing the floating button.
-        if self.entries.values().any(|e| e.state.read(cx).is_selecting()) {
-            return None;
-        }
+        // Pull window-level selected text FIRST so `gpui-base`'s `copy_with` synchronously
+        // re-projects the active gesture snapshot onto every participant's `InlineState.selection`
+        // before we inspect `selected_source_range()` / `selected_text()` pre-paint (`WO-167`).
+        let window_quote = TextSelection::selected_text(window, cx);
 
-        let mut selected_spans: Vec<(String, Range<usize>, Option<Bounds<Pixels>>)> = Vec::new();
-        let mut fallback_quotes: Vec<String> = Vec::new();
-
+        let mut candidates: Vec<SelectionCandidate<'_>> = Vec::new();
         for item in &thread.transcript {
             let (item_id, is_streaming) = match item {
                 TranscriptItem::AssistantMessage {
@@ -2000,75 +2088,1099 @@ impl TranscriptTextViewCache {
                 continue;
             };
             let tv = entry.state.read(cx);
-            let Some(display_range) = tv.selected_source_range() else {
-                continue;
+            let primary_is_selecting = tv.is_selecting();
+            let primary_display_range = tv.selected_source_range();
+            let primary_selected_text = tv.selected_text();
+            let primary_view_bounds = {
+                let b = tv.bounds();
+                (!b.is_empty()).then_some(b)
             };
-            let selected_piece = tv.selected_text();
-            if selected_piece.trim().is_empty() {
-                continue;
+
+            let mut nested_candidates = Vec::new();
+            if let Some(nested_list) = self.nested_views.get(item_id) {
+                for nested in nested_list {
+                    let Some(entity) = nested.state.upgrade() else {
+                        continue;
+                    };
+                    let ntv = entity.read(cx);
+                    let nested_display_range = ntv.selected_source_range();
+                    let nested_selected_text = ntv.selected_text();
+                    let nested_caret_bounds = nested_display_range
+                        .as_ref()
+                        .and_then(|dr| {
+                            ntv.bounds_for_source_offset(dr.end, CaretAffinity::Upstream)
+                                .or_else(|| {
+                                    ntv.bounds_for_source_offset(
+                                        dr.start,
+                                        CaretAffinity::Downstream,
+                                    )
+                                })
+                        })
+                        .or_else(|| {
+                            let b = ntv.bounds();
+                            (!b.is_empty()).then_some(b)
+                        });
+                    nested_candidates.push(NestedSelectionCandidate {
+                        span: nested.span.clone(),
+                        is_selecting: ntv.is_selecting(),
+                        has_display_range: nested_display_range.is_some(),
+                        selected_text: nested_selected_text,
+                        caret_bounds: nested_caret_bounds,
+                    });
+                }
             }
 
-            // Hard V3-11 rule: NEVER allow annotating a streaming (unfinished) reply.
-            if is_streaming || entry.is_streaming {
+            candidates.push(SelectionCandidate {
+                item_id,
+                is_streaming: is_streaming || entry.is_streaming,
+                mapping: entry.source_mapping(),
+                primary_is_selecting,
+                primary_display_range,
+                primary_selected_text,
+                primary_view_bounds,
+                nested: nested_candidates,
+            });
+        }
+
+        let fallback_anchor = Some(window.mouse_position());
+        assemble_annotatable_selection(
+            &candidates,
+            &window_quote,
+            fallback_anchor,
+            |item_id, effective_display_range| {
+                let entry = self.entries.get(item_id)?;
+                let tv = entry.state.read(cx);
+                tv.bounds_for_source_offset(effective_display_range.end, CaretAffinity::Upstream)
+                    .or_else(|| {
+                        tv.bounds_for_source_offset(
+                            effective_display_range.start,
+                            CaretAffinity::Downstream,
+                        )
+                    })
+            },
+        )
+    }
+}
+
+struct NestedSelectionCandidate {
+    span: Option<Range<usize>>,
+    is_selecting: bool,
+    has_display_range: bool,
+    selected_text: String,
+    caret_bounds: Option<Bounds<Pixels>>,
+}
+
+struct SelectionCandidate<'a> {
+    item_id: &'a str,
+    is_streaming: bool,
+    mapping: SelectionSourceMapping<'a>,
+    primary_is_selecting: bool,
+    primary_display_range: Option<Range<usize>>,
+    primary_selected_text: String,
+    primary_view_bounds: Option<Bounds<Pixels>>,
+    nested: Vec<NestedSelectionCandidate>,
+}
+
+fn is_valid_utf8_range(text: &str, range: &Range<usize>) -> bool {
+    range.start < range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProjectedCharSpan {
+    plain_start: usize,
+    raw_start: usize,
+    raw_end: usize,
+}
+
+struct MarkdownPlainProjection {
+    plain: String,
+    spans: Vec<ProjectedCharSpan>,
+}
+
+impl MarkdownPlainProjection {
+    fn push_raw_char(&mut self, ch: char, raw_start: usize, raw_end: usize) {
+        let plain_start = self.plain.len();
+        self.plain.push(ch);
+        self.spans.push(ProjectedCharSpan {
+            plain_start,
+            raw_start,
+            raw_end,
+        });
+    }
+
+    fn push_raw_str(&mut self, s: &str, raw_base: usize) {
+        for (rel, ch) in s.char_indices() {
+            self.push_raw_char(ch, raw_base + rel, raw_base + rel + ch.len_utf8());
+        }
+    }
+
+    fn raw_range_for_plain_span(
+        &self,
+        plain_start: usize,
+        plain_end: usize,
+    ) -> Option<Range<usize>> {
+        if plain_start >= plain_end || self.spans.is_empty() {
+            return None;
+        }
+        let first_idx = self
+            .spans
+            .partition_point(|entry| entry.plain_start < plain_start);
+        let first = self.spans.get(first_idx)?;
+        let end_idx = self
+            .spans
+            .partition_point(|entry| entry.plain_start < plain_end);
+        let last = end_idx.checked_sub(1).and_then(|ix| self.spans.get(ix))?;
+        (first.raw_start < last.raw_end).then_some(first.raw_start..last.raw_end)
+    }
+}
+
+fn is_thematic_break_line(trimmed: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' => {
+                if let Some(prev) = marker {
+                    if prev != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn is_gfm_table_delimiter_line(trimmed: &str) -> bool {
+    if !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    let mut has_dash = false;
+    for b in trimmed.bytes() {
+        match b {
+            b'-' => has_dash = true,
+            b'|' | b':' | b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    has_dash
+}
+
+fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let rest = &line[leading..];
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == b'`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    let len = rest.bytes().take_while(|&b| b == fence_char).count();
+    len >= min_len && rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn strip_markdown_line_prefix(markdown: &str, line_start: usize, line_end: usize) -> (usize, usize) {
+    let bytes = markdown.as_bytes();
+    let mut cur = line_start;
+    let mut end = line_end;
+
+    // Strip repeated blockquote `>` markers.
+    loop {
+        let mut p = cur;
+        let mut spaces = 0usize;
+        while p < end && bytes[p] == b' ' && spaces < 3 {
+            p += 1;
+            spaces += 1;
+        }
+        if p < end && bytes[p] == b'>' {
+            p += 1;
+            if p < end && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                p += 1;
+            }
+            cur = p;
+        } else {
+            break;
+        }
+    }
+
+    // Strip ATX heading prefix (`#`..`######` followed by space/tab/EOL) and optional closing `#`s.
+    {
+        let mut p = cur;
+        let mut spaces = 0usize;
+        while p < end && bytes[p] == b' ' && spaces < 3 {
+            p += 1;
+            spaces += 1;
+        }
+        let hashes = bytes[p..end].iter().take_while(|&&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let after_hashes = p + hashes;
+            if after_hashes == end
+                || bytes[after_hashes] == b' '
+                || bytes[after_hashes] == b'\t'
+            {
+                let mut content_start = after_hashes;
+                while content_start < end
+                    && (bytes[content_start] == b' ' || bytes[content_start] == b'\t')
+                {
+                    content_start += 1;
+                }
+                let mut trimmed_end = end;
+                while trimmed_end > content_start
+                    && (bytes[trimmed_end - 1] == b' ' || bytes[trimmed_end - 1] == b'\t')
+                {
+                    trimmed_end -= 1;
+                }
+                let mut hash_trim = trimmed_end;
+                while hash_trim > content_start && bytes[hash_trim - 1] == b'#' {
+                    hash_trim -= 1;
+                }
+                if hash_trim < trimmed_end
+                    && (hash_trim == content_start
+                        || bytes[hash_trim - 1] == b' '
+                        || bytes[hash_trim - 1] == b'\t')
+                {
+                    while hash_trim > content_start
+                        && (bytes[hash_trim - 1] == b' ' || bytes[hash_trim - 1] == b'\t')
+                    {
+                        hash_trim -= 1;
+                    }
+                    end = hash_trim;
+                }
+                return (content_start, end);
+            }
+        }
+    }
+
+    // Strip unordered (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list markers + task checkbox.
+    {
+        let mut p = cur;
+        let mut spaces = 0usize;
+        while p < end && bytes[p] == b' ' && spaces < 3 {
+            p += 1;
+            spaces += 1;
+        }
+        let list_after = if p + 1 < end
+            && matches!(bytes[p], b'-' | b'*' | b'+')
+            && matches!(bytes[p + 1], b' ' | b'\t')
+        {
+            Some(p + 2)
+        } else {
+            let digits = bytes[p..end]
+                .iter()
+                .take_while(|&&b| b.is_ascii_digit())
+                .count();
+            if (1..=9).contains(&digits)
+                && p + digits + 1 < end
+                && matches!(bytes[p + digits], b'.' | b')')
+                && matches!(bytes[p + digits + 1], b' ' | b'\t')
+            {
+                Some(p + digits + 2)
+            } else {
+                None
+            }
+        };
+        if let Some(mut after_marker) = list_after {
+            while after_marker < end
+                && (bytes[after_marker] == b' ' || bytes[after_marker] == b'\t')
+            {
+                after_marker += 1;
+            }
+            if after_marker + 4 <= end
+                && bytes[after_marker] == b'['
+                && matches!(bytes[after_marker + 1], b' ' | b'x' | b'X')
+                && bytes[after_marker + 2] == b']'
+                && matches!(bytes[after_marker + 3], b' ' | b'\t')
+            {
+                after_marker += 4;
+            }
+            cur = after_marker;
+        }
+    }
+
+    (cur, end)
+}
+
+fn find_unescaped_pipes(slice: &str, base: usize) -> Vec<usize> {
+    let bytes = slice.as_bytes();
+    let mut pipes = Vec::new();
+    let mut i = 0usize;
+    let mut in_code_ticks = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_code_ticks == 0 && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if in_code_ticks == 0 {
+                in_code_ticks = ticks;
+            } else if in_code_ticks == ticks {
+                in_code_ticks = 0;
+            }
+            i += ticks;
+            continue;
+        }
+        if bytes[i] == b'|' && in_code_ticks == 0 {
+            pipes.push(base + i);
+        }
+        i += 1;
+    }
+    pipes
+}
+
+fn find_inline_code_close(bytes: &[u8], start: usize, end: usize, tick_len: usize) -> Option<usize> {
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'`' {
+            let run = bytes[i..end].iter().take_while(|&&b| b == b'`').count();
+            if run == tick_len {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_markdown_link(markdown: &str, bracket_open: usize, end: usize) -> Option<(usize, usize)> {
+    let bytes = markdown.as_bytes();
+    let mut i = bracket_open + 1;
+    let mut bracket_depth = 1usize;
+    let mut code_ticks = 0usize;
+    let mut label_end = None;
+
+    while i < end {
+        if code_ticks == 0 && bytes[i] == b'\\' && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = bytes[i..end].iter().take_while(|&&b| b == b'`').count();
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            i += run;
+            continue;
+        }
+        if code_ticks == 0 {
+            if bytes[i] == b'[' {
+                bracket_depth += 1;
+            } else if bytes[i] == b']' {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    label_end = Some(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let label_end = label_end?;
+    let next = label_end + 1;
+    if next >= end {
+        return None;
+    }
+    if bytes[next] == b'(' {
+        let mut p = next + 1;
+        let mut paren_depth = 1usize;
+        let mut in_angle = false;
+        while p < end {
+            if bytes[p] == b'\\' && p + 1 < end {
+                p += 2;
+                continue;
+            }
+            if bytes[p] == b'<' && !in_angle {
+                in_angle = true;
+            } else if bytes[p] == b'>' && in_angle {
+                in_angle = false;
+            } else if !in_angle {
+                if bytes[p] == b'(' {
+                    paren_depth += 1;
+                } else if bytes[p] == b')' {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        return Some((label_end, p + 1));
+                    }
+                }
+            }
+            p += 1;
+        }
+        return None;
+    }
+    if bytes[next] == b'[' {
+        let mut p = next + 1;
+        while p < end {
+            if bytes[p] == b'\\' && p + 1 < end {
+                p += 2;
+                continue;
+            }
+            if bytes[p] == b']' {
+                return Some((label_end, p + 1));
+            }
+            p += 1;
+        }
+    }
+    None
+}
+
+fn try_decode_inline_html_tag(markdown: &str, start: usize, end: usize) -> Option<(Option<char>, usize)> {
+    let bytes = markdown.as_bytes();
+    if start + 2 >= end || bytes[start] != b'<' {
+        return None;
+    }
+    let second = bytes[start + 1];
+    if second != b'/' && !second.is_ascii_alphabetic() {
+        return None;
+    }
+    let rel_gt = markdown[start + 1..end].find('>')?;
+    let close_gt = start + 1 + rel_gt;
+    let inner = &markdown[start + 1..close_gt];
+    if inner.contains('<') {
+        return None;
+    }
+    let trimmed = inner.trim();
+    let rest = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    if name.eq_ignore_ascii_case("br") {
+        let tail = rest[name_len..].trim();
+        if tail.is_empty() || tail == "/" {
+            return Some((Some('\n'), close_gt + 1));
+        }
+    }
+    let known_inline_tag = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "u"
+            | "ins"
+            | "var"
+            | "code"
+            | "kbd"
+            | "samp"
+            | "tt"
+            | "a"
+            | "s"
+            | "del"
+            | "strike"
+            | "sup"
+            | "sub"
+            | "mark"
+            | "span"
+    );
+    known_inline_tag.then_some((None, close_gt + 1))
+}
+
+fn try_decode_common_entity(markdown: &str, start: usize, end: usize) -> Option<(char, usize)> {
+    let slice = &markdown[start..end];
+    const ENTITIES: [(&str, char); 7] = [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+        ("&nbsp;", ' '),
+    ];
+    for (pat, ch) in ENTITIES {
+        if slice.starts_with(pat) {
+            return Some((ch, start + pat.len()));
+        }
+    }
+    None
+}
+
+fn project_inline_markdown(
+    markdown: &str,
+    start: usize,
+    end: usize,
+    out: &mut MarkdownPlainProjection,
+) {
+    let bytes = markdown.as_bytes();
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        // 1. CommonMark backslash escape of ASCII punctuation.
+        if b == b'\\' && i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
+            out.push_raw_char(bytes[i + 1] as char, i, i + 2);
+            i += 2;
+            continue;
+        }
+        // 2. Inline code span (`...` / ``...``): preserve interior verbatim.
+        if b == b'`' {
+            let tick_len = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
+            if let Some(close_start) = find_inline_code_close(bytes, i + tick_len, end, tick_len) {
+                let mut code_start = i + tick_len;
+                let mut code_end = close_start;
+                if code_end >= code_start + 2
+                    && bytes[code_start] == b' '
+                    && bytes[code_end - 1] == b' '
+                    && bytes[code_start..code_end].iter().any(|&c| c != b' ')
+                {
+                    code_start += 1;
+                    code_end -= 1;
+                }
+                out.push_raw_str(&markdown[code_start..code_end], code_start);
+                i = close_start + tick_len;
+                continue;
+            }
+            out.push_raw_str(&markdown[i..i + tick_len], i);
+            i += tick_len;
+            continue;
+        }
+        // 3. Inline link `[label](url)` / reference link `[label][ref]` / image `![alt](url)`.
+        if b == b'[' || (b == b'!' && i + 1 < end && bytes[i + 1] == b'[') {
+            let bracket_open = if b == b'!' { i + 1 } else { i };
+            if let Some((label_end, link_end)) = find_markdown_link(markdown, bracket_open, end) {
+                project_inline_markdown(markdown, bracket_open + 1, label_end, out);
+                i = link_end;
+                continue;
+            }
+        }
+        // 4. Inline HTML formatting tags and `<br>` injected by user-message line-break mapping.
+        if b == b'<'
+            && let Some((replacement, next_i)) = try_decode_inline_html_tag(markdown, i, end)
+        {
+            if let Some(ch) = replacement {
+                out.push_raw_char(ch, i, next_i);
+            }
+            i = next_i;
+            continue;
+        }
+        // 5. Common HTML entities.
+        if b == b'&'
+            && let Some((ch, next_i)) = try_decode_common_entity(markdown, i, end)
+        {
+            out.push_raw_char(ch, i, next_i);
+            i = next_i;
+            continue;
+        }
+        // 6. Emphasis / strikethrough delimiters (`**`, `~~`, non-intraword `_`/`__`, non-spaced `*`).
+        if matches!(b, b'*' | b'_' | b'~') {
+            let run_len = bytes[i..end].iter().take_while(|&&c| c == b).count();
+            let prev_byte = (i > start).then(|| bytes[i - 1]);
+            let next_byte = (i + run_len < end).then(|| bytes[i + run_len]);
+            let skip_delim = match b {
+                b'~' => run_len == 2,
+                b'_' => {
+                    let intraword = prev_byte.is_some_and(|c| c.is_ascii_alphanumeric())
+                        && next_byte.is_some_and(|c| c.is_ascii_alphanumeric());
+                    !intraword && (run_len == 1 || run_len == 2)
+                }
+                b'*' => {
+                    if (2..=3).contains(&run_len) {
+                        true
+                    } else if run_len == 1 {
+                        let prev_ws = prev_byte.is_none_or(|c| c.is_ascii_whitespace());
+                        let next_ws = next_byte.is_none_or(|c| c.is_ascii_whitespace());
+                        !(prev_ws && next_ws)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if skip_delim {
+                i += run_len;
+                continue;
+            }
+        }
+
+        let ch = markdown[i..end]
+            .chars()
+            .next()
+            .expect("inline cursor must stay on a UTF-8 char boundary");
+        let ch_len = ch.len_utf8();
+        out.push_raw_char(ch, i, i + ch_len);
+        i += ch_len;
+    }
+}
+
+fn project_markdown_with_raw_spans(markdown: &str) -> MarkdownPlainProjection {
+    let mut out = MarkdownPlainProjection {
+        plain: String::with_capacity(markdown.len()),
+        spans: Vec::with_capacity(markdown.len()),
+    };
+    let bytes = markdown.as_bytes();
+    let mut line_start = 0usize;
+    let mut in_fence: Option<(u8, usize)> = None;
+
+    while line_start < bytes.len() {
+        let nl_rel = markdown[line_start..].find('\n');
+        let (raw_line_end, next_line_start) = match nl_rel {
+            Some(rel) => (line_start + rel, line_start + rel + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let content_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
+            raw_line_end - 1
+        } else {
+            raw_line_end
+        };
+        let line = &markdown[line_start..content_end];
+
+        if let Some((fc, flen)) = in_fence {
+            if is_closing_fence(line, fc, flen) {
+                in_fence = None;
+            } else {
+                out.push_raw_str(line, line_start);
+                if content_end < next_line_start {
+                    out.push_raw_char('\n', content_end, next_line_start);
+                }
+            }
+            line_start = next_line_start;
+            continue;
+        }
+
+        if let Some(fence) = parse_opening_fence(line) {
+            in_fence = Some(fence);
+            line_start = next_line_start;
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !out.plain.is_empty() && !out.plain.ends_with('\n') && content_end < next_line_start
+            {
+                out.push_raw_char('\n', content_end, next_line_start);
+            }
+            line_start = next_line_start;
+            continue;
+        }
+
+        if is_thematic_break_line(trimmed) || is_gfm_table_delimiter_line(trimmed) {
+            line_start = next_line_start;
+            continue;
+        }
+
+        let (cur, end) = strip_markdown_line_prefix(markdown, line_start, content_end);
+        let body = &markdown[cur..end];
+        let pipes = find_unescaped_pipes(body, cur);
+        let is_table_row = pipes.len() >= 2
+            || (pipes.len() == 1 && body.trim().starts_with('|'))
+            || (pipes.len() == 1 && body.trim().ends_with('|'));
+
+        if is_table_row {
+            let mut seg_starts = Vec::with_capacity(pipes.len() + 1);
+            let mut prev = cur;
+            for &pipe_pos in &pipes {
+                seg_starts.push((prev, pipe_pos, Some(pipe_pos)));
+                prev = pipe_pos + 1;
+            }
+            seg_starts.push((prev, end, None));
+
+            let mut emitted_cell = false;
+            for (cell_raw_start, cell_raw_end, delim_pipe) in seg_starts {
+                let mut cs = cell_raw_start;
+                let mut ce = cell_raw_end;
+                while cs < ce && matches!(bytes[cs], b' ' | b'\t') {
+                    cs += 1;
+                }
+                while ce > cs && matches!(bytes[ce - 1], b' ' | b'\t') {
+                    ce -= 1;
+                }
+                if cs >= ce {
+                    continue;
+                }
+                if emitted_cell {
+                    let sep_pos = delim_pipe.unwrap_or(cs.saturating_sub(1));
+                    let sep_end = (sep_pos + 1).min(bytes.len());
+                    if sep_pos < sep_end && markdown.is_char_boundary(sep_pos) && markdown.is_char_boundary(sep_end) {
+                        out.push_raw_char(' ', sep_pos, sep_end);
+                    }
+                }
+                project_inline_markdown(markdown, cs, ce, &mut out);
+                emitted_cell = true;
+            }
+        } else {
+            project_inline_markdown(markdown, cur, end, &mut out);
+        }
+
+        if content_end < next_line_start {
+            out.push_raw_char('\n', content_end, next_line_start);
+        }
+        line_start = next_line_start;
+    }
+
+    out
+}
+
+fn match_collapsed_whitespace(proj: &MarkdownPlainProjection, needle: &str) -> Option<Range<usize>> {
+    let mut norm_needle = String::with_capacity(needle.len());
+    let mut prev_ws = true;
+    for ch in needle.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                norm_needle.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            norm_needle.push(ch);
+            prev_ws = false;
+        }
+    }
+    let norm_needle = norm_needle.trim();
+    if norm_needle.is_empty() {
+        return None;
+    }
+
+    let mut norm_plain = String::with_capacity(proj.plain.len());
+    let mut norm_spans: Vec<ProjectedCharSpan> = Vec::with_capacity(proj.spans.len());
+    let mut prev_plain_ws = true;
+    for (ch, span) in proj.plain.chars().zip(&proj.spans) {
+        if ch.is_whitespace() {
+            if !prev_plain_ws {
+                norm_spans.push(ProjectedCharSpan {
+                    plain_start: norm_plain.len(),
+                    raw_start: span.raw_start,
+                    raw_end: span.raw_end,
+                });
+                norm_plain.push(' ');
+                prev_plain_ws = true;
+            }
+        } else {
+            norm_spans.push(ProjectedCharSpan {
+                plain_start: norm_plain.len(),
+                raw_start: span.raw_start,
+                raw_end: span.raw_end,
+            });
+            norm_plain.push(ch);
+            prev_plain_ws = false;
+        }
+    }
+
+    let pos = norm_plain.find(norm_needle)?;
+    let end = pos + norm_needle.len();
+    let first_idx = norm_spans.partition_point(|e| e.plain_start < pos);
+    let first = norm_spans.get(first_idx)?;
+    let end_idx = norm_spans.partition_point(|e| e.plain_start < end);
+    let last = end_idx.checked_sub(1).and_then(|ix| norm_spans.get(ix))?;
+    (first.raw_start < last.raw_end).then_some(first.raw_start..last.raw_end)
+}
+
+fn match_without_whitespace(proj: &MarkdownPlainProjection, needle: &str) -> Option<Range<usize>> {
+    let compact_needle: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if compact_needle.is_empty() {
+        return None;
+    }
+    let mut compact_plain = String::with_capacity(proj.plain.len());
+    let mut compact_spans: Vec<ProjectedCharSpan> = Vec::with_capacity(proj.spans.len());
+    for (ch, span) in proj.plain.chars().zip(&proj.spans) {
+        if !ch.is_whitespace() {
+            compact_spans.push(ProjectedCharSpan {
+                plain_start: compact_plain.len(),
+                raw_start: span.raw_start,
+                raw_end: span.raw_end,
+            });
+            compact_plain.push(ch);
+        }
+    }
+    let pos = compact_plain.find(&compact_needle)?;
+    let end = pos + compact_needle.len();
+    let first_idx = compact_spans.partition_point(|e| e.plain_start < pos);
+    let first = compact_spans.get(first_idx)?;
+    let end_idx = compact_spans.partition_point(|e| e.plain_start < end);
+    let last = end_idx.checked_sub(1).and_then(|ix| compact_spans.get(ix))?;
+    (first.raw_start < last.raw_end).then_some(first.raw_start..last.raw_end)
+}
+
+fn match_in_projection(
+    markdown: &str,
+    proj: &MarkdownPlainProjection,
+    needle: &str,
+) -> Option<Range<usize>> {
+    if let Some(pos) = proj.plain.find(needle)
+        && let Some(range) = proj.raw_range_for_plain_span(pos, pos + needle.len())
+        && is_valid_utf8_range(markdown, &range)
+    {
+        return Some(range);
+    }
+    if let Some(range) = match_collapsed_whitespace(proj, needle)
+        && is_valid_utf8_range(markdown, &range)
+    {
+        return Some(range);
+    }
+    if let Some(range) = match_without_whitespace(proj, needle)
+        && is_valid_utf8_range(markdown, &range)
+    {
+        return Some(range);
+    }
+    None
+}
+
+/// Locates rendered plain-text `selected` back to its exact UTF-8 byte range inside raw `markdown`
+/// even across links (`[label](file:///...)`), inline code, emphasis, headings, ordered/unordered
+/// lists, GFM tables, and `<br>` line breaks (`WO-167`).
+pub(crate) fn locate_selected_text_in_markdown(
+    markdown: &str,
+    selected: &str,
+) -> Option<Range<usize>> {
+    let needle = selected.trim();
+    if needle.is_empty() || markdown.is_empty() {
+        return None;
+    }
+
+    // Fast path: exact verbatim substring in raw Markdown.
+    if let Some(pos) = markdown.find(needle) {
+        let range = pos..pos + needle.len();
+        if is_valid_utf8_range(markdown, &range) {
+            return Some(range);
+        }
+    }
+
+    let proj = project_markdown_with_raw_spans(markdown);
+    if let Some(range) = match_in_projection(markdown, &proj, needle) {
+        return Some(range);
+    }
+
+    // Anchor fallback for selections crossing opaque custom blocks (e.g. Mermaid/SVG/math) whose
+    // middle text differs slightly from source: align the first and last non-empty lines.
+    let lines: Vec<&str> = needle
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() >= 2 {
+        let first_range = match_in_projection(markdown, &proj, lines[0])?;
+        let tail_slice = &markdown[first_range.start..];
+        let tail_proj = project_markdown_with_raw_spans(tail_slice);
+        let last_rel = match_in_projection(tail_slice, &tail_proj, lines[lines.len() - 1])?;
+        let combined = first_range.start..(first_range.start + last_rel.end);
+        if is_valid_utf8_range(markdown, &combined) {
+            return Some(combined);
+        }
+    }
+
+    None
+}
+
+/// Resolves `(raw_range, effective_display_range)` for a participating cached message, using
+/// `gpui-base`'s `selected_source_range()` when mapped and falling back cleanly to Markdown-aware
+/// recovery when `gpui-base` returns `None` (`SourceRangeSelection::Unmapped`) or when
+/// `display_to_raw_range` collapses (`WO-167`).
+fn resolve_selection_ranges(
+    mapping: &SelectionSourceMapping<'_>,
+    display_range: Option<Range<usize>>,
+    selected_piece: &str,
+) -> Option<(Range<usize>, Range<usize>)> {
+    if let Some(dr) = display_range {
+        let raw_range = mapping.display_to_raw_range(dr.clone());
+        if is_valid_utf8_range(mapping.raw_content, &raw_range) {
+            return Some((raw_range, dr));
+        }
+    }
+
+    let trimmed = selected_piece.trim();
+    if trimmed.is_empty() || mapping.raw_content.is_empty() {
+        return None;
+    }
+
+    let raw_range = locate_selected_text_in_markdown(mapping.raw_content, trimmed)
+        .or_else(|| {
+            let display = mapping.display_text();
+            if display == mapping.raw_content {
                 return None;
             }
+            let disp_range = locate_selected_text_in_markdown(display, trimmed)?;
+            let mapped = mapping.display_to_raw_range(disp_range);
+            is_valid_utf8_range(mapping.raw_content, &mapped).then_some(mapped)
+        })
+        .unwrap_or(0..mapping.raw_content.len());
 
-            let caret_bounds = tv
-                .bounds_for_source_offset(display_range.end, CaretAffinity::Upstream)
-                .or_else(|| {
-                    tv.bounds_for_source_offset(display_range.start, CaretAffinity::Downstream)
-                })
-                .or_else(|| {
-                    let b = tv.bounds();
-                    (!b.is_empty()).then_some(b)
-                });
-            let raw_range = entry.display_to_raw_range(display_range);
-            if raw_range.start >= raw_range.end {
+    if !is_valid_utf8_range(mapping.raw_content, &raw_range) {
+        return None;
+    }
+    let effective_display_range = mapping.raw_to_display_range(raw_range.clone());
+    Some((raw_range, effective_display_range))
+}
+
+fn resolve_nested_selection_range(
+    mapping: &SelectionSourceMapping<'_>,
+    nested_span: Option<&Range<usize>>,
+    selected_piece: &str,
+) -> Option<Range<usize>> {
+    let trimmed = selected_piece.trim();
+    if trimmed.is_empty() || mapping.raw_content.is_empty() {
+        return None;
+    }
+
+    if let Some(span) = nested_span {
+        let raw_span = mapping.display_to_raw_range(span.clone());
+        if is_valid_utf8_range(mapping.raw_content, &raw_span) {
+            if let Some(rel) =
+                locate_selected_text_in_markdown(&mapping.raw_content[raw_span.clone()], trimmed)
+            {
+                let abs = (raw_span.start + rel.start)..(raw_span.start + rel.end);
+                if is_valid_utf8_range(mapping.raw_content, &abs) {
+                    return Some(abs);
+                }
+            }
+            return Some(raw_span);
+        }
+    }
+
+    locate_selected_text_in_markdown(mapping.raw_content, trimmed)
+        .filter(|r| is_valid_utf8_range(mapping.raw_content, r))
+        .or_else(|| Some(0..mapping.raw_content.len()))
+}
+
+fn assemble_annotatable_selection<F>(
+    candidates: &[SelectionCandidate<'_>],
+    window_quote: &str,
+    fallback_anchor_point: Option<Point<Pixels>>,
+    mut resolve_primary_caret: F,
+) -> Option<AnnotatableSelection>
+where
+    F: FnMut(&str, &Range<usize>) -> Option<Bounds<Pixels>>,
+{
+    let mut selected_spans: Vec<(String, Range<usize>, Option<Bounds<Pixels>>)> = Vec::new();
+    let mut fallback_quotes: Vec<String> = Vec::new();
+
+    for cand in candidates {
+        let primary_active =
+            !cand.primary_selected_text.is_empty() || cand.primary_display_range.is_some();
+        if primary_active && cand.primary_is_selecting {
+            return None;
+        }
+        for nested in &cand.nested {
+            let nested_active = !nested.selected_text.is_empty() || nested.has_display_range;
+            if nested_active && nested.is_selecting {
+                return None;
+            }
+        }
+
+        let mut merged_range: Option<Range<usize>> = None;
+        let mut merged_bounds: Option<Bounds<Pixels>> = None;
+        let mut item_quotes: Vec<&str> = Vec::new();
+
+        if !cand.primary_selected_text.trim().is_empty() {
+            // Hard V3-11 rule: NEVER allow annotating a streaming (unfinished) reply.
+            if cand.is_streaming {
+                return None;
+            }
+            if let Some((raw_range, effective_display_range)) = resolve_selection_ranges(
+                &cand.mapping,
+                cand.primary_display_range.clone(),
+                &cand.primary_selected_text,
+            ) {
+                merged_bounds = resolve_primary_caret(cand.item_id, &effective_display_range)
+                    .or(cand.primary_view_bounds);
+                merged_range = Some(raw_range);
+                item_quotes.push(cand.primary_selected_text.as_str());
+            }
+        }
+
+        for nested in &cand.nested {
+            if nested.selected_text.trim().is_empty() {
                 continue;
             }
-            selected_spans.push((item_id.to_string(), raw_range, caret_bounds));
-            fallback_quotes.push(selected_piece);
+            if cand.is_streaming {
+                return None;
+            }
+            if let Some(nested_raw_range) = resolve_nested_selection_range(
+                &cand.mapping,
+                nested.span.as_ref(),
+                &nested.selected_text,
+            ) {
+                merged_range = Some(match merged_range {
+                    Some(prev) => {
+                        prev.start.min(nested_raw_range.start)..prev.end.max(nested_raw_range.end)
+                    }
+                    None => nested_raw_range,
+                });
+                if let Some(b) = nested.caret_bounds.or(cand.primary_view_bounds) {
+                    merged_bounds = Some(b);
+                }
+                let piece = nested.selected_text.trim();
+                if !item_quotes.iter().any(|existing| existing.contains(piece)) {
+                    item_quotes.push(nested.selected_text.as_str());
+                }
+            }
         }
 
-        if selected_spans.is_empty() {
-            return None;
+        if let Some(range) = merged_range {
+            selected_spans.push((cand.item_id.to_string(), range, merged_bounds));
+            for q in item_quotes {
+                fallback_quotes.push(q.to_string());
+            }
         }
-
-        let window_quote = TextSelection::selected_text(window, cx);
-        let quote = if !window_quote.trim().is_empty() {
-            window_quote.trim().to_string()
-        } else {
-            fallback_quotes.join("\n").trim().to_string()
-        };
-        if quote.is_empty() {
-            return None;
-        }
-
-        let anchor_bounds = selected_spans
-            .iter()
-            .rev()
-            .find_map(|(_, _, b)| *b)
-            .or_else(|| selected_spans.first().and_then(|(_, _, b)| *b))?;
-        let anchor_point = point(anchor_bounds.origin.x, anchor_bounds.origin.y);
-
-        let mut iter = selected_spans.into_iter();
-        let (target_item_id, source_range, _) = iter.next()?;
-        let extra_ranges = iter
-            .map(|(tid, range, _)| AnnotationSourceSpan {
-                target_item_id: tid,
-                source_start: range.start,
-                source_end: range.end,
-            })
-            .collect();
-
-        Some(AnnotatableSelection {
-            target_item_id,
-            source_range,
-            extra_ranges,
-            quote,
-            anchor_point,
-        })
     }
+
+    if selected_spans.is_empty() {
+        return None;
+    }
+
+    let quote = if !window_quote.trim().is_empty() {
+        window_quote.trim().to_string()
+    } else {
+        fallback_quotes.join("\n").trim().to_string()
+    };
+    if quote.is_empty() {
+        return None;
+    }
+
+    let anchor_point = selected_spans
+        .iter()
+        .rev()
+        .find_map(|(_, _, b)| *b)
+        .or_else(|| selected_spans.first().and_then(|(_, _, b)| *b))
+        .map(|bounds| point(bounds.origin.x, bounds.origin.y))
+        .or(fallback_anchor_point)?;
+
+    let mut iter = selected_spans.into_iter();
+    let (target_item_id, source_range, _) = iter.next()?;
+    let extra_ranges = iter
+        .map(|(tid, range, _)| AnnotationSourceSpan {
+            target_item_id: tid,
+            source_start: range.start,
+            source_end: range.end,
+        })
+        .collect();
+
+    Some(AnnotatableSelection {
+        target_item_id,
+        source_range,
+        extra_ranges,
+        quote,
+        anchor_point,
+    })
 }
 
 fn compact_inline_quote(raw: &str, max_chars: usize) -> String {
@@ -2082,13 +3194,38 @@ fn compact_inline_quote(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Computes clamped `(x, y, max_w)` coordinates for the floating Selection Action Pill so it stays
+/// fully inside the visible viewport whether anchored near the top bar or past the bottom edge of
+/// a tall message (`WO-167`).
+pub(crate) fn compute_selection_action_pill_position(
+    anchor_x: f32,
+    anchor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32, f32) {
+    const PILL_H: f32 = 36.0;
+    const PILL_MAX_W: f32 = 448.0;
+    const MIN_Y: f32 = 56.0;
+    let max_w = (viewport_width - 24.0).clamp(260.0, PILL_MAX_W);
+    let x = anchor_x.clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
+    let max_y = (viewport_height - PILL_H - 12.0).max(MIN_Y);
+    let raw_y = anchor_y - PILL_H - 12.0;
+    let y = if raw_y >= MIN_Y {
+        raw_y.clamp(MIN_Y, max_y)
+    } else {
+        (anchor_y + 24.0).clamp(MIN_Y, max_y)
+    };
+    (x, y, max_w)
+}
+
 /// Renders the redesigned 3-action Selection Action Pill (`WO-120A`):
 /// - Left: single-line truncated excerpt preview (`“...”`)
 /// - Right: 3 quick actions in ascending intent weight:
 ///   1) **添加到会话** (`Q`) — inserts a pure excerpt quote reference directly into the composer
 ///   2) **批注** (`A`, amber accent) — opens the redesigned annotation popover
 ///   3) **侧栏解释** (`B`, violet `#A78BFA` `/btw` accent) — appends to the isolated `/btw` queue
-/// - Automatically flips below the selection when too close to the top bar (`raw_y < 56.0`).
+/// - Automatically flips below the selection when too close to the top bar (`raw_y < 56.0`) and
+///   clamps against the bottom viewport edge (`WO-167`).
 pub fn render_selection_action_pill(
     theme: &GpuiTheme,
     selection: &AnnotatableSelection,
@@ -2097,17 +3234,12 @@ pub fn render_selection_action_pill(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     const PILL_H: f32 = 36.0;
-    const PILL_MAX_W: f32 = 448.0;
-    let max_w = (viewport_width - 24.0).clamp(260.0, PILL_MAX_W);
-    let x = f32::from(selection.anchor_point.x)
-        .clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
-    let raw_y = f32::from(selection.anchor_point.y) - PILL_H - 12.0;
-    let y = if raw_y >= 56.0 {
-        raw_y
-    } else {
-        (f32::from(selection.anchor_point.y) + 24.0)
-            .clamp(56.0, (viewport_height - PILL_H - 12.0).max(56.0))
-    };
+    let (x, y, max_w) = compute_selection_action_pill_position(
+        f32::from(selection.anchor_point.x),
+        f32::from(selection.anchor_point.y),
+        viewport_width,
+        viewport_height,
+    );
     let quote_preview = compact_inline_quote(&selection.quote, 12);
     let sel_quote = selection.clone();
     let sel_ann = selection.clone();
@@ -2966,11 +4098,72 @@ mod tests {
             // 10. WO-163: Rich Markdown footnotes + DiagramLightbox headless lifecycle.
             crate::thread::rich_markdown::verify_wo163_rich_markdown_headless(cx);
 
+            // 11. WO-167: Real 4.1 KiB repro message caching, nested table view registration, and
+            //     `Unmapped`/selected-text LRU protection in headless GPUI.
+            verify_wo167_repro_message_headless(cx);
+
             *verified_flag.lock().unwrap() = true;
             cx.quit();
         });
 
         assert!(*verified.lock().unwrap(), "headless GPUI verification must execute");
+    }
+
+    fn verify_wo167_repro_message_headless(cx: &mut App) {
+        let mut cache = TranscriptTextViewCache::default();
+        let tv = cache.ensure_message("thr-wo167", "msg-repro", WO167_REPRO_MESSAGE, false, 0, cx);
+        let nested_table_tv = cx.new(|cx| {
+            TextViewState::markdown(
+                "| 核对项 | 一致性 |\n| --- | --- |\n| **4. 展示上限** | **❌ 不一致（真实缺陷）** |",
+                cx,
+            )
+            .selectable(true)
+            .hit_testable(true)
+        });
+        let table_start = WO167_REPRO_MESSAGE
+            .find("| 核对项 |")
+            .expect("table start in repro message");
+        let table_end = WO167_REPRO_MESSAGE
+            .find("\n\n---")
+            .expect("table end in repro message");
+        cache.register_nested_text_view(
+            "msg-repro",
+            Some(table_start..table_end),
+            nested_table_tv.downgrade(),
+        );
+        // Deduplication on repeat registration must keep a single nested entry.
+        cache.register_nested_text_view(
+            "msg-repro",
+            Some(table_start..table_end),
+            nested_table_tv.downgrade(),
+        );
+        assert_eq!(
+            cache
+                .nested_views
+                .get("msg-repro")
+                .map(Vec::len)
+                .unwrap_or(0),
+            1
+        );
+
+        // Protect parent entry when nested table view has an active selection during LRU trim.
+        nested_table_tv.update(cx, |nv, cx| nv.select_all(cx));
+        for i in 0..TEXT_VIEW_CAPACITY * 2 {
+            cache.ensure_user_message("thr-wo167", &format!("fill-{i}"), "filler", cx);
+        }
+        assert!(
+            cache.get("msg-repro").is_some(),
+            "parent message must stay pinned in LRU while its nested table TextView has a selection"
+        );
+        assert_eq!(
+            cache.get("msg-repro").unwrap().state.entity_id(),
+            tv.entity_id()
+        );
+
+        // Thread switch clears both primary and nested caches cleanly.
+        cache.evict_for_thread_switch(Some("thr-other".into()));
+        assert!(cache.is_empty());
+        assert!(cache.nested_views.is_empty());
     }
 
     fn verify_wo147_text_view_lru(theme: &GpuiTheme, cx: &mut App) {
@@ -3577,5 +4770,359 @@ mod tests {
         let numbered = resolve_numbered_assistant_annotations(&transcript, "a-reply");
         assert_eq!(numbered.len(), 1);
         assert_eq!(numbered[0].note, "这里需要加边界校验");
+    }
+
+    const WO167_REPRO_MESSAGE: &str = concat!(
+        "已逐项对照客户端 [ActGuildWarSystem.ts](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/Module/System/ActGuildWarSystem/ActGuildWarSystem.ts#L566-L595)、[ActGuildWarManaSyncWindow.ts](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/UI/GuildWar/Mana/ActGuildWarManaSyncWindow.ts) 与 [ActGuildWarManaWindow.ts](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/UI/GuildWar/Mana/ActGuildWarManaWindow.ts)，校对结果如下：\n",
+        "\n",
+        "### 一、逐项核对结论\n",
+        "\n",
+        "| 核对项 | 服务端口径 | 客户端 1.0 当前实现 | 一致性 |\n",
+        "|---|---|---|---|\n",
+        "| **1. 战力基数** | 关卡（主）队伍全队大数战力总和（不含临时 buff） | `GArcher.calTeamCPSum(Gid.PMainTeam)`（[ActGuildWarSystem.ts:575](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/Module/System/ActGuildWarSystem/ActGuildWarSystem.ts#L575)） | 基本一致（如服务端完全不含戒指/印记临时 buff，需留意 `calArcherDynamicCP` 里的 `BufMarkLev`） |\n",
+        "| **2. 等效武器等级** | `ceil(ln(cp) / ln(1.25))`，大数防 float64 溢出，`cp <= 0` 按 `0` | `Math.ceil((Math.log10(cp.shiftedBy(-e).toNumber()) + e) / Math.log10(1.25))`（[L578-580](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/Module/System/ActGuildWarSystem/ActGuildWarSystem.ts#L578-L580)） | 数学等价（换底公式防溢出；建议改为直接用 `Math.log` + `Math.LN10` 除以 `Math.log(1.25)` 消除极端整数边界 `1e-15` 浮点差） |\n",
+        "| **3. 分段查表累加** | 首档取 `base.mana`，后续按 `(min(lv, segEnd) - prevLv) * rows[i].mana` 累加，超末档按末档斜率外推，空表或 `<= 0` 兜底 `1` | [L581-591](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/Module/System/ActGuildWarSystem/ActGuildWarSystem.ts#L581-L591) 逻辑逐行一致，最后 `Math.max(1, mana)` | 逻辑一致（小差异：若配置某档 `mana === 0`，客户端 `value <= 0` 会直接 `return null` 导致同步窗空白） |\n",
+        "| **4. 展示上限含情报矿加成 `manaCapBp`** | 底层存储值不含加成；服务端组包/展示用 `CurManaCap × (10000 + manaCapBp) / 10000`（类型 3 情报矿万分比加成） | **❌ 明确错位**：魔力池直接展示服务端下发的 `selfMember.curManaCap`（已含 `manaCapBp`），但魔力同步预览 `GetManaSyncPreview()` 算出的 **`syncCap` 未乘 `(10000 + manaCapBp) / 10000`**，却直接和含加成的 `currentCap = member.curManaCap` 比较 `Math.max(currentCap, syncCap)`！ | **❌ 不一致（真实缺陷）** |\n",
+        "\n",
+        "---\n",
+        "\n",
+        "### 二、关键缺陷影响（第 4 项 `manaCapBp` 口径错位）\n",
+        "\n",
+        "一旦己方公会占领了类型 3 情报矿（例如 `+30%` 魔力上限，`manaCapBp = 3000`）：\n",
+        "1. 服务端下发的 `selfMember.curManaCap` 是含加成的展示值（如 `540 × 1.3 = 702`）；\n",
+        "2. 客户端 `GetManaSyncPreview()` 算出的 `syncCap` 是不含加成的裸表值（即使玩家战力提升后裸值涨到 `600`）；\n",
+        "3. 客户端对比 `Math.max(702, 600) = 702`，不仅**同步预览魔力少算了情报矿加成**，点「确认」时还会命中 [ActGuildWarManaSyncWindow.ts:108](file:///C:/Users/cyt4b/Documents/WorkSpace/archer-client/assets/script/UI/GuildWar/Mana/ActGuildWarManaSyncWindow.ts#L108) 的 `first.previewMana <= first.currentCap`，**直接弹“无提升”拦截掉同步请求**，导致占领魔力上限矿期间战力提升不超过 30% 时根本点不了魔力同步！\n",
+        "\n",
+        "### 三、建议修复方案（极小改动）\n",
+        "1. 在 `ActGuildWarSystem.GetManaSyncPreview()` 中读取当前己方公会的类型 3 情报矿加成 `manaCapBp`（`GuildWarBuffSystem` 已实时汇总各公会 `buffType` 加成），将计算出的 `syncCap` 按服务端完全同式 `Math.floor(baseSyncCap * (10000 + manaCapBp) / 10000)` 换算为含加成的展示上限后再与 `currentCap` 比较及展示；\n",
+        "2. 顺带将 `weaponLevel` 改为直接用 `Math.log` + `Math.LN10` 除以 `Math.log(1.25)` 与服务端公式完全一致，并允许分段斜率 `>= 0`（最终 `Math.max(1, mana)` 兜底）。\n",
+        "\n",
+        "需要我现在直接派单把这项修复落地吗？"
+    );
+
+    #[test]
+    fn wo167_repro_message_selection_recovers_exact_source_range_when_unmapped() {
+        assert_eq!(WO167_REPRO_MESSAGE.len(), 4170);
+
+        let repro_selected_plain = concat!(
+            "客户端对比 Math.max(702, 600) = 702，不仅同步预览魔力少算了情报矿加成，点「确认」时还会命中 ActGuildWarManaSyncWindow.ts:108 的 first.previewMana <= first.currentCap，直接弹“无提升”拦截掉同步请求，导致占领魔力上限矿期间战力提升不超过 30% 时根本点不了魔力同步！\n",
+            "三、建议修复方案（极小改动）\n",
+            "在 ActGuildWarSystem.GetManaSyncPreview() 中读取当前己方公会的类型 3 情报矿加成 manaCapBp（GuildWarBuffSystem 已实时汇总各公会 buffType 加成），将计算出的 syncCap 按服务端完全同式 Math.floor(baseSyncCap * (10000 + manaCapBp) / 10000) 换算为含加成的展示上限后再与 currentCap 比较及展示；\n",
+            "顺带将 weaponLevel 改为直接用 Math.log + Math.LN10 除以 Math.log(1.25) 与服务端公式完全一致，并允许分段斜率 >= 0（最终 Math.max(1, mana) 兜底）。\n",
+            "需要我现在直接派单把这项修复落地吗？"
+        );
+
+        let linkified = AnchorLinkifiedMarkdown::unchanged(WO167_REPRO_MESSAGE);
+        let mapping = SelectionSourceMapping {
+            raw_content: WO167_REPRO_MESSAGE,
+            linkified: &linkified,
+            user_markdown: None,
+            footnote_normalized: None,
+            math_normalized: None,
+        };
+        let fallback_bounds = Bounds::new(point(px(240.), px(640.)), gpui::size(px(620.), px(420.)));
+        let candidate = SelectionCandidate {
+            item_id: "msg-repro-27",
+            is_streaming: false,
+            mapping,
+            primary_is_selecting: false,
+            // Simulate `gpui-base` returning `SourceRangeSelection::Unmapped` (`None`).
+            primary_display_range: None,
+            primary_selected_text: repro_selected_plain.to_string(),
+            primary_view_bounds: Some(fallback_bounds),
+            nested: Vec::new(),
+        };
+
+        let mut caret_queries: Vec<Range<usize>> = Vec::new();
+        let selection = assemble_annotatable_selection(
+            &[candidate],
+            repro_selected_plain,
+            Some(point(px(500.), px(720.))),
+            |item_id, effective_display_range| {
+                assert_eq!(item_id, "msg-repro-27");
+                caret_queries.push(effective_display_range.clone());
+                Some(Bounds::new(
+                    point(px(410.), px(780.)),
+                    gpui::size(px(2.), px(22.)),
+                ))
+            },
+        )
+        .expect("WO-167 repro selection must resolve to Some(AnnotatableSelection) even when Unmapped");
+
+        let expected_start = WO167_REPRO_MESSAGE
+            .find("客户端对比 `Math.max(702, 600) = 702`")
+            .expect("repro selection start");
+        assert_eq!(selection.target_item_id, "msg-repro-27");
+        assert_eq!(selection.source_range, expected_start..WO167_REPRO_MESSAGE.len());
+        assert!(selection.extra_ranges.is_empty());
+        assert_eq!(selection.quote, repro_selected_plain);
+        assert_eq!(selection.anchor_point, point(px(410.), px(780.)));
+        assert_eq!(
+            caret_queries,
+            vec![expected_start..WO167_REPRO_MESSAGE.len()],
+            "fallback must pass recovered display range to caret anchor lookup"
+        );
+        let raw_slice = &WO167_REPRO_MESSAGE[selection.source_range.clone()];
+        assert!(raw_slice.starts_with("客户端对比 `Math.max(702, 600) = 702`"));
+        assert!(raw_slice.ends_with("需要我现在直接派单把这项修复落地吗？"));
+
+        // Verify additional selections across file:// links, bold, inline code, and GFM table cells.
+        let l19_link_and_bold =
+            "不仅同步预览魔力少算了情报矿加成，点「确认」时还会命中 ActGuildWarManaSyncWindow.ts:108 的 first.previewMana <= first.currentCap，直接弹“无提升”拦截掉同步请求";
+        let l19_range = locate_selected_text_in_markdown(WO167_REPRO_MESSAGE, l19_link_and_bold)
+            .expect("mid-L19 selection across bold + file:// link + inline code must map");
+        assert!(
+            WO167_REPRO_MESSAGE[l19_range.clone()]
+                .contains("[ActGuildWarManaSyncWindow.ts:108](file:///")
+        );
+        assert!(WO167_REPRO_MESSAGE[l19_range].ends_with("直接弹“无提升”拦截掉同步请求"));
+
+        let l01_links =
+            "已逐项对照客户端 ActGuildWarSystem.ts、ActGuildWarManaSyncWindow.ts 与 ActGuildWarManaWindow.ts，校对结果如下：";
+        let l01_range = locate_selected_text_in_markdown(WO167_REPRO_MESSAGE, l01_links)
+            .expect("L01 selection across three file:// links must map");
+        assert_eq!(l01_range.start, 0);
+        assert!(WO167_REPRO_MESSAGE[l01_range].ends_with("校对结果如下："));
+
+        // Selection inside the nested inline GFM table view must also yield Some(AnnotatableSelection).
+        let table_start = WO167_REPRO_MESSAGE
+            .find("| 核对项 |")
+            .expect("table start");
+        let table_end = WO167_REPRO_MESSAGE
+            .find("\n\n---")
+            .expect("table end");
+        let table_cell_quote = "❌ 明确错位：魔力池直接展示服务端下发的 selfMember.curManaCap";
+        let nested_candidate = SelectionCandidate {
+            item_id: "msg-repro-27",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: WO167_REPRO_MESSAGE,
+                linkified: &linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: false,
+            primary_display_range: None,
+            primary_selected_text: String::new(),
+            primary_view_bounds: Some(fallback_bounds),
+            nested: vec![NestedSelectionCandidate {
+                span: Some(table_start..table_end),
+                is_selecting: false,
+                has_display_range: false,
+                selected_text: table_cell_quote.to_string(),
+                caret_bounds: Some(Bounds::new(
+                    point(px(360.), px(420.)),
+                    gpui::size(px(120.), px(20.)),
+                )),
+            }],
+        };
+        let nested_sel = assemble_annotatable_selection(
+            &[nested_candidate],
+            table_cell_quote,
+            None,
+            |_, _| None,
+        )
+        .expect("selection inside nested GFM table view must return Some(AnnotatableSelection)");
+        assert_eq!(nested_sel.target_item_id, "msg-repro-27");
+        assert!(nested_sel.source_range.start >= table_start);
+        assert!(nested_sel.source_range.end <= table_end);
+        assert_eq!(nested_sel.quote, table_cell_quote);
+        assert_eq!(nested_sel.anchor_point, point(px(360.), px(420.)));
+    }
+
+    #[test]
+    fn wo167_fallback_handles_linkified_anchors_user_breaks_collapsed_range_stale_selecting_and_streaming_guard() {
+        // 1. Linkified `[#1]` anchor + collapsed `display_to_raw_range` recovers exact raw range,
+        //    and an unrelated off-screen entry with stale `is_selecting == true` does NOT block it.
+        let anchored_raw = "请核对 [#1] 中的 `syncCap` 展示上限计算逻辑。";
+        let anchored_linkified = linkify_annotation_anchors_markdown(anchored_raw, "msg-anchored", 2);
+        assert_ne!(anchored_linkified.display, anchored_raw);
+
+        let unrelated_raw = "上方已经滚出视口的旧消息";
+        let unrelated_linkified = AnchorLinkifiedMarkdown::unchanged(unrelated_raw);
+
+        let stale_unrelated = SelectionCandidate {
+            item_id: "msg-offscreen-stale",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: unrelated_raw,
+                linkified: &unrelated_linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            // Simulates off-screen click leaving `is_selecting == true` with no actual selection.
+            primary_is_selecting: true,
+            primary_display_range: None,
+            primary_selected_text: String::new(),
+            primary_view_bounds: None,
+            nested: Vec::new(),
+        };
+        let active_anchored = SelectionCandidate {
+            item_id: "msg-anchored",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: anchored_raw,
+                linkified: &anchored_linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: false,
+            // Force a degenerate/empty display range so `display_to_raw_range` collapses.
+            primary_display_range: Some(12..12),
+            primary_selected_text: "[#1] 中的 syncCap 展示上限计算逻辑".to_string(),
+            primary_view_bounds: None,
+            nested: Vec::new(),
+        };
+
+        let sel = assemble_annotatable_selection(
+            &[stale_unrelated, active_anchored],
+            "[#1] 中的 syncCap 展示上限计算逻辑",
+            Some(point(px(300.), px(400.))),
+            |_, _| None,
+        )
+        .expect("stale off-screen is_selecting and collapsed display range must not block pill");
+        assert_eq!(sel.target_item_id, "msg-anchored");
+        assert_eq!(
+            &anchored_raw[sel.source_range.clone()],
+            "[#1] 中的 `syncCap` 展示上限计算逻辑"
+        );
+        assert_eq!(
+            sel.anchor_point,
+            point(px(300.), px(400.)),
+            "must fall back to window cursor anchor when caret and view bounds are unavailable"
+        );
+
+        // Also verify `display_text()` fallback tier when `gpui-base` renders linkified `[#1]`
+        // as `#1` (without brackets) and reports `Unmapped`.
+        let rendered_linkified_cand = SelectionCandidate {
+            item_id: "msg-anchored",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: anchored_raw,
+                linkified: &anchored_linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: false,
+            primary_display_range: None,
+            primary_selected_text: "#1 中的 syncCap 展示上限计算逻辑".to_string(),
+            primary_view_bounds: None,
+            nested: Vec::new(),
+        };
+        let rendered_sel = assemble_annotatable_selection(
+            &[rendered_linkified_cand],
+            "#1 中的 syncCap 展示上限计算逻辑",
+            Some(point(px(310.), px(410.))),
+            |_, _| None,
+        )
+        .expect("rendered linkified `#1` anchor text must map back via display_text() fallback");
+        assert!(anchored_raw[rendered_sel.source_range.clone()].contains("#1"));
+        assert!(anchored_raw[rendered_sel.source_range].ends_with("展示上限计算逻辑"));
+
+        // 2. UserMessage with injected `<br>` blank lines (`format_user_message_markdown`) still
+        //    recovers exact raw bytes when `selected_source_range()` returns `None` (`Unmapped`).
+        let user_raw = "第一段说明\n\n\n第二段包含 `manaCapBp` 校验";
+        let user_md = format_user_message_markdown(user_raw);
+        assert!(user_md.display.contains("<br>"));
+        let empty_linkified = AnchorLinkifiedMarkdown::unchanged("");
+        let user_cand = SelectionCandidate {
+            item_id: "user-br",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: user_raw,
+                linkified: &empty_linkified,
+                user_markdown: Some(&user_md),
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: false,
+            primary_display_range: None,
+            primary_selected_text: "第一段说明\n\n第二段包含 manaCapBp 校验".to_string(),
+            primary_view_bounds: Some(Bounds::new(
+                point(px(120.), px(220.)),
+                gpui::size(px(400.), px(80.)),
+            )),
+            nested: Vec::new(),
+        };
+        let user_sel = assemble_annotatable_selection(
+            &[user_cand],
+            "第一段说明\n\n第二段包含 manaCapBp 校验",
+            None,
+            |_, _| None,
+        )
+        .expect("UserMessage with <br> Unmapped selection must resolve cleanly");
+        assert_eq!(user_sel.source_range, 0..user_raw.len());
+
+        // 3. Active pointer drag (`primary_is_selecting == true`) on a participating message MUST
+        //    still suppress the floating pill until pointer release.
+        let dragging_cand = SelectionCandidate {
+            item_id: "msg-anchored",
+            is_streaming: false,
+            mapping: SelectionSourceMapping {
+                raw_content: anchored_raw,
+                linkified: &anchored_linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: true,
+            primary_display_range: None,
+            primary_selected_text: "展示上限".to_string(),
+            primary_view_bounds: Some(Bounds::new(
+                point(px(100.), px(200.)),
+                gpui::size(px(300.), px(40.)),
+            )),
+            nested: Vec::new(),
+        };
+        assert!(
+            assemble_annotatable_selection(&[dragging_cand], "展示上限", None, |_, _| None)
+                .is_none(),
+            "active drag on participating message must keep pill hidden until MouseUp"
+        );
+
+        // 4. Hard V3-11 invariant: streaming messages MUST ALWAYS return None even with fallback.
+        let streaming_cand = SelectionCandidate {
+            item_id: "msg-streaming",
+            is_streaming: true,
+            mapping: SelectionSourceMapping {
+                raw_content: anchored_raw,
+                linkified: &anchored_linkified,
+                user_markdown: None,
+                footnote_normalized: None,
+                math_normalized: None,
+            },
+            primary_is_selecting: false,
+            primary_display_range: None,
+            primary_selected_text: "展示上限".to_string(),
+            primary_view_bounds: Some(Bounds::new(
+                point(px(100.), px(200.)),
+                gpui::size(px(300.), px(40.)),
+            )),
+            nested: Vec::new(),
+        };
+        assert!(
+            assemble_annotatable_selection(&[streaming_cand], "展示上限", None, |_, _| None)
+                .is_none(),
+            "streaming assistant reply must never be annotatable"
+        );
+    }
+
+    #[test]
+    fn wo167_selection_action_pill_clamps_bottom_viewport_edge() {
+        // Tail selection at/past bottom edge of an 800px viewport must stay visible inside viewport.
+        let (x, y, max_w) = compute_selection_action_pill_position(420.0, 860.0, 1280.0, 800.0);
+        assert!(x >= 12.0 && x + max_w <= 1280.0 - 12.0 + f32::EPSILON);
+        assert!(
+            y >= 56.0 && y <= 800.0 - 36.0 - 12.0 + f32::EPSILON,
+            "bottom-edge anchor y={y} must be clamped inside visible viewport"
+        );
+
+        // Near top bar (`raw_y < 56.0`) flips cleanly below anchor without exceeding bottom edge.
+        let (_, y_top, _) = compute_selection_action_pill_position(200.0, 70.0, 1280.0, 800.0);
+        assert_eq!(y_top, 94.0);
     }
 }
