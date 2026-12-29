@@ -972,7 +972,11 @@ pub fn attach_table_markdown_extensions(
         })
 }
 
-/// Builds `MarkdownExtensions` for GFM tables with an optional current message width hint (`WO-163`).
+/// Builds `MarkdownExtensions` that render every GFM table inside a transcript `TextView` with:
+/// - Visible horizontal scrollbar when overflowing + horizontal wheel / `Shift + wheel` support;
+/// - Non-hijacking vertical wheel passthrough to the outer transcript list;
+/// - Top action bar with a fullscreen expand button (`IconName::Maximize2`, tooltip `"全屏查看表格"`);
+/// - An optional current message width hint (`WO-163`) to eliminate first-frame narrow-viewport lag.
 pub fn transcript_table_markdown_extensions_with_width(
     item_id: String,
     allow_anchor_links: bool,
@@ -986,19 +990,6 @@ pub fn transcript_table_markdown_extensions_with_width(
         available_width_px,
         shell,
     )
-}
-
-/// Builds `MarkdownExtensions` that render every GFM table inside a transcript `TextView` with:
-/// - Visible horizontal scrollbar when overflowing + horizontal wheel / `Shift + wheel` support;
-/// - Non-hijacking vertical wheel passthrough to the outer transcript list;
-/// - Top action bar with a fullscreen expand button (`IconName::Maximize2`, tooltip `"全屏查看表格"`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn transcript_table_markdown_extensions(
-    item_id: String,
-    allow_anchor_links: bool,
-    shell: WeakEntity<WorkbenchShell>,
-) -> MarkdownExtensions {
-    transcript_table_markdown_extensions_with_width(item_id, allow_anchor_links, None, shell)
 }
 
 /// Full-window darkroom lightbox for inspecting wide or tall Markdown tables (`WO-013`).
