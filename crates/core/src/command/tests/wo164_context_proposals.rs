@@ -1502,17 +1502,6 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
             now,
         )
         .unwrap();
-    let thr_b = db
-        .create_thread(
-            &proj.id,
-            "Resume Target",
-            HarnessKind::Pi,
-            None,
-            None,
-            None,
-            now,
-        )
-        .unwrap();
     db.set_thread_long_session_enabled(&thr_a.id, true, now + 1)
         .unwrap();
     db.ensure_thread_context_state(&thr_a.id, now + 2).unwrap();
@@ -1573,9 +1562,9 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
         .unwrap();
     assert_eq!(f_v2.revision, 2);
 
-    // Gap #2: Commit cross-harness handoff (`ResumeExisting` onto `thr_b`) -> inherits `topic_key`
-    // and preserves `revision == 2` (never resets to v1 or duplicates).
-    let committed = db
+    // Gap #2a: `FreshThread` handoff (`thr_a` Codex -> new `thr_b` Pi in same chain) inherits
+    // `topic_key`, `content_seq`, and preserves `revision == 2`.
+    let committed_fresh = db
         .commit_cross_harness_handoff(
             &CommitHandoffParams {
                 source_thread_id: thr_a.id.clone(),
@@ -1583,8 +1572,8 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
                 target_model_id: None,
                 target_thinking_level: None,
                 trigger_kind: HandoffTriggerKind::ManualSwitch,
-                handoff_mode: HandoffMode::ResumeExisting,
-                resume_target_thread_id: Some(thr_b.id.clone()),
+                handoff_mode: HandoffMode::FreshThread,
+                resume_target_thread_id: None,
                 source_user_item_id: None,
                 from_cwd: None,
                 from_git_branch: None,
@@ -1594,19 +1583,83 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
                 drift_summary: None,
                 carried_preview: None,
                 append_user_message: None,
-                pending_non_fact_body: Some("handoff summary".into()),
+                pending_non_fact_body: Some("handoff summary fresh".into()),
                 pending_target_window_tokens: Some(128_000),
                 pending_replay_user_input: None,
             },
             now + 10,
         )
         .unwrap();
-    assert_eq!(committed.new_head_thread.id, thr_b.id);
-    let inherited = db.list_pinned_facts_for_thread(&thr_b.id, true).unwrap();
-    assert_eq!(inherited.len(), 1);
-    assert_eq!(inherited[0].topic_key.as_deref(), Some("release.branch"));
-    assert_eq!(inherited[0].revision, 2, "handoff must preserve revision > 1");
-    assert_eq!(inherited[0].content, "主干发布分支 release/v2");
+    let thr_b_id = committed_fresh.new_head_thread.id;
+    let inherited_b = db.list_pinned_facts_for_thread(&thr_b_id, true).unwrap();
+    assert_eq!(inherited_b.len(), 1);
+    assert_eq!(inherited_b[0].topic_key.as_deref(), Some("release.branch"));
+    assert_eq!(
+        inherited_b[0].revision, 2,
+        "FreshThread handoff must preserve revision > 1"
+    );
+    assert_eq!(inherited_b[0].content, "主干发布分支 release/v2");
+    assert_eq!(inherited_b[0].content_seq, f_v2.content_seq);
+
+    // Edit inherited fact on `thr_b` to v3, then hand off back to `thr_a` via `ResumeExisting`.
+    let f_b_v3 = db
+        .update_pinned_fact_checked(
+            &inherited_b[0].fact_id,
+            2,
+            Some("release.branch"),
+            FactKind::TaskConstraint,
+            "主干发布分支 release/v3-pi",
+            now + 12,
+        )
+        .unwrap()
+        .resolved_fact
+        .unwrap();
+    assert_eq!(f_b_v3.revision, 3);
+
+    // Gap #2b: `ResumeExisting` handoff back onto chain member `thr_a` atomically supersedes
+    // `thr_a`'s stale v2 fact and syncs v3 preserving `topic_key`, `revision == 3`, `content_seq`.
+    let committed_resume = db
+        .commit_cross_harness_handoff(
+            &CommitHandoffParams {
+                source_thread_id: thr_b_id,
+                target_harness: HarnessKind::Codex,
+                target_model_id: None,
+                target_thinking_level: None,
+                trigger_kind: HandoffTriggerKind::ManualSwitch,
+                handoff_mode: HandoffMode::ResumeExisting,
+                resume_target_thread_id: Some(thr_a.id.clone()),
+                source_user_item_id: None,
+                from_cwd: None,
+                from_git_branch: None,
+                from_git_head_sha: None,
+                carried_bytes: 16,
+                omitted_turns: 0,
+                drift_summary: None,
+                carried_preview: None,
+                append_user_message: None,
+                pending_non_fact_body: Some("handoff summary resume".into()),
+                pending_target_window_tokens: Some(128_000),
+                pending_replay_user_input: None,
+            },
+            now + 14,
+        )
+        .unwrap();
+    assert_eq!(committed_resume.new_head_thread.id, thr_a.id);
+    let resumed_a = db.list_pinned_facts_for_thread(&thr_a.id, true).unwrap();
+    assert_eq!(resumed_a.len(), 1);
+    assert_eq!(resumed_a[0].topic_key.as_deref(), Some("release.branch"));
+    assert_eq!(
+        resumed_a[0].revision, 3,
+        "ResumeExisting handoff must preserve revision > 1 without resetting to v1"
+    );
+    assert_eq!(resumed_a[0].content, "主干发布分支 release/v3-pi");
+    assert_eq!(resumed_a[0].content_seq, f_b_v3.content_seq);
+    assert_eq!(
+        db.get_pinned_fact(&f_v2.fact_id).unwrap().unwrap().status,
+        FactStatus::Superseded,
+        "ResumeExisting must supersede older same-topic fact rather than revoking it"
+    );
+    let active_a_v3 = resumed_a[0].clone();
 
     // Gap #3: Stale unknown receipt reconciled AFTER newer epoch/digest is confirmed MUST mark
     // `accepted_stale` without clobbering `thread_context_states.delivered_effective_digest`!
@@ -1627,7 +1680,7 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
                 project_facts_revision: eff_old.project_facts_revision,
                 project_profile_revision: eff_old.project_profile_revision,
                 effective_digest: eff_old.effective_digest.clone(),
-                fact_ids: vec![f_v2.fact_id.clone()],
+                fact_ids: vec![active_a_v3.fact_id.clone()],
                 payload_sha256: sha256_hex(b"old-payload"),
                 payload_bytes: 11,
                 channel: "turn_prompt".into(),
@@ -1651,17 +1704,17 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
             .unwrap()
     );
 
-    // Advance epoch + edit fact to v3 + confirm newer receipt at epoch 2.
+    // Advance epoch + edit fact to v4 + confirm newer receipt at epoch 2.
     let new_epoch = db
         .advance_thread_native_epoch_for_relay(&thr_a.id, None, now + 30)
         .unwrap();
     assert_eq!(new_epoch, 2);
     db.update_pinned_fact_checked(
-        &f_v2.fact_id,
-        2,
+        &active_a_v3.fact_id,
+        3,
         Some("release.branch"),
         FactKind::TaskConstraint,
-        "主干发布分支 release/v3",
+        "主干发布分支 release/v4",
         now + 31,
     )
     .unwrap();
@@ -1682,7 +1735,7 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
                 project_facts_revision: eff_new.project_facts_revision,
                 project_profile_revision: eff_new.project_profile_revision,
                 effective_digest: eff_new.effective_digest.clone(),
-                fact_ids: vec![f_v2.fact_id.clone()],
+                fact_ids: vec![active_a_v3.fact_id.clone()],
                 payload_sha256: sha256_hex(b"new-payload"),
                 payload_bytes: 11,
                 channel: "turn_prompt".into(),
