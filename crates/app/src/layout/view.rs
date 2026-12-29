@@ -2751,7 +2751,11 @@ pub(crate) fn dual_kawase_status_label(enabled: bool) -> &'static str {
 }
 
 pub(crate) fn summarize_remote_peers(store: &WorkbenchStore) -> (bool, String) {
-    let active_peers: Vec<_> = store.paired_peers.iter().filter(|p| !p.revoked).collect();
+    let active_peers: Vec<_> = store
+        .paired_peers
+        .iter()
+        .filter(|p| !p.revoked && crate::sidebar::is_controllable_remote_host(p))
+        .collect();
     if active_peers.is_empty() {
         return (false, "本地模式 · 未配对远端节点".to_string());
     }

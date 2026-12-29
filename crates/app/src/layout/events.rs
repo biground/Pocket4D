@@ -172,6 +172,7 @@ impl WorkbenchShell {
                 self.quota_backcalc_cache = snapshot.quota_backcalc_samples.clone();
                 self.sync_pinned_threads_to_store(cx);
                 self.store.apply_initial_snapshot(snapshot);
+                self.reconcile_sidebar_host_filter();
                 if let Some(bg_override) = explicit_override {
                     self.store.set_background_host_mode(bg_override);
                 }
@@ -1427,6 +1428,7 @@ impl WorkbenchShell {
             CoreEvent::PeerPaired { peer, peers } => {
                 let name = peer.display_name.clone();
                 self.store.set_paired_peers(peers);
+                self.reconcile_sidebar_host_filter();
                 self.pairing_code_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
@@ -1498,6 +1500,7 @@ impl WorkbenchShell {
                     self.right_files.clear_remote_for_host(&host_id);
                 }
                 self.store.set_paired_peers(peers);
+                self.reconcile_sidebar_host_filter();
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
                     format!("已吊销远程主机 {host_id} 的 mTLS 信任")
                 } else {

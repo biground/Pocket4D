@@ -7,7 +7,9 @@ use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, PeerConnectionStatus};
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::store::unix_epoch_ms;
 
-use crate::sidebar::{PeerModalFeedback, SidebarHostFilter, resolve_sidebar_host_filter};
+use crate::sidebar::{
+    PeerModalFeedback, SidebarHostFilter, is_controllable_remote_host, resolve_sidebar_host_filter,
+};
 
 use super::WorkbenchShell;
 
@@ -68,7 +70,7 @@ impl RemoteHostSyncTracker {
             let is_eligible = paired_peers
                 .iter()
                 .find(|p| p.host_id == *host_id)
-                .is_some_and(|p| !p.revoked);
+                .is_some_and(|p| !p.revoked && is_controllable_remote_host(p));
             if !is_eligible || self.in_flight.contains_key(host_id) {
                 continue;
             }
@@ -138,7 +140,10 @@ impl WorkbenchShell {
             }
             SidebarHostFilter::All => {
                 for peer in &self.store.paired_peers {
-                    if !peer.revoked && !target_hosts.iter().any(|h| h == &peer.host_id) {
+                    if !peer.revoked
+                        && is_controllable_remote_host(peer)
+                        && !target_hosts.iter().any(|h| h == &peer.host_id)
+                    {
                         target_hosts.push(peer.host_id.clone());
                     }
                 }
@@ -146,7 +151,10 @@ impl WorkbenchShell {
         }
         if self.store.filter.inbox_only {
             for peer in &self.store.paired_peers {
-                if !peer.revoked && !target_hosts.iter().any(|h| h == &peer.host_id) {
+                if !peer.revoked
+                    && is_controllable_remote_host(peer)
+                    && !target_hosts.iter().any(|h| h == &peer.host_id)
+                {
                     target_hosts.push(peer.host_id.clone());
                 }
             }
@@ -193,7 +201,7 @@ impl WorkbenchShell {
             .store
             .paired_peers
             .iter()
-            .filter(|p| !p.revoked)
+            .filter(|p| !p.revoked && is_controllable_remote_host(p))
             .map(|p| p.host_id.clone())
             .collect();
         if hosts.is_empty() {
@@ -249,6 +257,7 @@ impl WorkbenchShell {
                     .cloned();
                 if let Some(peer) = peer_opt
                     && !peer.revoked
+                    && is_controllable_remote_host(&peer)
                 {
                     let status = self.store.peer_connection_status(&peer);
                     let host_state = self.store.remote_host_states.get(&host_id);
@@ -269,7 +278,7 @@ impl WorkbenchShell {
             SidebarHostFilter::All => {
                 let mut hosts_to_fetch: Vec<String> = Vec::new();
                 for peer in &self.store.paired_peers {
-                    if peer.revoked {
+                    if peer.revoked || !is_controllable_remote_host(peer) {
                         continue;
                     }
                     self.peer_host_groups.mark_remote_expanded(&peer.host_id);
@@ -299,13 +308,13 @@ impl WorkbenchShell {
 
     pub fn toggle_remote_host_group(&mut self, host_id: String, cx: &mut Context<Self>) {
         let now_expanded = self.peer_host_groups.toggle_remote_host(&host_id);
-        let is_revoked = self
+        let is_controllable_active = self
             .store
             .paired_peers
             .iter()
             .find(|p| p.host_id == host_id)
-            .is_some_and(|p| p.revoked);
-        if now_expanded && !is_revoked {
+            .is_some_and(|p| !p.revoked && is_controllable_remote_host(p));
+        if now_expanded && is_controllable_active {
             self.refresh_remote_host_threads(host_id, cx);
             return;
         }
@@ -313,6 +322,15 @@ impl WorkbenchShell {
     }
 
     pub fn refresh_remote_host_threads(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self
+            .store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .is_some_and(|p| !is_controllable_remote_host(p))
+        {
+            return;
+        }
         let query = self.store.filter.search_query.trim().to_string();
         let search = (!query.is_empty()).then_some(query);
         self.store.mark_remote_host_loading(&host_id);
@@ -340,6 +358,15 @@ impl WorkbenchShell {
         cursor: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .is_some_and(|p| !is_controllable_remote_host(p))
+        {
+            return;
+        }
         let query = self.store.filter.search_query.trim().to_string();
         let search = (!query.is_empty()).then_some(query);
         self.store.mark_remote_host_loading(&host_id);

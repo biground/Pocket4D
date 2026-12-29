@@ -8511,3 +8511,88 @@ fn wo_224_scheduled_task_modal_wiring_and_receipt_contract() {
     assert!(view_src.contains("m.can_initiate_save()"));
     assert!(view_src.contains("self.save_scheduled_task_modal(cx)"));
 }
+
+#[test]
+fn wo168_remote_sync_tracker_and_summary_skip_mobile_and_keep_relay_desktop() {
+    use workbench_core::peer::PairedPeerRecord;
+
+    let mobile_peer = PairedPeerRecord {
+        host_id: "wb-mobile-xiaomi-01".into(),
+        display_name: "Xiaomi 2512BPNDAC".into(),
+        cert_sha256: "a".repeat(64),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1_000,
+        revoked: false,
+        updated_at_ms: 1_000,
+    };
+    let direct_desktop = PairedPeerRecord {
+        host_id: "wb-desktop-direct-01".into(),
+        display_name: "Office Desktop".into(),
+        cert_sha256: "b".repeat(64),
+        endpoints: vec!["100.64.1.10:41234".into()],
+        relay_url: None,
+        paired_at_ms: 2_000,
+        revoked: false,
+        updated_at_ms: 2_000,
+    };
+    let relay_desktop = PairedPeerRecord {
+        host_id: "wb-desktop-relay-02".into(),
+        display_name: "Home Relay Box".into(),
+        cert_sha256: "c".repeat(64),
+        endpoints: Vec::new(),
+        relay_url: Some("wss://relay.example.com".into()),
+        paired_at_ms: 3_000,
+        revoked: false,
+        updated_at_ms: 3_000,
+    };
+    let peers = vec![
+        mobile_peer.clone(),
+        direct_desktop.clone(),
+        relay_desktop.clone(),
+    ];
+
+    // Even if a mobile host_id were ever present in expanded_hosts, background silent sync
+    // MUST skip it while scheduling both direct and Relay-only controllable desktop hosts.
+    let expanded = vec![
+        mobile_peer.host_id.clone(),
+        direct_desktop.host_id.clone(),
+        relay_desktop.host_id.clone(),
+    ];
+    let mut tracker = RemoteHostSyncTracker::new(true);
+    let due = tracker.collect_due_hosts(
+        &expanded,
+        &peers,
+        Instant::now(),
+        REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
+    );
+    assert_eq!(
+        due,
+        vec![
+            direct_desktop.host_id.clone(),
+            relay_desktop.host_id.clone(),
+        ]
+    );
+
+    // Runtime monitor peer summary treats mobile-only store as local mode (0 controllable nodes),
+    // and counts only controllable desktop nodes when mixed.
+    let mut store = WorkbenchStore::empty_state();
+    store.set_paired_peers(vec![mobile_peer]);
+    let (online_mobile_only, summary_mobile_only) = super::view::summarize_remote_peers(&store);
+    assert!(!online_mobile_only);
+    assert!(summary_mobile_only.contains("未配对"));
+
+    store.set_paired_peers(peers);
+    let (online_mixed, summary_mixed) = super::view::summarize_remote_peers(&store);
+    assert!(!online_mixed);
+    assert!(summary_mixed.contains("2 节点"));
+
+    // Static wiring checks ensuring automatic sidebar sync/search paths enforce `is_controllable_remote_host`.
+    let peers_src = include_str!("peers.rs");
+    let nav_src = include_str!("navigation.rs");
+    let events_src = include_str!("events.rs");
+    assert!(peers_src.contains("is_controllable_remote_host(p)"));
+    assert!(peers_src.contains("is_controllable_remote_host(peer)"));
+    assert!(nav_src.contains("is_controllable_remote_host(p)"));
+    assert!(events_src.contains("self.reconcile_sidebar_host_filter();"));
+}

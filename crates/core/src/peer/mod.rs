@@ -157,6 +157,40 @@ pub struct PairedPeerRecord {
     pub updated_at_ms: i64,
 }
 
+/// Returns `true` iff `peer` represents a controllable remote desktop host that this desktop can
+/// actively dial (via at least one non-empty direct endpoint or a non-empty `relay_url`), rather
+/// than a mobile or purely inbound-only client (`WO-168`).
+///
+/// - Mobile clients (`mobile/peer-client`) and one-way inbound `p4dpair2:` invite redeemers are
+///   persisted by `redeem_peer_invite_tx` with `endpoints = []` and `relay_url = None` (whereas
+///   mutual desktop-to-desktop pairing preserves previously saved outbound addresses).
+/// - Controllable desktop hosts paired via `p4dpair1:` or outbound `p4dpair2:` — including
+///   Relay-only NAT desktop hosts — carry at least one non-empty direct endpoint or `relay_url`.
+/// - Explicit mobile-prefixed `host_id` identifiers (`mobile-`, `android-`, `ios-`, `phone-`) are
+///   also excluded defensively.
+/// - `revoked` is intentionally NOT checked here so revoked controllable desktop hosts keep their
+///   `WO-015` revoked tab/banner state; active-only callers continue checking `!peer.revoked`.
+pub fn is_controllable_remote_host(peer: &PairedPeerRecord) -> bool {
+    let host_id = peer.host_id.trim();
+    if host_id.is_empty() {
+        return false;
+    }
+    let lowered = host_id.to_ascii_lowercase();
+    if lowered.starts_with("mobile-")
+        || lowered.starts_with("android-")
+        || lowered.starts_with("ios-")
+        || lowered.starts_with("phone-")
+    {
+        return false;
+    }
+    let has_direct_endpoint = peer.endpoints.iter().any(|ep| !ep.trim().is_empty());
+    let has_relay_url = peer
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty());
+    has_direct_endpoint || has_relay_url
+}
+
 /// Persisted shared workspace whitelist entry stored in SQLite `shared_workspaces` (`Schema v7`, `M6-03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedWorkspaceRecord {
@@ -224,5 +258,117 @@ impl From<crate::store::StoreError> for PeerError {
 impl From<PeerBindError> for PeerError {
     fn from(value: PeerBindError) -> Self {
         Self::BindRejected(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_peer(
+        host_id: &str,
+        display_name: &str,
+        endpoints: Vec<&str>,
+        relay_url: Option<&str>,
+        revoked: bool,
+    ) -> PairedPeerRecord {
+        PairedPeerRecord {
+            host_id: host_id.to_string(),
+            display_name: display_name.to_string(),
+            cert_sha256: "a".repeat(64),
+            endpoints: endpoints.into_iter().map(str::to_string).collect(),
+            relay_url: relay_url.map(str::to_string),
+            paired_at_ms: 1_750_000_000_000,
+            revoked,
+            updated_at_ms: 1_750_000_000_000,
+        }
+    }
+
+    #[test]
+    fn wo168_is_controllable_remote_host_filters_mobile_and_preserves_direct_and_relay_desktops() {
+        // Inbound Android/mobile client redeemed via `redeem_peer_invite_tx`: `wb-*` host_id,
+        // empty endpoints, relay_url = None -> NOT controllable.
+        let android_mobile = make_peer("wb-9f8e7d6c5b4a3210", "Xiaomi 2512BPNDAC", vec![], None, false);
+        assert!(!is_controllable_remote_host(&android_mobile));
+
+        // Whitespace-only endpoints / relay_url must not count as dialable.
+        let whitespace_only = make_peer(
+            "wb-1111222233334444",
+            "Inbound Blank",
+            vec!["", "   "],
+            Some("   "),
+            false,
+        );
+        assert!(!is_controllable_remote_host(&whitespace_only));
+
+        // Empty host_id and explicit mobile host_id prefixes are rejected even if dial info exists.
+        assert!(!is_controllable_remote_host(&make_peer(
+            "   ",
+            "Empty Id",
+            vec!["100.64.0.10:41234"],
+            None,
+            false,
+        )));
+        for mobile_id in [
+            "mobile-pixel-9",
+            "android-xiaomi-15",
+            "ios-iphone-16",
+            "phone-01",
+            "MOBILE-UPPER",
+        ] {
+            assert!(
+                !is_controllable_remote_host(&make_peer(
+                    mobile_id,
+                    "Phone",
+                    vec!["100.64.0.10:41234"],
+                    Some("wss://relay.example.com"),
+                    false,
+                )),
+                "mobile-prefixed host_id '{mobile_id}' must never be treated as controllable"
+            );
+        }
+
+        // Direct Tailscale/LAN desktop host (p4dpair1 / p4dpair2) -> controllable.
+        let direct_desktop = make_peer(
+            "wb-aaaa1111bbbb2222",
+            "Office-Desktop",
+            vec!["100.64.0.10:41234"],
+            None,
+            false,
+        );
+        assert!(is_controllable_remote_host(&direct_desktop));
+
+        // Relay-only NAT desktop host (p4dpair1 / p4dpair2, empty endpoints + relay_url) -> controllable.
+        let relay_only_desktop = make_peer(
+            "wb-cccc3333dddd4444",
+            "Home-Relay-Mac",
+            vec![],
+            Some("wss://relay.example.com"),
+            false,
+        );
+        assert!(is_controllable_remote_host(&relay_only_desktop));
+
+        // Hybrid desktop host (both direct endpoint and relay_url) -> controllable.
+        let hybrid_desktop = make_peer(
+            "wb-eeee5555ffff6666",
+            "Studio-Linux",
+            vec!["100.64.0.20:41234"],
+            Some("wss://relay.example.com"),
+            false,
+        );
+        assert!(is_controllable_remote_host(&hybrid_desktop));
+
+        // Revoked controllable desktop keeps controllable classification for WO-015 revoked tab UX,
+        // while revoked mobile stays hidden.
+        let revoked_desktop = make_peer(
+            "wb-7777888899990000",
+            "Old-Mac-Mini",
+            vec!["100.64.0.30:41234"],
+            None,
+            true,
+        );
+        assert!(is_controllable_remote_host(&revoked_desktop));
+        let revoked_mobile = make_peer("wb-9f8e7d6c5b4a3210", "Xiaomi Old", vec![], None, true);
+        assert!(!is_controllable_remote_host(&revoked_mobile));
     }
 }
