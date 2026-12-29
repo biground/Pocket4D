@@ -2132,16 +2132,16 @@ impl WorkbenchShell {
         else {
             return;
         };
-        let (active_facts, guides) = self
+        let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&proposal.thread_id)
-            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .map(|s| (s.target_lookup_facts(), s.credential_guides.as_slice()))
             .unwrap_or((&[], &[]));
         let expected_target =
             crate::thread::context_proposals::resolve_quick_proposal_target(
                 &proposal,
                 Some(scope),
-                active_facts,
+                lookup_facts,
                 guides,
             );
         let operation_id = self.next_context_operation_id("ctx-prop");
@@ -2180,16 +2180,16 @@ impl WorkbenchShell {
         else {
             return;
         };
-        let (active_facts, guides) = self
+        let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&proposal.thread_id)
-            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .map(|s| (s.target_lookup_facts(), s.credential_guides.as_slice()))
             .unwrap_or((&[], &[]));
         let expected_target =
             crate::thread::context_proposals::resolve_quick_proposal_target(
                 &proposal,
                 None,
-                active_facts,
+                lookup_facts,
                 guides,
             );
         let operation_id = self.next_context_operation_id("ctx-prop");
@@ -2390,12 +2390,12 @@ impl WorkbenchShell {
         else {
             return;
         };
-        let (active_facts, guides) = self
+        let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&tid)
-            .map(|s| (s.active_facts.as_slice(), s.credential_guides.as_slice()))
+            .map(|s| (s.target_lookup_facts(), s.credential_guides.as_slice()))
             .unwrap_or((&[], &[]));
-        let expected_target = draft.resolve_expected_target(active_facts, guides);
+        let expected_target = draft.resolve_expected_target(lookup_facts, guides);
         let decision = draft.to_decision();
         let operation_id = self.next_context_operation_id("ctx-edit-prop");
         self.proposal_trays

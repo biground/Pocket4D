@@ -809,8 +809,10 @@ fn render_readonly_proposal_card(
     let prop_for_edit = proposal.clone();
     let prop_for_ignore = proposal.clone();
     let draft_preview = ProposalCardDraft::from_proposal(proposal);
-    let target_preview =
-        draft_preview.conflict_preview_label(&inspector.active_facts, &inspector.credential_guides);
+    let target_preview = draft_preview.conflict_preview_label(
+        inspector.target_lookup_facts(),
+        &inspector.credential_guides,
+    );
 
     let (kind_badge, key_label, summary_body) = match &proposal.payload {
         ContextProposalPayload::Fact {
@@ -1143,8 +1145,10 @@ fn render_editing_proposal_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let font_px = wo164_ui_font_px(theme);
-    let target_preview =
-        draft.conflict_preview_label(&inspector.active_facts, &inspector.credential_guides);
+    let target_preview = draft.conflict_preview_label(
+        inspector.target_lookup_facts(),
+        &inspector.credential_guides,
+    );
     let is_cred = draft.is_credential_guide;
     let current_scope = draft.scope;
     let current_kind = draft.fact_kind;
@@ -1733,5 +1737,59 @@ mod tests {
                 "WO-164 approval card UI violates wo_003 >= 15px gate via `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn wo164_gpui_shadowed_scope_target_resolution_and_preview() {
+        // Thread fact F1 is shadowed in merged `active_facts` by newer same-topic Project fact F2,
+        // but `scope_active_facts` retains both so approving a Thread proposal resolves F1 (not Missing).
+        let f1_thread = sample_fact("f-thr-1", FactScopeKind::Thread, Some("deploy.port"), 1, "8080");
+        let f2_project =
+            sample_fact("f-proj-2", FactScopeKind::Project, Some("deploy.port"), 1, "9000");
+        let prop_c = sample_proposal("cp-c", 30, "deploy.port", "8081");
+
+        let mut snap = ThreadContextInspectorSnapshot::default();
+        snap.active_facts = vec![f2_project.clone()];
+        snap.scope_active_facts = vec![f2_project.clone(), f1_thread.clone()];
+
+        assert_eq!(
+            resolve_quick_proposal_target(
+                &prop_c,
+                Some(FactScopeKind::Thread),
+                snap.target_lookup_facts(),
+                &snap.credential_guides,
+            ),
+            ExpectedContextTarget::Existing {
+                record_id: "f-thr-1".to_string(),
+                revision: 1,
+            }
+        );
+        let draft = ProposalCardDraft::from_proposal(&prop_c);
+        assert_eq!(
+            draft.resolve_expected_target(snap.target_lookup_facts(), &snap.credential_guides),
+            ExpectedContextTarget::Existing {
+                record_id: "f-thr-1".to_string(),
+                revision: 1,
+            }
+        );
+        assert!(
+            draft
+                .conflict_preview_label(snap.target_lookup_facts(), &snap.credential_guides)
+                .contains("v1 → v2")
+        );
+
+        // Fallback check: when `scope_active_facts` is empty, `target_lookup_facts()` falls back to `active_facts`.
+        let mut fallback_snap = ThreadContextInspectorSnapshot::default();
+        fallback_snap.active_facts = vec![f1_thread];
+        assert_eq!(
+            draft.resolve_expected_target(
+                fallback_snap.target_lookup_facts(),
+                &fallback_snap.credential_guides,
+            ),
+            ExpectedContextTarget::Existing {
+                record_id: "f-thr-1".to_string(),
+                revision: 1,
+            }
+        );
     }
 }

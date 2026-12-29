@@ -3652,6 +3652,15 @@ impl CoreWorker {
             .db
             .list_pending_context_proposals_for_thread(thread_id)
             .map_err(|e| e.to_string())?;
+        let mut scope_active_facts = self
+            .db
+            .list_pinned_facts_for_project(&meta.workspace_id, true)
+            .map_err(|e| e.to_string())?;
+        let thread_active_facts = self
+            .db
+            .list_pinned_facts_for_thread(thread_id, true)
+            .map_err(|e| e.to_string())?;
+        scope_active_facts.extend(thread_active_facts);
         let credential_guides = self
             .db
             .list_project_credential_guides(&meta.workspace_id, false)
@@ -3696,6 +3705,7 @@ impl CoreWorker {
                 .as_ref()
                 .and_then(|s| s.delivered_effective_digest.clone()),
             active_facts: eff.active_facts,
+            scope_active_facts,
             active_facts_bytes,
             max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
             approval_rule_enabled,

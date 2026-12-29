@@ -1326,6 +1326,10 @@ pub struct ThreadContextInspectorSnapshot {
     pub frozen_prefix_hash: Option<String>,
     pub delivered_effective_digest: Option<String>,
     pub active_facts: Vec<crate::context::PinnedFact>,
+    /// Unmerged active pinned facts across both this thread and its project (including records
+    /// shadowed in `active_facts` by a newer cross-scope winner on the same `topic_key`), used
+    /// for accurate optimistic-concurrency `ExpectedContextTarget` resolution (`WO-164` P1-1).
+    pub scope_active_facts: Vec<crate::context::PinnedFact>,
     pub active_facts_bytes: usize,
     pub max_facts_bytes: usize,
     /// True when Long-Session Optimization (and therefore the host fixed approval rule) is enabled.
@@ -1337,6 +1341,18 @@ pub struct ThreadContextInspectorSnapshot {
     /// True when the active engine session can submit `context_propose` proposals (false for
     /// legacy Codex native sessions resumed without `context_propose` registered yet).
     pub context_proposal_tool_ready: bool,
+}
+
+impl ThreadContextInspectorSnapshot {
+    /// Returns all unmerged per-scope active facts when populated, falling back to `active_facts`
+    /// for synthetic or legacy snapshots (`WO-164` P1-1).
+    pub fn target_lookup_facts(&self) -> &[crate::context::PinnedFact] {
+        if self.scope_active_facts.is_empty() {
+            &self.active_facts
+        } else {
+            &self.scope_active_facts
+        }
+    }
 }
 
 impl Default for ThreadContextInspectorSnapshot {
@@ -1352,6 +1368,7 @@ impl Default for ThreadContextInspectorSnapshot {
             frozen_prefix_hash: None,
             delivered_effective_digest: None,
             active_facts: Vec::new(),
+            scope_active_facts: Vec::new(),
             active_facts_bytes: 0,
             max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
             approval_rule_enabled: false,

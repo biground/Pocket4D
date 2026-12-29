@@ -1890,3 +1890,228 @@ fn wo164_reconcile_unknown_receipt_freshness_handoff_revision_and_skill_upgrade(
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wo164_shadowed_cross_scope_topic_resolves_target_without_revision_conflict() {
+    let root = temp_wo164_dir("shadowed-scope-target");
+    let ws_dir = root.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let db_path = root.join("workbench.db");
+
+    let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "Shadowed Scope P1-1".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let tid = loop {
+        if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+            break thread.id;
+        }
+    };
+
+    handle
+        .try_send(UiCommand::SetThreadLongSessionEnabled {
+            thread_id: tid.clone(),
+            enabled: true,
+        })
+        .unwrap();
+    let dl_en = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_en {
+        if let CoreEvent::ThreadContextInspectorLoaded(s) = wait_event(&handle, &mut guard).event
+            && s.thread_id == tid
+            && s.approval_rule_enabled
+        {
+            break;
+        }
+    }
+
+    let cred = handle
+        .session_credentials()
+        .issue(&tid, HarnessKind::Pi, None)
+        .unwrap();
+    let propose_fact = |req_id: &str, scope: &str, content: &str| -> (String, i64) {
+        let req_line = serde_json::to_string(&PipeControlRequest {
+            token: cred.token.clone(),
+            command: SessionControlCommand::ContextPropose,
+            request_id: Some(req_id.to_string()),
+            args: json!({
+                "kind": "fact",
+                "topic_key": "deploy.port",
+                "fact_kind": "task_constraint",
+                "content": content,
+                "suggested_scope": scope,
+                "request_id": req_id,
+            }),
+            client_schema_version: Some(CURRENT_SCHEMA_VERSION),
+        })
+        .unwrap();
+        let resp = handle_pipe_request_line(&req_line, handle.session_credentials(), handle.control());
+        assert!(resp.ok, "proposal {req_id} must succeed: {resp:?}");
+        let data = resp.data.expect("proposal data");
+        (
+            data["proposal_id"].as_str().unwrap().to_string(),
+            data["proposal_seq"].as_i64().unwrap(),
+        )
+    };
+
+    let wait_mutation_ok = |op_id: &str, guard: &mut EventSeqGuard| -> ThreadContextInspectorSnapshot {
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut latest_snap = None;
+        let mut saw_ok = false;
+        while Instant::now() < dl {
+            match wait_event(&handle, &mut *guard).event {
+                CoreEvent::ThreadContextInspectorLoaded(s) if s.thread_id == tid => {
+                    latest_snap = Some(s);
+                    if saw_ok {
+                        break;
+                    }
+                }
+                CoreEvent::ContextMutationResult {
+                    operation_id,
+                    ok,
+                    error_code,
+                    message,
+                    ..
+                } if operation_id == op_id => {
+                    assert!(
+                        ok,
+                        "operation {op_id} must succeed, got error={error_code:?} msg={message:?}"
+                    );
+                    saw_ok = true;
+                    if latest_snap.is_some() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_ok, "expected ContextMutationResult for {op_id}");
+        latest_snap.expect("expected ThreadContextInspectorLoaded")
+    };
+
+    // 1. Propose and approve Thread fact F1 (`deploy.port = 8080`, v1).
+    let (p1_id, p1_seq) = propose_fact("req-shadow-1", "thread", "8080");
+    handle
+        .try_send(UiCommand::ResolveContextProposal {
+            operation_id: "op-shadow-f1".into(),
+            thread_id: tid.clone(),
+            proposal_id: p1_id,
+            expected_proposal_seq: p1_seq,
+            expected_target: ExpectedContextTarget::Missing,
+            decision: ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Thread,
+                topic_key: "deploy.port".into(),
+                fact_kind: FactKind::TaskConstraint,
+                content: "8080".into(),
+            },
+        })
+        .unwrap();
+    let snap_f1 = wait_mutation_ok("op-shadow-f1", &mut guard);
+    let f1_id = snap_f1
+        .scope_active_facts
+        .iter()
+        .find(|f| f.scope_kind == FactScopeKind::Thread && f.topic_key.as_deref() == Some("deploy.port"))
+        .expect("F1 in scope_active_facts")
+        .fact_id
+        .clone();
+
+    // 2. Propose and approve Project fact F2 (`deploy.port = 9000`, v1) -> shadows F1 in merged `active_facts`!
+    let (p2_id, p2_seq) = propose_fact("req-shadow-2", "project", "9000");
+    handle
+        .try_send(UiCommand::ResolveContextProposal {
+            operation_id: "op-shadow-f2".into(),
+            thread_id: tid.clone(),
+            proposal_id: p2_id,
+            expected_proposal_seq: p2_seq,
+            expected_target: ExpectedContextTarget::Missing,
+            decision: ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Project,
+                topic_key: "deploy.port".into(),
+                fact_kind: FactKind::TaskConstraint,
+                content: "9000".into(),
+            },
+        })
+        .unwrap();
+    let snap_f2 = wait_mutation_ok("op-shadow-f2", &mut guard);
+    assert_eq!(snap_f2.active_facts.len(), 1);
+    assert_eq!(snap_f2.active_facts[0].scope_kind, FactScopeKind::Project);
+    assert_eq!(snap_f2.active_facts[0].content, "9000");
+    assert!(
+        snap_f2
+            .target_lookup_facts()
+            .iter()
+            .any(|f| f.fact_id == f1_id && f.scope_kind == FactScopeKind::Thread),
+        "scope_active_facts must retain shadowed active thread fact F1"
+    );
+
+    // 3. New Thread proposal C (`deploy.port = 8081`): resolve expected_target from `snap.target_lookup_facts()`
+    //    and approve cleanly without permanent RevisionConflict!
+    let (pc_id, pc_seq) = propose_fact("req-shadow-3", "thread", "8081");
+    let resolved_target = snap_f2
+        .target_lookup_facts()
+        .iter()
+        .find(|f| f.scope_kind == FactScopeKind::Thread && f.topic_key.as_deref() == Some("deploy.port"))
+        .map(|f| ExpectedContextTarget::Existing {
+            record_id: f.fact_id.clone(),
+            revision: f.revision,
+        })
+        .unwrap_or(ExpectedContextTarget::Missing);
+    assert_eq!(
+        resolved_target,
+        ExpectedContextTarget::Existing {
+            record_id: f1_id.clone(),
+            revision: 1,
+        }
+    );
+
+    handle
+        .try_send(UiCommand::ResolveContextProposal {
+            operation_id: "op-shadow-c".into(),
+            thread_id: tid.clone(),
+            proposal_id: pc_id,
+            expected_proposal_seq: pc_seq,
+            expected_target: resolved_target,
+            decision: ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Thread,
+                topic_key: "deploy.port".into(),
+                fact_kind: FactKind::TaskConstraint,
+                content: "8081".into(),
+            },
+        })
+        .unwrap();
+    let snap_c = wait_mutation_ok("op-shadow-c", &mut guard);
+    assert_eq!(snap_c.active_facts.len(), 1);
+    assert_eq!(snap_c.active_facts[0].scope_kind, FactScopeKind::Thread);
+    assert_eq!(snap_c.active_facts[0].content, "8081");
+    assert_eq!(snap_c.active_facts[0].revision, 2);
+
+    handle.shutdown_sync();
+
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    assert_eq!(
+        db.get_pinned_fact(&f1_id).unwrap().unwrap().status,
+        FactStatus::Superseded,
+        "F1 must be atomically superseded by approved Thread proposal C"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
