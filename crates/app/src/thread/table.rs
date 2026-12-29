@@ -710,13 +710,18 @@ pub fn attach_table_markdown_extensions(
                 .unwrap_or(0);
             let block_key = SharedString::from(format!("msg-table-{item_id}-{span_key}"));
 
+            let table_display_md =
+                super::rich_markdown::normalize_single_tilde_strikethrough(&table.markdown)
+                    .map(|norm| SharedString::from(norm.display))
+                    .unwrap_or_else(|| table.markdown.clone());
+
             let block_state = window.use_keyed_state(
                 ElementId::Name(SharedString::from(format!("{block_key}-state"))),
                 cx,
                 |_, cx| InlineTableBlockState {
-                    markdown: table.markdown.clone(),
+                    markdown: table_display_md.clone(),
                     text_view: cx.new(|cx| {
-                        TextViewState::markdown(&table.markdown, cx)
+                        TextViewState::markdown(&table_display_md, cx)
                             .selectable(true)
                             .hit_testable(true)
                     }),
@@ -726,7 +731,7 @@ pub fn attach_table_markdown_extensions(
             );
 
             let (tv_state, scroll_handle, avail_changed) = {
-                let needs_md_update = block_state.read(cx).markdown != table.markdown;
+                let needs_md_update = block_state.read(cx).markdown != table_display_md;
                 let prev_avail = block_state.read(cx).last_available_width_px;
                 let avail_changed = match (prev_avail, available_width_px) {
                     (Some(prev), Some(cur)) => (prev - cur).abs() > 1.0,
@@ -734,7 +739,7 @@ pub fn attach_table_markdown_extensions(
                     _ => false,
                 };
                 if needs_md_update || avail_changed {
-                    let next_md = table.markdown.clone();
+                    let next_md = table_display_md.clone();
                     block_state.update(cx, |state, cx| {
                         if needs_md_update {
                             state.markdown = next_md.clone();
@@ -1061,9 +1066,12 @@ impl TableLightbox {
         self.copied = false;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
 
-        let md = self.markdown.clone();
+        let display_md =
+            super::rich_markdown::normalize_single_tilde_strikethrough(&self.markdown)
+                .map(|norm| norm.display)
+                .unwrap_or_else(|| self.markdown.clone());
         self.text_view = Some(cx.new(|cx| {
-            TextViewState::markdown(&md, cx)
+            TextViewState::markdown(&display_md, cx)
                 .selectable(true)
                 .hit_testable(true)
         }));

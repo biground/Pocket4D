@@ -3461,13 +3461,23 @@ impl Render for LibraryLightbox {
 pub struct CachedFilePreview {
     pub doc: FilePreviewDocument,
     pub text_view: Option<Entity<TextViewState>>,
+    pub single_tilde_normalized: Option<crate::thread::rich_markdown::NormalizedSingleTildeMarkdown>,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
 }
 
 impl CachedFilePreview {
     pub fn from_document(doc: FilePreviewDocument, cx: &mut App) -> Self {
+        let single_tilde_normalized = if doc.is_markdown() {
+            doc.text_view_markdown()
+                .and_then(crate::thread::rich_markdown::normalize_single_tilde_strikethrough)
+        } else {
+            None
+        };
         let text_view = doc.text_view_markdown().map(|md| {
-            let owned = md.to_string();
+            let owned = single_tilde_normalized
+                .as_ref()
+                .map(|norm| norm.display.clone())
+                .unwrap_or_else(|| md.to_string());
             cx.new(|cx| {
                 TextViewState::markdown(&owned, cx)
                     .selectable(true)
@@ -3477,7 +3487,23 @@ impl CachedFilePreview {
         Self {
             doc,
             text_view,
+            single_tilde_normalized,
             applied_highlight_sig: Vec::new(),
+        }
+    }
+
+    fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        match self.single_tilde_normalized.as_ref() {
+            Some(norm) => norm.raw_to_display_range(raw_range),
+            None => raw_range,
+        }
+    }
+
+    fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        let raw_len = self.doc.text_view_markdown().map_or(0, str::len);
+        match self.single_tilde_normalized.as_ref() {
+            Some(norm) => norm.display_to_raw_range(display_range, raw_len),
+            None => display_range,
         }
     }
 
@@ -3548,11 +3574,16 @@ impl CachedFilePreview {
             return;
         }
 
+        let single_tilde_normalized = self.single_tilde_normalized.as_ref();
         let applied = tv_entity.update(cx, |tv, cx| {
             let rendered = tv.rendered_text();
             let mut highlights = Vec::with_capacity(desired.len());
             for (raw_range, _kind, color) in &desired {
-                if let Some(rendered_range) = rendered.range_for_source(raw_range.clone()) {
+                let display_range = match single_tilde_normalized {
+                    Some(norm) => norm.raw_to_display_range(raw_range.clone()),
+                    None => raw_range.clone(),
+                };
+                if let Some(rendered_range) = rendered.range_for_source(display_range) {
                     highlights.push(RangeHighlight::new(rendered_range, *color));
                 }
             }
@@ -3586,7 +3617,11 @@ impl CachedFilePreview {
         if tv.is_selecting() {
             return None;
         }
-        let source_range = tv.selected_source_range()?;
+        let display_range = tv.selected_source_range()?;
+        if display_range.start >= display_range.end {
+            return None;
+        }
+        let source_range = self.display_to_raw_range(display_range.clone());
         if source_range.start >= source_range.end {
             return None;
         }
@@ -3596,8 +3631,8 @@ impl CachedFilePreview {
             return None;
         }
         let caret_bounds = tv
-            .bounds_for_source_offset(source_range.end, CaretAffinity::Upstream)
-            .or_else(|| tv.bounds_for_source_offset(source_range.start, CaretAffinity::Downstream))
+            .bounds_for_source_offset(display_range.end, CaretAffinity::Upstream)
+            .or_else(|| tv.bounds_for_source_offset(display_range.start, CaretAffinity::Downstream))
             .or_else(|| {
                 let b = tv.bounds();
                 (!b.is_empty()).then_some(b)
@@ -3617,9 +3652,10 @@ impl CachedFilePreview {
         let Some(tv_entity) = self.text_view.as_ref() else {
             return false;
         };
+        let display_range = self.raw_to_display_range(source_range);
         tv_entity.update(cx, |tv, cx| {
             let rendered = tv.rendered_text();
-            if let Some(rendered_range) = rendered.range_for_source(source_range) {
+            if let Some(rendered_range) = rendered.range_for_source(display_range) {
                 tv.reveal_range(rendered_range, cx).is_ok()
             } else if !rendered.is_empty() {
                 tv.reveal_range(0..0, cx).is_ok()
