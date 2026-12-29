@@ -25,7 +25,7 @@ use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::thread::math::{self, NormalizedMathMarkdown};
 use crate::thread::rich_markdown::{
-    self, NormalizedFootnoteMarkdown, NormalizedSingleTildeMarkdown,
+    self, NormalizedFootnoteMarkdown, NormalizedSingleTildeMarkdown, SharedSingleTildeEscapeMap,
 };
 
 use crate::right_panel::files::{GitGroup, git_base, git_patch};
@@ -1048,6 +1048,7 @@ pub struct CachedMessageTextView {
     pub footnote_normalized: Option<NormalizedFootnoteMarkdown>,
     pub math_normalized: Option<NormalizedMathMarkdown>,
     pub single_tilde_normalized: Option<NormalizedSingleTildeMarkdown>,
+    pub single_tilde_escapes: SharedSingleTildeEscapeMap,
     pub is_streaming: bool,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
 }
@@ -1259,8 +1260,12 @@ fn apply_streaming_delta_to_entry(
                 && next_display_str.ends_with(delta)
         };
         entry.single_tilde_normalized = next_tilde;
+        entry
+            .single_tilde_escapes
+            .sync(entry.single_tilde_normalized.as_ref());
     } else if let Some(tilde_md) = entry.single_tilde_normalized.as_mut() {
         tilde_md.display.push_str(delta);
+        entry.single_tilde_escapes.extend_display_len(delta.len());
     }
 
     if reparse_table || !math_appended_cleanly || !tilde_appended_cleanly {
@@ -1763,6 +1768,9 @@ impl TranscriptTextViewCache {
             entry.footnote_normalized = next_footnote;
             entry.math_normalized = next_math;
             entry.single_tilde_normalized = next_single_tilde;
+            entry
+                .single_tilde_escapes
+                .sync(entry.single_tilde_normalized.as_ref());
             if display_changed {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1789,6 +1797,8 @@ impl TranscriptTextViewCache {
             Some(t) => t.display.clone(),
             None => pre_tilde.to_string(),
         };
+        let single_tilde_escapes =
+            SharedSingleTildeEscapeMap::from_normalized(single_tilde_normalized.as_ref());
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1805,6 +1815,7 @@ impl TranscriptTextViewCache {
                 footnote_normalized,
                 math_normalized,
                 single_tilde_normalized,
+                single_tilde_escapes,
                 is_streaming: false,
                 applied_highlight_sig: Vec::new(),
             },
@@ -1869,6 +1880,9 @@ impl TranscriptTextViewCache {
                 entry.single_tilde_normalized = rich_markdown::normalize_single_tilde_strikethrough(
                     entry.pre_single_tilde_display_text(),
                 );
+                entry
+                    .single_tilde_escapes
+                    .sync(entry.single_tilde_normalized.as_ref());
                 entry.applied_highlight_sig.clear();
                 let next_display = entry.display_text().to_string();
                 entry.state.update(cx, |tv, cx| {
@@ -1930,6 +1944,9 @@ impl TranscriptTextViewCache {
             entry.footnote_normalized = next_footnote;
             entry.math_normalized = next_math;
             entry.single_tilde_normalized = next_single_tilde;
+            entry
+                .single_tilde_escapes
+                .sync(entry.single_tilde_normalized.as_ref());
             if display_changed || force_reparse {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1965,6 +1982,8 @@ impl TranscriptTextViewCache {
             Some(t) => t.display.clone(),
             None => pre_tilde.to_string(),
         };
+        let single_tilde_escapes =
+            SharedSingleTildeEscapeMap::from_normalized(single_tilde_normalized.as_ref());
         let state = cx.new(|cx| {
             TextViewState::markdown(&initial_display, cx)
                 .selectable(true)
@@ -1981,6 +2000,7 @@ impl TranscriptTextViewCache {
                 footnote_normalized,
                 math_normalized,
                 single_tilde_normalized,
+                single_tilde_escapes,
                 is_streaming,
                 applied_highlight_sig: Vec::new(),
             },

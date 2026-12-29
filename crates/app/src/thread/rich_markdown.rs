@@ -2021,6 +2021,7 @@ struct TitledCalloutPlugin {
     item_id: String,
     allow_anchor_links: bool,
     shell: Option<WeakEntity<WorkbenchShell>>,
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
 }
 
 impl MarkdownPlugin for TitledCalloutPlugin {
@@ -2040,10 +2041,19 @@ impl MarkdownPlugin for TitledCalloutPlugin {
         let mdast::Node::Blockquote(bq) = node else {
             return None;
         };
+        let span = node
+            .position()
+            .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
         let raw_src = parse_cx.node_source(node);
-        let parsed = parse_callout_from_mdast_blockquote(bq, raw_src)?;
+        let restored_src = raw_src.and_then(|src| {
+            self.single_tilde_escapes
+                .as_ref()
+                .and_then(|map| map.restore_node_source(span.clone(), src))
+        });
+        let clean_src = restored_src.as_deref().or(raw_src);
+        let parsed = parse_callout_from_mdast_blockquote(bq, clean_src)?;
         let plain = parsed.plain_text.clone();
-        let md = SharedString::from(raw_src.unwrap_or(parsed.plain_text.as_ref()).to_string());
+        let md = SharedString::from(clean_src.unwrap_or(parsed.plain_text.as_ref()).to_string());
         Some(
             MarkdownNode::new(WORKBENCH_CALLOUT_BLOCK_NAME, parsed)
                 .text(plain)
@@ -2511,6 +2521,113 @@ impl NormalizedSingleTildeMarkdown {
         let start = self.display_to_raw_offset_inner(display_range.start, raw_len, false);
         let end = self.display_to_raw_offset_inner(display_range.end, raw_len, true);
         start..end.max(start)
+    }
+}
+
+/// Restores ONLY the synthetic `\~` escapes recorded in `replacements` within `display_span`
+/// back to literal `~`, leaving user-written literal `\~`, inline code `\~`, math, and URLs
+/// completely untouched (`WO-170`).
+pub fn restore_inserted_single_tildes(
+    node_source: &str,
+    display_span: Range<usize>,
+    replacements: &[SingleTildeDisplayReplacement],
+) -> Option<String> {
+    if replacements.is_empty()
+        || display_span.start >= display_span.end
+        || node_source.len() != display_span.len()
+    {
+        return None;
+    }
+    let start_ix = replacements.partition_point(|rep| rep.display_end <= display_span.start);
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+
+    for rep in &replacements[start_ix..] {
+        if rep.display_start >= display_span.end {
+            break;
+        }
+        if rep.display_start < display_span.start || rep.display_end > display_span.end {
+            continue;
+        }
+        let rel_start = rep.display_start - display_span.start;
+        let rel_end = rep.display_end - display_span.start;
+        if rel_start < cursor || node_source.get(rel_start..rel_end) != Some("\\~") {
+            return None;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(node_source.len()));
+        buf.push_str(&node_source[cursor..rel_start]);
+        buf.push('~');
+        cursor = rel_end;
+    }
+
+    let mut buf = out?;
+    buf.push_str(&node_source[cursor..]);
+    Some(buf)
+}
+
+#[derive(Debug, Default)]
+struct SingleTildeEscapeSnapshot {
+    display_len: usize,
+    replacements: Vec<SingleTildeDisplayReplacement>,
+}
+
+/// Thread-safe handle shared between `CachedMessageTextView` and background-safe Markdown block
+/// parsers (`Table`, `TitledCallout`, `FootnoteDefinition`) so `MarkdownNode::markdown` and
+/// `TableLightbox` "复制 Markdown" restore only our synthetic `\~` escapes back to `~` (`WO-170`).
+#[derive(Debug, Default, Clone)]
+pub struct SharedSingleTildeEscapeMap {
+    inner: Arc<Mutex<SingleTildeEscapeSnapshot>>,
+}
+
+impl SharedSingleTildeEscapeMap {
+    pub fn from_normalized(normalized: Option<&NormalizedSingleTildeMarkdown>) -> Self {
+        let map = Self::default();
+        map.sync(normalized);
+        map
+    }
+
+    pub fn sync(&self, normalized: Option<&NormalizedSingleTildeMarkdown>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(norm) = normalized {
+            guard.display_len = norm.display.len();
+            guard.replacements.clear();
+            guard.replacements.extend_from_slice(&norm.replacements);
+        } else {
+            guard.display_len = 0;
+            guard.replacements.clear();
+        }
+    }
+
+    pub fn extend_display_len(&self, delta_len: usize) {
+        if delta_len == 0 {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.replacements.is_empty() {
+            guard.display_len = guard.display_len.saturating_add(delta_len);
+        }
+    }
+
+    pub fn restore_node_source(
+        &self,
+        display_span: Option<Range<usize>>,
+        node_source: &str,
+    ) -> Option<String> {
+        let span = display_span?;
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.replacements.is_empty() || span.end > guard.display_len {
+            return None;
+        }
+        restore_inserted_single_tildes(node_source, span, &guard.replacements)
     }
 }
 
@@ -3209,7 +3326,9 @@ pub fn parse_footnote_definition_node(
     })
 }
 
-struct FootnoteDefinitionPlugin;
+struct FootnoteDefinitionPlugin {
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
+}
 
 impl MarkdownPlugin for FootnoteDefinitionPlugin {
     fn is_block(&self) -> bool {
@@ -3225,11 +3344,20 @@ impl MarkdownPlugin for FootnoteDefinitionPlugin {
         node: &mdast::Node,
         parse_cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
+        let span = node
+            .position()
+            .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
         let raw_src = parse_cx.node_source(node);
-        let parsed = parse_footnote_definition_node(node, raw_src)?;
+        let restored_src = raw_src.and_then(|src| {
+            self.single_tilde_escapes
+                .as_ref()
+                .and_then(|map| map.restore_node_source(span.clone(), src))
+        });
+        let clean_src = restored_src.as_deref().or(raw_src);
+        let parsed = parse_footnote_definition_node(node, clean_src)?;
         let plain = SharedString::from(format!("[{}] {}", parsed.label, parsed.body_text));
         let md = SharedString::from(
-            raw_src
+            clean_src
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("[^{}]: {}", parsed.label, parsed.body_text)),
         );
@@ -3722,6 +3850,7 @@ pub fn attach_rich_markdown_extensions(
     allow_anchor_links: bool,
     available_width_px: f32,
     shell: Option<WeakEntity<WorkbenchShell>>,
+    single_tilde_escapes: Option<SharedSingleTildeEscapeMap>,
 ) -> MarkdownExtensions {
     // 1. Native `block_surface` for all 5 GitHub Alerts (`> [!NOTE]` .. `> [!CAUTION]`)
     //    preserving inline selection, WO-050 range highlights, and WO-161 LaTeX math.
@@ -3739,13 +3868,16 @@ pub fn attach_rich_markdown_extensions(
             item_id: item_id.clone(),
             allow_anchor_links,
             shell: shell.clone(),
+            single_tilde_escapes: single_tilde_escapes.clone(),
         })
         .plugin(DiagramCodePlugin {
             item_id: item_id.clone(),
             available_width_px,
             shell: shell.clone(),
         })
-        .plugin(FootnoteDefinitionPlugin)
+        .plugin(FootnoteDefinitionPlugin {
+            single_tilde_escapes,
+        })
         .plugin(DiffCodePlugin { item_id, shell })
 }
 
@@ -4291,5 +4423,57 @@ diff --git a/src/app.rs b/src/app.rs
         .expect("titled callout parses");
         assert_eq!(parsed.plain_text.as_ref(), "携带节奏\n每 2~3 天带 4~6 份");
         assert_eq!(parsed.body_markdown.as_ref(), r"每 2\~3 天带 4\~6 份");
+    }
+
+    #[test]
+    fn wo170_shared_escape_map_restores_table_callout_and_footnote_markdown_losslessly() {
+        let raw_callout = concat!(
+            "> [!NOTE] 携带节奏\n",
+            "> 每 2~3 天带 4~6 份 ~~旧方案~~，原文 7\\~8，代码 `a\\~b`，双斜杠 \\\\~9"
+        );
+        let raw_footnote = "[^1]: 每 2~3 天复盘 4~6 次，原转义 7\\~8 与 `c\\~d`";
+        let raw_doc = format!("引文每 1~2 天。\n\n{raw_callout}\n\n{raw_footnote}");
+
+        let norm = normalize_single_tilde_strikethrough(&raw_doc)
+            .expect("doc with single tildes must normalize");
+        let escape_map = SharedSingleTildeEscapeMap::from_normalized(Some(&norm));
+
+        // 1. Titled callout source restores ONLY synthetic `\~` -> `~`, preserving user `7\~8`,
+        //    inline code `` `a\~b` ``, `\\~9`, and `~~旧方案~~`.
+        let c_start = norm.display.find("> [!NOTE]").unwrap();
+        let c_end = norm.display.find("\n\n[^1]:").unwrap();
+        let disp_callout = &norm.display[c_start..c_end];
+        assert!(disp_callout.contains(r"2\~3"));
+        let restored_callout = escape_map
+            .restore_node_source(Some(c_start..c_end), disp_callout)
+            .expect("callout source must restore synthetic \\~");
+        assert_eq!(restored_callout, raw_callout);
+
+        // 2. Footnote definition source restores ONLY synthetic `\~` -> `~`, preserving user `7\~8`
+        //    and inline code `` `c\~d` ``.
+        let f_start = norm.display.find("[^1]:").unwrap();
+        let f_end = norm.display.len();
+        let disp_footnote = &norm.display[f_start..f_end];
+        assert!(disp_footnote.contains(r"2\~3"));
+        let restored_footnote = escape_map
+            .restore_node_source(Some(f_start..f_end), disp_footnote)
+            .expect("footnote source must restore synthetic \\~");
+        assert_eq!(restored_footnote, raw_footnote);
+
+        // 3. Streaming append extends `display_len` cleanly without losing earlier restoration.
+        escape_map.extend_display_len(12);
+        assert_eq!(
+            escape_map
+                .restore_node_source(Some(f_start..f_end), disp_footnote)
+                .as_deref(),
+            Some(raw_footnote)
+        );
+
+        // 4. Stale / mismatched source bytes refuse to mutate and return None safely.
+        assert!(
+            escape_map
+                .restore_node_source(Some(f_start..f_end), &"x".repeat(disp_footnote.len()))
+                .is_none()
+        );
     }
 }

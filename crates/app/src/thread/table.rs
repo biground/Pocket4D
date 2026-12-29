@@ -297,11 +297,28 @@ pub fn extract_parsed_table_from_mdast(
     })
 }
 
+/// Extracts a [`ParsedTableBlock`] from a GFM `mdast::Table` AST node, optionally restoring
+/// synthetic `\~` escapes inserted by WO-170 back to `~` when `single_tilde_escapes` is provided.
+pub fn extract_parsed_table_from_mdast_with_escapes(
+    table: &mdast::Table,
+    node_source: Option<&str>,
+    span: Option<Range<usize>>,
+    single_tilde_escapes: Option<&super::rich_markdown::SharedSingleTildeEscapeMap>,
+) -> Option<ParsedTableBlock> {
+    let restored = node_source.and_then(|src| {
+        single_tilde_escapes.and_then(|map| map.restore_node_source(span.clone(), src))
+    });
+    let clean_source = restored.as_deref().or(node_source);
+    extract_parsed_table_from_mdast(table, clean_source, span)
+}
+
 /// Custom `mdast` block parser that intercepts `mdast::Node::Table` nodes and returns a
-/// [`MarkdownNode`] carrying [`ParsedTableBlock`].
-pub fn parse_markdown_table_node(
+/// [`MarkdownNode`] carrying [`ParsedTableBlock`], restoring only synthetic `\~` escapes
+/// recorded in `single_tilde_escapes` (`WO-170`).
+pub fn parse_markdown_table_node_with_escapes(
     node: &mdast::Node,
     parse_cx: &MarkdownParseContext<'_>,
+    single_tilde_escapes: Option<&super::rich_markdown::SharedSingleTildeEscapeMap>,
 ) -> Option<MarkdownNode> {
     let mdast::Node::Table(table) = node else {
         return None;
@@ -310,7 +327,12 @@ pub fn parse_markdown_table_node(
     let span = node
         .position()
         .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
-    let data = extract_parsed_table_from_mdast(table, parse_cx.node_source(node), span)?;
+    let data = extract_parsed_table_from_mdast_with_escapes(
+        table,
+        parse_cx.node_source(node),
+        span,
+        single_tilde_escapes,
+    )?;
     let plain_text = data.plain_text.clone();
     let source_markdown = data.markdown.clone();
 
@@ -321,6 +343,16 @@ pub fn parse_markdown_table_node(
             .text(plain_text)
             .markdown(source_markdown),
     )
+}
+
+/// Custom `mdast` block parser that intercepts `mdast::Node::Table` nodes and returns a
+/// [`MarkdownNode`] carrying [`ParsedTableBlock`].
+#[allow(dead_code)]
+pub fn parse_markdown_table_node(
+    node: &mdast::Node,
+    parse_cx: &MarkdownParseContext<'_>,
+) -> Option<MarkdownNode> {
+    parse_markdown_table_node_with_escapes(node, parse_cx, None)
 }
 
 /// Builds the inner `TextViewStyle` for a table rendered inside our custom scroll viewport.
@@ -696,8 +728,11 @@ pub fn attach_table_markdown_extensions(
     allow_anchor_links: bool,
     available_width_px: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
+    single_tilde_escapes: Option<super::rich_markdown::SharedSingleTildeEscapeMap>,
 ) -> MarkdownExtensions {
-    exts.block_parser(parse_markdown_table_node)
+    exts.block_parser(move |node, parse_cx| {
+        parse_markdown_table_node_with_escapes(node, parse_cx, single_tilde_escapes.as_ref())
+    })
         .block_renderer(WORKBENCH_TABLE_BLOCK_NAME, move |node, window, cx| {
             let Some(table) = node.data::<ParsedTableBlock>() else {
                 return div().into_any_element();
@@ -1000,6 +1035,7 @@ pub fn transcript_table_markdown_extensions_with_width(
     allow_anchor_links: bool,
     available_width_px: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
+    single_tilde_escapes: Option<super::rich_markdown::SharedSingleTildeEscapeMap>,
 ) -> MarkdownExtensions {
     attach_table_markdown_extensions(
         MarkdownExtensions::default().parser_revision(WORKBENCH_TABLE_PARSER_REVISION),
@@ -1007,6 +1043,7 @@ pub fn transcript_table_markdown_extensions_with_width(
         allow_anchor_links,
         available_width_px,
         shell,
+        single_tilde_escapes,
     )
 }
 
@@ -1052,12 +1089,12 @@ impl TableLightbox {
         &self.scroll_handle
     }
 
-    pub fn open_table(
-        &mut self,
-        table: ParsedTableBlock,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    #[cfg(test)]
+    pub fn text_view(&self) -> Option<&Entity<TextViewState>> {
+        self.text_view.as_ref()
+    }
+
+    fn load_table_payload(&mut self, table: &ParsedTableBlock, cx: &mut Context<Self>) {
         self.open = true;
         self.markdown = table.markdown.to_string();
         self.col_count = table.col_count;
@@ -1075,6 +1112,26 @@ impl TableLightbox {
                 .selectable(true)
                 .hit_testable(true)
         }));
+    }
+
+    pub(crate) fn copy_markdown_to_clipboard(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if self.markdown.is_empty() {
+            return None;
+        }
+        let payload = self.markdown.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+        self.copied = true;
+        cx.notify();
+        Some(payload)
+    }
+
+    pub fn open_table(
+        &mut self,
+        table: ParsedTableBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_table_payload(&table, cx);
 
         if self.restore_focus.is_none() {
             self.restore_focus = window.focused(cx).map(|h| h.downgrade());
@@ -1332,15 +1389,7 @@ impl Render for TableLightbox {
                                             })
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 cx.stop_propagation();
-                                                if !view.markdown.is_empty() {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            view.markdown.clone(),
-                                                        ),
-                                                    );
-                                                    view.copied = true;
-                                                    cx.notify();
-                                                }
+                                                let _ = view.copy_markdown_to_clipboard(cx);
                                             }))
                                             .child(
                                                 svg()
@@ -1907,5 +1956,126 @@ mod tests {
             thread_src.contains("transcript_table_markdown_extensions_with_width")
                 || thread_src.contains("attach_table_markdown_extensions")
         );
+    }
+
+    #[test]
+    fn wo170_table_lightbox_copy_markdown_restores_single_tilde_without_corrupting_escapes_or_code()
+    {
+        use std::sync::{Arc, Mutex};
+
+        let raw_table = concat!(
+            "| 节奏 | 方案 | 原本转义 | 行内代码 | 双反斜杠 |\n",
+            "| --- | --- | --- | --- | --- |\n",
+            "| 每 2~3 天 | 带 4~6 份 ~~旧方案~~ | 原文 7\\~8 | `a\\~b` | \\\\~9 |"
+        );
+        let raw_doc = format!("前缀每 1~2 天：\n\n{raw_table}\n\n后缀每 8~9 天。");
+        let norm = super::super::rich_markdown::normalize_single_tilde_strikethrough(&raw_doc)
+            .expect("document containing single-tilde ranges must normalize");
+        let escape_map =
+            super::super::rich_markdown::SharedSingleTildeEscapeMap::from_normalized(Some(&norm));
+
+        // Locate the normalized table slice inside `norm.display`, matching `parse_cx.node_source`.
+        let disp_start = norm.display.find("| 节奏 |").expect("table start in display");
+        let disp_end = norm
+            .display
+            .find("\n\n后缀")
+            .expect("table end in display");
+        let disp_table_src = &norm.display[disp_start..disp_end];
+        assert!(
+            disp_table_src.contains(r"2\~3") && disp_table_src.contains(r"4\~6"),
+            "normalized display table source must carry synthetic \\~ before restoration"
+        );
+
+        let cell_text = |s: &str| {
+            mdast::Node::TableCell(mdast::TableCell {
+                children: vec![mdast::Node::Text(mdast::Text {
+                    value: s.to_string(),
+                    position: None,
+                })],
+                position: None,
+            })
+        };
+        let table_ast = mdast::Table {
+            align: vec![mdast::AlignKind::None; 5],
+            position: None,
+            children: vec![
+                mdast::Node::TableRow(mdast::TableRow {
+                    children: vec![
+                        cell_text("节奏"),
+                        cell_text("方案"),
+                        cell_text("原本转义"),
+                        cell_text("行内代码"),
+                        cell_text("双反斜杠"),
+                    ],
+                    position: None,
+                }),
+                mdast::Node::TableRow(mdast::TableRow {
+                    children: vec![
+                        cell_text("每 2~3 天"),
+                        cell_text("带 4~6 份 旧方案"),
+                        cell_text("原文 7~8"),
+                        cell_text("a\\~b"),
+                        cell_text("\\~9"),
+                    ],
+                    position: None,
+                }),
+            ],
+        };
+
+        let parsed = extract_parsed_table_from_mdast_with_escapes(
+            &table_ast,
+            Some(disp_table_src),
+            Some(disp_start..disp_end),
+            Some(&escape_map),
+        )
+        .expect("parsed table must restore clean original Markdown");
+
+        // ParsedTableBlock.markdown MUST restore ONLY our synthetic `\~` -> `~`, preserving
+        // user-written `7\~8`, inline code `` `a\~b` ``, `\\~9`, and `~~旧方案~~`.
+        assert_eq!(parsed.markdown.as_ref(), raw_table);
+        assert!(!parsed.markdown.contains(r"2\~3"));
+        assert!(!parsed.markdown.contains(r"4\~6"));
+        assert!(parsed.markdown.contains(r"原文 7\~8"));
+        assert!(parsed.markdown.contains(r"`a\~b`"));
+        assert!(parsed.markdown.contains(r"\\~9"));
+
+        // Verify TableLightbox copy button output and rendered TextView in headless GPUI.
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let lb = cx.new(|_| TableLightbox::default());
+            let copied_payload = lb.update(cx, |view, cx| {
+                view.load_table_payload(&parsed, cx);
+                view.copy_markdown_to_clipboard(cx)
+            });
+
+            assert_eq!(copied_payload.as_deref(), Some(raw_table));
+            assert_eq!(lb.read(cx).markdown(), raw_table);
+            if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                assert_eq!(clip, raw_table);
+            }
+
+            // Lightbox display TextView still re-applies single-tilde protection so cells render
+            // literal `2~3` / `4~6` without false strikethrough.
+            let rendered = lb
+                .read(cx)
+                .text_view()
+                .expect("lightbox text_view must be mounted")
+                .read(cx)
+                .rendered_text()
+                .as_str()
+                .to_string();
+            assert!(rendered.contains("每 2~3 天"), "rendered: {rendered:?}");
+            assert!(rendered.contains("带 4~6 份 旧方案"), "rendered: {rendered:?}");
+            assert!(rendered.contains("原文 7~8"), "rendered: {rendered:?}");
+            assert!(rendered.contains(r"a\~b"), "rendered: {rendered:?}");
+            assert!(!rendered.contains(r"2\~3"), "rendered: {rendered:?}");
+            assert!(!rendered.contains(r"4\~6"), "rendered: {rendered:?}");
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+        assert!(*verified.lock().unwrap());
     }
 }

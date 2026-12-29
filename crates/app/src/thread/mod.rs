@@ -5436,18 +5436,21 @@ fn render_thread_transcript_body(
                                         ..
                                     } => {
                                         let max_idx = anchor_annotations.len();
-                                        let (tv, refs) = shell_entity.update(cx, |this, cx| {
-                                            let tv = this.ensure_message_text_view(
-                                                &thread_id,
-                                                id,
-                                                content,
-                                                *is_streaming,
-                                                max_idx,
-                                                cx,
-                                            );
-                                            let refs = this.referenced_anchor_indices_for(id);
-                                            (tv, refs)
-                                        });
+                                        let (tv, refs, tilde_escapes) =
+                                            shell_entity.update(cx, |this, cx| {
+                                                let tv = this.ensure_message_text_view(
+                                                    &thread_id,
+                                                    id,
+                                                    content,
+                                                    *is_streaming,
+                                                    max_idx,
+                                                    cx,
+                                                );
+                                                let refs = this.referenced_anchor_indices_for(id);
+                                                let tilde_escapes =
+                                                    this.message_single_tilde_escapes(id);
+                                                (tv, refs, tilde_escapes)
+                                            });
                                         rendered_children.push(
                                             render_process_assistant_note(
                                                 &theme,
@@ -5456,6 +5459,7 @@ fn render_thread_transcript_body(
                                                 timestamp,
                                                 *is_streaming,
                                                 Some(tv),
+                                                tilde_escapes,
                                                 &anchor_annotations,
                                                 &refs,
                                                 is_search_target,
@@ -5629,33 +5633,40 @@ fn render_thread_transcript_body(
                         is_last,
                     } => {
                         // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
-                        let (text_view_state, referenced_anchor_indices, user_image_thumbs) =
-                            match item.as_ref() {
-                                TranscriptItem::UserMessage { content, .. }
-                                    if watch_notice.is_some() || is_child_stall_check_user_message(content) =>
-                                {
-                                    (None, Vec::new(), Vec::new())
-                                }
-                                TranscriptItem::UserMessage {
-                                    id,
-                                    content,
-                                    annotations,
-                                    images,
-                                    ..
-                                } => {
-                                    let (display_content, _) =
-                                        resolve_display_user_message_annotations(
-                                            content,
-                                            annotations,
-                                        );
-                                    let (body, _) = split_trailing_file_paths(&display_content);
-                                    let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
-                                        let tv = if !body.trim().is_empty() {
-                                            Some(this.ensure_user_message_text_view(
+                        let (
+                            text_view_state,
+                            single_tilde_escapes,
+                            referenced_anchor_indices,
+                            user_image_thumbs,
+                        ) = match item.as_ref() {
+                            TranscriptItem::UserMessage { content, .. }
+                                if watch_notice.is_some() || is_child_stall_check_user_message(content) =>
+                            {
+                                (None, None, Vec::new(), Vec::new())
+                            }
+                            TranscriptItem::UserMessage {
+                                id,
+                                content,
+                                annotations,
+                                images,
+                                ..
+                            } => {
+                                let (display_content, _) =
+                                    resolve_display_user_message_annotations(
+                                        content,
+                                        annotations,
+                                    );
+                                let (body, _) = split_trailing_file_paths(&display_content);
+                                let (tv, tilde_escapes, thumbs) =
+                                    shell_entity.update(cx, |this, cx| {
+                                        let (tv, tilde_escapes) = if !body.trim().is_empty() {
+                                            let tv = this.ensure_user_message_text_view(
                                                 &thread_id, id, body, cx,
-                                            ))
+                                            );
+                                            let escapes = this.message_single_tilde_escapes(id);
+                                            (Some(tv), escapes)
                                         } else {
-                                            None
+                                            (None, None)
                                         };
                                         let thumbs: Vec<Option<Arc<Image>>> =
                                             if remote_host_label.is_some() {
@@ -5666,18 +5677,19 @@ fn render_thread_transcript_body(
                                                     .map(|att| this.ensure_thread_thumbnail(att))
                                                     .collect()
                                             };
-                                        (tv, thumbs)
+                                        (tv, tilde_escapes, thumbs)
                                     });
-                                    (tv, Vec::new(), thumbs)
-                                }
-                                TranscriptItem::AssistantMessage {
-                                    id,
-                                    content,
-                                    is_streaming,
-                                    ..
-                                } => {
-                                    let max_idx = anchor_annotations.len();
-                                    let (tv, refs) = shell_entity.update(cx, |this, cx| {
+                                (tv, tilde_escapes, Vec::new(), thumbs)
+                            }
+                            TranscriptItem::AssistantMessage {
+                                id,
+                                content,
+                                is_streaming,
+                                ..
+                            } => {
+                                let max_idx = anchor_annotations.len();
+                                let (tv, refs, tilde_escapes) =
+                                    shell_entity.update(cx, |this, cx| {
                                         let tv = this.ensure_message_text_view(
                                             &thread_id,
                                             id,
@@ -5687,12 +5699,13 @@ fn render_thread_transcript_body(
                                             cx,
                                         );
                                         let refs = this.referenced_anchor_indices_for(id);
-                                        (tv, refs)
+                                        let escapes = this.message_single_tilde_escapes(id);
+                                        (tv, refs, escapes)
                                     });
-                                    (Some(tv), refs, Vec::new())
-                                }
-                                _ => (None, Vec::new(), Vec::new()),
-                            };
+                                (Some(tv), tilde_escapes, refs, Vec::new())
+                            }
+                            _ => (None, None, Vec::new(), Vec::new()),
+                        };
                         let approve_sweep = match item.as_ref() {
                             TranscriptItem::Interaction { card, .. } => cx
                                 .try_global::<crate::theme::motion::ShellMotionSnapshot>()
@@ -5716,6 +5729,7 @@ fn render_thread_transcript_body(
                             remote_host_label.as_deref(),
                             copied_key.as_deref(),
                             text_view_state,
+                            single_tilde_escapes,
                             &user_image_thumbs,
                             &image_view,
                             &anchor_annotations,
@@ -6355,6 +6369,7 @@ fn render_virtual_transcript_row(
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     user_image_thumbs: &[Option<Arc<Image>>],
     viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
@@ -6418,6 +6433,7 @@ fn render_virtual_transcript_row(
                 remote_host_label,
                 copied_key,
                 text_view_state,
+                single_tilde_escapes,
                 user_image_thumbs,
                 viewer,
                 anchor_annotations,
@@ -6452,6 +6468,7 @@ fn render_transcript_item(
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     user_image_thumbs: &[Option<Arc<Image>>],
     viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
@@ -6509,6 +6526,7 @@ fn render_transcript_item(
                     viewer,
                     paired_peers,
                     text_view_state,
+                    single_tilde_escapes,
                     is_search_target,
                     is_anchor_jump_target,
                     copied_key,
@@ -6539,6 +6557,7 @@ fn render_transcript_item(
             timestamp,
             *is_streaming,
             text_view_state,
+            single_tilde_escapes,
             anchor_annotations,
             referenced_anchor_indices,
             is_search_target,
@@ -7022,6 +7041,7 @@ fn render_user_message(
     viewer: &Entity<Lightbox>,
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     is_search_target: bool,
     is_anchor_jump_target: bool,
     copied_key: Option<&str>,
@@ -7310,6 +7330,7 @@ fn render_user_message(
                         false,
                         (content_width - 34.0).max(200.0),
                         shell.clone(),
+                        single_tilde_escapes,
                     ) {
                         tv = tv.markdown_extensions(exts);
                     }
@@ -8364,6 +8385,7 @@ fn transcript_markdown_extensions(
     allow_anchor_links: bool,
     available_width_px: f32,
     shell: WeakEntity<WorkbenchShell>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
 ) -> Option<gpui_component::text::MarkdownExtensions> {
     let has_table = table::text_may_contain_table(raw_content);
     let has_math = math::may_contain_latex_math(raw_content);
@@ -8378,6 +8400,7 @@ fn transcript_markdown_extensions(
                 allow_anchor_links,
                 Some(available_width_px),
                 shell,
+                single_tilde_escapes,
             )),
             (false, true) => Some(math::transcript_math_markdown_extensions(
                 item_id.to_string(),
@@ -8389,6 +8412,7 @@ fn transcript_markdown_extensions(
                     allow_anchor_links,
                     Some(available_width_px),
                     shell.clone(),
+                    single_tilde_escapes,
                 )
                 .parser_revision(math::WORKBENCH_TABLE_AND_MATH_PARSER_REVISION);
                 Some(math::attach_math_markdown_extensions(
@@ -8411,6 +8435,7 @@ fn transcript_markdown_extensions(
             allow_anchor_links,
             Some(available_width_px),
             shell.clone(),
+            single_tilde_escapes.clone(),
         );
     }
     if has_math {
@@ -8422,6 +8447,7 @@ fn transcript_markdown_extensions(
         allow_anchor_links,
         available_width_px,
         Some(shell),
+        single_tilde_escapes,
     ))
 }
 
@@ -8449,6 +8475,7 @@ fn render_assistant_message(
     timestamp: &str,
     is_streaming: bool,
     text_view_state: Option<Entity<TextViewState>>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     is_search_target: bool,
@@ -8670,6 +8697,7 @@ fn render_assistant_message(
                         true,
                         content_width,
                         table_shell,
+                        single_tilde_escapes,
                     ) {
                         tv = tv.markdown_extensions(exts);
                     }
@@ -8754,6 +8782,7 @@ fn render_process_assistant_note(
     timestamp: &str,
     is_streaming: bool,
     text_view_state: Option<Entity<TextViewState>>,
+    single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     is_search_target: bool,
@@ -8851,6 +8880,7 @@ fn render_process_assistant_note(
                 true,
                 (content_width - 26.0).max(200.0),
                 table_shell,
+                single_tilde_escapes,
             ) {
                 tv = tv.markdown_extensions(exts);
             }
