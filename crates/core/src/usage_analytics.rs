@@ -289,7 +289,290 @@ pub fn ensure_usage_ledger_schema(conn: &Connection) -> rusqlite::Result<()> {
               AND hour_utc=OLD.ts_ms-((OLD.ts_ms%3600000+3600000)%3600000)
               AND harness=OLD.harness AND machine=OLD.machine AND project=OLD.project AND model=OLD.model;
         END;
+        CREATE TABLE IF NOT EXISTS composer_prediction_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            harness TEXT NOT NULL,
+            raw_model TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            produced_suggestion INTEGER NOT NULL DEFAULT 0,
+            cost_micros INTEGER,
+            price_rev TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_composer_prediction_usage_ts
+            ON composer_prediction_usage(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_composer_prediction_usage_harness_model
+            ON composer_prediction_usage(harness, model, ts_ms);
     "#)
+}
+
+/// One persisted sideband composer-prediction call usage record (`WO-166`).
+/// Stored in its own table (`composer_prediction_usage`) and NEVER merged into `usage_events`
+/// or main-session context window metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerPredictionUsageRecord {
+    pub timestamp_ms: i64,
+    pub thread_id: String,
+    pub harness: HarnessKind,
+    pub model_id: String,
+    pub provider: Option<String>,
+    /// Uncached input tokens billed for this prediction invocation.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub duration_ms: u64,
+    pub produced_suggestion: bool,
+    /// Optional provider-reported cost in micro-USD; when `None`, estimated via `ModelPriceCatalog`.
+    pub cost_micros_override: Option<u64>,
+}
+
+/// Aggregated sideband composer-prediction usage counters (`WO-166`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerPredictionUsageAgg {
+    pub call_count: u64,
+    pub suggestion_hits: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub duration_ms: u64,
+    pub cost_micros: u64,
+    pub unpriced_calls: u64,
+}
+
+impl ComposerPredictionUsageAgg {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+
+    pub fn estimated_cost_usd(&self) -> f64 {
+        self.cost_micros as f64 / 1_000_000.0
+    }
+
+    fn add_call(
+        &mut self,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        duration_ms: u64,
+        produced_suggestion: bool,
+        cost_micros: Option<u64>,
+    ) {
+        self.call_count = self.call_count.saturating_add(1);
+        if produced_suggestion {
+            self.suggestion_hits = self.suggestion_hits.saturating_add(1);
+        }
+        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write_tokens);
+        self.duration_ms = self.duration_ms.saturating_add(duration_ms);
+        match cost_micros {
+            Some(c) => self.cost_micros = self.cost_micros.saturating_add(c),
+            None => self.unpriced_calls = self.unpriced_calls.saturating_add(1),
+        }
+    }
+}
+
+/// Per-(harness, model) breakdown row for sideband composer prediction usage (`WO-166`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerPredictionUsageRow {
+    pub harness: String,
+    pub harness_label: String,
+    pub model: String,
+    pub agg: ComposerPredictionUsageAgg,
+    pub all_unpriced: bool,
+}
+
+/// Isolated sideband composer-prediction usage report (`WO-166`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerPredictionUsageReport {
+    pub totals: ComposerPredictionUsageAgg,
+    pub by_harness_model: Vec<ComposerPredictionUsageRow>,
+    pub unpriced_models: Vec<String>,
+}
+
+/// Persists one sideband composer-prediction usage record into `composer_prediction_usage`
+/// without ever writing to `usage_events` or `usage_hourly` (`WO-166`).
+pub fn record_composer_prediction_usage(
+    conn: &Connection,
+    record: &ComposerPredictionUsageRecord,
+    catalog: &ModelPriceCatalog,
+) -> rusqlite::Result<Option<u64>> {
+    ensure_usage_ledger_schema(conn)?;
+    let raw_model = record.model_id.trim();
+    let (normalized_model, inferred_provider) = if raw_model.is_empty() {
+        ("default".to_owned(), None)
+    } else {
+        let (norm, prov) = normalize_usage_model(raw_model);
+        (
+            if norm.is_empty() {
+                raw_model.to_owned()
+            } else {
+                norm
+            },
+            prov,
+        )
+    };
+    let cost_micros = if let Some(explicit) = record.cost_micros_override {
+        Some(explicit)
+    } else if raw_model.is_empty() {
+        None
+    } else {
+        let req = PricedUsageRequest {
+            model: Some(raw_model.to_owned()),
+            provider: record.provider.clone().or(inferred_provider),
+            input_tokens: record
+                .input_tokens
+                .saturating_add(record.cache_read_tokens)
+                .saturating_add(record.cache_write_tokens),
+            cached_read_tokens: Some(record.cache_read_tokens),
+            cached_write_tokens: Some(record.cache_write_tokens),
+            output_tokens: record.output_tokens,
+        };
+        catalog
+            .estimate_requests(std::slice::from_ref(&req))
+            .total_cost_micros
+    };
+
+    conn.execute(
+        "INSERT INTO composer_prediction_usage (
+            ts_ms, thread_id, harness, raw_model, model,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            duration_ms, produced_suggestion, cost_micros, price_rev
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            record.timestamp_ms,
+            record.thread_id,
+            record.harness.code(),
+            raw_model,
+            normalized_model,
+            u64_to_i64(record.input_tokens),
+            u64_to_i64(record.output_tokens),
+            u64_to_i64(record.cache_read_tokens),
+            u64_to_i64(record.cache_write_tokens),
+            u64_to_i64(record.duration_ms),
+            i64::from(record.produced_suggestion),
+            cost_micros.map(u64_to_i64),
+            catalog.source_label(),
+        ],
+    )?;
+    Ok(cost_micros)
+}
+
+/// Queries isolated composer-prediction usage in `[start_ms, end_ms)` grouped by `(harness, model)` (`WO-166`).
+pub fn query_composer_prediction_usage(
+    conn: &Connection,
+    start_ms: i64,
+    end_ms: i64,
+    harness_filter: Option<&str>,
+    model_filter: Option<&str>,
+) -> rusqlite::Result<ComposerPredictionUsageReport> {
+    let mut stmt = conn.prepare(
+        "SELECT harness, model, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, duration_ms, produced_suggestion, cost_micros
+         FROM composer_prediction_usage
+         WHERE ts_ms >= ?1 AND ts_ms < ?2
+           AND (?3 IS NULL OR harness = ?3)
+           AND (?4 IS NULL OR model = ?4)
+         ORDER BY ts_ms ASC",
+    )?;
+    let mut rows = stmt.query(params![start_ms, end_ms, harness_filter, model_filter])?;
+    let mut totals = ComposerPredictionUsageAgg::default();
+    let mut groups: BTreeMap<(String, String), ComposerPredictionUsageAgg> = BTreeMap::new();
+    let mut unpriced_models = BTreeSet::new();
+
+    while let Some(r) = rows.next()? {
+        let harness: String = r.get(0)?;
+        let model: String = r.get(1)?;
+        let input_tokens = read_u64(r, 2)?;
+        let output_tokens = read_u64(r, 3)?;
+        let cache_read_tokens = read_u64(r, 4)?;
+        let cache_write_tokens = read_u64(r, 5)?;
+        let duration_ms = read_u64(r, 6)?;
+        let produced_suggestion = r.get::<_, i64>(7)? != 0;
+        let cost_micros = r
+            .get::<_, Option<i64>>(8)?
+            .map(|v| v.max(0) as u64);
+
+        totals.add_call(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            duration_ms,
+            produced_suggestion,
+            cost_micros,
+        );
+        if cost_micros.is_none() {
+            let label = if model.is_empty() {
+                "default".to_owned()
+            } else {
+                model.clone()
+            };
+            unpriced_models.insert(label);
+        }
+        groups
+            .entry((harness, model))
+            .or_default()
+            .add_call(
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                duration_ms,
+                produced_suggestion,
+                cost_micros,
+            );
+    }
+
+    let mut by_harness_model: Vec<ComposerPredictionUsageRow> = groups
+        .into_iter()
+        .map(|((harness, model), agg)| {
+            let harness_label = HarnessKind::from_code(&harness)
+                .map(|h| h.label().to_owned())
+                .unwrap_or_else(|| harness.clone());
+            let display_model = if model.is_empty() {
+                "默认模型".to_owned()
+            } else {
+                model
+            };
+            let all_unpriced = agg.call_count > 0 && agg.unpriced_calls == agg.call_count;
+            ComposerPredictionUsageRow {
+                harness,
+                harness_label,
+                model: display_model,
+                agg,
+                all_unpriced,
+            }
+        })
+        .collect();
+    by_harness_model.sort_by(|a, b| {
+        b.agg
+            .cost_micros
+            .cmp(&a.agg.cost_micros)
+            .then_with(|| b.agg.total_tokens().cmp(&a.agg.total_tokens()))
+            .then_with(|| b.agg.call_count.cmp(&a.agg.call_count))
+            .then_with(|| a.harness.cmp(&b.harness))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    Ok(ComposerPredictionUsageReport {
+        totals,
+        by_harness_model,
+        unpriced_models: unpriced_models.into_iter().collect(),
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2132,5 +2415,149 @@ mod tests {
             HarnessKind::Agy,
             br#"{"type":"TOOL_STDOUT","content":"ok"}"#
         ));
+    }
+
+    #[test]
+    fn wo166_prediction_usage_accounting_isolated_by_harness_and_model() {
+        let conn = db();
+        seed(&conn);
+        let catalog = ModelPriceCatalog::builtin();
+
+        // Snapshot ordinary main-session analytics BEFORE recording sideband predictions.
+        let main_before =
+            query_usage_analytics(&conn, &query(0, 2 * HOUR, BucketPrecision::Hour), 2 * HOUR)
+                .unwrap();
+
+        // Record 4 sideband prediction calls across Pi / Codex / Agy (including empty suggestion
+        // and an unpriced model) within [0, 2 * HOUR).
+        let c1 = record_composer_prediction_usage(
+            &conn,
+            &ComposerPredictionUsageRecord {
+                timestamp_ms: 1_000,
+                thread_id: "thr-1".into(),
+                harness: HarnessKind::Codex,
+                model_id: "gpt-5.4".into(),
+                provider: Some("openai".into()),
+                input_tokens: 400,
+                output_tokens: 20,
+                cache_read_tokens: 100,
+                cache_write_tokens: 0,
+                duration_ms: 320,
+                produced_suggestion: true,
+                cost_micros_override: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+        assert!(c1.is_some_and(|micros| micros > 0));
+
+        // Empty/declined suggestion on Codex still records real call_count & token usage.
+        let c2 = record_composer_prediction_usage(
+            &conn,
+            &ComposerPredictionUsageRecord {
+                timestamp_ms: 2_000,
+                thread_id: "thr-1".into(),
+                harness: HarnessKind::Codex,
+                model_id: "gpt-5.4".into(),
+                provider: Some("openai".into()),
+                input_tokens: 200,
+                output_tokens: 4,
+                cache_read_tokens: 50,
+                cache_write_tokens: 0,
+                duration_ms: 190,
+                produced_suggestion: false,
+                cost_micros_override: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+        assert!(c2.is_some());
+
+        // Pi call with explicit provider cost override.
+        let c3 = record_composer_prediction_usage(
+            &conn,
+            &ComposerPredictionUsageRecord {
+                timestamp_ms: 3_000,
+                thread_id: "thr-2".into(),
+                harness: HarnessKind::Pi,
+                model_id: "group/deepseek-flash".into(),
+                provider: Some("group".into()),
+                input_tokens: 300,
+                output_tokens: 15,
+                cache_read_tokens: 60,
+                cache_write_tokens: 10,
+                duration_ms: 240,
+                produced_suggestion: true,
+                cost_micros_override: Some(150),
+            },
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(c3, Some(150));
+
+        // Agy call on an unknown/unpriced model must stay honestly unpriced (`None`).
+        let c4 = record_composer_prediction_usage(
+            &conn,
+            &ComposerPredictionUsageRecord {
+                timestamp_ms: 4_000,
+                thread_id: "thr-3".into(),
+                harness: HarnessKind::Agy,
+                model_id: "mystery-predict-model".into(),
+                provider: None,
+                input_tokens: 500,
+                output_tokens: 18,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                duration_ms: 410,
+                produced_suggestion: true,
+                cost_micros_override: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(c4, None);
+
+        // 1. Ordinary session usage analytics MUST BE 100% UNPOLLUTED by prediction records.
+        let main_after =
+            query_usage_analytics(&conn, &query(0, 2 * HOUR, BucketPrecision::Hour), 2 * HOUR)
+                .unwrap();
+        assert_eq!(main_after, main_before);
+
+        // 2. Isolated prediction report aggregates accurately across all harnesses & models.
+        let pred = query_composer_prediction_usage(&conn, 0, 2 * HOUR, None, None).unwrap();
+        assert_eq!(pred.totals.call_count, 4);
+        assert_eq!(pred.totals.suggestion_hits, 3);
+        assert_eq!(pred.totals.input_tokens, 1_400);
+        assert_eq!(pred.totals.output_tokens, 57);
+        assert_eq!(pred.totals.cache_read_tokens, 210);
+        assert_eq!(pred.totals.cache_write_tokens, 10);
+        assert_eq!(pred.totals.total_tokens(), 1_677);
+        assert_eq!(pred.totals.unpriced_calls, 1);
+        assert_eq!(pred.unpriced_models, vec!["mystery-predict-model"]);
+        assert_eq!(
+            pred.totals.cost_micros,
+            c1.unwrap() + c2.unwrap() + 150
+        );
+        assert!(pred.totals.estimated_cost_usd() > 0.0);
+        assert_eq!(pred.by_harness_model.len(), 3);
+
+        // 3. Per-harness filter isolates Pi vs Codex vs Agy accurately.
+        let codex_only =
+            query_composer_prediction_usage(&conn, 0, 2 * HOUR, Some("codex"), None).unwrap();
+        assert_eq!(codex_only.totals.call_count, 2);
+        assert_eq!(codex_only.totals.suggestion_hits, 1);
+        assert_eq!(codex_only.by_harness_model.len(), 1);
+        assert_eq!(codex_only.by_harness_model[0].model, "gpt-5.4");
+
+        let pi_only =
+            query_composer_prediction_usage(&conn, 0, 2 * HOUR, Some("pi"), None).unwrap();
+        assert_eq!(pi_only.totals.call_count, 1);
+        assert_eq!(pi_only.totals.cost_micros, 150);
+        assert_eq!(pi_only.by_harness_model[0].model, "deepseek-flash");
+
+        let agy_only =
+            query_composer_prediction_usage(&conn, 0, 2 * HOUR, Some("agy"), None).unwrap();
+        assert_eq!(agy_only.totals.call_count, 1);
+        assert!(agy_only.by_harness_model[0].all_unpriced);
     }
 }

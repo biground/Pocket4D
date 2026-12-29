@@ -355,7 +355,11 @@ fn slash_commands_with_punctuation_leave_wire_unchanged() {
                 .ends_with(command.trim()),
             "{wire}"
         );
-        assert_eq!(wire.contains("[SB1]"), command == "/tmp/log");
+        // WO-166: New turns must NEVER append legacy `[SB1]` wire suffixes (even for `/tmp/log`).
+        assert!(
+            !wire.contains("[SB1]"),
+            "WO-166: wire prompt must not contain [SB1] suffix: {wire}"
+        );
     }
     for seq in events.drain_ready() {
         assert_clean(&format!("{:?}", seq.event));
@@ -1530,4 +1534,282 @@ fn exercise_agy_anonymous_owner_cancel(owner_id: Option<&str>) {
         e.event,
         CoreEvent::StreamTextDelta { .. } | CoreEvent::NextPromptsReady { .. }
     )));
+}
+
+#[test]
+fn wo166_prediction_cache_ttl_cancel_and_no_sb1_wire_injection() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::model::next_prompts::{
+        DEFAULT_PREDICTION_CACHE_LIMIT, DEFAULT_PREDICTION_CACHE_TTL_MS, PredictionCacheKey,
+        PredictionResultCache,
+    };
+
+    // 1. 64-entry bounded LRU cache + 60s TTL + seq invalidation.
+    let mut cache = PredictionResultCache::default();
+    let t0 = 1_700_000_000_000i64;
+    for i in 0..DEFAULT_PREDICTION_CACHE_LIMIT {
+        let key = PredictionCacheKey::new(format!("t-{i}"), 1, HarnessKind::Pi, Some("deepseek-chat"));
+        cache.put(key, Some(format!("建议 {i}")), t0);
+    }
+    assert_eq!(cache.len(), DEFAULT_PREDICTION_CACHE_LIMIT);
+    // Touch t-0 to promote it to MRU before inserting the 65th entry -> t-1 should be evicted, not t-0.
+    let k0 = PredictionCacheKey::new("t-0", 1, HarnessKind::Pi, Some("deepseek-chat"));
+    let k1 = PredictionCacheKey::new("t-1", 1, HarnessKind::Pi, Some("deepseek-chat"));
+    assert_eq!(cache.get(&k0, t0 + 1_000), Some(Some("建议 0".into())));
+    let k64 = PredictionCacheKey::new("t-64", 1, HarnessKind::Pi, Some("deepseek-chat"));
+    cache.put(k64.clone(), Some("建议 64".into()), t0 + 1_000);
+    assert_eq!(cache.len(), DEFAULT_PREDICTION_CACHE_LIMIT);
+    assert_eq!(cache.get(&k1, t0 + 1_000), None, "LRU entry t-1 must be evicted");
+    assert_eq!(cache.get(&k0, t0 + 1_000), Some(Some("建议 0".into())));
+
+    // TTL boundary: valid at +59_999ms, expired at +60_000ms.
+    assert_eq!(
+        cache.get(&k0, t0 + DEFAULT_PREDICTION_CACHE_TTL_MS - 1),
+        Some(Some("建议 0".into()))
+    );
+    assert_eq!(cache.get(&k0, t0 + DEFAULT_PREDICTION_CACHE_TTL_MS), None);
+
+    // Newer item_seq on the same thread invalidates older seq entries.
+    let k64_next = PredictionCacheKey::new("t-64", 5, HarnessKind::Pi, Some("deepseek-chat"));
+    cache.put(k64_next.clone(), Some("新回合建议".into()), t0 + 2_000);
+    assert_eq!(cache.get(&k64, t0 + 2_000), None);
+    assert_eq!(
+        cache.get(&k64_next, t0 + 2_000),
+        Some(Some("新回合建议".into()))
+    );
+
+    // 2. CLI specs enforce thinking=off/low, zero tools/MCP, 20s timeout, ephemeral/no-session.
+    let pi_mode = CorePiMode::CustomLaunch(PiLaunchConfig::for_binary(PathBuf::from("pi.exe")));
+    let codex_mode =
+        CoreCodexMode::CustomLaunch(CodexLaunchConfig::for_binary(PathBuf::from("codex.exe")));
+    let agy_mode =
+        CoreAgyMode::CustomLaunch(AgyLaunchConfig::for_binary(PathBuf::from("agy.exe")));
+
+    let pi_spec = prediction::resolve_prediction_cli_spec(
+        HarnessKind::Pi,
+        Some("group/deepseek-flash"),
+        "prompt",
+        &codex_mode,
+        &[],
+        &pi_mode,
+        &agy_mode,
+    )
+    .expect("pi spec");
+    assert!(pi_spec.args.windows(2).any(|w| w == ["--thinking", "off"]));
+    assert!(pi_spec.args.windows(2).any(|w| w == ["--mode", "json"]));
+    assert!(pi_spec.args.iter().any(|a| a == "--no-tools"));
+    assert!(pi_spec.args.iter().any(|a| a == "--no-mcp"));
+    assert!(pi_spec.args.iter().any(|a| a == "--no-session"));
+    assert!(
+        pi_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--model", "group/deepseek-flash"])
+    );
+
+    let codex_spec = prediction::resolve_prediction_cli_spec(
+        HarnessKind::Codex,
+        Some("gpt-5.4-mini"),
+        "prompt",
+        &codex_mode,
+        &[],
+        &pi_mode,
+        &agy_mode,
+    )
+    .expect("codex spec");
+    assert!(codex_spec.args.iter().any(|a| a == "--ephemeral"));
+    assert!(codex_spec.args.iter().any(|a| a == "--json"));
+    assert!(codex_spec.args.iter().any(|a| a == "mcp_servers={}"));
+    assert!(
+        codex_spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("model_reasoning_effort="))
+    );
+
+    let agy_spec = prediction::resolve_prediction_cli_spec(
+        HarnessKind::Agy,
+        Some("gemini-4-hydrogen-low"),
+        "prompt",
+        &codex_mode,
+        &[],
+        &pi_mode,
+        &agy_mode,
+    )
+    .expect("agy spec");
+    assert!(agy_spec.args.windows(2).any(|w| w == ["--mode", "plan"]));
+    assert!(agy_spec.args.iter().any(|a| a == "--no-server"));
+    assert!(agy_spec.args.iter().any(|a| a == "--sandbox"));
+    assert!(agy_spec.args.windows(2).any(|w| w == ["--print-timeout", "20s"]));
+    assert!(
+        agy_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"])
+    );
+
+    // 3. Stdout parsers extract real text + token usage for Pi / Codex / Agy.
+    let pi_parsed = prediction::parse_prediction_stdout(
+        HarnessKind::Pi,
+        concat!(
+            r#"{"type":"message_end","message":{"role":"assistant","model":"deepseek-chat","provider":"deepseek","content":[{"type":"text","text":"运行单元测试"}],"usage":{"input":120,"output":12,"cacheRead":40,"cacheWrite":0}}}"#,
+            "\n"
+        ),
+    );
+    assert_eq!(pi_parsed.raw_text, "运行单元测试");
+    assert_eq!(
+        (
+            pi_parsed.input_tokens,
+            pi_parsed.output_tokens,
+            pi_parsed.cache_read_tokens
+        ),
+        (120, 12, 40)
+    );
+
+    let codex_parsed = prediction::parse_prediction_stdout(
+        HarnessKind::Codex,
+        concat!(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"检查报错日志"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":150,"cached_input_tokens":50,"output_tokens":10}}"#,
+            "\n"
+        ),
+    );
+    assert_eq!(codex_parsed.raw_text, "检查报错日志");
+    assert_eq!(
+        (
+            codex_parsed.input_tokens,
+            codex_parsed.output_tokens,
+            codex_parsed.cache_read_tokens
+        ),
+        (100, 10, 50)
+    );
+
+    let agy_parsed = prediction::parse_prediction_stdout(
+        HarnessKind::Agy,
+        concat!(
+            r#"{"event":"text_delta","delta":"补一条边界测试"}"#,
+            "\n",
+            r#"{"event":"result","model":"gemini-2.5-flash","usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":80,"candidatesTokenCount":14}}"#,
+            "\n"
+        ),
+    );
+    assert_eq!(agy_parsed.raw_text, "补一条边界测试");
+    assert_eq!(
+        (
+            agy_parsed.input_tokens,
+            agy_parsed.output_tokens,
+            agy_parsed.cache_read_tokens
+        ),
+        (120, 14, 80)
+    );
+
+    // 4. Cancel race safety in CoreWorker: after cancellation, late completion with old request_id
+    //    cannot emit ComposerPredictionReady or populate cache.
+    let (mut worker, thread, _, _, now) = user_turn(HarnessKind::Pi);
+    let assistant_seq = worker
+        .db
+        .upsert_transcript_item(
+            &thread.id,
+            &TranscriptItem::assistant("a-1", "已完成实现", "刚刚", false),
+            now,
+        )
+        .unwrap()
+        .0
+        .item_seq;
+    worker
+        .db
+        .update_thread_state_and_metrics(
+            &thread.id,
+            &ThreadRunState::Completed,
+            &thread.turn_metrics,
+            now,
+        )
+        .unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let dummy_handle = std::thread::spawn(|| {});
+    worker.composer_predictor.active_by_thread.insert(
+        thread.id.clone(),
+        prediction::ActiveComposerPredictionTask {
+            request_id: 77,
+            last_item_seq: assistant_seq,
+            harness: HarnessKind::Pi,
+            model_id: Some("deepseek-chat".into()),
+            cancel: Arc::clone(&cancel_flag),
+            handle: dummy_handle,
+        },
+    );
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.handle_cancel_composer_prediction(Some(thread.id.clone()));
+    assert!(cancel_flag.load(Ordering::Acquire));
+    // Stale async completion arrives after cancel: must NOT emit ComposerPredictionReady.
+    worker.handle_composer_prediction_finished(
+        77,
+        thread.id.clone(),
+        assistant_seq,
+        HarnessKind::Pi,
+        Some("deepseek-chat".into()),
+        Some("deepseek-chat".into()),
+        Some("deepseek".into()),
+        Some("迟到建议".into()),
+        100,
+        10,
+        0,
+        0,
+        None,
+        50,
+        true,
+        now + 100,
+    );
+    let drained = events.drain_ready();
+    assert!(
+        !drained
+            .iter()
+            .any(|e| matches!(e.event, CoreEvent::ComposerPredictionReady { .. })),
+        "cancelled prediction must never emit ComposerPredictionReady"
+    );
+    assert!(worker.composer_predictor.cache.is_empty());
+
+    // 5. Confirm new turns NEVER append `[SB1]` on the wire even when `request_next_prompts: true`.
+    let dir = std::env::temp_dir().join(format!(
+        "wo166-no-sb1-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let (mut cfg, log) = create_fake_pi_launch_config(&dir, &dir, None, false);
+    cfg.env
+        .push(("FAKE_PI_ECHO_PROMPT_ERROR".into(), "1".into()));
+    worker.pi_factory = Some(Arc::new(|_| panic!("expected existing client")));
+    worker
+        .pi_clients
+        .insert(thread.id.clone(), PiClient::spawn(&cfg).unwrap());
+    worker.handle_command(UiCommand::SubmitPrompt {
+        request_next_prompts: true,
+        workspace_id: thread.workspace_id.clone(),
+        thread_id: Some(thread.id.clone()),
+        content: "帮我检查登录接口报错".into(),
+        harness: HarnessKind::Pi,
+        model_id: None,
+        thinking_level: None,
+        origin: SubmitOrigin::default(),
+        references: vec![],
+    });
+    let sent: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["type"] == "prompt")
+        .map(|row| row["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].contains("[SB1]"), "new turns must never inject [SB1]: {}", sent[0]);
+    assert!(sent[0].contains("帮我检查登录接口报错"));
+    let _ = worker
+        .pi_clients
+        .remove(&thread.id)
+        .unwrap()
+        .shutdown(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&dir);
 }

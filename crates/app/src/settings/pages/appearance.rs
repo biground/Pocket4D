@@ -47,7 +47,7 @@ pub fn render_page(
             render_inspector_section(theme, "输入框", None)
                 .child(render_inspector_row(
                     theme,
-                    "主模型智能预测（默认关闭）",
+                    "输入框下一句预测（默认关闭）",
                     None,
                     boolean_choices(
                         "settings-prompt-prediction",
@@ -62,7 +62,7 @@ pub fn render_page(
                     div()
                         .text_size(px(15.))
                         .text_color(theme.text_muted)
-                        .child("根据当前对话，预测你可能提出的追问、补充要求和下一步操作。无需额外调用模型。每轮预计增加约 180～230 个输入 Token 和 50～90 个输出 Token，实际消耗因模型和候选长度而异。预测信息可能保留在原生 CLI 会话历史中。"),
+                        .child("在空闲主会话上通过独立超轻旁路单轮调用预测下一句指令（无工具、关闭思考、绝不向主会话注入 [SB1] 或拿历史输入充当灰字）。可在「引擎与模板」指定任意 Harness（Pi / Codex / agy）与模型，并在「诊断 → 用量统计」单独查看预测额度消耗。"),
                 ),
         )
         .child(

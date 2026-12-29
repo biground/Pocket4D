@@ -968,11 +968,8 @@ impl CoreWorker {
             };
         let image_sha256s: Vec<String> = images.iter().map(|img| img.sha256.clone()).collect();
 
+        // WO-166: Never append legacy `[SB1:<nonce>]` suffix to new user turns.
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
-        let content = match &prediction {
-            Some(request) => request.wire_prompt(&content),
-            None => content,
-        };
         if let Err(reason) = self.mark_receipt_dispatched_before_wire(
             &thread.id,
             prepared_wire.staged_receipt,

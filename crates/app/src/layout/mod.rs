@@ -1819,15 +1819,23 @@ impl WorkbenchShell {
         let diagram_lightbox = cx.new(|_| DiagramLightbox::new());
 
         let mut prediction_enabled = crate::theme::prompt_prediction_enabled(cx);
+        let mut prediction_harness = crate::theme::prompt_prediction_harness(cx);
+        let mut prediction_model = crate::theme::prompt_prediction_model(cx);
         let mut last_caret = None;
         let subscriptions = vec![
             cx.observe_global::<crate::theme::UiPreferencesState>(move |this, cx| {
                 let enabled = crate::theme::prompt_prediction_enabled(cx);
-                if prediction_enabled && !enabled {
+                let harness = crate::theme::prompt_prediction_harness(cx);
+                let model = crate::theme::prompt_prediction_model(cx);
+                let route_changed = harness != prediction_harness || model != prediction_model;
+                if (prediction_enabled && !enabled) || route_changed {
                     this.predictions.clear_model_candidates();
+                    this.cancel_composer_prediction_for(None);
                     cx.notify();
                 }
                 prediction_enabled = enabled;
+                prediction_harness = harness;
+                prediction_model = model;
             }),
             // Cursor movement and IME marked text need not emit InputEvent::Change.
             cx.observe(&composer_textarea, move |_, editor, cx| {
@@ -2045,7 +2053,12 @@ impl WorkbenchShell {
                             this.submit_composer(window, cx);
                         }
                     }
-                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::Focus | InputEvent::Blur => {
+                        if matches!(event, InputEvent::Focus) {
+                            this.on_composer_focused(cx);
+                        }
+                        cx.notify();
+                    }
                 },
             ),
             cx.subscribe_in(

@@ -1770,13 +1770,11 @@ impl CoreWorker {
                     .flatten()
                     .and_then(|m| m.model_id)
             });
-            let wire_prompt = prediction
-                .as_ref()
-                .map(|req| req.wire_prompt(&prepared_wire.wire_content));
+            // WO-166: Never append legacy `[SB1:<nonce>]` suffix to new user turns.
             let req_id = client
                 .session_prompt_with_images_async(
                     &sid,
-                    wire_prompt.as_deref().unwrap_or(&prepared_wire.wire_content),
+                    &prepared_wire.wire_content,
                     &agy_images,
                 )
                 .map_err(|err| (err, true))?;

@@ -287,6 +287,8 @@ pub struct SettingsWindow {
     agy_path_input: Entity<InputState>,
     default_model_harness: HarnessKind,
     manual_model_input: Entity<InputState>,
+    prediction_model_search_input: Entity<InputState>,
+    prediction_model_dropdown_open: bool,
     delegate_exec_model_input: Entity<InputState>,
     delegate_review_model_input: Entity<InputState>,
     expanded_context_workspace_id: Option<String>,
@@ -518,6 +520,19 @@ impl SettingsWindow {
                 .clean_on_escape();
             if !initial_manual_model.is_empty() {
                 state.set_value(initial_manual_model, window, cx);
+            }
+            state
+        });
+        let initial_prediction_model = prefs
+            .prompt_prediction_model
+            .clone()
+            .unwrap_or_default();
+        let prediction_model_search_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("搜索或输入预测模型 ID（留空使用引擎默认轻量模型）")
+                .clean_on_escape();
+            if !initial_prediction_model.is_empty() {
+                state.set_value(initial_prediction_model, window, cx);
             }
             state
         });
@@ -797,6 +812,24 @@ impl SettingsWindow {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &prediction_model_search_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let cur = state.read(cx).value().trim().to_string();
+                        let saved = crate::theme::prompt_prediction_model(cx).unwrap_or_default();
+                        if !cur.is_empty() && !cur.eq_ignore_ascii_case(&saved) {
+                            this.prediction_model_dropdown_open = true;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.apply_composer_prediction_model_from_input(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
             cx.observe_window_activation(window, |_this, window, cx| {
                 if window.is_window_active() {
                     cx.defer(|cx| {
@@ -886,6 +919,8 @@ impl SettingsWindow {
             agy_path_input,
             default_model_harness,
             manual_model_input,
+            prediction_model_search_input,
+            prediction_model_dropdown_open: false,
             delegate_exec_model_input,
             delegate_review_model_input,
             expanded_context_workspace_id: None,
@@ -3710,6 +3745,92 @@ impl SettingsWindow {
             format!("已将新会话默认模型策略设为「{}」", policy.label()),
             cx,
         );
+    }
+
+    pub fn prediction_model_search_input(&self) -> &Entity<InputState> {
+        &self.prediction_model_search_input
+    }
+
+    pub fn is_prediction_model_dropdown_open(&self) -> bool {
+        self.prediction_model_dropdown_open
+    }
+
+    pub fn toggle_prediction_model_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.prediction_model_dropdown_open = !self.prediction_model_dropdown_open;
+        cx.notify();
+    }
+
+    pub fn select_composer_prediction_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::set_prompt_prediction_enabled(enabled, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn select_composer_prediction_harness(
+        &mut self,
+        harness: Option<HarnessKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::set_prompt_prediction_harness(harness, cx);
+        self.prediction_model_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.prediction_model_dropdown_open = true;
+        if let Some(target) = harness
+            && self.snapshot.models_for_harness(target).is_empty()
+        {
+            let _ = crate::dispatch_settings_command(
+                UiCommand::RefreshModels { harness: target },
+                cx,
+            );
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn select_composer_prediction_model(
+        &mut self,
+        model_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        crate::theme::set_prompt_prediction_model(cleaned.clone(), cx);
+        let display = cleaned.clone().unwrap_or_default();
+        self.prediction_model_search_input
+            .update(cx, |inp, cx| inp.set_value(display, window, cx));
+        self.prediction_model_dropdown_open = false;
+        self.mark_inline_check("settings-prediction-model-apply", cx);
+        let msg = match cleaned {
+            Some(id) => format!("输入框预测模型已设为 {id}"),
+            None => "输入框预测模型已恢复为引擎默认 / 最轻模型".to_string(),
+        };
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn apply_composer_prediction_model_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .prediction_model_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.select_composer_prediction_model((!raw.is_empty()).then_some(raw), window, cx);
     }
 
     pub fn select_default_model_harness(

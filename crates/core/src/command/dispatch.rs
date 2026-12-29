@@ -603,21 +603,6 @@ impl CoreWorker {
                 &references,
                 &annotations,
             );
-        // Submission changes idle/completed to running, so inspect the prior state first.
-        let request_next_prompts = request_next_prompts
-            && origin.is_user()
-            && thread_id.as_deref().is_none_or(|id| {
-                self.db
-                    .get_thread_metadata(id, now)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|thread| {
-                        matches!(
-                            thread.state,
-                            ThreadRunState::Idle | ThreadRunState::Completed
-                        )
-                    })
-            });
         // WO-160 (§3.4(1), P2-2): Pre-persistence 4096 B pinned-fact budget preflight so an
         // oversized context set is refused cleanly BEFORE mutating `transcript_items`.
         if let Err(reason) = self.preflight_context_budget_before_persist(
@@ -676,9 +661,12 @@ impl CoreWorker {
                     );
                     thread.permission_mode = Some(staged_mode);
                 }
-                // A User origin alone is insufficient (e.g. MCP SendUserTurn).
-                let prediction =
-                    self.prediction_request(request_next_prompts, &thread, &content, &user_item);
+                // WO-166: Legacy `[SB1]` wire injection is permanently disabled on new turns;
+                // composer predictions run out-of-band via `RequestComposerPrediction`.
+                let _ = request_next_prompts;
+                let prediction: Option<PredictionRequest> = None;
+                self.handle_cancel_composer_prediction(Some(thread.id.clone()));
+                self.composer_predictor.cache.invalidate_thread(&thread.id);
                 let submitted_thread = thread.clone();
                 self.clear_rate_limit_notice_for_thread(&submitted_thread.id);
                 let had_stale_recovery = self
@@ -3042,6 +3030,18 @@ impl CoreWorker {
             }
             UiCommand::CancelBtwSideExplain { request_id } => {
                 self.handle_cancel_btw_side_explain(request_id);
+                Ok(None)
+            }
+            UiCommand::RequestComposerPrediction {
+                thread_id,
+                harness,
+                model_id,
+            } => {
+                self.handle_request_composer_prediction(thread_id, harness, model_id, now);
+                Ok(None)
+            }
+            UiCommand::CancelComposerPrediction { thread_id } => {
+                self.handle_cancel_composer_prediction(thread_id);
                 Ok(None)
             }
             UiCommand::ConfigureMcpBridge {

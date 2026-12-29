@@ -19,9 +19,10 @@ use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::ToolCategory;
 use workbench_core::usage_analytics::{
     BucketPrecision::{self, Day, Hour, Month},
-    Connection, UsageAgg, UsageBreakdownRow, UsageFilter, UsageQuery, UsageQueryResult,
-    UsageScanProgress, ensure_usage_ledger_schema, export_usage_rows_csv, query_usage_analytics,
-    scan_local_usage_sources,
+    ComposerPredictionUsageAgg, ComposerPredictionUsageReport, Connection, UsageAgg,
+    UsageBreakdownRow, UsageFilter, UsageQuery, UsageQueryResult, UsageScanProgress,
+    ensure_usage_ledger_schema, export_usage_rows_csv, query_composer_prediction_usage,
+    query_usage_analytics, scan_local_usage_sources,
 };
 
 use crate::composer::usage_bar::{
@@ -202,6 +203,7 @@ struct Selection {
 
 struct Report {
     data: UsageQueryResult,
+    prediction_usage: ComposerPredictionUsageReport,
     // Parallel to by_harness and time buckets. A single harness uses the total directly.
     series: Vec<Vec<UsageAgg>>,
     dates: [String; 2],
@@ -260,6 +262,14 @@ fn load_report(mut conn: Connection, selection: Selection, now: i64) -> Result<R
         )
         .map_err(|e| e.to_string())?;
     let mut data = query_usage_analytics(&tx, &query, now)?;
+    let prediction_usage = query_composer_prediction_usage(
+        &tx,
+        query.start_ms,
+        query.end_ms,
+        query.filter.harness.as_deref(),
+        query.filter.model.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     if selection.preset == Preset::All {
         data.previous = None;
     } else if selection.preset == Preset::Today {
@@ -279,6 +289,7 @@ fn load_report(mut conn: Connection, selection: Selection, now: i64) -> Result<R
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Report {
         data,
+        prediction_usage,
         series,
         dates,
         days: [start, (end - 1).div_euclid(DAY) * DAY],
@@ -1909,6 +1920,262 @@ fn quota_backcalc_card(
     panel
 }
 
+/// Pure view-model row for the isolated composer-prediction usage card (`WO-166`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PredictionUsageRowView {
+    pub harness: String,
+    pub harness_label: String,
+    pub model: String,
+    pub call_count: u64,
+    pub suggestion_hits: u64,
+    pub input_tokens: u64,
+    pub cache_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_label: String,
+}
+
+/// Pure view-model projection for the Settings -> Usage isolated prediction block (`WO-166`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PredictionUsageSectionView {
+    pub route_badge: String,
+    pub call_count: u64,
+    pub suggestion_hits: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_label: String,
+    pub unpriced_calls: u64,
+    pub unpriced_models: Vec<String>,
+    pub rows: Vec<PredictionUsageRowView>,
+}
+
+fn prediction_cost_label(agg: &ComposerPredictionUsageAgg) -> String {
+    if agg.call_count == 0 {
+        "—".into()
+    } else if agg.unpriced_calls == agg.call_count {
+        "未定价".into()
+    } else if agg.unpriced_calls > 0 {
+        format!("{}*", usd(agg.cost_micros))
+    } else {
+        usd(agg.cost_micros)
+    }
+}
+
+pub(crate) fn build_prediction_usage_section_view(
+    report: &ComposerPredictionUsageReport,
+    enabled: bool,
+    harness: Option<HarnessKind>,
+    model: Option<&str>,
+) -> PredictionUsageSectionView {
+    let totals = &report.totals;
+    let route_badge = crate::settings::pages::engines::prediction_route_summary_label(
+        enabled,
+        harness,
+        model,
+    );
+    let rows = report
+        .by_harness_model
+        .iter()
+        .map(|item| PredictionUsageRowView {
+            harness: item.harness.clone(),
+            harness_label: item.harness_label.clone(),
+            model: item.model.clone(),
+            call_count: item.agg.call_count,
+            suggestion_hits: item.agg.suggestion_hits,
+            input_tokens: item.agg.input_tokens,
+            cache_tokens: item
+                .agg
+                .cache_read_tokens
+                .saturating_add(item.agg.cache_write_tokens),
+            output_tokens: item.agg.output_tokens,
+            cost_label: prediction_cost_label(&item.agg),
+        })
+        .collect();
+    PredictionUsageSectionView {
+        route_badge,
+        call_count: totals.call_count,
+        suggestion_hits: totals.suggestion_hits,
+        input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
+        cache_read_tokens: totals.cache_read_tokens,
+        cache_write_tokens: totals.cache_write_tokens,
+        total_tokens: totals.total_tokens(),
+        cost_label: prediction_cost_label(totals),
+        unpriced_calls: totals.unpriced_calls,
+        unpriced_models: report.unpriced_models.clone(),
+        rows,
+    }
+}
+
+fn composer_prediction_usage_card(
+    theme: &GpuiTheme,
+    report: &Report,
+    narrow: bool,
+    cx: &Context<SettingsWindow>,
+) -> Stateful<Div> {
+    let prefs = crate::theme::current_ui_preferences(cx);
+    let view = build_prediction_usage_section_view(
+        &report.prediction_usage,
+        prefs.prompt_prediction_enabled,
+        prefs.prompt_prediction_harness,
+        prefs.prompt_prediction_model.as_deref(),
+    );
+    let metric_box = |label: &'static str, primary: String, secondary: String| {
+        div()
+            .min_w(px(0.))
+            .when(!narrow, |d| d.flex_1())
+            .when(narrow, |d| d.w_full())
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_color(theme.text_muted).child(label))
+            .child(
+                title(theme, primary)
+                    .font(theme.fonts.mono_font.clone())
+                    .font_features(theme.tabular_nums())
+                    .truncate(),
+            )
+            .child(div().text_color(theme.text_faint).truncate().child(secondary))
+    };
+
+    let header = row()
+        .flex_wrap()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(title(theme, "输入框预测（独立额度列账）"))
+                .child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child("旁路单轮预测消耗独立统计，不混入上方主会话总费用、图表与上下文占比"),
+                ),
+        )
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(theme.r_chip)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .text_color(theme.text)
+                .child(view.route_badge.clone()),
+        );
+
+    let summary_row = div()
+        .flex()
+        .gap(px(10.))
+        .when(narrow, |d| d.flex_col())
+        .child(metric_box(
+            "预测调用次数",
+            format!("{} 次", view.call_count),
+            format!("产出有效建议 {} 次", view.suggestion_hits),
+        ))
+        .child(metric_box(
+            "输入 / 输出 Token",
+            format!(
+                "{} / {}",
+                compact(view.input_tokens),
+                compact(view.output_tokens)
+            ),
+            format!("总 Token {}", compact(view.total_tokens)),
+        ))
+        .child(metric_box(
+            "缓存读取 / 写入 Token",
+            format!(
+                "{} / {}",
+                compact(view.cache_read_tokens),
+                compact(view.cache_write_tokens)
+            ),
+            "独立旁路调用缓存统计".into(),
+        ))
+        .child(metric_box(
+            "预测估算费用",
+            view.cost_label.clone(),
+            if view.unpriced_calls > 0 {
+                format!("含 {} 次未定价（{}）", view.unpriced_calls, view.unpriced_models.join("、"))
+            } else {
+                "按公共模型价目表估算 · USD".into()
+            },
+        ));
+
+    let mut panel = card(theme)
+        .id("usage-composer-prediction-section")
+        .child(header)
+        .child(summary_row);
+
+    if view.rows.is_empty() {
+        panel = panel.child(
+            div()
+                .py(px(6.))
+                .text_color(theme.text_faint)
+                .child("当前时段暂无输入框预测调用记录。"),
+        );
+    } else {
+        let mut table = div()
+            .w_full()
+            .rounded(theme.r_control)
+            .border_1()
+            .border_color(theme.line)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                row()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .bg(theme.inset)
+                    .child(div().flex_1().child("Harness / 模型"))
+                    .child(cell("调用次数"))
+                    .child(cell("输入"))
+                    .child(cell("缓存"))
+                    .child(cell("输出"))
+                    .child(cell("估算费用")),
+            );
+        for (idx, item) in view.rows.iter().enumerate() {
+            let line = row()
+                .id(("usage-prediction-row", idx))
+                .px(px(10.))
+                .py(px(7.))
+                .border_t_1()
+                .border_color(theme.line)
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(dot(harness_color(theme, &item.harness)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(theme.text)
+                                .child(format!("{} · {}", item.harness_label, item.model)),
+                        ),
+                )
+                .child(cell(format!("{} 次", item.call_count)))
+                .child(cell(compact(item.input_tokens)))
+                .child(cell(compact(item.cache_tokens)))
+                .child(cell(compact(item.output_tokens)))
+                .child(cell(item.cost_label.clone()).text_color(theme.text));
+            table = table.child(line);
+        }
+        panel = panel.child(table);
+    }
+
+    panel
+}
+
 pub(crate) fn pinned(window: &Window) -> bool {
     let size = window.viewport_size();
     f32::from(size.width) >= 1050. && f32::from(size.height) >= 650.
@@ -1937,6 +2204,7 @@ pub(super) fn render_page(
         content = content
             .child(kpis(theme, report, width < 920.))
             .child(quota_backcalc_card(theme, view, width < 920., cx))
+            .child(composer_prediction_usage_card(theme, report, width < 920., cx))
             .child(chart(theme, state, report, width, cx))
             .child(detail_card(theme, state, report, cx));
     } else if state.query.is_some() {
@@ -2108,5 +2376,173 @@ mod tests {
         a.unpriced_requests = 1;
         a.cost_micros = 1_250_000;
         assert_eq!(cost(&a), "$1.25*");
+    }
+
+    #[test]
+    fn wo166_settings_prediction_harness_model_and_usage_section_wo_003() {
+        use crate::settings::pages::engines::{
+            effective_prediction_picker_harness, filter_prediction_model_options,
+            prediction_route_summary_label,
+        };
+        use crate::theme::UiPreferences;
+        use workbench_core::model::ModelOption;
+        use workbench_core::usage_analytics::{
+            ComposerPredictionUsageRecord, record_composer_prediction_usage,
+        };
+
+        // 1. UiPreferences persists composer prediction enabled + Harness + Model cleanly.
+        let mut prefs = UiPreferences::default();
+        assert!(!prefs.prompt_prediction_enabled);
+        assert_eq!(prefs.prompt_prediction_harness, None);
+        assert_eq!(prefs.prompt_prediction_model, None);
+        prefs.prompt_prediction_enabled = true;
+        prefs.prompt_prediction_harness = Some(HarnessKind::Pi);
+        prefs.prompt_prediction_model = Some("group/deepseek-flash".into());
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("composer_prediction_harness=pi\n"));
+        assert!(conf.contains("composer_prediction_model=group/deepseek-flash\n"));
+        let reparsed = UiPreferences::from_conf_str(&conf);
+        assert!(reparsed.prompt_prediction_enabled);
+        assert_eq!(reparsed.prompt_prediction_harness, Some(HarnessKind::Pi));
+        assert_eq!(
+            reparsed.prompt_prediction_model.as_deref(),
+            Some("group/deepseek-flash")
+        );
+
+        // 2. Dynamic Harness picker + model search filter helper across Pi / Codex / Agy.
+        assert_eq!(
+            effective_prediction_picker_harness(None, HarnessKind::Codex, true),
+            HarnessKind::Pi
+        );
+        assert_eq!(
+            effective_prediction_picker_harness(None, HarnessKind::Codex, false),
+            HarnessKind::Codex
+        );
+        assert_eq!(
+            effective_prediction_picker_harness(Some(HarnessKind::Agy), HarnessKind::Pi, true),
+            HarnessKind::Agy
+        );
+        let models = vec![
+            ModelOption {
+                id: "group/deepseek-flash".into(),
+                label: "DeepSeek Flash".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(128_000),
+                supports_image: None,
+                supported_thinking_levels: vec![],
+            },
+            ModelOption {
+                id: "deepseek-chat".into(),
+                label: "DeepSeek Chat".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(128_000),
+                supports_image: None,
+                supported_thinking_levels: vec![],
+            },
+        ];
+        assert_eq!(filter_prediction_model_options(&models, "").len(), 2);
+        let matched = filter_prediction_model_options(&models, "flash");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "group/deepseek-flash");
+        assert!(prediction_route_summary_label(false, Some(HarnessKind::Pi), None).contains("已关闭"));
+        assert!(
+            prediction_route_summary_label(
+                true,
+                Some(HarnessKind::Pi),
+                Some("group/deepseek-flash")
+            )
+            .contains("Pi / group/deepseek-flash")
+        );
+
+        // 3. Settings Usage report loads isolated prediction usage WITHOUT polluting main totals.
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_usage_ledger_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage_sources(id,harness,path) VALUES (1,'codex','a');
+             INSERT INTO usage_events(source_id,native_session,seq,ts_ms,harness,
+                input_uncached,output,cost_micros) VALUES
+                (1,'a',1,1700000000000,'codex',100,20,500);",
+        )
+        .unwrap();
+        let catalog = ModelPriceCatalog::builtin();
+        record_composer_prediction_usage(
+            &conn,
+            &ComposerPredictionUsageRecord {
+                timestamp_ms: 1_700_000_000_500,
+                thread_id: "thr-1".into(),
+                harness: HarnessKind::Pi,
+                model_id: "group/deepseek-flash".into(),
+                provider: Some("group".into()),
+                input_tokens: 300,
+                output_tokens: 18,
+                cache_read_tokens: 40,
+                cache_write_tokens: 0,
+                duration_ms: 210,
+                produced_suggestion: true,
+                cost_micros_override: Some(300),
+            },
+            &catalog,
+        )
+        .unwrap();
+        let report = load_report(conn, Selection::default(), 1_700_000_010_000).unwrap();
+        assert_eq!(report.data.totals.requests, 1);
+        assert_eq!(report.data.totals.total_tokens(), 120);
+        assert_eq!(report.prediction_usage.totals.call_count, 1);
+        assert_eq!(report.prediction_usage.totals.total_tokens(), 358);
+
+        let view = build_prediction_usage_section_view(
+            &report.prediction_usage,
+            true,
+            Some(HarnessKind::Pi),
+            Some("group/deepseek-flash"),
+        );
+        assert_eq!(view.call_count, 1);
+        assert_eq!(view.suggestion_hits, 1);
+        assert_eq!(view.input_tokens, 300);
+        assert_eq!(view.output_tokens, 18);
+        assert_eq!(view.cache_read_tokens, 40);
+        assert_eq!(view.cost_label, "$0.0003");
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].harness_label, "Pi");
+        assert_eq!(view.rows[0].model, "deepseek-flash");
+
+        // Empty prediction usage renders honest "—" instead of "$0.00".
+        let empty_view = build_prediction_usage_section_view(
+            &ComposerPredictionUsageReport::default(),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(empty_view.call_count, 0);
+        assert_eq!(empty_view.cost_label, "—");
+
+        // 4. Static wo_003 >= 15px font floor guard on all WO-166 UI surfaces.
+        for (name, raw) in [
+            ("usage.rs", include_str!("usage.rs")),
+            ("engines.rs", include_str!("engines.rs")),
+            ("appearance.rs", include_str!("appearance.rs")),
+            ("composer/mod.rs", include_str!("../../composer/mod.rs")),
+        ] {
+            let prod = raw.split("#[cfg(test)]").next().unwrap_or(raw);
+            for forbidden in [".text_3xs(", ".text_2xs(", ".text_xs(", ".text_sm("] {
+                assert!(
+                    !prod.contains(forbidden),
+                    "WO-166 violates wo_003 in {name} via `{forbidden}`"
+                );
+            }
+        }
+        let usage_prod = include_str!("usage.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(usage_prod.contains("输入框预测（独立额度列账）"));
+        let engines_prod = include_str!("engines.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(engines_prod.contains("settings-prediction-harness-pi"));
+        assert!(engines_prod.contains("settings-prediction-harness-codex"));
+        assert!(engines_prod.contains("settings-prediction-harness-agy"));
+        assert!(engines_prod.contains("settings-prediction-model-list"));
     }
 }

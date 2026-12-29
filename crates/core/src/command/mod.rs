@@ -1663,6 +1663,24 @@ enum WorkerAsyncResult {
         ok: bool,
         error: Option<String>,
     },
+    /// Terminal completion signal from an isolated sideband composer prediction process (`WO-166`).
+    ComposerPredictionFinished {
+        request_id: u64,
+        thread_id: String,
+        last_item_seq: i64,
+        harness: HarnessKind,
+        requested_model_id: Option<String>,
+        reported_model_id: Option<String>,
+        reported_provider: Option<String>,
+        suggestion: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cost_micros_override: Option<u64>,
+        duration_ms: u64,
+        completed: bool,
+    },
 }
 
 enum LocalSessionPreparedItem {
@@ -1777,6 +1795,7 @@ struct CoreWorker {
     agy_quota_mode: CoreAgyMode,
     btw_tasks: HashMap<String, btw::ActiveBtwTask>,
     btw_finished_workers: Vec<JoinHandle<()>>,
+    composer_predictor: prediction::ComposerPredictorRuntime,
     agy_quota: Option<crate::model::AgyQuotaSnapshot>,
     agy_quota_in_flight: bool,
     agy_quota_worker: Option<JoinHandle<()>>,

@@ -952,12 +952,10 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
-            let wire_prompt = prediction
-                .as_ref()
-                .map(|req| req.wire_prompt(&prepared_wire.wire_content));
+            // WO-166: Never append legacy `[SB1:<nonce>]` suffix to new user turns.
             let prompt_res = client
                 .prompt_with_images_detailed(
-                    wire_prompt.as_deref().unwrap_or(&prepared_wire.wire_content),
+                    &prepared_wire.wire_content,
                     &final_pi_images,
                 )
                 .map_err(|err| (err, true))?;

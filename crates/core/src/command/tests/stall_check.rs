@@ -1841,6 +1841,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         agy_quota_mode: CoreAgyMode::Disabled,
         btw_tasks: HashMap::new(),
         btw_finished_workers: Vec::new(),
+        composer_predictor: Default::default(),
         agy_quota: None,
         agy_quota_in_flight: false,
         agy_quota_worker: None,

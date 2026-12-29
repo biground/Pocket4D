@@ -5,7 +5,7 @@ use gpui::{
 use gpui_component::input::{Input, Textarea};
 use gpui_kit_assets::IconName;
 use workbench_core::context::DelegationReviewMode;
-use workbench_core::model::{HarnessKind, ThinkingLevel};
+use workbench_core::model::{HarnessKind, ModelOption, ThinkingLevel};
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
@@ -120,11 +120,458 @@ pub fn render_page(
                 true,
             )),
         )
+        .child(render_composer_prediction_card(theme, window_view, cx))
         .child(render_default_approval_mode_section(theme, cx))
         .child(render_delegation_routes_section(theme, window_view, cx))
         .child(render_new_session_default_model_card(theme, window_view, cx))
         .child(engine_cards)
         .child(render_slash_template_manager_card(theme, window_view, cx))
+}
+
+/// Resolves which Harness's model catalog to display in the composer-prediction picker (`WO-166`).
+pub(crate) fn effective_prediction_picker_harness(
+    configured: Option<HarnessKind>,
+    active_harness: HarnessKind,
+    pi_discovered: bool,
+) -> HarnessKind {
+    if let Some(explicit) = configured {
+        return explicit;
+    }
+    if pi_discovered {
+        HarnessKind::Pi
+    } else {
+        active_harness
+    }
+}
+
+/// Filters `models` by case-insensitive substring match on `id` or `label` (`WO-166`).
+pub(crate) fn filter_prediction_model_options<'a>(
+    models: &'a [ModelOption],
+    query: &str,
+) -> Vec<&'a ModelOption> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.iter().collect();
+    }
+    models
+        .iter()
+        .filter(|opt| {
+            opt.id.to_ascii_lowercase().contains(&q) || opt.label.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Human-readable status summary for the sideband composer-prediction route (`WO-166`).
+pub(crate) fn prediction_route_summary_label(
+    enabled: bool,
+    harness: Option<HarnessKind>,
+    model: Option<&str>,
+) -> String {
+    if !enabled {
+        return "已关闭".to_string();
+    }
+    let harness_label = match harness {
+        Some(h) => h.label(),
+        None => "自动（优先 Pi）",
+    };
+    let model_label = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("默认最轻模型");
+    format!("已开启 · {harness_label} / {model_label}")
+}
+
+fn render_composer_prediction_card(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let snap = window_view.snapshot();
+    let prefs = current_ui_preferences(cx);
+    let enabled = prefs.prompt_prediction_enabled;
+    let configured_harness = prefs.prompt_prediction_harness;
+    let configured_model = prefs.prompt_prediction_model.clone();
+    let pi_discovered = window_view
+        .engine_probe(HarnessKind::Pi)
+        .is_some_and(|p| p.found_path.is_some());
+    let picker_harness =
+        effective_prediction_picker_harness(configured_harness, snap.active_harness, pi_discovered);
+    let models = snap.models_for_harness(picker_harness);
+    let search_query = window_view
+        .prediction_model_search_input()
+        .read(cx)
+        .value()
+        .to_string();
+    // If search box exactly equals the currently saved model ID and user hasn't typed a different filter,
+    // display the full model catalog for easy switching.
+    let filter_query = if configured_model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(search_query.trim()))
+    {
+        ""
+    } else {
+        search_query.as_str()
+    };
+    let filtered_models = filter_prediction_model_options(&models, filter_query);
+    let dropdown_open = window_view.is_prediction_model_dropdown_open()
+        || !filter_query.trim().is_empty();
+    let font_px = theme.typo.ui_size.max(15.);
+    let model_saved = window_view.is_inline_checked("settings-prediction-model-apply");
+    let success_sig = theme.signal(SignalPriority::Success);
+    let route_summary = prediction_route_summary_label(
+        enabled,
+        configured_harness,
+        configured_model.as_deref(),
+    );
+
+    let harness_options: &[(Option<HarnessKind>, &str, &str)] = &[
+        (None, "自动（优先 Pi）", "settings-prediction-harness-auto"),
+        (Some(HarnessKind::Pi), "Pi", "settings-prediction-harness-pi"),
+        (
+            Some(HarnessKind::Codex),
+            "Codex",
+            "settings-prediction-harness-codex",
+        ),
+        (
+            Some(HarnessKind::Agy),
+            "agy",
+            "settings-prediction-harness-agy",
+        ),
+    ];
+
+    let mut card = render_inspector_section(
+        theme,
+        "输入框下一句预测",
+        Some("dsh-predict 风格独立旁路单轮预测（零工具 / 关闭思考 / 20s 超时 / 不污染主会话），用量在「诊断 → 用量统计」单独列账"),
+    )
+    .child(render_inspector_row(
+        theme,
+        "输入框下一句预测",
+        Some(SharedString::from(format!("当前状态：{route_summary}"))),
+        render_segmented_tray(theme)
+            .child(
+                render_choice_pill(
+                    "settings-composer-prediction-on",
+                    "开启",
+                    enabled,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_composer_prediction_enabled(true, window, cx);
+                })),
+            )
+            .child(
+                render_choice_pill(
+                    "settings-composer-prediction-off",
+                    "关闭",
+                    !enabled,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_composer_prediction_enabled(false, window, cx);
+                })),
+            ),
+        false,
+    ))
+    .child(render_inspector_row(
+        theme,
+        "预测引擎（Harness）",
+        Some(SharedString::from(format!(
+            "当前模型目录来源：{}（已同步 {} 个模型）",
+            picker_harness.label(),
+            models.len()
+        ))),
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(render_segmented_tray(theme).children(
+                harness_options.iter().map(|&(target, label, id)| {
+                    render_choice_pill(id, label, configured_harness == target, theme).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_composer_prediction_harness(target, window, cx);
+                        }),
+                    )
+                }),
+            ))
+            .child(
+                div()
+                    .id("settings-prediction-sync-models")
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.refresh_harness_models_from_settings(picker_harness, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::RotateCcw.path())
+                            .size(px(12.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_px))
+                            .text_color(theme.text)
+                            .child(format!("同步 {} 模型", picker_harness.label())),
+                    ),
+            ),
+        false,
+    ));
+
+    let mut model_box = div()
+        .pt(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(font_px))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("预测模型（支持搜索下拉或直接指定模型 ID）"),
+                )
+                .child(
+                    div()
+                        .id("settings-prediction-model-dropdown-toggle")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_prediction_model_dropdown(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(font_px))
+                                .text_color(theme.text_muted)
+                                .child(if dropdown_open {
+                                    "收起模型列表"
+                                } else {
+                                    "展开模型列表"
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(window_view.prediction_model_search_input())
+                            .text_size(px(font_px)),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("settings-prediction-model-apply")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(if model_saved {
+                            success_sig.bg
+                        } else {
+                            theme.ink
+                        })
+                        .when(model_saved, |b| {
+                            b.border_1().border_color(success_sig.border)
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_composer_prediction_model_from_input(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(font_px))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if model_saved {
+                                    success_sig.ink
+                                } else {
+                                    theme.ink_fg
+                                })
+                                .child(if model_saved { "已应用" } else { "应用模型" }),
+                        ),
+                )
+                .when(configured_model.is_some(), |row| {
+                    row.child(
+                        div()
+                            .id("settings-prediction-model-clear")
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_composer_prediction_model(None, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(font_px))
+                                    .text_color(theme.text_muted)
+                                    .child("默认最轻"),
+                            ),
+                    )
+                }),
+        );
+
+    if dropdown_open {
+        let mut list = div()
+            .id("settings-prediction-model-list")
+            .w_full()
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("settings-prediction-model-default")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(theme.r_chip)
+                    .cursor_pointer()
+                    .bg(if configured_model.is_none() {
+                        theme.active
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_composer_prediction_model(None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(font_px))
+                            .font_weight(if configured_model.is_none() {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(theme.text)
+                            .child(format!(
+                                "{} 默认 / 最轻模型（不显式传 --model）",
+                                picker_harness.label()
+                            )),
+                    ),
+            );
+
+        if filtered_models.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(font_px))
+                    .text_color(theme.text_faint)
+                    .child(if models.is_empty() {
+                        format!(
+                            "尚未同步 {} 模型列表，可点击上方「同步 {} 模型」或直接输入模型 ID 应用",
+                            picker_harness.label(),
+                            picker_harness.label()
+                        )
+                    } else {
+                        "无匹配模型，可直接点击「应用模型」使用输入的自定义模型 ID".to_string()
+                    }),
+            );
+        } else {
+            for (idx, opt) in filtered_models.iter().enumerate() {
+                let opt_id = opt.id.clone();
+                let is_selected = configured_model
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.id));
+                let display = if opt.label.eq_ignore_ascii_case(&opt.id) {
+                    opt.label.clone()
+                } else {
+                    format!("{} ({})", opt.label, opt.id)
+                };
+                list = list.child(
+                    div()
+                        .id(("settings-prediction-model-opt", idx))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(theme.r_chip)
+                        .cursor_pointer()
+                        .bg(if is_selected {
+                            theme.active
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_composer_prediction_model(
+                                Some(opt_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(font_px))
+                                .font_weight(if is_selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(display),
+                        ),
+                );
+            }
+        }
+        model_box = model_box.child(list);
+    }
+
+    card = card.child(model_box);
+    card
 }
 
 fn render_default_approval_mode_section(

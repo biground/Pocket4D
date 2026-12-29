@@ -990,6 +990,7 @@ pub(crate) struct ComposerPredictionView {
     pub key: String,
     pub suggestion: Option<prediction::Suggestion>,
     pub tail: bool,
+    pub predicting: bool,
     pub painted: std::cell::Cell<bool>,
 }
 
@@ -1926,6 +1927,7 @@ fn tray_labels(
 }
 
 /// Lay out the overlay after Textarea's prepaint, using its current frame's caret.
+/// Renders grey ghost text + minimal clickable `Tab` hint (`WO-166`, strictly `>= 15px`).
 fn render_prediction_ghost(
     editor: Entity<TextareaState>,
     suggestion: prediction::Suggestion,
@@ -1934,35 +1936,77 @@ fn render_prediction_ghost(
 ) -> impl IntoElement + use<> {
     let color = theme.text_faint.opacity(0.85);
     let font_size = px(theme.typo.ui_size.max(15.));
-    let mut switch = (suggestion.total > 1).then(|| {
-        div()
-            .id("composer-next-prediction")
+    let mut actions = {
+        let mut row = div()
+            .id("composer-prediction-actions")
             .whitespace_nowrap()
-            .px(px(6.))
-            .h(px(24.))
             .flex()
+            .flex_row()
             .items_center()
-            .justify_center()
-            .rounded(theme.r_chip)
-            .font_features(theme.tabular_nums())
-            .text_size(px(15.))
-            .text_color(theme.text_faint)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.hover).text_color(theme.text))
-            .tooltip(|window, cx| {
-                Tooltip::new("切换预测 (Alt+[ / Alt+]) · Tab 接受").build(window, cx)
-            })
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.preferred_restore_focus_handle(cx).focus(window, cx);
-                this.cycle_prediction(1, window, cx);
-                cx.stop_propagation();
-            }))
-            .child(format!("{}/{} ›", suggestion.index + 1, suggestion.total))
-            .into_any_element()
-    });
+            .gap(px(4.));
+        if suggestion.total > 1 {
+            row = row.child(
+                div()
+                    .id("composer-next-prediction")
+                    .whitespace_nowrap()
+                    .px(px(6.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.r_chip)
+                    .font_features(theme.tabular_nums())
+                    .text_size(px(15.))
+                    .text_color(theme.text_faint)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("切换预测 (Alt+[ / Alt+])").build(window, cx)
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.prevent_default()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.preferred_restore_focus_handle(cx).focus(window, cx);
+                        this.cycle_prediction(1, window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(format!("{}/{} ›", suggestion.index + 1, suggestion.total)),
+            );
+        }
+        row = row.child(
+            div()
+                .id("composer-prediction-tab-hint")
+                .whitespace_nowrap()
+                .px(px(6.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.r_chip)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .font(theme.fonts.mono_font.clone())
+                .text_size(px(15.))
+                .text_color(theme.text_faint)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .tooltip(|window, cx| {
+                    Tooltip::new("Tab / → 或点击填入草稿 · Esc 隐藏").build(window, cx)
+                })
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.preferred_restore_focus_handle(cx).focus(window, cx);
+                    this.accept_visible_prediction(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child("Tab"),
+        );
+        Some(row.into_any_element())
+    };
     gpui::canvas(
         move |_, window, cx| {
             let input = editor.read(cx);
@@ -1977,7 +2021,7 @@ fn render_prediction_ghost(
                 caret.right(),
                 caret.top() - (height - caret.size.height) / 2.,
             );
-            let button_size = switch.as_mut().map(|button| {
+            let button_size = actions.as_mut().map(|button| {
                 button.layout_as_root(
                     gpui::size(
                         gpui::AvailableSpace::MaxContent,
@@ -2032,17 +2076,17 @@ fn render_prediction_ghost(
                 return None;
             }
             let (start, _, _) = rows.first()?;
-            if let (Some(button), Some(size)) = (&mut switch, button_size) {
+            if let (Some(button), Some(size)) = (&mut actions, button_size) {
                 let pos = gpui::point(
                     bounds.right() - size.width,
                     start.y + (height - size.height) / 2.,
                 );
                 button.prepaint_at(pos, window, cx);
             }
-            Some((bounds, height, rows, switch))
+            Some((bounds, height, rows, actions))
         },
         |_, overlay, window, cx| {
-            let Some((bounds, height, rows, switch)) = overlay else {
+            let Some((bounds, height, rows, actions)) = overlay else {
                 return;
             };
             let mut painted = false;
@@ -2053,7 +2097,7 @@ fn render_prediction_ghost(
                         .is_ok()
                         && readable;
                 }
-                if let Some(mut button) = switch {
+                if let Some(mut button) = actions {
                     button.paint(window, cx);
                 }
             });
@@ -2064,6 +2108,23 @@ fn render_prediction_ghost(
     )
     .absolute()
     .inset_0()
+}
+
+/// Ultra-light pending hint displayed when sideband prediction takes > 160ms (`WO-166`).
+/// Honors `reduce_motion` (no animated pulse) and `wo_003` (`>= 15px`).
+fn render_prediction_pending_hint(theme: &GpuiTheme) -> impl IntoElement {
+    let label = if theme.reduce_motion {
+        "正在预测下一句"
+    } else {
+        "正在预测下一句…"
+    };
+    div()
+        .absolute()
+        .top(px(6.))
+        .left(px(12.))
+        .text_size(px(theme.typo.ui_size.max(15.)))
+        .text_color(theme.text_faint.opacity(0.72))
+        .child(label)
 }
 
 pub fn render_composer_card(
@@ -2316,9 +2377,10 @@ pub fn render_composer_card(
         .try_global::<ComposerDockStatusState>()
         .cloned()
         .unwrap_or_default();
-    let ghost = cx
+    let (ghost, predicting) = cx
         .try_global::<ComposerPredictionView>()
-        .and_then(|v| v.suggestion.clone());
+        .map(|v| (v.suggestion.clone(), v.predicting))
+        .unwrap_or((None, false));
     let dock_cap = build_dock_cap_presentation(
         props.placement,
         &dock_status_state,
@@ -3300,6 +3362,9 @@ pub fn render_composer_card(
                                         theme,
                                         cx,
                                     ))
+                                })
+                                .when(predicting, |container| {
+                                    container.child(render_prediction_pending_hint(theme))
                                 })
                         })
                         .when_some(actions.blocked_reason.clone(), |col, reason| {

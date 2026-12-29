@@ -735,6 +735,12 @@ pub struct UiPreferences {
     pub motion: MotionPreference,
     pub humorous_process_copy: bool,
     pub prompt_prediction_enabled: bool,
+    /// Optional explicit Harness override for sideband composer prediction (`WO-166`).
+    /// `None` auto-selects a ready lightweight engine (preferring `Pi`, else current thread's engine).
+    pub prompt_prediction_harness: Option<HarnessKind>,
+    /// Optional explicit model ID for sideband composer prediction (`WO-166`).
+    /// `None` uses the selected Harness's default/lightweight model.
+    pub prompt_prediction_model: Option<String>,
     pub auto_check_updates: bool,
     /// Whether unfocused OS desktop notifications are enabled (`WO-158`, defaults to `true`).
     pub desktop_notifications_enabled: bool,
@@ -794,6 +800,8 @@ impl Default for UiPreferences {
             motion: MotionPreference::System,
             humorous_process_copy: true,
             prompt_prediction_enabled: false,
+            prompt_prediction_harness: None,
+            prompt_prediction_model: None,
             auto_check_updates: true,
             desktop_notifications_enabled: true,
             watchdog_timeout_secs: Some(300),
@@ -1637,6 +1645,19 @@ impl UiPreferences {
                 out.push('\n');
             }
         }
+        if let Some(harness) = self.prompt_prediction_harness {
+            out.push_str("composer_prediction_harness=");
+            out.push_str(harness.code());
+            out.push('\n');
+        }
+        if let Some(model) = self.prompt_prediction_model.as_deref() {
+            let clean_model = sanitize_single_line(model);
+            if !clean_model.is_empty() {
+                out.push_str("composer_prediction_model=");
+                out.push_str(&clean_model);
+                out.push('\n');
+            }
+        }
         out
     }
 
@@ -1699,6 +1720,12 @@ impl UiPreferences {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.prompt_prediction_enabled = enabled;
                     }
+                }
+                "composer_prediction_harness" | "prompt_prediction_harness" => {
+                    prefs.prompt_prediction_harness = HarnessKind::from_code(val);
+                }
+                "composer_prediction_model" | "prompt_prediction_model" => {
+                    prefs.prompt_prediction_model = (!val.is_empty()).then(|| val.to_string());
                 }
                 "auto_check_updates" => {
                     if let Some(enabled) = parse_conf_bool(val) {
@@ -2998,6 +3025,36 @@ pub fn prompt_prediction_enabled(cx: &App) -> bool {
 
 pub fn set_prompt_prediction_enabled(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.prompt_prediction_enabled = enabled);
+}
+
+pub fn prompt_prediction_harness(cx: &App) -> Option<HarnessKind> {
+    cx.try_global::<UiPreferencesState>()
+        .and_then(|state| state.prefs.prompt_prediction_harness)
+}
+
+pub fn set_prompt_prediction_harness(harness: Option<HarnessKind>, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| {
+        if prefs.prompt_prediction_harness != harness {
+            prefs.prompt_prediction_harness = harness;
+            prefs.prompt_prediction_model = None;
+        }
+    });
+}
+
+pub fn prompt_prediction_model(cx: &App) -> Option<String> {
+    cx.try_global::<UiPreferencesState>()
+        .and_then(|state| state.prefs.prompt_prediction_model.clone())
+}
+
+pub fn set_prompt_prediction_model(model: Option<String>, cx: &mut App) {
+    let cleaned = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.prompt_prediction_model = cleaned.clone();
+    });
 }
 
 pub fn set_humorous_process_copy(enabled: bool, cx: &mut App) {

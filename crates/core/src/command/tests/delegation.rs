@@ -1853,6 +1853,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         agy_quota_mode: CoreAgyMode::Disabled,
         btw_tasks: HashMap::new(),
         btw_finished_workers: Vec::new(),
+        composer_predictor: Default::default(),
         agy_quota: None,
         agy_quota_in_flight: false,
         agy_quota_worker: None,

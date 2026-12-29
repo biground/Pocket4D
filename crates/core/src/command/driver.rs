@@ -1254,6 +1254,42 @@ impl CoreWorker {
             } => {
                 self.handle_btw_async_finished(request_id, thread_id, ok, error);
             }
+            WorkerAsyncResult::ComposerPredictionFinished {
+                request_id,
+                thread_id,
+                last_item_seq,
+                harness,
+                requested_model_id,
+                reported_model_id,
+                reported_provider,
+                suggestion,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cost_micros_override,
+                duration_ms,
+                completed,
+            } => {
+                self.handle_composer_prediction_finished(
+                    request_id,
+                    thread_id,
+                    last_item_seq,
+                    harness,
+                    requested_model_id,
+                    reported_model_id,
+                    reported_provider,
+                    suggestion,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_micros_override,
+                    duration_ms,
+                    completed,
+                    unix_epoch_ms(),
+                );
+            }
         }
     }
 
@@ -1476,6 +1512,7 @@ pub(super) fn run_worker_loop(
         agy_quota_mode,
         btw_tasks: HashMap::new(),
         btw_finished_workers: Vec::new(),
+        composer_predictor: Default::default(),
         agy_quota: initial_agy_quota,
         agy_quota_in_flight: false,
         agy_quota_worker: None,
@@ -1828,6 +1865,7 @@ pub(super) fn run_worker_loop(
                 worker.stop_peer_server();
                 drop(worker.async_result_rx.take());
                 worker.shutdown_btw_tasks();
+                worker.shutdown_composer_predictions();
                 worker.shutdown_local_session_workers();
                 worker.shutdown_codex_review();
                 worker.shutdown_codex();
@@ -1980,6 +2018,7 @@ pub(super) fn run_worker_loop(
             worker.stop_peer_server();
             drop(worker.async_result_rx.take());
             worker.shutdown_btw_tasks();
+            worker.shutdown_composer_predictions();
             worker.shutdown_local_session_workers();
             worker.shutdown_codex_review();
             worker.shutdown_codex();
