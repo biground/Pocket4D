@@ -296,6 +296,12 @@ pub struct SettingsWindow {
     ws_guide_actions_input: Entity<InputState>,
     ws_guide_hint_input: Entity<InputState>,
     ws_guide_require_approval: bool,
+    ws_editing_guide: Option<crate::thread::context_proposals::ArchivedGuideEditState>,
+    ws_editing_fact: Option<crate::thread::context_proposals::ArchivedFactEditState>,
+    ws_fact_topic_input: Entity<InputState>,
+    ws_fact_content_textarea: Entity<TextareaState>,
+    ws_new_fact_content_textarea: Entity<TextareaState>,
+    next_settings_ctx_op_seq: u64,
     engine_probes: BTreeMap<HarnessKind, EngineBinaryProbe>,
     tpl_editing_original_name: Option<String>,
     tpl_name_input: Entity<InputState>,
@@ -570,6 +576,23 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder("使用指引，如 通过环境变量 $GH_RELEASE_TOKEN 调用，勿打印值")
                 .clean_on_escape()
+        });
+        let ws_fact_topic_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("主题键 topic_key（留空保持无主题键）")
+                .clean_on_escape()
+        });
+        let ws_fact_content_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("编辑项目必留事实正文（自动过敏感扫描）…")
+                .auto_grow(2, 5)
+                .submit_on_enter(false)
+        });
+        let ws_new_fact_content_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("新增项目级必留事实（对项目内全部会话生效，自动过敏感扫描）…")
+                .auto_grow(2, 5)
+                .submit_on_enter(false)
         });
         let tpl_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -872,6 +895,12 @@ impl SettingsWindow {
             ws_guide_actions_input,
             ws_guide_hint_input,
             ws_guide_require_approval: true,
+            ws_editing_guide: None,
+            ws_editing_fact: None,
+            ws_fact_topic_input,
+            ws_fact_content_textarea,
+            ws_new_fact_content_textarea,
+            next_settings_ctx_op_seq: 1,
             engine_probes,
             tpl_editing_original_name: None,
             tpl_name_input,
@@ -1010,7 +1039,216 @@ impl SettingsWindow {
 
     pub fn toggle_ws_guide_require_approval(&mut self, cx: &mut Context<Self>) {
         self.ws_guide_require_approval = !self.ws_guide_require_approval;
+        if let Some(edit) = self.ws_editing_guide.as_mut() {
+            edit.require_approval = self.ws_guide_require_approval;
+        }
         cx.notify();
+    }
+
+    pub fn ws_editing_guide(&self) -> Option<&crate::thread::context_proposals::ArchivedGuideEditState> {
+        self.ws_editing_guide.as_ref()
+    }
+
+    pub fn ws_editing_fact(&self) -> Option<&crate::thread::context_proposals::ArchivedFactEditState> {
+        self.ws_editing_fact.as_ref()
+    }
+
+    pub fn ws_fact_topic_input(&self) -> &Entity<InputState> {
+        &self.ws_fact_topic_input
+    }
+
+    pub fn ws_fact_content_textarea(&self) -> &Entity<TextareaState> {
+        &self.ws_fact_content_textarea
+    }
+
+    pub fn ws_new_fact_content_textarea(&self) -> &Entity<TextareaState> {
+        &self.ws_new_fact_content_textarea
+    }
+
+    fn next_settings_ctx_op_id(&mut self, prefix: &str) -> String {
+        let seq = self.next_settings_ctx_op_seq;
+        self.next_settings_ctx_op_seq = self.next_settings_ctx_op_seq.saturating_add(1);
+        format!("{prefix}-{seq}")
+    }
+
+    pub fn begin_edit_workspace_credential_guide(
+        &mut self,
+        project_id: String,
+        guide: workbench_core::context::CredentialGuideSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = crate::thread::context_proposals::ArchivedGuideEditState::from_guide(
+            project_id,
+            &guide,
+        );
+        self.ws_guide_require_approval = edit.require_approval;
+        let alias = edit.alias.clone();
+        let purpose = edit.purpose.clone();
+        let actions = edit.allowed_actions_csv.clone();
+        let hint = edit.usage_hint.clone();
+        self.ws_editing_guide = Some(edit);
+        self.ws_guide_alias_input
+            .update(cx, |i, cx| i.set_value(alias, window, cx));
+        self.ws_guide_purpose_input
+            .update(cx, |i, cx| i.set_value(purpose, window, cx));
+        self.ws_guide_actions_input
+            .update(cx, |i, cx| i.set_value(actions, window, cx));
+        self.ws_guide_hint_input
+            .update(cx, |i, cx| i.set_value(hint, window, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_edit_workspace_credential_guide(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws_editing_guide = None;
+        self.ws_guide_require_approval = true;
+        self.ws_guide_alias_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_purpose_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_actions_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_guide_hint_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn begin_edit_workspace_fact(
+        &mut self,
+        fact: workbench_core::context::PinnedFact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = crate::thread::context_proposals::ArchivedFactEditState::from_fact(&fact);
+        let topic = edit.topic_key.clone();
+        let content = edit.content.clone();
+        self.ws_editing_fact = Some(edit);
+        self.ws_fact_topic_input
+            .update(cx, |i, cx| i.set_value(topic, window, cx));
+        self.ws_fact_content_textarea
+            .update(cx, |ta, cx| ta.set_value(content, window, cx));
+        cx.notify();
+    }
+
+    pub fn set_workspace_fact_edit_kind(
+        &mut self,
+        kind: workbench_core::context::FactKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(edit) = self.ws_editing_fact.as_mut() {
+            edit.fact_kind = kind;
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_edit_workspace_fact(&mut self, cx: &mut Context<Self>) {
+        if self.ws_editing_fact.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn commit_edit_workspace_fact(&mut self, cx: &mut Context<Self>) {
+        let Some(mut edit_snap) = self.ws_editing_fact.clone() else {
+            return;
+        };
+        let topic_raw = self.ws_fact_topic_input.read(cx).value().trim().to_string();
+        let content = self
+            .ws_fact_content_textarea
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            self.show_toast(crate::theme::ToastTone::Error, "必留事实内容不能为空", cx);
+            return;
+        }
+        let op_id = self.next_settings_ctx_op_id("settings-edit-fact");
+        edit_snap.topic_key = topic_raw.clone();
+        edit_snap.content = content.clone();
+        edit_snap.mark_saving(op_id.clone());
+        self.ws_editing_fact = Some(edit_snap.clone());
+        let topic_opt = (!topic_raw.is_empty()).then_some(topic_raw);
+        let _ = crate::dispatch_settings_command(
+            UiCommand::UpdatePinnedFact {
+                operation_id: op_id,
+                fact_id: edit_snap.fact_id,
+                expected_revision: edit_snap.expected_revision,
+                topic_key: topic_opt,
+                fact_kind: edit_snap.fact_kind,
+                content,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn add_workspace_project_fact(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = self
+            .ws_new_fact_content_textarea
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            self.show_toast(crate::theme::ToastTone::Error, "请输入项目必留事实正文", cx);
+            return;
+        }
+        if let Err(err) = workbench_core::context::ensure_no_managed_secret(
+            &content,
+            workbench_core::context::SecretSurface::PinnedFact,
+        ) {
+            self.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
+            return;
+        }
+        let _ = crate::dispatch_settings_command(
+            UiCommand::AddPinnedFact {
+                scope_kind: workbench_core::context::FactScopeKind::Project,
+                thread_id: None,
+                project_id: Some(project_id),
+                fact_kind: workbench_core::context::FactKind::TaskConstraint,
+                content,
+                source_item_id: None,
+                source_item_seq: None,
+            },
+            cx,
+        );
+        self.ws_new_fact_content_textarea
+            .update(cx, |ta, cx| ta.set_value("", window, cx));
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "项目级必留事实已新增（待下一轮同步）",
+            cx,
+        );
+    }
+
+    pub fn revoke_workspace_project_fact(
+        &mut self,
+        project_id: String,
+        fact_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = crate::dispatch_settings_command(
+            UiCommand::RevokePinnedFact {
+                fact_id,
+                thread_id: None,
+                project_id: Some(project_id),
+            },
+            cx,
+        );
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已撤销项目级必留事实（待下一轮同步）",
+            cx,
+        );
     }
 
     pub fn update_global_delegation_routes(
@@ -1212,6 +1450,37 @@ impl SettingsWindow {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        if let Some((guide_id, expected_revision)) = self
+            .ws_editing_guide
+            .as_ref()
+            .filter(|e| e.project_id == project_id)
+            .map(|e| (e.guide_id.clone(), e.expected_revision))
+        {
+            let op_id = self.next_settings_ctx_op_id("settings-edit-guide");
+            if let Some(e) = self.ws_editing_guide.as_mut() {
+                e.alias = alias.clone();
+                e.purpose = purpose.clone();
+                e.allowed_actions_csv = actions_raw;
+                e.usage_hint = usage_hint.clone();
+                e.require_approval = self.ws_guide_require_approval;
+                e.mark_saving(op_id.clone());
+            }
+            let _ = crate::dispatch_settings_command(
+                UiCommand::UpdateProjectCredentialGuide {
+                    operation_id: op_id,
+                    guide_id,
+                    expected_revision,
+                    alias,
+                    purpose,
+                    allowed_actions,
+                    usage_hint,
+                    require_approval: self.ws_guide_require_approval,
+                },
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let _ = crate::dispatch_settings_command(
             UiCommand::UpsertProjectCredentialGuide {
                 project_id,
@@ -1582,6 +1851,45 @@ impl SettingsWindow {
         }
         if outcome.failed_mcp_bridge_submit {
             self.mcp_port_guard.on_submit_failed();
+        }
+        if let Some((op_id, ok, msg)) = outcome.context_mutation_result {
+            if let Some(edit) = self.ws_editing_guide.as_mut()
+                && let Some(should_close) = edit.on_mutation_result(&op_id, ok, msg.as_deref())
+            {
+                if should_close {
+                    self.ws_editing_guide = None;
+                    self.ws_guide_require_approval = true;
+                    self.ws_guide_alias_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.ws_guide_purpose_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.ws_guide_actions_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.ws_guide_hint_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.show_toast(
+                        crate::theme::ToastTone::Success,
+                        "凭证用途指引已原地纠正并递增版本（待下一轮同步）",
+                        cx,
+                    );
+                } else if let Some(ref err) = msg {
+                    self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
+                }
+            }
+            if let Some(edit) = self.ws_editing_fact.as_mut()
+                && let Some(should_close) = edit.on_mutation_result(&op_id, ok, msg.as_deref())
+            {
+                if should_close {
+                    self.ws_editing_fact = None;
+                    self.show_toast(
+                        crate::theme::ToastTone::Success,
+                        "项目必留事实已原地纠正并递增版本（待下一轮同步）",
+                        cx,
+                    );
+                } else if let Some(ref err) = msg {
+                    self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
+                }
+            }
         }
         if let Some(loaded_pid) = outcome.loaded_project_context_id
             && self.expanded_context_workspace_id.as_deref() == Some(loaded_pid.as_str())

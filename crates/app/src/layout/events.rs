@@ -3230,8 +3230,60 @@ impl WorkbenchShell {
                 false
             }
             CoreEvent::ThreadContextInspectorLoaded(snapshot) => {
+                self.proposal_trays
+                    .entry(snapshot.thread_id.clone())
+                    .or_default()
+                    .reconcile_with_snapshot(&snapshot);
                 self.thread_context_inspectors
                     .insert(snapshot.thread_id.clone(), snapshot);
+                true
+            }
+            CoreEvent::ContextMutationResult {
+                operation_id,
+                thread_id,
+                ok,
+                message,
+                ..
+            } => {
+                let mut matched_tray = false;
+                if let Some(ref tid) = thread_id
+                    && let Some(tray) = self.proposal_trays.get_mut(tid)
+                {
+                    matched_tray = tray.on_mutation_result(&operation_id, ok, message.as_deref());
+                }
+                if !matched_tray {
+                    for tray in self.proposal_trays.values_mut() {
+                        if tray.on_mutation_result(&operation_id, ok, message.as_deref()) {
+                            matched_tray = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(edit) = self.archived_fact_edit.as_mut()
+                    && let Some(should_close) =
+                        edit.on_mutation_result(&operation_id, ok, message.as_deref())
+                {
+                    if should_close {
+                        self.archived_fact_edit = None;
+                        self.show_toast(
+                            crate::theme::ToastTone::Success,
+                            "必留事实已纠正保存（待下一轮同步）",
+                            cx,
+                        );
+                    } else if let Some(ref err) = message {
+                        self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
+                    }
+                } else if matched_tray {
+                    if ok {
+                        self.show_toast(
+                            crate::theme::ToastTone::Success,
+                            "主动记忆审批已处理（待下一轮同步）",
+                            cx,
+                        );
+                    } else if let Some(ref err) = message {
+                        self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
+                    }
+                }
                 true
             }
             CoreEvent::ScheduledTaskUpserted {

@@ -3565,7 +3565,28 @@ impl Render for WorkbenchShell {
         // Synchronize the session-bottom usage/quota/perf/cache/cost & per-thread maintenance snapshot (`WO-007`, `WO-091`, `WO-127`).
         cx.set_global(self.build_composer_usage_metrics_state());
         cx.set_global(self.build_composer_long_session_state());
-        cx.set_global(self.build_composer_context_facts_state());
+        let ctx_facts_state = self.build_composer_context_facts_state();
+        let active_tray_visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
+        let active_tray = ctx_facts_state
+            .thread_id
+            .as_deref()
+            .and_then(|tid| self.proposal_trays.get(tid).cloned())
+            .unwrap_or_default();
+        cx.set_global(crate::thread::context_proposals::ActiveThreadProposalTrayGlobal {
+            visible: active_tray_visible,
+            inspector: ctx_facts_state.inspector.clone(),
+            tray: active_tray,
+            key_input: self.proposal_edit_key_input.clone(),
+            content_textarea: self.proposal_edit_content_textarea.clone(),
+            actions_input: self.proposal_edit_actions_input.clone(),
+            hint_input: self.proposal_edit_hint_input.clone(),
+        });
+        cx.set_global(crate::thread::context_proposals::ArchivedFactEditorGlobal {
+            active_edit: self.archived_fact_edit.clone(),
+            topic_input: self.archived_fact_topic_input.clone(),
+            content_textarea: self.archived_fact_content_textarea.clone(),
+        });
+        cx.set_global(ctx_facts_state);
         cx.set_global(crate::composer::ComposerPasteGuardGlobal {
             pending: self.pending_paste_guard.clone(),
         });

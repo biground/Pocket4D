@@ -1136,6 +1136,37 @@ pub enum UiCommand {
         thread_id: Option<String>,
         project_id: Option<String>,
     },
+    /// Applies a human decision (approve with optional edits, or ignore) to a pending context
+    /// proposal (`WO-164` §7.1).
+    ResolveContextProposal {
+        operation_id: String,
+        thread_id: String,
+        proposal_id: String,
+        expected_proposal_seq: i64,
+        expected_target: crate::context::ExpectedContextTarget,
+        decision: crate::context::ContextProposalDecision,
+    },
+    /// Optimistically edits an active archived pinned fact in place (`WO-164` §7.1).
+    UpdatePinnedFact {
+        operation_id: String,
+        fact_id: String,
+        expected_revision: i64,
+        topic_key: Option<String>,
+        fact_kind: crate::context::FactKind,
+        content: String,
+    },
+    /// Optimistically edits an active project credential usage guide in place by `guide_id`
+    /// (`WO-164` §7.1).
+    UpdateProjectCredentialGuide {
+        operation_id: String,
+        guide_id: String,
+        expected_revision: i64,
+        alias: String,
+        purpose: String,
+        allowed_actions: Vec<String>,
+        usage_hint: String,
+        require_approval: bool,
+    },
     Shutdown,
 }
 
@@ -1273,12 +1304,16 @@ impl UiCommand {
             Self::LoadThreadContextInspector { .. } => "LoadThreadContextInspector",
             Self::AddPinnedFact { .. } => "AddPinnedFact",
             Self::RevokePinnedFact { .. } => "RevokePinnedFact",
+            Self::ResolveContextProposal { .. } => "ResolveContextProposal",
+            Self::UpdatePinnedFact { .. } => "UpdatePinnedFact",
+            Self::UpdateProjectCredentialGuide { .. } => "UpdateProjectCredentialGuide",
             Self::Shutdown => "Shutdown",
         }
     }
 }
 
-/// Read-only per-thread context inspector snapshot emitted to the session-bottom popover (`WO-160`).
+/// Read-only per-thread context inspector snapshot emitted to the session-bottom popover
+/// and in-thread approval card tray (`WO-160`, `WO-164`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadContextInspectorSnapshot {
     pub thread_id: String,
@@ -1291,8 +1326,33 @@ pub struct ThreadContextInspectorSnapshot {
     pub frozen_prefix_hash: Option<String>,
     pub delivered_effective_digest: Option<String>,
     pub active_facts: Vec<crate::context::PinnedFact>,
+    /// Unmerged active pinned facts across both this thread and its project (including records
+    /// shadowed in `active_facts` by a newer cross-scope winner on the same `topic_key`), used
+    /// for accurate optimistic-concurrency `ExpectedContextTarget` resolution (`WO-164` P1-1).
+    pub scope_active_facts: Vec<crate::context::PinnedFact>,
     pub active_facts_bytes: usize,
     pub max_facts_bytes: usize,
+    /// True when Long-Session Optimization (and therefore the host fixed approval rule) is enabled.
+    pub approval_rule_enabled: bool,
+    /// Pending context retention proposals for this thread, newest (`proposal_seq DESC`) first.
+    pub pending_proposals: Vec<crate::context::ContextProposal>,
+    /// Active metadata-only credential usage guides for this thread's project.
+    pub credential_guides: Vec<crate::context::CredentialGuideSummary>,
+    /// True when the active engine session can submit `context_propose` proposals (false for
+    /// legacy Codex native sessions resumed without `context_propose` registered yet).
+    pub context_proposal_tool_ready: bool,
+}
+
+impl ThreadContextInspectorSnapshot {
+    /// Returns all unmerged per-scope active facts when populated, falling back to `active_facts`
+    /// for synthetic or legacy snapshots (`WO-164` P1-1).
+    pub fn target_lookup_facts(&self) -> &[crate::context::PinnedFact] {
+        if self.scope_active_facts.is_empty() {
+            &self.active_facts
+        } else {
+            &self.scope_active_facts
+        }
+    }
 }
 
 impl Default for ThreadContextInspectorSnapshot {
@@ -1308,8 +1368,13 @@ impl Default for ThreadContextInspectorSnapshot {
             frozen_prefix_hash: None,
             delivered_effective_digest: None,
             active_facts: Vec::new(),
+            scope_active_facts: Vec::new(),
             active_facts_bytes: 0,
             max_facts_bytes: crate::context::MAX_PINNED_FACTS_BYTES,
+            approval_rule_enabled: false,
+            pending_proposals: Vec::new(),
+            credential_guides: Vec::new(),
+            context_proposal_tool_ready: true,
         }
     }
 }
@@ -1898,8 +1963,17 @@ pub enum CoreEvent {
         credential_guides: Vec<crate::context::CredentialGuideSummary>,
         project_facts: Vec<crate::context::PinnedFact>,
     },
-    /// Read-only per-thread context & pinned-facts inspector snapshot (`WO-160`).
+    /// Read-only per-thread context & pinned-facts inspector snapshot (`WO-160`, `WO-164`).
     ThreadContextInspectorLoaded(ThreadContextInspectorSnapshot),
+    /// Correlated result for a human context proposal / fact / credential edit command (`WO-164`).
+    ContextMutationResult {
+        operation_id: String,
+        thread_id: Option<String>,
+        project_id: Option<String>,
+        ok: bool,
+        error_code: Option<String>,
+        message: Option<String>,
+    },
     Error {
         operation: String,
         message: String,

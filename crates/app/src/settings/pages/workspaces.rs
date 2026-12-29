@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_kit_assets::IconName;
-use workbench_core::context::MAX_PROJECT_CONVENTIONS_BYTES;
+use workbench_core::context::{FactKind, MAX_PROJECT_CONVENTIONS_BYTES};
 use workbench_core::model::{
     HarnessKind, WorkspaceProject, WorktreePolicy, is_uncategorized_workspace_id,
 };
@@ -13,6 +13,7 @@ use workbench_core::theme::SignalPriority;
 use crate::settings::SettingsWindow;
 use crate::sidebar::peer_panel::small_copy_button;
 use crate::theme::GpuiTheme;
+use crate::thread::context_proposals::wo164_ui_font_px;
 
 use super::{render_choice_pill, render_inspector_section, render_segmented_tray};
 
@@ -729,6 +730,7 @@ fn render_workspace_context_drawer(
     project_id: &str,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
+    let font_px = wo164_ui_font_px(theme);
     let ctx_state = window_view.snapshot().project_contexts.get(project_id);
     let override_enabled = ctx_state
         .map(|c| c.profile.delegation_override.override_delegation_routes)
@@ -740,6 +742,14 @@ fn render_workspace_context_drawer(
     let guides = ctx_state
         .map(|c| c.credential_guides.clone())
         .unwrap_or_default();
+    let project_facts = ctx_state
+        .map(|c| c.project_facts.clone())
+        .unwrap_or_default();
+    let editing_guide = window_view
+        .ws_editing_guide()
+        .filter(|g| g.project_id == project_id)
+        .cloned();
+    let editing_fact = window_view.ws_editing_fact().cloned();
     let conv_bytes = window_view
         .ws_conventions_textarea()
         .read(cx)
@@ -752,6 +762,7 @@ fn render_workspace_context_drawer(
     let pid_save = project_id.to_string();
     let pid_ov = project_id.to_string();
     let pid_guide = project_id.to_string();
+    let pid_add_fact = project_id.to_string();
 
     div()
         .id(SharedString::from(format!("settings-ws-context-drawer-{idx}")))
@@ -778,14 +789,14 @@ fn render_workspace_context_drawer(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(font_px)
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child("项目上下文短约定"),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(font_px)
                                 .text_color(if conv_over {
                                     theme.signal_error_ink
                                 } else {
@@ -795,8 +806,7 @@ fn render_workspace_context_drawer(
                         ),
                 )
                 .child(
-                    Textarea::new(window_view.ws_conventions_textarea())
-                        .text_size(px(theme.typo.ui_size)),
+                    Textarea::new(window_view.ws_conventions_textarea()).text_size(font_px),
                 )
                 .child(
                     div()
@@ -804,9 +814,12 @@ fn render_workspace_context_drawer(
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(font_px)
                                 .text_color(theme.text_muted)
                                 .child("仅存放规范与约束，自动拦截明文凭据；修改后待下一轮同步（新会话冻结生效）"),
                         )
@@ -826,7 +839,7 @@ fn render_workspace_context_drawer(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(font_px)
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.brand_fg)
                                         .child("保存约定"),
@@ -889,7 +902,7 @@ fn render_workspace_context_drawer(
                     )
                 }),
         )
-        // 3. Metadata-only credential usage guide cards (ZERO plaintext secret fields!)
+        // 3. Project-scoped pinned facts management & in-place human correction (`WO-164`)
         .child(
             div()
                 .pt(px(8.))
@@ -900,21 +913,357 @@ fn render_workspace_context_drawer(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(font_px)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("凭证用途卡（仅元数据指引，严禁录入明文密钥）"),
+                        .child(format!("项目必留事实（{} 条，支持原地纠正）", project_facts.len())),
                 )
-                .children(guides.into_iter().enumerate().map(|(g_idx, g)| {
+                .children(project_facts.into_iter().enumerate().map(|(f_idx, f)| {
                     let pid_rev = project_id.to_string();
-                    let gid_rev = g.guide_id.clone();
+                    let fid_rev = f.fact_id.clone();
+                    let is_editing = editing_fact
+                        .as_ref()
+                        .is_some_and(|e| e.fact_id == f.fact_id);
+                    if is_editing && let Some(ref edit_state) = editing_fact {
+                        let is_saving = edit_state.saving_op_id.is_some();
+                        let current_kind = edit_state.fact_kind;
+                        let err_opt = edit_state.error_message.clone();
+                        return div()
+                            .id(SharedString::from(format!(
+                                "settings-ws-fact-edit-{idx}-{f_idx}"
+                            )))
+                            .p(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.brand)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(font_px)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "原地纠正项目事实（v{} → v{}）",
+                                        edit_state.expected_revision,
+                                        edit_state.expected_revision + 1
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .children(
+                                        [
+                                            (FactKind::TaskConstraint, "约束"),
+                                            (FactKind::UserVerbatim, "原话"),
+                                            (FactKind::AcceptanceCriteria, "验收标准"),
+                                            (FactKind::ProgressCheckpoint, "检查点"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(k_i, (k, lbl))| {
+                                            let active = current_kind == k;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "settings-ws-fact-kind-{idx}-{f_idx}-{k_i}"
+                                                )))
+                                                .h(px(30.))
+                                                .px(px(8.))
+                                                .rounded(theme.r_chip)
+                                                .bg(if active {
+                                                    theme.accent_soft
+                                                } else {
+                                                    theme.inset
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_workspace_fact_edit_kind(k, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(font_px)
+                                                        .text_color(if active {
+                                                            theme.brand
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .child(lbl),
+                                                )
+                                        }),
+                                    ),
+                            )
+                            .child(Input::new(window_view.ws_fact_topic_input()).text_size(font_px))
+                            .child(
+                                Textarea::new(window_view.ws_fact_content_textarea())
+                                    .text_size(font_px),
+                            )
+                            .when_some(err_opt, |col, err| {
+                                col.child(
+                                    div()
+                                        .text_size(font_px)
+                                        .text_color(theme.signal_error_ink)
+                                        .child(err),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-ws-fact-save-{idx}-{f_idx}"
+                                            )))
+                                            .h(px(32.))
+                                            .px(px(10.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.brand)
+                                            .when(!is_saving, |b| {
+                                                b.cursor_pointer().hover(|s| s.opacity(0.9))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !is_saving {
+                                                    this.commit_edit_workspace_fact(cx);
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(font_px)
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.brand_fg)
+                                                    .child(if is_saving { "保存中…" } else { "保存纠正" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-ws-fact-cancel-{idx}-{f_idx}"
+                                            )))
+                                            .h(px(32.))
+                                            .px(px(10.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.inset)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_edit_workspace_fact(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(font_px)
+                                                    .text_color(theme.text)
+                                                    .child("取消"),
+                                            ),
+                                    ),
+                            );
+                    }
+
+                    let fact_edit = f.clone();
+                    let label = match f
+                        .topic_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(tk) => format!(
+                            "[{tk} · {} · v{}]",
+                            f.fact_kind.short_label(),
+                            f.revision
+                        ),
+                        None => format!("[{} · v{}]", f.fact_kind.short_label(), f.revision),
+                    };
                     div()
-                        .id(SharedString::from(format!("settings-ws-guide-{idx}-{g_idx}")))
-                        .p(px(8.))
+                        .id(SharedString::from(format!("settings-ws-fact-{idx}-{f_idx}")))
+                        .p(px(10.))
                         .rounded(theme.r_control)
                         .bg(theme.panel)
                         .border_1()
                         .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(font_px)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(font_px)
+                                        .text_color(theme.text)
+                                        .child(f.content),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-fact-btn-edit-{idx}-{f_idx}"
+                                        )))
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.begin_edit_workspace_fact(
+                                                fact_edit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.text)
+                                                .child("纠正"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-fact-btn-revoke-{idx}-{f_idx}"
+                                        )))
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revoke_workspace_project_fact(
+                                                pid_rev.clone(),
+                                                fid_rev.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.signal_error_ink)
+                                                .child("撤销"),
+                                        ),
+                                ),
+                        )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            Textarea::new(window_view.ws_new_fact_content_textarea())
+                                .text_size(font_px),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-fact-add-{idx}"
+                                        )))
+                                        .h(theme.space_control_h)
+                                        .px(px(10.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_workspace_project_fact(
+                                                pid_add_fact.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.text)
+                                                .child("新增项目必留事实"),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        // 4. Metadata-only credential usage guide cards (ZERO plaintext secret fields!)
+        .child(
+            div()
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(font_px)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("凭证用途卡（仅元数据指引，严禁录入明文密钥，支持原地纠正）"),
+                )
+                .children(guides.into_iter().enumerate().map(|(g_idx, g)| {
+                    let pid_rev = project_id.to_string();
+                    let pid_edit = project_id.to_string();
+                    let gid_rev = g.guide_id.clone();
+                    let guide_for_edit = g.clone();
+                    let is_editing_this = editing_guide
+                        .as_ref()
+                        .is_some_and(|e| e.guide_id == g.guide_id);
+                    div()
+                        .id(SharedString::from(format!("settings-ws-guide-{idx}-{g_idx}")))
+                        .p(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(if is_editing_this {
+                            theme.brand
+                        } else {
+                            theme.line
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
@@ -929,52 +1278,107 @@ fn render_workspace_context_drawer(
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(font_px)
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child(format!(
-                                            "{}{}",
+                                            "{} · v{}{}",
                                             g.alias,
+                                            g.revision,
                                             if g.require_approval { " · 需审批" } else { "" }
                                         )),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(font_px)
                                         .text_color(theme.text_muted)
                                         .child(format!("用途：{} · {}", g.purpose, g.usage_hint)),
                                 ),
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!(
-                                    "settings-ws-guide-revoke-{idx}-{g_idx}"
-                                )))
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(theme.r_chip)
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.line)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.revoke_workspace_credential_guide(
-                                        pid_rev.clone(),
-                                        gid_rev.clone(),
-                                        cx,
-                                    );
-                                }))
+                                .gap(px(6.))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.signal_error_ink)
-                                        .child("撤销"),
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-guide-edit-{idx}-{g_idx}"
+                                        )))
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.begin_edit_workspace_credential_guide(
+                                                pid_edit.clone(),
+                                                guide_for_edit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.text)
+                                                .child("纠正"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ws-guide-revoke-{idx}-{g_idx}"
+                                        )))
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revoke_workspace_credential_guide(
+                                                pid_rev.clone(),
+                                                gid_rev.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.signal_error_ink)
+                                                .child("撤销"),
+                                        ),
                                 ),
                         )
                 }))
+                .when_some(editing_guide.as_ref(), |col, edit| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.accent_soft)
+                            .text_size(font_px)
+                            .text_color(theme.brand)
+                            .child(format!(
+                                "正在原地纠正凭证指引 {}（v{} → v{}，保留原记录 ID）",
+                                edit.alias,
+                                edit.expected_revision,
+                                edit.expected_revision + 1
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -988,13 +1392,13 @@ fn render_workspace_context_drawer(
                                 .child(
                                     div().flex_1().min_w(px(0.)).child(
                                         Input::new(window_view.ws_guide_alias_input())
-                                            .text_size(px(theme.typo.ui_size)),
+                                            .text_size(font_px),
                                     ),
                                 )
                                 .child(
                                     div().flex_1().min_w(px(0.)).child(
                                         Input::new(window_view.ws_guide_purpose_input())
-                                            .text_size(px(theme.typo.ui_size)),
+                                            .text_size(font_px),
                                     ),
                                 ),
                         )
@@ -1006,13 +1410,13 @@ fn render_workspace_context_drawer(
                                 .child(
                                     div().flex_1().min_w(px(0.)).child(
                                         Input::new(window_view.ws_guide_actions_input())
-                                            .text_size(px(theme.typo.ui_size)),
+                                            .text_size(font_px),
                                     ),
                                 )
                                 .child(
                                     div().flex_1().min_w(px(0.)).child(
                                         Input::new(window_view.ws_guide_hint_input())
-                                            .text_size(px(theme.typo.ui_size)),
+                                            .text_size(font_px),
                                     ),
                                 ),
                         )
@@ -1022,50 +1426,128 @@ fn render_workspace_context_drawer(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(
-                                    render_choice_pill(
-                                        SharedString::from(format!(
-                                            "settings-ws-guide-approval-{idx}"
-                                        )),
-                                        if require_approval {
-                                            "✓ 调用前需用户审批"
-                                        } else {
-                                            "免审批指引"
-                                        },
-                                        require_approval,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_ws_guide_require_approval(cx);
-                                    })),
-                                )
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
-                                            "settings-ws-guide-add-{idx}"
+                                            "settings-ws-guide-approval-{idx}"
                                         )))
                                         .h(theme.space_control_h)
                                         .px(px(10.))
-                                        .rounded(theme.r_control)
-                                        .bg(theme.panel)
-                                        .border_1()
-                                        .border_color(theme.line_strong)
+                                        .rounded(theme.r_chip)
                                         .cursor_pointer()
+                                        .bg(if require_approval {
+                                            theme.active
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if require_approval {
+                                            theme.line_strong
+                                        } else {
+                                            theme.line
+                                        })
                                         .hover(|s| s.bg(theme.hover))
                                         .flex()
                                         .items_center()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.submit_workspace_credential_guide(
-                                                pid_guide.clone(),
-                                                window,
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_ws_guide_require_approval(cx);
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text)
-                                                .child("新增用途卡"),
+                                                .text_size(font_px)
+                                                .font_weight(if require_approval {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(if require_approval {
+                                                    theme.text
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(if require_approval {
+                                                    "✓ 调用前需用户审批"
+                                                } else {
+                                                    "免审批指引"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when(editing_guide.is_some(), |row| {
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "settings-ws-guide-cancel-{idx}"
+                                                    )))
+                                                    .h(theme.space_control_h)
+                                                    .px(px(10.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(theme.inset)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.cancel_edit_workspace_credential_guide(
+                                                            window, cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_size(font_px)
+                                                            .text_color(theme.text)
+                                                            .child("取消编辑"),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "settings-ws-guide-add-{idx}"
+                                                )))
+                                                .h(theme.space_control_h)
+                                                .px(px(10.))
+                                                .rounded(theme.r_control)
+                                                .bg(if editing_guide.is_some() {
+                                                    theme.brand
+                                                } else {
+                                                    theme.panel
+                                                })
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .flex()
+                                                .items_center()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.submit_workspace_credential_guide(
+                                                        pid_guide.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(font_px)
+                                                        .text_color(if editing_guide.is_some() {
+                                                            theme.brand_fg
+                                                        } else {
+                                                            theme.text
+                                                        })
+                                                        .child(if editing_guide.is_some() {
+                                                            "保存凭证纠正"
+                                                        } else {
+                                                            "新增用途卡"
+                                                        }),
+                                                ),
                                         ),
                                 ),
                         ),

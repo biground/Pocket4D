@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 23;
+pub const CURRENT_SCHEMA_VERSION: i64 = 24;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -740,6 +740,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 23;
     }
 
+    if current < 24 {
+        let tx = conn.transaction()?;
+        apply_migration_024_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                24_i64,
+                "024_context_proposals_and_topic_timeline",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 24;
+    }
+
     Ok(current)
 }
 
@@ -1141,6 +1156,107 @@ pub fn apply_migration_023_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
            AND TRIM(COALESCE(native_session_id, '')) != '';",
     )?;
 
+    Ok(())
+}
+
+pub const MIGRATION_024_TABLES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS ux_pinned_facts_active_thread_topic
+    ON pinned_facts (thread_id, topic_key)
+    WHERE scope_kind = 'thread'
+      AND status = 'active'
+      AND topic_key IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_pinned_facts_active_project_topic
+    ON pinned_facts (project_id, topic_key)
+    WHERE scope_kind = 'project'
+      AND status = 'active'
+      AND topic_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS context_proposals (
+    proposal_id               TEXT PRIMARY KEY,
+    thread_id                 TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    project_id                TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    request_id                TEXT NOT NULL,
+    proposal_kind             TEXT NOT NULL CHECK (proposal_kind IN ('fact', 'credential_guide')),
+    merge_key                 TEXT NOT NULL,
+    suggested_scope           TEXT NOT NULL CHECK (suggested_scope IN ('thread', 'project')),
+    payload_json              TEXT NOT NULL,
+    source_item_id            TEXT,
+    source_item_seq           INTEGER,
+    proposal_seq              INTEGER NOT NULL UNIQUE,
+    status                    TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'ignored', 'superseded', 'expired')),
+    superseded_by_proposal_id TEXT,
+    resolved_kind             TEXT,
+    resolved_scope            TEXT,
+    resolved_record_id        TEXT,
+    resolved_revision         INTEGER,
+    created_at_ms             INTEGER NOT NULL,
+    updated_at_ms             INTEGER NOT NULL,
+    resolved_at_ms            INTEGER,
+    UNIQUE (thread_id, request_id),
+    CHECK (
+        proposal_kind <> 'credential_guide'
+        OR suggested_scope = 'project'
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_context_proposals_pending_thread
+    ON context_proposals (thread_id, proposal_kind, merge_key)
+    WHERE status = 'pending';
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_context_proposals_pending_project
+    ON context_proposals (project_id, proposal_kind, merge_key)
+    WHERE status = 'pending'
+      AND suggested_scope = 'project';
+
+CREATE INDEX IF NOT EXISTS ix_context_proposals_thread_timeline
+    ON context_proposals (thread_id, proposal_seq DESC);
+
+CREATE INDEX IF NOT EXISTS ix_context_proposals_project_timeline
+    ON context_proposals (project_id, proposal_kind, merge_key, proposal_seq DESC);
+"#;
+
+/// Applies Schema v24 timeline-keyed facts, credential revisions, approval rule stop flag,
+/// Codex dynamic-tool SID tracking, and `context_proposals` idempotently inside `tx` (`WO-164`).
+pub fn apply_migration_024_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    for (table, col, ddl) in [
+        (
+            "pinned_facts",
+            "topic_key",
+            "ALTER TABLE pinned_facts ADD COLUMN topic_key TEXT;",
+        ),
+        (
+            "pinned_facts",
+            "content_seq",
+            "ALTER TABLE pinned_facts ADD COLUMN content_seq INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "project_credential_guides",
+            "revision",
+            "ALTER TABLE project_credential_guides ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+        ),
+        (
+            "project_credential_guides",
+            "content_seq",
+            "ALTER TABLE project_credential_guides ADD COLUMN content_seq INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "thread_context_states",
+            "approval_stop_pending",
+            "ALTER TABLE thread_context_states ADD COLUMN approval_stop_pending INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "thread_context_states",
+            "codex_context_tool_sid",
+            "ALTER TABLE thread_context_states ADD COLUMN codex_context_tool_sid TEXT;",
+        ),
+    ] {
+        if !table_has_column(tx, table, col)? {
+            tx.execute_batch(ddl)?;
+        }
+    }
+
+    tx.execute_batch(MIGRATION_024_TABLES_SQL)?;
     Ok(())
 }
 

@@ -773,6 +773,8 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
         source_item_seq: None,
         status: FactStatus::Active,
         superseded_by_fact_id: None,
+        topic_key: None,
+        content_seq: 0,
         created_at_ms: now + 99,
         updated_at_ms: now + 99,
     });

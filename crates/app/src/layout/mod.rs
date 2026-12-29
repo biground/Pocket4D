@@ -1323,6 +1323,15 @@ pub struct WorkbenchShell {
     thread_context_inspectors: BTreeMap<String, workbench_core::command::ThreadContextInspectorSnapshot>,
     context_facts_tab: crate::composer::ContextFactsPopoverTab,
     pending_paste_guard: Option<crate::composer::PendingPasteGuardState>,
+    proposal_trays: BTreeMap<String, crate::thread::context_proposals::ThreadProposalTrayState>,
+    proposal_edit_key_input: Entity<InputState>,
+    proposal_edit_content_textarea: Entity<TextareaState>,
+    proposal_edit_actions_input: Entity<InputState>,
+    proposal_edit_hint_input: Entity<InputState>,
+    archived_fact_edit: Option<crate::thread::context_proposals::ArchivedFactEditState>,
+    archived_fact_topic_input: Entity<InputState>,
+    archived_fact_content_textarea: Entity<TextareaState>,
+    next_context_op_seq: u64,
     forking_in_progress: bool,
     session_tab_menu: Option<session_tabs::SessionTabMenuState>,
     all_tabs_search_input: Entity<InputState>,
@@ -1771,6 +1780,38 @@ impl WorkbenchShell {
                 .auto_grow(2, 10)
                 .submit_on_enter(false)
         });
+        let proposal_edit_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("主题键 topic_key 或凭证别名 alias（如 dev.api.port）")
+                .clean_on_escape()
+        });
+        let proposal_edit_content_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("编辑必留事实正文或凭证用途说明（禁止录入明文密钥）…")
+                .auto_grow(2, 6)
+                .submit_on_enter(false)
+        });
+        let proposal_edit_actions_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("允许动作（逗号分隔），如 查询部署状态, 触发发布")
+                .clean_on_escape()
+        });
+        let proposal_edit_hint_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("安全使用指引（仅元数据，禁止填写真实密钥）")
+                .clean_on_escape()
+        });
+        let archived_fact_topic_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("主题键 topic_key（留空保持无主题键）")
+                .clean_on_escape()
+        });
+        let archived_fact_content_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("原地编辑必留事实内容（自动过敏感扫描）…")
+                .auto_grow(2, 6)
+                .submit_on_enter(false)
+        });
         let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
         let right_files = RightPanelFilesState::new(cx);
         let shell = cx.weak_entity();
@@ -2211,6 +2252,118 @@ impl WorkbenchShell {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &proposal_edit_key_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(tid) = this.store.active_thread_id.clone()
+                            && let Some(tray) = this.proposal_trays.get_mut(&tid)
+                        {
+                            let mut cleared_pid = None;
+                            if let Some(draft) = tray.active_edit.as_mut() {
+                                if draft.is_credential_guide {
+                                    draft.alias = val;
+                                } else {
+                                    draft.topic_key = val;
+                                }
+                                cleared_pid = Some(draft.proposal_id.clone());
+                            }
+                            if let Some(pid) = cleared_pid {
+                                tray.card_errors.remove(&pid);
+                                cx.notify();
+                            }
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &proposal_edit_content_textarea,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(tid) = this.store.active_thread_id.clone()
+                            && let Some(tray) = this.proposal_trays.get_mut(&tid)
+                        {
+                            let mut cleared_pid = None;
+                            if let Some(draft) = tray.active_edit.as_mut() {
+                                if draft.is_credential_guide {
+                                    draft.purpose = val;
+                                } else {
+                                    draft.content = val;
+                                }
+                                cleared_pid = Some(draft.proposal_id.clone());
+                            }
+                            if let Some(pid) = cleared_pid {
+                                tray.card_errors.remove(&pid);
+                                cx.notify();
+                            }
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &proposal_edit_actions_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(tid) = this.store.active_thread_id.clone()
+                            && let Some(tray) = this.proposal_trays.get_mut(&tid)
+                            && let Some(draft) = tray.active_edit.as_mut()
+                        {
+                            draft.allowed_actions_csv = val;
+                            cx.notify();
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &proposal_edit_hint_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(tid) = this.store.active_thread_id.clone()
+                            && let Some(tray) = this.proposal_trays.get_mut(&tid)
+                            && let Some(draft) = tray.active_edit.as_mut()
+                        {
+                            draft.usage_hint = val;
+                            cx.notify();
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &archived_fact_topic_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(edit) = this.archived_fact_edit.as_mut() {
+                            edit.topic_key = val;
+                            edit.error_message = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &archived_fact_content_textarea,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = state.read(cx).value().to_string();
+                        if let Some(edit) = this.archived_fact_edit.as_mut() {
+                            edit.content = val;
+                            edit.error_message = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            ),
         ];
 
         // Provision real InputState / TextareaState entities for any pending structured question cards.
@@ -2602,6 +2755,15 @@ impl WorkbenchShell {
             thread_context_inspectors: BTreeMap::new(),
             context_facts_tab: crate::composer::ContextFactsPopoverTab::default(),
             pending_paste_guard: None,
+            proposal_trays: BTreeMap::new(),
+            proposal_edit_key_input,
+            proposal_edit_content_textarea,
+            proposal_edit_actions_input,
+            proposal_edit_hint_input,
+            archived_fact_edit: None,
+            archived_fact_topic_input,
+            archived_fact_content_textarea,
+            next_context_op_seq: 1,
             forking_in_progress: false,
             session_tab_menu: None,
             all_tabs_search_input,

@@ -708,6 +708,21 @@ impl CoreWorker {
             )
             .map_err(|e| format!("原子持久化分叉会话与角色/事实继承失败：{e}"))?;
 
+        if source.harness == HarnessKind::Codex
+            && fork_mode == ForkMode::Native
+            && let Some(ref forked_sid) = new_thread.native_session_id
+            && self
+                .db
+                .get_thread_capability_profile(&new_thread.id)
+                .ok()
+                .flatten()
+                .is_none_or(|p| !p.is_readonly_review())
+        {
+            let _ = self
+                .db
+                .record_codex_context_tool_sid(&new_thread.id, forked_sid, now);
+        }
+
         let journal_payload = serde_json::json!({
             "source_thread_id": source.id,
             "forked_from_item_seq": resolved_seq,

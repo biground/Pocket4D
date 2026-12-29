@@ -598,6 +598,69 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                 "additionalProperties": false
             }),
         ),
+        CodexDynamicToolSpec::function(
+            "context_propose",
+            "Propose a durable pinned fact or metadata-only credential usage guide for human approval when Long-Session Optimization is enabled. Reuse stable topic_key/alias for updates, never include secrets, and never pause waiting for approval.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "description": "Idempotency key unique within the current thread."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "credential_guide"],
+                        "description": "Proposal kind: durable fact or metadata-only credential usage guide."
+                    },
+                    "topic_key": {
+                        "type": "string",
+                        "description": "Required for kind='fact': stable event topic key (e.g. 'dev.api.port'), reused on updates."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["thread", "project"],
+                        "description": "Suggested fact scope ('thread' or 'project'; credential_guide is always 'project')."
+                    },
+                    "fact_kind": {
+                        "type": "string",
+                        "enum": ["user_verbatim", "task_constraint", "acceptance_criteria", "progress_checkpoint"],
+                        "description": "Fact category for kind='fact'."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Required for kind='fact': concise factual text with zero plaintext secrets."
+                    },
+                    "alias": {
+                        "type": "string",
+                        "description": "Required for kind='credential_guide': stable credential alias (zero plaintext secret values)."
+                    },
+                    "purpose": {
+                        "type": "string",
+                        "description": "Required for kind='credential_guide': metadata-only description of credential purpose."
+                    },
+                    "allowed_actions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Allowed metadata-only actions for kind='credential_guide'."
+                    },
+                    "usage_hint": {
+                        "type": "string",
+                        "description": "Safe usage instructions without secret values."
+                    },
+                    "source_item_id": {
+                        "type": "string",
+                        "description": "Optional source transcript item ID."
+                    },
+                    "source_item_seq": {
+                        "type": "integer",
+                        "description": "Optional source transcript item_seq."
+                    }
+                },
+                "required": ["request_id", "kind"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 

@@ -8,6 +8,7 @@ pub mod envelope;
 pub mod facts;
 pub mod pi_extension;
 pub mod prefix;
+pub mod proposals;
 pub mod routes;
 pub mod secrets;
 pub mod skill;
@@ -44,6 +45,17 @@ pub use envelope::{
 pub use facts::{
     CredentialGuideSummary, EffectiveContextSet, FactBlockRenderOutcome, FactKind, FactScopeKind,
     FactStatus, PinnedFact, RevokedFactNotice, render_dynamic_context_block,
+    resolve_effective_facts,
+};
+pub use proposals::{
+    CONTEXT_APPROVAL_FIXED_RULE_TEXT, CONTEXT_APPROVAL_RULE_VERSION,
+    CONTEXT_APPROVAL_STOP_NOTICE_TEXT, ContextProposal, ContextProposalDecision,
+    ContextProposalKind, ContextProposalPayload, ContextProposalStatus, ExpectedContextTarget,
+    MAX_CONTEXT_APPROVAL_RULE_BYTES, MAX_CONTEXT_MERGE_KEY_BYTES, MAX_PENDING_PROPOSALS_PER_THREAD,
+    MAX_PROPOSAL_CONTENT_BYTES, MAX_PROPOSAL_REQUEST_BYTES, MAX_PROPOSALS_PER_WINDOW,
+    PROPOSAL_RATE_LIMIT_WINDOW_MS, ProposalValidationError, canonical_proposal_payload_digest,
+    normalize_credential_alias, normalize_credential_guide_fields,
+    normalize_model_proposal_payload, normalize_topic_key,
 };
 pub use pi_extension::{
     MANAGED_PI_GUARD_FILENAME, MANAGED_PI_GUARD_MJS, PI_SIDECAR_SCHEMA_VERSION,
