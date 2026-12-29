@@ -2650,12 +2650,19 @@ impl WorkbenchShell {
             let inbox_only = self.store.filter.inbox_only;
             let remote_hosts_to_search: Vec<String> = match &self.sidebar_host_filter {
                 crate::sidebar::SidebarHostFilter::Local => Vec::new(),
-                crate::sidebar::SidebarHostFilter::Remote(host_id) => vec![host_id.clone()],
+                crate::sidebar::SidebarHostFilter::Remote(host_id) => self
+                    .store
+                    .paired_peers
+                    .iter()
+                    .find(|p| p.host_id == *host_id)
+                    .filter(|p| !p.revoked && crate::sidebar::is_controllable_remote_host(p))
+                    .map(|p| vec![p.host_id.clone()])
+                    .unwrap_or_default(),
                 crate::sidebar::SidebarHostFilter::All => self
                     .store
                     .paired_peers
                     .iter()
-                    .filter(|p| !p.revoked)
+                    .filter(|p| !p.revoked && crate::sidebar::is_controllable_remote_host(p))
                     .map(|p| p.host_id.clone())
                     .collect(),
             };
@@ -2669,17 +2676,19 @@ impl WorkbenchShell {
                         page: 0,
                         page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                     });
-                    // Re-query remote hosts visible in the active host filter tab (never in Local tab).
+                    // Re-query controllable remote hosts visible in the active host filter tab (never in Local tab).
                     let trimmed = query.trim();
                     let remote_search = (!trimmed.is_empty()).then(|| trimmed.to_string());
                     for host_id in remote_hosts_to_search {
-                        let is_revoked = this
+                        let is_eligible = this
                             .store
                             .paired_peers
                             .iter()
                             .find(|p| p.host_id == host_id)
-                            .is_none_or(|p| p.revoked);
-                        if !is_revoked {
+                            .is_some_and(|p| {
+                                !p.revoked && crate::sidebar::is_controllable_remote_host(p)
+                            });
+                        if is_eligible {
                             this.store.mark_remote_host_loading(&host_id);
                             this.remote_sync.mark_started(&host_id, Instant::now());
                             if this

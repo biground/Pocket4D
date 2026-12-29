@@ -30,7 +30,8 @@ use workbench_core::theme::{SignalPriority, ThemeMode};
 pub use peer_panel::{
     PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, SidebarHostFilter,
     build_sidebar_host_tabs, filter_remote_threads, format_short_host_tag,
-    remote_host_accent_color, render_peer_manager_modal, resolve_sidebar_host_filter,
+    is_controllable_remote_host, remote_host_accent_color, render_peer_manager_modal,
+    resolve_sidebar_host_filter,
 };
 pub use scheduled_tasks::{
     ScheduledIntervalUnit, ScheduledTaskConfirmKind, ScheduledTaskModalMode,
@@ -636,7 +637,7 @@ pub fn remote_host_pending_truth_label(
     store: &WorkbenchStore,
     peer: &workbench_core::peer::PairedPeerRecord,
 ) -> Option<String> {
-    if peer.revoked {
+    if peer.revoked || !is_controllable_remote_host(peer) {
         return None;
     }
     let status = store.peer_connection_status(peer);
@@ -682,12 +683,12 @@ pub fn build_needs_you_projection(store: &WorkbenchStore, expanded: bool) -> Nee
     }
 
     for (host_id, st) in &store.remote_host_states {
-        let is_revoked = store
+        let skip_peer = store
             .paired_peers
             .iter()
             .find(|p| p.host_id == *host_id)
-            .is_some_and(|p| p.revoked);
-        if is_revoked {
+            .is_some_and(|p| p.revoked || !is_controllable_remote_host(p));
+        if skip_peer {
             continue;
         }
         let host_display_name = store.peer_display_name(host_id);
@@ -725,7 +726,7 @@ pub fn build_needs_you_projection(store: &WorkbenchStore, expanded: bool) -> Nee
     let uncertain_remote_hosts = store
         .paired_peers
         .iter()
-        .filter(|peer| !peer.revoked)
+        .filter(|peer| !peer.revoked && is_controllable_remote_host(peer))
         .filter_map(|peer| {
             let status = store.peer_connection_status(peer);
             let host_state = store.remote_host_states.get(&peer.host_id);
@@ -2671,7 +2672,9 @@ pub fn format_sidebar_footer_status(store: &WorkbenchStore, local_connected: boo
         .paired_peers
         .iter()
         .filter(|peer| {
-            !peer.revoked && store.peer_connection_status(peer) == PeerConnectionStatus::Online
+            !peer.revoked
+                && is_controllable_remote_host(peer)
+                && store.peer_connection_status(peer) == PeerConnectionStatus::Online
         })
         .map(|peer| peer.display_name.as_str())
         .collect();
@@ -3811,7 +3814,10 @@ pub fn build_sidebar_projection_with_unread<'a>(
     };
 
     for peer in &store.paired_peers {
-        if peer.revoked || !include_remote_host(&peer.host_id) {
+        if peer.revoked
+            || !is_controllable_remote_host(peer)
+            || !include_remote_host(&peer.host_id)
+        {
             continue;
         }
         let peer_status = store.peer_connection_status(peer);
@@ -4956,17 +4962,24 @@ pub fn render_sidebar(
                         )),
                 ),
         )
-        // WO-015: Top host switcher tab bar (strict order: 本机 · ● 远程1 · ● 远程2 · ... · 全部).
-        // Hidden cleanly when no remote hosts are paired.
-        .when(!props.store.paired_peers.is_empty(), |col| {
-            col.child(render_sidebar_host_tabs(
-                theme,
-                props.store,
-                props.peer_host_groups,
-                props.host_filter,
-                cx,
-            ))
-        })
+        // WO-015 / WO-168: Top host switcher tab bar (strict order: 本机 · ● 远程1 · ● 远程2 · ... · 全部).
+        // Hidden cleanly when no controllable remote hosts are paired (e.g. only mobile/inbound clients).
+        .when(
+            props
+                .store
+                .paired_peers
+                .iter()
+                .any(is_controllable_remote_host),
+            |col| {
+                col.child(render_sidebar_host_tabs(
+                    theme,
+                    props.store,
+                    props.peer_host_groups,
+                    props.host_filter,
+                    cx,
+                ))
+            },
+        )
         .child(
             div()
                 .id("sidebar-scroll-body")
@@ -5645,7 +5658,7 @@ fn render_all_hosts_status_strip(
     let troubled: Vec<(&workbench_core::peer::PairedPeerRecord, PeerConnectionStatus)> = store
         .paired_peers
         .iter()
-        .filter(|peer| !peer.revoked)
+        .filter(|peer| !peer.revoked && is_controllable_remote_host(peer))
         .filter_map(|peer| {
             let status = store.peer_connection_status(peer);
             let host_state = store.remote_host_states.get(&peer.host_id);
@@ -5789,9 +5802,12 @@ fn render_threads_body(
             }
         });
 
-    let selected_remote_peer = effective_filter
-        .remote_host_id()
-        .and_then(|hid| store.paired_peers.iter().find(|p| p.host_id == hid));
+    let selected_remote_peer = effective_filter.remote_host_id().and_then(|hid| {
+        store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == hid && is_controllable_remote_host(p))
+    });
     let selected_remote_suppresses_empty_notice = selected_remote_peer.is_some_and(|peer| {
         if peer.revoked {
             return true;
@@ -5808,7 +5824,7 @@ fn render_threads_body(
     let remote_load_more_hosts: Vec<(String, String, Option<String>, bool)> = store
         .paired_peers
         .iter()
-        .filter(|peer| !peer.revoked)
+        .filter(|peer| !peer.revoked && is_controllable_remote_host(peer))
         .filter(|peer| match &effective_filter {
             SidebarHostFilter::Local => false,
             SidebarHostFilter::All => true,
@@ -17245,5 +17261,283 @@ mod tests {
                 "WO-157 pinned drop indicator/slot must not introduce typography call `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn wo168_mobile_only_peers_hide_sidebar_host_tabs_and_force_local_filter() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::PairedPeerRecord;
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-local", r"/workspace/app")];
+        store.threads = vec![make_thread("loc-1", None, None)];
+
+        // Android client redeemed via `p4dpair2:` (`wb-*` host_id, empty endpoints, relay_url = None)
+        // plus a defensively mobile-prefixed peer even if dial info were populated.
+        let xiaomi = PairedPeerRecord {
+            host_id: "wb-a1b2c3d4e5f60718".into(),
+            display_name: "Xiaomi 2512BPNDAC".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: Vec::new(),
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        };
+        let mobile_prefixed = PairedPeerRecord {
+            host_id: "mobile-pixel-9".into(),
+            display_name: "Pixel 9".into(),
+            cert_sha256: "b".repeat(64),
+            endpoints: vec!["100.64.0.88:41234".into()],
+            relay_url: Some("wss://relay.example.com".into()),
+            paired_at_ms: 2_000,
+            revoked: false,
+            updated_at_ms: 2_000,
+        };
+        store.paired_peers = vec![xiaomi.clone(), mobile_prefixed.clone()];
+        store.remote_host_states.insert(
+            xiaomi.host_id.clone(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Offline,
+                ..Default::default()
+            },
+        );
+
+        // 0 controllable remote hosts -> entire host tab bar stays hidden.
+        assert!(build_sidebar_host_tabs(&store, &SidebarHostFilter::Local).is_empty());
+        assert!(build_sidebar_host_tabs(&store, &SidebarHostFilter::All).is_empty());
+        assert!(
+            build_sidebar_host_tabs(&store, &SidebarHostFilter::Remote(xiaomi.host_id.clone()))
+                .is_empty()
+        );
+
+        // Any remote/all filter reconciles cleanly back to Local.
+        assert_eq!(
+            resolve_sidebar_host_filter(&SidebarHostFilter::All, &store.paired_peers),
+            SidebarHostFilter::Local
+        );
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote(xiaomi.host_id.clone()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Local
+        );
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote(mobile_prefixed.host_id.clone()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Local
+        );
+
+        // Sidebar projection stays strictly local and never leaks mobile hosts into "全部" or "需要你".
+        let empty = BTreeSet::new();
+        let proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(proj.effective_filter, SidebarHostFilter::Local);
+        assert_eq!(proj.workspaces.len(), 1);
+        assert!(matches!(proj.workspaces[0], SidebarWorkspaceSection::Local(_)));
+
+        let needs_you = build_needs_you_projection(&store, false);
+        assert!(needs_you.uncertain_remote_hosts.is_empty());
+        assert_eq!(remote_host_pending_truth_label(&store, &xiaomi), None);
+        assert_eq!(format_sidebar_footer_status(&store, true), "本机 · 已连接");
+    }
+
+    #[test]
+    fn wo168_mixed_mobile_and_desktop_peers_show_only_controllable_hosts_including_relay_only() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemoteSharedWorkspaceInfo};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-local", r"/workspace/app")];
+
+        let direct_desktop = PairedPeerRecord {
+            host_id: "wb-1111111111111111".into(),
+            display_name: "Direct-PC".into(),
+            cert_sha256: "1".repeat(64),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        };
+        let relay_desktop = PairedPeerRecord {
+            host_id: "wb-2222222222222222".into(),
+            display_name: "Relay-Mac".into(),
+            cert_sha256: "2".repeat(64),
+            endpoints: Vec::new(),
+            relay_url: Some("wss://relay.example.com".into()),
+            paired_at_ms: 2_000,
+            revoked: false,
+            updated_at_ms: 2_000,
+        };
+        let android_phone = PairedPeerRecord {
+            host_id: "wb-3333333333333333".into(),
+            display_name: "Xiaomi 2512BPNDAC".into(),
+            cert_sha256: "3".repeat(64),
+            endpoints: Vec::new(),
+            relay_url: None,
+            paired_at_ms: 3_000,
+            revoked: false,
+            updated_at_ms: 3_000,
+        };
+        store.paired_peers = vec![
+            direct_desktop.clone(),
+            android_phone.clone(),
+            relay_desktop.clone(),
+        ];
+
+        store.remote_host_states.insert(
+            direct_desktop.host_id.clone(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::TailscaleDirect),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-direct".into(),
+                    name: "DirectRepo".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        store.remote_host_states.insert(
+            relay_desktop.host_id.clone(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Relay),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-relay".into(),
+                    name: "RelayRepo".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        // Even if stale remote_host_states somehow existed for the mobile peer, projection MUST drop it.
+        store.remote_host_states.insert(
+            android_phone.host_id.clone(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Offline,
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-phone-stale".into(),
+                    name: "PhoneStale".into(),
+                }],
+                ..Default::default()
+            },
+        );
+
+        // Tab bar strictly shows: 本机 · Direct-PC · Relay-Mac · 全部 (mobile excluded, Relay-only kept).
+        let tabs = build_sidebar_host_tabs(
+            &store,
+            &SidebarHostFilter::Remote(relay_desktop.host_id.clone()),
+        );
+        let labels: Vec<&str> = tabs.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, vec!["本机", "Direct-PC", "Relay-Mac", "全部"]);
+        assert!(tabs[2].selected);
+        assert_eq!(tabs[2].transport, Some(PeerTransportKind::Relay));
+
+        // Selecting the mobile peer directly falls back to Local; selecting Relay-only desktop succeeds.
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote(android_phone.host_id.clone()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Local
+        );
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote(relay_desktop.host_id.clone()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Remote(relay_desktop.host_id.clone())
+        );
+
+        // "全部" projection includes both controllable desktops and excludes the mobile peer.
+        let empty = BTreeSet::new();
+        let all_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(all_proj.effective_filter, SidebarHostFilter::All);
+        let remote_ids: Vec<&str> = all_proj
+            .workspaces
+            .iter()
+            .filter_map(|ws| match ws {
+                SidebarWorkspaceSection::Local(_) => None,
+                SidebarWorkspaceSection::Remote(rem) => Some(rem.host_id),
+            })
+            .collect();
+        assert!(remote_ids.contains(&direct_desktop.host_id.as_str()));
+        assert!(remote_ids.contains(&relay_desktop.host_id.as_str()));
+        assert!(!remote_ids.contains(&android_phone.host_id.as_str()));
+
+        // Needs-you uncertain hosts exclude mobile (both desktops are Online -> empty).
+        let needs_you = build_needs_you_projection(&store, false);
+        assert!(needs_you.uncertain_remote_hosts.is_empty());
+
+        // Removing both controllable desktops (leaving only mobile) hides the entire host tab bar.
+        store
+            .paired_peers
+            .retain(|p| p.host_id == android_phone.host_id);
+        assert!(build_sidebar_host_tabs(&store, &SidebarHostFilter::All).is_empty());
+        assert_eq!(
+            resolve_sidebar_host_filter(&SidebarHostFilter::All, &store.paired_peers),
+            SidebarHostFilter::Local
+        );
+    }
+
+    #[test]
+    fn wo168_settings_paired_peers_keeps_mobile_visible_and_sidebar_wires_guard() {
+        use workbench_core::peer::PairedPeerRecord;
+
+        let mut store = WorkbenchStore::empty_state();
+        let mobile = PairedPeerRecord {
+            host_id: "wb-4444555566667777".into(),
+            display_name: "Xiaomi 2512BPNDAC".into(),
+            cert_sha256: "4".repeat(64),
+            endpoints: Vec::new(),
+            relay_url: None,
+            paired_at_ms: 4_000,
+            revoked: false,
+            updated_at_ms: 4_000,
+        };
+        store.paired_peers = vec![mobile.clone()];
+
+        // Settings -> Remote Access -> Paired Devices snapshot must retain mobile devices intact
+        // so users can inspect grants, revoke, or unpair them.
+        let snap = crate::settings::SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert_eq!(snap.paired_peers.len(), 1);
+        assert_eq!(snap.paired_peers[0].host_id, mobile.host_id);
+        assert_eq!(snap.paired_peers[0].display_name, "Xiaomi 2512BPNDAC");
+
+        // Static wiring checks on sidebar and settings sources.
+        let sidebar_src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (sidebar_prod, _) = sidebar_src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(sidebar_prod.contains(".any(is_controllable_remote_host)"));
+        assert!(sidebar_prod.contains("is_controllable_remote_host(peer)"));
+
+        let settings_peers_src = include_str!("../settings/pages/peers.rs").replace("\r\n", "\n");
+        let render_card_body = settings_peers_src
+            .split("fn render_paired_peers_card(")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .expect("render_paired_peers_card body");
+        assert!(render_card_body.contains("for (idx, peer) in snap.paired_peers.iter().enumerate()"));
+        assert!(
+            !render_card_body.contains("is_controllable_remote_host"),
+            "Settings Paired Devices card must keep mobile/inbound clients visible for grant & revoke management"
+        );
     }
 }

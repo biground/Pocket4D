@@ -14,6 +14,7 @@ use workbench_core::model::{
     PeerConnectionStatus, PeerTransportKind, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, PairedPeerRecord, RemoteThreadSummary};
+pub use workbench_core::peer::is_controllable_remote_host;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::layout::WorkbenchShell;
@@ -44,20 +45,24 @@ impl SidebarHostFilter {
     }
 }
 
-/// Resolves `filter` against the current `paired_peers` list, automatically falling back to
-/// `SidebarHostFilter::Local` if no paired peers exist or if the selected remote host was removed.
+/// Resolves `filter` against controllable remote hosts in `paired_peers`, automatically falling
+/// back to `SidebarHostFilter::Local` if no controllable remote hosts exist (including when only
+/// mobile/inbound clients are paired) or if the selected remote host was removed (`WO-015`/`WO-168`).
 pub fn resolve_sidebar_host_filter(
     filter: &SidebarHostFilter,
     paired_peers: &[PairedPeerRecord],
 ) -> SidebarHostFilter {
-    if paired_peers.is_empty() {
+    if !paired_peers.iter().any(is_controllable_remote_host) {
         return SidebarHostFilter::Local;
     }
     match filter {
         SidebarHostFilter::Local => SidebarHostFilter::Local,
         SidebarHostFilter::All => SidebarHostFilter::All,
         SidebarHostFilter::Remote(host_id) => {
-            if paired_peers.iter().any(|peer| peer.host_id == *host_id) {
+            if paired_peers
+                .iter()
+                .any(|peer| is_controllable_remote_host(peer) && peer.host_id == *host_id)
+            {
                 SidebarHostFilter::Remote(host_id.clone())
             } else {
                 SidebarHostFilter::Local
@@ -151,19 +156,26 @@ pub struct SidebarHostTabItem {
     pub revoked: bool,
 }
 
-/// Builds the ordered top host switcher tabs when paired remote hosts exist (`WO-015`).
+/// Builds the ordered top host switcher tabs when controllable paired remote hosts exist
+/// (`WO-015`/`WO-168`).
 ///
-/// - Returns an empty `Vec` when `store.paired_peers` is empty (bar stays hidden).
+/// - Returns an empty `Vec` when no controllable remote hosts exist in `store.paired_peers`
+///   (e.g. empty list or only mobile/inbound clients), hiding the entire host tab bar cleanly.
 /// - Otherwise strictly orders tabs as: **`本机`** -> **`远程1` .. `远程N`** -> **`全部`**.
 pub fn build_sidebar_host_tabs(
     store: &WorkbenchStore,
     active_filter: &SidebarHostFilter,
 ) -> Vec<SidebarHostTabItem> {
-    if store.paired_peers.is_empty() {
+    let controllable_peers: Vec<&PairedPeerRecord> = store
+        .paired_peers
+        .iter()
+        .filter(|peer| is_controllable_remote_host(peer))
+        .collect();
+    if controllable_peers.is_empty() {
         return Vec::new();
     }
     let resolved = resolve_sidebar_host_filter(active_filter, &store.paired_peers);
-    let mut tabs = Vec::with_capacity(store.paired_peers.len() + 2);
+    let mut tabs = Vec::with_capacity(controllable_peers.len() + 2);
 
     tabs.push(SidebarHostTabItem {
         filter: SidebarHostFilter::Local,
@@ -176,7 +188,7 @@ pub fn build_sidebar_host_tabs(
         revoked: false,
     });
 
-    for peer in &store.paired_peers {
+    for peer in controllable_peers {
         let filter = SidebarHostFilter::Remote(peer.host_id.clone());
         let status = store.peer_connection_status(peer);
         let transport = store.peer_transport_kind(peer);
