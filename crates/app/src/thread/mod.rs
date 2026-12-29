@@ -7,6 +7,7 @@ pub mod annotations;
 pub mod handoff;
 pub mod math;
 pub mod prompt_rail;
+pub mod rich_markdown;
 pub mod table;
 pub mod watch_notice;
 pub mod watchdog;
@@ -4670,6 +4671,8 @@ fn render_thread_transcript_body(
         .id("workbench-thread-transcript-shell")
         .relative()
         .flex_1()
+        .w_full()
+        .min_w(px(0.))
         .min_h(px(0.))
         .flex()
         .flex_col()
@@ -5432,6 +5435,7 @@ fn render_thread_transcript_body(
                                                 &refs,
                                                 is_search_target,
                                                 copied_key.as_deref(),
+                                                content_width,
                                                 list_shell.clone(),
                                             )
                                             .into_any_element(),
@@ -5727,7 +5731,7 @@ fn render_thread_transcript_body(
                 {
                     return row;
                 }
-                let mut col = div().w_full().flex().flex_col();
+                let mut col = div().w_full().min_w(px(0.)).flex().flex_col();
                 if let Some((ref edge, expanded)) = leading_handoff_divider {
                     col = col.child(
                         div()
@@ -5837,6 +5841,7 @@ fn render_thread_transcript_body(
             })
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .w_full(),
         )
         // Completed-turn caption strip above the composer dock. Active running/waiting states
@@ -6302,11 +6307,12 @@ fn transcript_item_rail_leading_px(item: &TranscriptItem, system_row: bool) -> f
 fn reading_lane(content_width: f32, leading: f32, body: impl IntoElement) -> gpui::Div {
     div()
         .w_full()
+        .min_w(px(0.))
         .max_w(px(content_width))
         .flex()
         .flex_col()
         .items_stretch()
-        .child(div().ml(px(-leading)).child(body))
+        .child(div().min_w(px(0.)).ml(px(-leading)).child(body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6364,6 +6370,7 @@ fn render_virtual_transcript_row(
 
     div()
         .w_full()
+        .min_w(px(0.))
         .px(px(32.))
         .pt(px(top_pad))
         .pb(px(bottom_pad))
@@ -6398,6 +6405,7 @@ fn render_virtual_transcript_row(
                 expanded_ann_quotes,
                 watch_notice,
                 approve_sweep,
+                content_width,
                 shell,
             ),
         ))
@@ -6431,6 +6439,7 @@ fn render_transcript_item(
     expanded_ann_quotes: &BTreeSet<String>,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
+    content_width: f32,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
     match item {
@@ -6482,6 +6491,7 @@ fn render_transcript_item(
                     user_lifecycle,
                     user_msg_expanded,
                     expanded_ann_quotes,
+                    content_width,
                     shell,
                 )
                 .into_any_element()
@@ -6509,6 +6519,7 @@ fn render_transcript_item(
             is_search_target,
             remote_host_label.is_none(),
             copied_key,
+            content_width,
             shell,
         )
         .into_any_element(),
@@ -6993,6 +7004,7 @@ fn render_user_message(
     lifecycle: UserMessageLifecycle,
     user_msg_expanded: bool,
     expanded_ann_quotes: &BTreeSet<String>,
+    content_width: f32,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
@@ -7199,7 +7211,10 @@ fn render_user_message(
         UserMessageEditRenderState::Hidden => false,
     };
 
-    let wide = body.contains("```") || !images.is_empty();
+    let wide = body.contains("```")
+        || !images.is_empty()
+        || table::text_may_contain_table(body)
+        || rich_markdown::may_contain_rich_markdown(body);
     let has_body = text_view_state.is_some();
     let has_chips = !references.is_empty() || !trailing_files.is_empty();
     let has_evidence = !effective_annotations.is_empty() || !images.is_empty() || has_chips;
@@ -7221,6 +7236,7 @@ fn render_user_message(
 
     div()
         .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .items_end()
@@ -7228,6 +7244,7 @@ fn render_user_message(
         .child(
             div()
                 .relative()
+                .when(wide, |card| card.w_full())
                 .max_w(gpui::relative(if wide { 1.0 } else { 0.74 }))
                 .min_w(px(0.))
                 .px(px(16.))
@@ -7255,14 +7272,20 @@ fn render_user_message(
                 .flex_col()
                 .when_some(text_view_state, |card, tv_state| {
                     let mut tv = TextView::new(&tv_state)
+                        .w_full()
+                        .min_w(px(0.))
                         .selectable(true)
                         .scrollable(false)
                         .style(theme.markdown_text_view_style())
                         .inline_code_style(theme.inline_code_text_view_style())
                         .on_link_click(transcript_link_handler(shell.clone(), false));
-                    if let Some(exts) =
-                        transcript_markdown_extensions(item_id, body, false, shell.clone())
-                    {
+                    if let Some(exts) = transcript_markdown_extensions(
+                        item_id,
+                        body,
+                        false,
+                        (content_width - 34.0).max(200.0),
+                        shell.clone(),
+                    ) {
                         tv = tv.markdown_extensions(exts);
                     }
                     let is_folded = fold_stats.is_some() && !effectively_expanded;
@@ -8314,35 +8337,67 @@ fn transcript_markdown_extensions(
     item_id: &str,
     raw_content: &str,
     allow_anchor_links: bool,
+    available_width_px: f32,
     shell: WeakEntity<WorkbenchShell>,
 ) -> Option<gpui_component::text::MarkdownExtensions> {
     let has_table = table::text_may_contain_table(raw_content);
     let has_math = math::may_contain_latex_math(raw_content);
-    match (has_table, has_math) {
-        (false, false) => None,
-        (true, false) => Some(table::transcript_table_markdown_extensions(
-            item_id.to_string(),
-            allow_anchor_links,
-            shell,
-        )),
-        (false, true) => Some(math::transcript_math_markdown_extensions(
-            item_id.to_string(),
-            Some(shell),
-        )),
-        (true, true) => {
-            let exts = table::transcript_table_markdown_extensions(
+    let has_rich = rich_markdown::may_contain_rich_markdown(raw_content);
+    if !has_table && !has_math && !has_rich {
+        return None;
+    }
+    if !has_rich {
+        return match (has_table, has_math) {
+            (true, false) => Some(table::transcript_table_markdown_extensions_with_width(
                 item_id.to_string(),
                 allow_anchor_links,
-                shell.clone(),
-            )
-            .parser_revision(math::WORKBENCH_TABLE_AND_MATH_PARSER_REVISION);
-            Some(math::attach_math_markdown_extensions(
-                exts,
+                Some(available_width_px),
+                shell,
+            )),
+            (false, true) => Some(math::transcript_math_markdown_extensions(
                 item_id.to_string(),
                 Some(shell),
-            ))
-        }
+            )),
+            (true, true) => {
+                let exts = table::transcript_table_markdown_extensions_with_width(
+                    item_id.to_string(),
+                    allow_anchor_links,
+                    Some(available_width_px),
+                    shell.clone(),
+                )
+                .parser_revision(math::WORKBENCH_TABLE_AND_MATH_PARSER_REVISION);
+                Some(math::attach_math_markdown_extensions(
+                    exts,
+                    item_id.to_string(),
+                    Some(shell),
+                ))
+            }
+            (false, false) => None,
+        };
     }
+
+    let mask = u64::from(has_table) | (u64::from(has_math) << 1) | (1u64 << 2);
+    let revision = (rich_markdown::WORKBENCH_RICH_PARSER_REVISION_BASE << 8) | mask;
+    let mut exts = gpui_component::text::MarkdownExtensions::default().parser_revision(revision);
+    if has_table {
+        exts = table::attach_table_markdown_extensions(
+            exts,
+            item_id.to_string(),
+            allow_anchor_links,
+            Some(available_width_px),
+            shell.clone(),
+        );
+    }
+    if has_math {
+        exts = math::attach_math_markdown_extensions(exts, item_id.to_string(), Some(shell.clone()));
+    }
+    Some(rich_markdown::attach_rich_markdown_extensions(
+        exts,
+        item_id.to_string(),
+        allow_anchor_links,
+        available_width_px,
+        Some(shell),
+    ))
 }
 
 fn transcript_link_handler(
@@ -8374,6 +8429,7 @@ fn render_assistant_message(
     is_search_target: bool,
     allow_fork: bool,
     copied_key: Option<&str>,
+    content_width: f32,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
@@ -8388,6 +8444,7 @@ fn render_assistant_message(
         .group("message")
         .relative()
         .w_full()
+        .min_w(px(0.))
         .when(is_search_target, |el| {
             el.pr(px(10.))
                 .py(px(8.))
@@ -8501,6 +8558,8 @@ fn render_assistant_message(
                 .when_some(text_view_state, |col, tv_state| {
                     let table_shell = shell.clone();
                     let mut tv = TextView::new(&tv_state)
+                        .w_full()
+                        .min_w(px(0.))
                         .selectable(true)
                         .scrollable(false)
                         .style(theme.markdown_text_view_style())
@@ -8580,9 +8639,13 @@ fn render_assistant_message(
                                 )
                         })
                         .on_link_click(transcript_link_handler(link_shell, true));
-                    if let Some(exts) =
-                        transcript_markdown_extensions(item_id, raw_content, true, table_shell)
-                    {
+                    if let Some(exts) = transcript_markdown_extensions(
+                        item_id,
+                        raw_content,
+                        true,
+                        content_width,
+                        table_shell,
+                    ) {
                         tv = tv.markdown_extensions(exts);
                     }
                     col.child(
@@ -8670,6 +8733,7 @@ fn render_process_assistant_note(
     referenced_anchor_indices: &[usize],
     is_search_target: bool,
     copied_key: Option<&str>,
+    content_width: f32,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
@@ -8679,6 +8743,7 @@ fn render_process_assistant_note(
     div()
         .id(SharedString::from(format!("turn-process-msg-{item_id}")))
         .w_full()
+        .min_w(px(0.))
         .px(px(12.))
         .py(px(9.))
         .rounded(theme.r_control)
@@ -8748,14 +8813,20 @@ fn render_process_assistant_note(
         .when_some(text_view_state, |col, tv_state| {
             let table_shell = shell.clone();
             let mut tv = TextView::new(&tv_state)
+                .w_full()
+                .min_w(px(0.))
                 .selectable(true)
                 .scrollable(false)
                 .style(theme.markdown_text_view_style())
                 .inline_code_style(theme.inline_code_text_view_style())
                 .on_link_click(transcript_link_handler(link_shell, true));
-            if let Some(exts) =
-                transcript_markdown_extensions(item_id, raw_content, true, table_shell)
-            {
+            if let Some(exts) = transcript_markdown_extensions(
+                item_id,
+                raw_content,
+                true,
+                (content_width - 26.0).max(200.0),
+                table_shell,
+            ) {
                 tv = tv.markdown_extensions(exts);
             }
             col.child(

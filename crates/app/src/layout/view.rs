@@ -556,7 +556,9 @@ impl WorkbenchShell {
     }
 
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
-        self.right_files.lightbox.read(cx).is_open() || self.table_lightbox.read(cx).is_open()
+        self.right_files.lightbox.read(cx).is_open()
+            || self.table_lightbox.read(cx).is_open()
+            || self.diagram_lightbox.read(cx).is_open()
     }
 
     pub(super) fn is_table_lightbox_open(&self, cx: &gpui::App) -> bool {
@@ -572,8 +574,28 @@ impl WorkbenchShell {
         if self.right_files.lightbox.read(cx).is_open() {
             self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
         }
+        if self.diagram_lightbox.read(cx).is_open() {
+            self.diagram_lightbox.update(cx, |lb, cx| lb.close(cx));
+        }
         self.table_lightbox
             .update(cx, |lb, cx| lb.open_table(table, window, cx));
+        cx.notify();
+    }
+
+    pub fn open_diagram_lightbox(
+        &mut self,
+        payload: super::DiagramLightboxPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_files.lightbox.read(cx).is_open() {
+            self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
+        }
+        if self.table_lightbox.read(cx).is_open() {
+            self.table_lightbox.update(cx, |lb, cx| lb.close(cx));
+        }
+        self.diagram_lightbox
+            .update(cx, |lb, cx| lb.open_diagram(payload, window, cx));
         cx.notify();
     }
 
@@ -583,6 +605,11 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let mut restored = false;
+        if self.diagram_lightbox.read(cx).is_open() {
+            restored |= self
+                .diagram_lightbox
+                .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+        }
         if self.table_lightbox.read(cx).is_open() {
             restored |= self
                 .table_lightbox
@@ -4755,6 +4782,8 @@ impl Render for WorkbenchShell {
             .child(self.right_files.lightbox.clone())
             // Root-level full-window Markdown Table Lightbox (`WO-013`):
             .child(self.table_lightbox.clone())
+            // Root-level full-window Mermaid / SVG Diagram Lightbox (`WO-163`):
+            .child(self.diagram_lightbox.clone())
             // Frosted-glass Runtime Monitor modal opened from topbar memory pill (`WO-048 AC-2`)
             .when_some(runtime_monitor_modal, |root, modal| root.child(modal))
             // F3: Persistent contextual error banner (never overwritten by ordinary copy Toasts)

@@ -325,12 +325,92 @@ pub fn parse_markdown_table_node(
 
 /// Builds the inner `TextViewStyle` for a table rendered inside our custom scroll viewport.
 /// Disables `gpui-base`'s built-in scrollbar-less `horizontal_scroll_area` (`table.overflow.x = None`)
-/// so our outer viewport owns both horizontal scrolling and visible scrollbars cleanly.
+/// and zeroes its inner frame border/radius so the width-constrained outer viewport owns the crisp
+/// right border and rounded frame (preventing narrow-viewport right-edge border truncation, `WO-163`).
 pub fn table_inner_text_view_style(theme: &GpuiTheme) -> TextViewStyle {
     let mut style = theme.markdown_text_view_style();
     style.table.overflow.x = None;
+    style.table.border_widths.top = Some(px(0.).into());
+    style.table.border_widths.right = Some(px(0.).into());
+    style.table.border_widths.bottom = Some(px(0.).into());
+    style.table.border_widths.left = Some(px(0.).into());
+    style.table.corner_radii.top_left = Some(px(0.).into());
+    style.table.corner_radii.top_right = Some(px(0.).into());
+    style.table.corner_radii.bottom_left = Some(px(0.).into());
+    style.table.corner_radii.bottom_right = Some(px(0.).into());
     style.paragraph_gap = rems(0.);
     style
+}
+
+/// Pure responsive layout metrics for an inline horizontally scrollable Markdown table (`WO-163`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InlineTableViewportLayout {
+    /// Clamped available viewport width (DIP) owned by the outer framed container.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub container_width_px: f32,
+    /// Actual inner scroll track width (DIP). Never narrower than `container_width_px` or the
+    /// scaled column-width floor, so `gpui-base`'s inner `overflow_hidden()` cannot permanently
+    /// clip rightmost columns at `>= 15px` font sizes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub track_width_px: f32,
+    /// Maximum horizontal scroll distance (`(track_width_px - container_width_px).max(0.0)`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub max_scroll_x_px: f32,
+    /// `true` when content exceeds `container_width_px` and requires horizontal scroll + scrollbar.
+    pub needs_horizontal_scroll: bool,
+}
+
+/// Computes the scaled preferred inner track width (DIP) for an inline table at `table_font_px`.
+pub fn scaled_inline_table_preferred_width_px(
+    table: &ParsedTableBlock,
+    table_font_px: f32,
+) -> f32 {
+    const BASE_ESTIMATE_FONT_PX: f32 = 14.0;
+    const MIN_COL_FLOOR_PX: f32 = 72.0;
+    const TABLE_OUTER_BORDER_PX: f32 = 2.0;
+
+    let font_scale = if table_font_px.is_finite() && table_font_px > 0.0 {
+        (table_font_px / BASE_ESTIMATE_FONT_PX).clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    let col_floor_px = if table.col_count > 0 {
+        (table.col_count as f32) * MIN_COL_FLOOR_PX + TABLE_OUTER_BORDER_PX
+    } else {
+        0.0
+    };
+    (table.inline_preferred_width_px * font_scale)
+        .max(col_floor_px)
+        .ceil()
+}
+
+/// Computes responsive inline table viewport and track metrics for a given available width (`WO-163`).
+///
+/// - In narrow viewports, `container_width_px` stays strictly bound to `available_width_px` while
+///   `track_width_px` preserves the scaled column floor so every rightmost column remains reachable
+///   via horizontal scrolling inside the intact outer border.
+/// - In wide viewports where content fits naturally, `track_width_px == container_width_px`,
+///   `max_scroll_x_px == 0.0`, and `needs_horizontal_scroll == false` (zero extraneous scrollbar).
+pub fn compute_inline_table_viewport_layout(
+    available_width_px: f32,
+    table: &ParsedTableBlock,
+    table_font_px: f32,
+) -> InlineTableViewportLayout {
+    let container_width_px = if available_width_px.is_finite() {
+        available_width_px.max(120.0)
+    } else {
+        600.0
+    };
+    let preferred_px = scaled_inline_table_preferred_width_px(table, table_font_px);
+    let track_width_px = preferred_px.max(container_width_px);
+    let max_scroll_x_px = (track_width_px - container_width_px).max(0.0);
+    let needs_horizontal_scroll = max_scroll_x_px > 0.5;
+    InlineTableViewportLayout {
+        container_width_px,
+        track_width_px,
+        max_scroll_x_px,
+        needs_horizontal_scroll,
+    }
 }
 
 /// Pure routing decision for horizontal wheel / `Shift + wheel` events over an inline table.
@@ -606,20 +686,18 @@ struct InlineTableBlockState {
     markdown: SharedString,
     text_view: Entity<TextViewState>,
     scroll_handle: ScrollHandle,
+    last_available_width_px: Option<f32>,
 }
 
-/// Builds `MarkdownExtensions` that render every GFM table inside a transcript `TextView` with:
-/// - Visible horizontal scrollbar when overflowing + horizontal wheel / `Shift + wheel` support;
-/// - Non-hijacking vertical wheel passthrough to the outer transcript list;
-/// - Top action bar with a fullscreen expand button (`IconName::Maximize2`, tooltip `"全屏查看表格"`).
-pub fn transcript_table_markdown_extensions(
+/// Attaches the workbench GFM table parser and horizontally-scrollable inline renderer onto `exts`.
+pub fn attach_table_markdown_extensions(
+    exts: MarkdownExtensions,
     item_id: String,
     allow_anchor_links: bool,
+    available_width_px: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> MarkdownExtensions {
-    MarkdownExtensions::default()
-        .parser_revision(WORKBENCH_TABLE_PARSER_REVISION)
-        .block_parser(parse_markdown_table_node)
+    exts.block_parser(parse_markdown_table_node)
         .block_renderer(WORKBENCH_TABLE_BLOCK_NAME, move |node, window, cx| {
             let Some(table) = node.data::<ParsedTableBlock>() else {
                 return div().into_any_element();
@@ -643,29 +721,76 @@ pub fn transcript_table_markdown_extensions(
                             .hit_testable(true)
                     }),
                     scroll_handle: ScrollHandle::default(),
+                    last_available_width_px: available_width_px,
                 },
             );
 
-            let (tv_state, scroll_handle) = {
-                let needs_update = block_state.read(cx).markdown != table.markdown;
-                if needs_update {
+            let (tv_state, scroll_handle, avail_changed) = {
+                let needs_md_update = block_state.read(cx).markdown != table.markdown;
+                let prev_avail = block_state.read(cx).last_available_width_px;
+                let avail_changed = match (prev_avail, available_width_px) {
+                    (Some(prev), Some(cur)) => (prev - cur).abs() > 1.0,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if needs_md_update || avail_changed {
                     let next_md = table.markdown.clone();
                     block_state.update(cx, |state, cx| {
-                        state.markdown = next_md.clone();
-                        state.text_view.update(cx, |tv, cx| {
-                            tv.set_text(&next_md, cx);
-                        });
+                        if needs_md_update {
+                            state.markdown = next_md.clone();
+                            state.text_view.update(cx, |tv, cx| {
+                                tv.set_text(&next_md, cx);
+                            });
+                        }
+                        if avail_changed {
+                            state.last_available_width_px = available_width_px;
+                        }
                     });
                 }
                 let state = block_state.read(cx);
-                (state.text_view.clone(), state.scroll_handle.clone())
+                (
+                    state.text_view.clone(),
+                    state.scroll_handle.clone(),
+                    avail_changed,
+                )
             };
 
-            let is_overflowing = f32::from(
-                (scroll_handle.content_size().width
-                    - scroll_handle.viewport_bounds().size.width)
-                    .max(px(0.)),
-            ) > 0.5;
+            let table_font_px = theme
+                .typo
+                .ui_sm_size
+                .max(workbench_core::theme::MIN_CARD_TITLE_DIP);
+            let scaled_preferred_px = scaled_inline_table_preferred_width_px(table, table_font_px);
+            let measured_vp_px = f32::from(scroll_handle.viewport_bounds().size.width);
+            let measured_content_px = f32::from(scroll_handle.content_size().width);
+            let measured_max_scroll_x = (measured_content_px - measured_vp_px).max(0.0);
+
+            let predicted_layout = available_width_px.map(|avail| {
+                // Subtract outer 2px border so overflow detection matches inner scroll viewport.
+                compute_inline_table_viewport_layout((avail - 2.0).max(120.0), table, table_font_px)
+            });
+
+            let is_overflowing = if measured_vp_px > 1.0 && !avail_changed {
+                let measured_layout =
+                    compute_inline_table_viewport_layout(measured_vp_px, table, table_font_px);
+                measured_max_scroll_x > 0.5 || measured_layout.needs_horizontal_scroll
+            } else if let Some(layout) = predicted_layout {
+                layout.needs_horizontal_scroll
+            } else {
+                measured_max_scroll_x > 0.5
+            };
+
+            // Keep horizontal scroll offset clamped when resizing wider so the table never stays
+            // stranded past its right edge or off-zero when overflow disappears.
+            let current_offset = scroll_handle.offset();
+            let current_x = f32::from(current_offset.x);
+            if !is_overflowing && current_x.abs() > 0.5 {
+                scroll_handle.set_offset(point(px(0.), current_offset.y));
+            } else if measured_vp_px > 1.0 && !avail_changed && current_x < -measured_max_scroll_x - 0.5 {
+                scroll_handle.set_offset(point(
+                    px(current_x.clamp(-measured_max_scroll_x, 0.0)),
+                    current_offset.y,
+                ));
+            }
 
             let open_table_data = table.clone();
             let open_shell = shell.clone();
@@ -673,8 +798,13 @@ pub fn transcript_table_markdown_extensions(
             let dims_label = table.dimensions_label();
             let inner_style = table_inner_text_view_style(&theme);
             let inline_code_style = theme.inline_code_text_view_style();
+            let bar_font_px = px(theme
+                .typo
+                .ui_size
+                .max(workbench_core::theme::MIN_FONT_SIZE_DIP));
 
             let mut table_view = TextView::new(&tv_state)
+                .w_full()
                 .selectable(true)
                 .scrollable(false)
                 .style(inner_style)
@@ -696,10 +826,11 @@ pub fn transcript_table_markdown_extensions(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                // Compact top bar with dimensions + fullscreen expand trigger
+                // Compact top bar with dimensions + fullscreen expand trigger (`>= 15px` wo_003 floor)
                 .child(
                     div()
                         .w_full()
+                        .min_w(px(0.))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -707,27 +838,34 @@ pub fn transcript_table_markdown_extensions(
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .min_w(px(0.))
                                 .child(
                                     svg()
                                         .path(IconName::Table.path())
-                                        .size(px(12.))
+                                        .size(px(14.))
+                                        .flex_shrink_0()
                                         .text_color(theme.text_faint),
                                 )
                                 .child(
                                     div()
-                                        .text_size(theme.fonts.caption())
+                                        .flex_shrink_0()
+                                        .text_size(bar_font_px)
                                         .text_color(theme.text_faint)
                                         .child(dims_label),
                                 )
                                 .when(is_overflowing, |row| {
                                     row.child(
                                         div()
-                                            .text_size(theme.fonts.meta())
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(bar_font_px)
                                             .text_color(theme.text_faint)
                                             .child("· Shift+滚轮或拖动滚动条横向查看"),
                                     )
@@ -738,8 +876,9 @@ pub fn transcript_table_markdown_extensions(
                                 .id(ElementId::Name(SharedString::from(format!(
                                     "{block_key}-fullscreen"
                                 ))))
-                                .h(px(24.))
-                                .px(px(7.))
+                                .flex_shrink_0()
+                                .h(px(28.))
+                                .px(px(9.))
                                 .rounded(theme.r_control)
                                 .bg(theme.panel.opacity(0.92))
                                 .border_1()
@@ -750,7 +889,7 @@ pub fn transcript_table_markdown_extensions(
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(px(5.))
                                 .tooltip(|window, cx| {
                                     Tooltip::new("全屏查看表格").build(window, cx)
                                 })
@@ -771,22 +910,29 @@ pub fn transcript_table_markdown_extensions(
                                 .child(
                                     svg()
                                         .path(IconName::Maximize2.path())
-                                        .size(px(11.))
+                                        .size(px(13.))
+                                        .flex_shrink_0()
                                         .text_color(theme.text_muted),
                                 )
                                 .child(
                                     div()
-                                        .text_size(theme.fonts.caption())
+                                        .text_size(bar_font_px)
                                         .text_color(theme.text_muted)
                                         .child("全屏"),
                                 ),
                         ),
                 )
-                // Horizontal scroll viewport with non-hijacking wheel handler and visible scrollbar
+                // Width-constrained outer rounded frame owning the crisp border so shrinking the
+                // thread column never clips the right border off-screen (`WO-163`).
                 .child(
                     div()
                         .w_full()
                         .min_w(px(0.))
+                        .rounded(theme.r_md)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .overflow_hidden()
                         .relative()
                         .child(
                             div()
@@ -794,13 +940,14 @@ pub fn transcript_table_markdown_extensions(
                                     "{block_key}-viewport"
                                 ))))
                                 .w_full()
+                                .min_w(px(0.))
                                 .overflow_hidden()
                                 .track_scroll(&scroll_handle)
                                 .when(is_overflowing, |el| el.pb(px(14.)))
                                 .child(
                                     div()
                                         .min_w_full()
-                                        .w(px(table.inline_preferred_width_px))
+                                        .w(px(scaled_preferred_px))
                                         .child(table_view),
                                 ),
                         )
@@ -808,19 +955,41 @@ pub fn transcript_table_markdown_extensions(
                             ElementId::Name(SharedString::from(format!("{block_key}-wheel"))),
                             &scroll_handle,
                         ))
-                        .child(
-                            div().absolute().inset_0().child(
-                                Scrollbar::horizontal(&scroll_handle)
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "{block_key}-scrollbar"
-                                    ))))
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                        ),
+                        .when(is_overflowing, |wrap| {
+                            wrap.child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::horizontal(&scroll_handle)
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "{block_key}-scrollbar"
+                                        ))))
+                                        .mode(ScrollbarMode::Always)
+                                        .viewport_from_layout(),
+                                ),
+                            )
+                        }),
                 )
                 .into_any_element()
         })
+}
+
+/// Builds `MarkdownExtensions` that render every GFM table inside a transcript `TextView` with:
+/// - Visible horizontal scrollbar when overflowing + horizontal wheel / `Shift + wheel` support;
+/// - Non-hijacking vertical wheel passthrough to the outer transcript list;
+/// - Top action bar with a fullscreen expand button (`IconName::Maximize2`, tooltip `"全屏查看表格"`);
+/// - An optional current message width hint (`WO-163`) to eliminate first-frame narrow-viewport lag.
+pub fn transcript_table_markdown_extensions_with_width(
+    item_id: String,
+    allow_anchor_links: bool,
+    available_width_px: Option<f32>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> MarkdownExtensions {
+    attach_table_markdown_extensions(
+        MarkdownExtensions::default().parser_revision(WORKBENCH_TABLE_PARSER_REVISION),
+        item_id,
+        allow_anchor_links,
+        available_width_px,
+        shell,
+    )
 }
 
 /// Full-window darkroom lightbox for inspecting wide or tall Markdown tables (`WO-013`).
@@ -1243,10 +1412,19 @@ impl Render for TableLightbox {
                                     .overflow_scroll()
                                     .track_scroll(&self.scroll_handle)
                                     .when_some(self.text_view.as_ref(), |vp, tv| {
+                                        let table_font_px = theme
+                                            .typo
+                                            .ui_sm_size
+                                            .max(workbench_core::theme::MIN_CARD_TITLE_DIP);
+                                        let fs_scale = (table_font_px / 14.5).clamp(1.0, 2.0);
+                                        let fs_floor = (self.col_count as f32) * 72.0 + 2.0;
+                                        let fs_track_w = (self.preferred_width_px * fs_scale)
+                                            .max(fs_floor)
+                                            .ceil();
                                         vp.child(
                                             div()
                                                 .min_w_full()
-                                                .w(px(self.preferred_width_px + 32.))
+                                                .w(px(fs_track_w + 32.))
                                                 .p(px(16.))
                                                 .pb(px(24.))
                                                 .pr(px(24.))
@@ -1255,6 +1433,7 @@ impl Render for TableLightbox {
                                                 .text_color(theme.text)
                                                 .child({
                                                     let mut lightbox_tv = TextView::new(tv)
+                                                        .w_full()
                                                         .selectable(true)
                                                         .scrollable(false)
                                                         .style(inner_style)
@@ -1273,7 +1452,14 @@ impl Render for TableLightbox {
                                                                 ),
                                                             );
                                                     }
-                                                    lightbox_tv
+                                                    div()
+                                                        .w_full()
+                                                        .rounded(theme.r_md)
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .overflow_hidden()
+                                                        .child(lightbox_tv)
                                                 }),
                                         )
                                     }),
@@ -1568,6 +1754,137 @@ mod tests {
         assert_eq!(
             format_table_plain_text(&headers, &rows),
             "工单\t说明\t状态\n013\t行内横滚 全屏灯箱\t完成\n014\t后续任务\t待开始"
+        );
+    }
+
+    #[test]
+    fn wo163_narrow_viewport_table_constrains_width_and_enables_horizontal_scroll() {
+        // 1. Wide 8-column table in a narrowed conversation column (380 DIP) must constrain the
+        //    outer framed container width to 380 DIP, size the inner track strictly >= column
+        //    floor at >=15px font size so rightmost columns are never clipped, and enable
+        //    horizontal scrolling + Shift+wheel without hijacking plain vertical wheel.
+        let wide_headers: Vec<String> = (1..=8).map(|i| format!("字段列_{i}")).collect();
+        let wide_rows = vec![
+            (1..=8)
+                .map(|i| format!("窄视口表格完整右侧单元格内容_{i}"))
+                .collect(),
+        ];
+        let wide_table = ParsedTableBlock {
+            markdown: SharedString::from(serialize_fallback_gfm_table(
+                &vec![mdast::AlignKind::Left; 8],
+                &wide_headers,
+                &wide_rows,
+            )),
+            plain_text: SharedString::from(format_table_plain_text(&wide_headers, &wide_rows)),
+            col_count: 8,
+            body_row_count: 1,
+            inline_preferred_width_px: estimate_table_preferred_width_px(
+                &wide_headers,
+                &wide_rows,
+                14.0,
+                1.85,
+                148.0,
+                380.0,
+            ),
+            fullscreen_preferred_width_px: estimate_table_preferred_width_px(
+                &wide_headers,
+                &wide_rows,
+                14.5,
+                1.30,
+                172.0,
+                560.0,
+            ),
+            headers: wide_headers,
+            rows: wide_rows,
+            span: Some(0..256),
+        };
+
+        let narrow_layout = compute_inline_table_viewport_layout(380.0, &wide_table, 15.0);
+        assert_eq!(narrow_layout.container_width_px, 380.0);
+        assert!(
+            narrow_layout.needs_horizontal_scroll,
+            "8-col wide table in 380 DIP viewport must enable horizontal scroll"
+        );
+        assert!(
+            narrow_layout.track_width_px >= 8.0 * 72.0 + 2.0,
+            "inner track ({}) must never fall below column floor so rightmost columns are never clipped",
+            narrow_layout.track_width_px
+        );
+        assert!(
+            narrow_layout.track_width_px > wide_table.inline_preferred_width_px,
+            "15px font scaling should prevent under-estimating track width relative to 14px baseline"
+        );
+        assert!(
+            (narrow_layout.max_scroll_x_px - (narrow_layout.track_width_px - 380.0)).abs() < 0.01
+        );
+
+        // Scrolling via Shift+wheel or horizontal wheel reaches the rightmost edge cleanly while
+        // plain vertical wheel still bubbles to the transcript list.
+        let shift_mods = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let no_mods = Modifiers::default();
+        assert_eq!(
+            decide_inline_table_wheel(0.0, -90.0, no_mods, 0.0, narrow_layout.max_scroll_x_px),
+            HorizontalWheelDecision::BubbleToParent
+        );
+        assert_eq!(
+            decide_inline_table_wheel(0.0, -120.0, shift_mods, 0.0, narrow_layout.max_scroll_x_px),
+            HorizontalWheelDecision::ScrollHorizontal(-120.0)
+        );
+        // Reaching the exact right edge (-max_scroll_x_px) stops cleanly without vertical jump.
+        assert_eq!(
+            decide_inline_table_wheel(
+                -40.0,
+                0.0,
+                no_mods,
+                -narrow_layout.max_scroll_x_px,
+                narrow_layout.max_scroll_x_px,
+            ),
+            HorizontalWheelDecision::ConsumeAtEdge
+        );
+
+        // 2. Compact 2-column table in a wide viewport (1080 DIP) must fit naturally with zero
+        //    overflow and zero extraneous horizontal scrollbar.
+        let compact_headers = vec!["列A".into(), "列B".into()];
+        let compact_rows = vec![vec!["短值".into(), "OK".into()]];
+        let compact_table = ParsedTableBlock {
+            markdown: SharedString::from("| 列A | 列B |\n| --- | --- |\n| 短值 | OK |"),
+            plain_text: SharedString::from("列A\t列B\n短值\tOK"),
+            col_count: 2,
+            body_row_count: 1,
+            inline_preferred_width_px: estimate_table_preferred_width_px(
+                &compact_headers,
+                &compact_rows,
+                14.0,
+                1.85,
+                148.0,
+                380.0,
+            ),
+            fullscreen_preferred_width_px: 260.0,
+            headers: compact_headers,
+            rows: compact_rows,
+            span: Some(0..40),
+        };
+        let wide_layout = compute_inline_table_viewport_layout(1080.0, &compact_table, 15.0);
+        assert_eq!(wide_layout.container_width_px, 1080.0);
+        assert_eq!(wide_layout.track_width_px, 1080.0);
+        assert_eq!(wide_layout.max_scroll_x_px, 0.0);
+        assert!(
+            !wide_layout.needs_horizontal_scroll,
+            "compact table in wide viewport must not show extraneous horizontal scrollbar"
+        );
+
+        // 3. Static layout guard: outer viewport owns border & min_w(px(0.)) while inner table
+        //    zeroes its border_widths, and transcript flex ancestors preserve min_w(px(0.)).
+        let table_src = include_str!("table.rs");
+        assert!(table_src.contains("style.table.border_widths.right = Some(px(0.).into());"));
+        assert!(table_src.contains(".when(is_overflowing, |wrap| {"));
+        let thread_src = include_str!("mod.rs");
+        assert!(
+            thread_src.contains("transcript_table_markdown_extensions_with_width")
+                || thread_src.contains("attach_table_markdown_extensions")
         );
     }
 }

@@ -82,6 +82,7 @@ use crate::right_panel::{
     FilesSubTab, ReviewSubTab, RightPanelViewTab, ScratchpadPanelState, SessionSubTab,
 };
 use crate::right_panel::files::RightPanelFilesState;
+use crate::thread::rich_markdown::{DiagramLightbox, DiagramLightboxPayload};
 use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
     ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, PinnedDragHoverTarget,
@@ -1484,6 +1485,7 @@ pub struct WorkbenchShell {
     overlay_restore_focus: Option<gpui::WeakFocusHandle>,
     right_files: RightPanelFilesState,
     table_lightbox: Entity<TableLightbox>,
+    diagram_lightbox: Entity<DiagramLightbox>,
     last_right_panel_visible: bool,
     last_viewport_width: f32,
     resizing_right: bool,
@@ -1773,6 +1775,7 @@ impl WorkbenchShell {
         let right_files = RightPanelFilesState::new(cx);
         let shell = cx.weak_entity();
         let table_lightbox = cx.new(|_| TableLightbox::new(shell));
+        let diagram_lightbox = cx.new(|_| DiagramLightbox::new());
 
         let mut prediction_enabled = crate::theme::prompt_prediction_enabled(cx);
         let mut last_caret = None;
@@ -2756,6 +2759,7 @@ impl WorkbenchShell {
             overlay_restore_focus: None,
             right_files,
             table_lightbox,
+            diagram_lightbox,
             last_right_panel_visible,
             last_viewport_width: vw,
             resizing_right: false,

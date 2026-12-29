@@ -23,7 +23,9 @@ gpui-kit-assets = { version = "0.13.0", features = ["gpui-pre"] }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 latex-rust = { version = "4.0.2", features = ["png"] }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 ring = "0.17"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
