@@ -20,7 +20,7 @@ use workbench_core::model::{
 use crate::right_panel::{FilesSubTab, RightPanelRoute, RightPanelViewTab};
 use crate::right_panel::files::{
     CachedFilePreview, FileReveal, LibraryFilter, REMOTE_FILES_PERMISSION_DENIED_MESSAGE,
-    RightPanelFilesState,
+    RightPanelFilesState, library_thread_scope, normalize_media_asset_key,
 };
 
 use super::WorkbenchShell;
@@ -79,6 +79,16 @@ impl WorkbenchShell {
         if prev_root != next_root {
             self.right_files.reset_for_workspace_or_remote(next_root, cx);
         }
+        let next_thread_scope = library_thread_scope(&self.store);
+        self.right_files.library.update(cx, |lib, cx| {
+            if lib.last_thread_key.as_deref() != Some(next_thread_scope.as_str()) {
+                lib.last_thread_key = Some(next_thread_scope);
+                lib.html_detail_key = None;
+                lib.selected_asset_key = None;
+                lib.reset_media_probes();
+                cx.notify();
+            }
+        });
         if self.right_panel_tab == RightPanelViewTab::Files {
             if next_remote_scope.is_some() {
                 self.ensure_remote_files_root_loaded(cx);
@@ -281,11 +291,7 @@ impl WorkbenchShell {
         self.set_files_sub_tab(sub, window, cx);
         self.right_files.clear_preview();
         self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
-        let scope = self
-            .store
-            .active_display_thread()
-            .map(|t| t.id.clone())
-            .unwrap_or_else(|| "__draft__".to_string());
+        let scope = library_thread_scope(&self.store);
         self.library_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.right_files.library.update(cx, |lib, cx| {
@@ -294,6 +300,7 @@ impl WorkbenchShell {
             lib.query.clear();
             lib.html_detail_key = None;
             lib.selected_asset_key = Some(reveal.asset.key.clone());
+            lib.clear_media_probe_for_key(&reveal.asset.key);
             lib.scroll.set_offset(Default::default());
             cx.notify();
         });
@@ -323,6 +330,45 @@ impl WorkbenchShell {
         self.refresh_right_panel_files_tree(cx);
     }
 
+    /// Manually re-probes local disk-backed media assets and refreshes cached local media
+    /// thumbnails so recreated or newly generated files recover cleanly (`WO-165`).
+    pub fn refresh_right_panel_library_media(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_remote_composer_target() {
+            return;
+        }
+        self.right_files.library.update(cx, |lib, cx| {
+            lib.refresh_media_probes(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Clears `revealed_file` if it points to a media key just confirmed missing on disk (`WO-165`).
+    pub(crate) fn clear_revealed_file_if_key(&mut self, key: &str) {
+        if self
+            .right_files
+            .revealed_file
+            .as_ref()
+            .is_some_and(|file| file.asset.key == key)
+        {
+            self.right_files.revealed_file = None;
+        }
+    }
+
+    /// Marks a local disk-backed media key as missing in the right-panel Library, clearing any
+    /// matching `revealed_file` pin and notifying the UI (`WO-165`).
+    pub(crate) fn mark_library_media_key_missing(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.store.is_remote_composer_target() {
+            return;
+        }
+        self.right_files.library.update(cx, |lib, cx| {
+            lib.mark_media_key_missing(key, cx);
+            cx.notify();
+        });
+        self.clear_revealed_file_if_key(key);
+        cx.notify();
+    }
+
     /// Manually refreshes the workspace root and currently expanded directories (on-demand only,
     /// strictly zero background directory watchers).
     pub fn refresh_right_panel_files_tree(&mut self, cx: &mut Context<Self>) {
@@ -331,6 +377,9 @@ impl WorkbenchShell {
             cx.notify();
             return;
         };
+        self.right_files.library.update(cx, |lib, cx| {
+            lib.refresh_media_probes(cx);
+        });
         let target = self
             .right_files
             .revealed_file
@@ -714,10 +763,38 @@ impl WorkbenchShell {
                 }
                 self.right_files.preview = Some(cached);
                 self.right_files.preview_error = None;
+                if !self.store.is_remote_composer_target()
+                    && let Some(key) = normalize_media_asset_key(
+                        expected_path,
+                        (!expected_root.is_empty()).then_some(expected_root),
+                    )
+                {
+                    self.right_files.library.update(cx, |lib, cx| {
+                        if lib.missing_media_keys.remove(&key) {
+                            lib.checked_media_keys.insert(key);
+                            cx.notify();
+                        }
+                    });
+                }
             }
             Err(err) => {
                 self.right_files.preview = None;
                 self.right_files.pending_reveal_range = None;
+                if matches!(err, FileBrowseError::NotFound(_))
+                    && !self.store.is_remote_composer_target()
+                {
+                    let root_opt = (!expected_root.is_empty()).then_some(expected_root);
+                    let hidden_key = self.right_files.library.update(cx, |lib, cx| {
+                        let key = lib.record_preview_not_found(expected_path, root_opt, false, cx);
+                        if key.is_some() {
+                            cx.notify();
+                        }
+                        key
+                    });
+                    if let Some(hidden_key) = hidden_key {
+                        self.clear_revealed_file_if_key(&hidden_key);
+                    }
+                }
                 self.right_files.preview_error = Some(err.to_string());
             }
         }
