@@ -34,10 +34,11 @@ use workbench_core::model::files::{
     LocalFileLink, is_markdown_path, is_trusted_agy_artifact_path, resolve_workspace_path,
 };
 use workbench_core::model::{
-    DraftAnnotation, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind, ImageAttachment,
-    MAX_IMAGE_ATTACHMENT_BYTES, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, ThreadSummary, ToolPayload,
-    TranscriptItem, UnifiedDiffFile, WorkspaceDirListing, extract_markdown_artifact_path,
-    format_file_size_label, normalize_workspace_relative_path, sha256_hex,
+    DraftAnnotation, FileBrowseError, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind,
+    ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
+    ThreadSummary, ToolPayload, TranscriptItem, UnifiedDiffFile, WorkspaceDirListing,
+    extract_markdown_artifact_path, format_file_size_label, normalize_workspace_relative_path,
+    sha256_hex,
 };
 use workbench_core::theme::{SignalPriority, ToolCategory};
 
@@ -606,11 +607,214 @@ struct WorkspacePreview {
     relative_path: String,
 }
 
+/// Result of probing a workspace-relative media file on a background thread (`WO-165`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceMediaProbe {
+    Present(PathBuf),
+    Missing,
+    Indeterminate,
+}
+
+/// Outcome of probing a local disk-backed media asset on a background thread (`WO-165`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskMediaProbeOutcome {
+    Present,
+    Missing,
+    Indeterminate,
+}
+
+/// Target descriptor for non-blocking background existence probing of a local media asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MediaDiskProbeTarget {
+    Workspace(WorkspacePreview),
+    LocalAbsolute(PathBuf),
+}
+
 impl WorkspacePreview {
-    fn resolve_blocking(&self) -> Option<PathBuf> {
-        let (path, _) = resolve_workspace_path(&self.root, &self.relative_path, false).ok()?;
-        path.is_file().then_some(path)
+    fn probe_blocking(&self) -> WorkspaceMediaProbe {
+        match resolve_workspace_path(&self.root, &self.relative_path, false) {
+            Ok((path, _)) if path.is_file() => WorkspaceMediaProbe::Present(path),
+            Ok(_) => WorkspaceMediaProbe::Indeterminate,
+            Err(FileBrowseError::NotFound(_)) => {
+                let joined = self.root.join(&self.relative_path);
+                match std::fs::metadata(&joined) {
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        WorkspaceMediaProbe::Missing
+                    }
+                    _ => WorkspaceMediaProbe::Indeterminate,
+                }
+            }
+            Err(_) => WorkspaceMediaProbe::Indeterminate,
+        }
     }
+
+    fn resolve_blocking(&self) -> Option<PathBuf> {
+        match self.probe_blocking() {
+            WorkspaceMediaProbe::Present(path) => Some(path),
+            WorkspaceMediaProbe::Missing | WorkspaceMediaProbe::Indeterminate => None,
+        }
+    }
+}
+
+impl MediaDiskProbeTarget {
+    fn probe_blocking(&self) -> DiskMediaProbeOutcome {
+        match self {
+            Self::Workspace(preview) => match preview.probe_blocking() {
+                WorkspaceMediaProbe::Present(_) => DiskMediaProbeOutcome::Present,
+                WorkspaceMediaProbe::Missing => DiskMediaProbeOutcome::Missing,
+                WorkspaceMediaProbe::Indeterminate => DiskMediaProbeOutcome::Indeterminate,
+            },
+            Self::LocalAbsolute(path) => match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => DiskMediaProbeOutcome::Present,
+                Ok(_) => DiskMediaProbeOutcome::Indeterminate,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    DiskMediaProbeOutcome::Missing
+                }
+                Err(_) => DiskMediaProbeOutcome::Indeterminate,
+            },
+        }
+    }
+}
+
+fn is_unc_or_network_path(path: &Path) -> bool {
+    let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
+    let raw = cleaned.to_string_lossy();
+    raw.starts_with("//") || raw.starts_with(r"\\")
+}
+
+/// Returns `true` when `asset` is a local disk-backed media asset eligible for non-blocking disk
+/// existence probing and automatic hiding when missing (`WO-165`).
+///
+/// Safety boundaries:
+/// - Remote host sessions (`is_remote == true`) never probe or hide assets via local disk checks.
+/// - In-memory image attachments (`image_attachment.is_some()`) are never hidden by disk checks.
+/// - Non-media assets (`!asset.is_media()`) and unresolved paths are unaffected.
+pub fn is_local_disk_backed_media_asset(asset: &SessionAsset, is_remote: bool) -> bool {
+    !is_remote
+        && asset.is_media()
+        && asset.image_attachment.is_none()
+        && asset.resolved_path.is_some()
+}
+
+/// Filters out local disk-backed media assets confirmed missing on disk (`WO-165`).
+///
+/// Always preserves remote host assets, in-memory image attachments (`image_attachment.is_some()`),
+/// and non-media files.
+pub fn filter_existing_library_assets(
+    assets: Vec<SessionAsset>,
+    missing_media_keys: &BTreeSet<String>,
+    is_remote: bool,
+) -> Vec<SessionAsset> {
+    if is_remote || missing_media_keys.is_empty() {
+        return assets;
+    }
+    assets
+        .into_iter()
+        .filter(|asset| {
+            !(is_local_disk_backed_media_asset(asset, is_remote)
+                && missing_media_keys.contains(&asset.key))
+        })
+        .collect()
+}
+
+/// Normalizes a local path into a Library `SessionAsset::key` when it refers to a media file
+/// (`Image` / `Video` / `Audio`), returning `None` for non-media or unresolved paths (`WO-165`).
+pub(crate) fn normalize_media_asset_key(
+    raw_path: &str,
+    workspace_root: Option<&str>,
+) -> Option<String> {
+    let (key, display_path, resolved_path) =
+        normalize_asset_path_and_resolve(raw_path, workspace_root, false)?;
+    resolved_path?;
+    AssetKind::from_path(&display_path)
+        .is_media()
+        .then_some(key)
+}
+
+/// Computes a collision-free thread scope key distinguishing local vs remote sessions (`WO-165`).
+pub(crate) fn library_thread_scope(store: &workbench_core::model::WorkbenchStore) -> String {
+    if let Some(remote) = store.active_remote_thread.as_ref() {
+        return format!("remote:{}:{}", remote.host_id, remote.summary.thread_id);
+    }
+    if let Some(draft) = store.remote_new_thread_draft.as_ref() {
+        return format!("remote-draft:{}:{}", draft.host_id, draft.shared_workspace_id);
+    }
+    store
+        .active_display_thread()
+        .map(|t| format!("local:{}", t.id))
+        .unwrap_or_else(|| "local:__draft__".to_string())
+}
+
+fn media_disk_probe_target(
+    asset: &SessionAsset,
+    workspace_root: Option<&str>,
+    is_remote: bool,
+) -> Option<MediaDiskProbeTarget> {
+    if !is_local_disk_backed_media_asset(asset, is_remote) {
+        return None;
+    }
+    if let Some(preview) = asset.workspace_preview(workspace_root) {
+        return Some(MediaDiskProbeTarget::Workspace(preview));
+    }
+    let resolved = asset.resolved_path.as_ref()?;
+    if !is_absolute_asset_path(&asset.display_path)
+        || is_unc_or_network_path(resolved)
+        || resolved
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(MediaDiskProbeTarget::LocalAbsolute(resolved.clone()))
+}
+
+/// Plans non-blocking background existence probes for local disk-backed media assets (`WO-165`).
+/// Strictly skips remote sessions, in-memory attachments, non-media files, UNC/network paths,
+/// parent traversal paths, and keys already checked or currently in flight.
+fn plan_media_existence_probes(
+    assets: &[SessionAsset],
+    checked_keys: &BTreeSet<String>,
+    in_flight_keys: &BTreeSet<String>,
+    is_remote: bool,
+    workspace_root: Option<&str>,
+) -> Vec<(String, MediaDiskProbeTarget)> {
+    if is_remote {
+        return Vec::new();
+    }
+    let mut planned = Vec::new();
+    let mut seen = BTreeSet::new();
+    for asset in assets {
+        if checked_keys.contains(&asset.key)
+            || in_flight_keys.contains(&asset.key)
+            || !seen.insert(asset.key.clone())
+        {
+            continue;
+        }
+        if let Some(target) = media_disk_probe_target(asset, workspace_root, is_remote) {
+            planned.push((asset.key.clone(), target));
+        }
+    }
+    planned
+}
+
+/// Executes a batch of media disk existence probes on a background worker thread (`WO-165`).
+fn probe_media_disk_targets_blocking(
+    targets: Vec<(String, MediaDiskProbeTarget)>,
+) -> Vec<(String, DiskMediaProbeOutcome)> {
+    targets
+        .into_iter()
+        .map(|(key, target)| (key, target.probe_blocking()))
+        .collect()
 }
 
 /// A clicked file stays available even when it was outside the loaded transcript page.
@@ -1414,17 +1618,41 @@ enum FileAction {
     Play(WorkspacePreview),
 }
 
+enum FileActionError {
+    NotFound(String),
+    Other(String),
+}
+
 impl FileAction {
-    fn run_blocking(self) -> Result<(), String> {
+    fn run_blocking(self) -> Result<(), FileActionError> {
         match self {
-            Self::Open(path) => open_file_in_os(&path),
-            Self::Reveal(path) => reveal_file_in_os(&path),
-            Self::Play(preview) => {
-                let path = preview
-                    .resolve_blocking()
-                    .ok_or("无法预览工作区外或不存在的媒体文件")?;
-                open_file_in_os(&path)
-            }
+            Self::Open(path) => match std::fs::metadata(&path) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Err(FileActionError::NotFound(format!(
+                        "文件或目录不存在：{}",
+                        path.display()
+                    )))
+                }
+                _ => open_file_in_os(&path).map_err(FileActionError::Other),
+            },
+            Self::Reveal(path) => reveal_file_in_os(&path).map_err(FileActionError::Other),
+            Self::Play(preview) => match preview.probe_blocking() {
+                WorkspaceMediaProbe::Present(path) => {
+                    open_file_in_os(&path).map_err(FileActionError::Other)
+                }
+                WorkspaceMediaProbe::Missing => Err(FileActionError::NotFound(format!(
+                    "文件或目录不存在：{}",
+                    preview.relative_path
+                ))),
+                WorkspaceMediaProbe::Indeterminate => Err(FileActionError::Other(
+                    "无法预览工作区外或不存在的媒体文件".to_string(),
+                )),
+            },
         }
     }
 
@@ -1433,6 +1661,7 @@ impl FileAction {
         shell: &WorkbenchShell,
         success: Option<String>,
         preview_fallback: Option<String>,
+        missing_media_key: Option<String>,
         cx: &mut Context<WorkbenchShell>,
     ) {
         if shell.store().is_remote_composer_target() {
@@ -1460,7 +1689,19 @@ impl FileAction {
                             shell.show_toast(ToastTone::Success, message, cx);
                         }
                     }
-                    Err(err) => {
+                    Err(FileActionError::NotFound(err)) => {
+                        if let Some(key) = missing_media_key {
+                            shell.mark_library_media_key_missing(&key, cx);
+                            shell.show_toast(ToastTone::Error, err, cx);
+                        } else if let Some((relative, target)) = preview_fallback
+                            && shell.file_preview_target(cx) == target
+                        {
+                            shell.open_workspace_file_preview(relative, cx);
+                        } else {
+                            shell.show_toast(ToastTone::Error, err, cx);
+                        }
+                    }
+                    Err(FileActionError::Other(err)) => {
                         if let Some((relative, target)) = preview_fallback
                             && shell.file_preview_target(cx) == target
                         {
@@ -2159,6 +2400,63 @@ pub struct CachedThumbEntry {
     pub owns_gpu_asset: bool,
 }
 
+/// Pure in-memory session progress fingerprint used to revalidate missing media files whenever
+/// a tool completes, turn changes update, or a new reply finishes in the same thread (`WO-165`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryMediaProbeEpoch {
+    thread_scope: String,
+    workspace_root: Option<String>,
+    changes_revision: u64,
+    succeeded_tool_count: usize,
+    completed_assistant_count: usize,
+    transcript_len: usize,
+}
+
+fn build_library_media_probe_epoch(
+    store: &workbench_core::model::WorkbenchStore,
+    workspace_path: Option<&str>,
+    changes_revision: u64,
+    thread_scope: &str,
+) -> LibraryMediaProbeEpoch {
+    let (transcript_len, succeeded_tool_count, completed_assistant_count) = store
+        .active_display_thread()
+        .map(|thread| {
+            let mut succeeded_tools = 0usize;
+            let mut completed_assistants = 0usize;
+            for item in &thread.transcript {
+                match item {
+                    TranscriptItem::ToolCall(rec) if rec.status.is_succeeded() => {
+                        succeeded_tools += 1;
+                    }
+                    TranscriptItem::AssistantMessage {
+                        is_streaming: false,
+                        ..
+                    } => {
+                        completed_assistants += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (thread.transcript.len(), succeeded_tools, completed_assistants)
+        })
+        .unwrap_or((0, 0, 0));
+
+    LibraryMediaProbeEpoch {
+        thread_scope: thread_scope.to_string(),
+        workspace_root: workspace_path.map(str::to_string),
+        changes_revision,
+        succeeded_tool_count,
+        completed_assistant_count,
+        transcript_len,
+    }
+}
+
+enum ThumbLoadOutcome {
+    Present(Option<Arc<Image>>),
+    Missing,
+    Indeterminate,
+}
+
 /// Interactive state for the right panel `Library` + `上下文` views, owned as a GPUI `Entity`
 /// inside [`RightPanelFilesState`] so interactions and async snapshot loads work cleanly within
 /// `right_panel/{mod.rs, files.rs}`.
@@ -2171,9 +2469,15 @@ pub struct LibraryPanelState {
     pub scroll: gpui::ScrollHandle,
     pub html_detail_key: Option<String>,
     pub last_thread_key: Option<String>,
+    pub(crate) last_probe_epoch: Option<LibraryMediaProbeEpoch>,
     pub dismissed_context_keys: BTreeMap<String, BTreeSet<String>>,
     pub thumb_cache: BTreeMap<String, CachedThumbEntry>,
     pub in_flight_thumbs: BTreeSet<String>,
+    pub missing_media_keys: BTreeSet<String>,
+    pub checked_media_keys: BTreeSet<String>,
+    pub in_flight_media_probes: BTreeSet<String>,
+    pub probe_generation: u64,
+    pub thumb_generation: u64,
     pub active_html_captures: usize,
     pub tasks: BTreeMap<String, Task<()>>,
 }
@@ -2189,10 +2493,211 @@ impl LibraryPanelState {
         }
         self.thumb_cache.clear();
         self.in_flight_thumbs.clear();
+        self.missing_media_keys.clear();
+        self.checked_media_keys.clear();
+        self.in_flight_media_probes.clear();
+        self.last_probe_epoch = None;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.thumb_generation = self.thumb_generation.wrapping_add(1);
         self.active_html_captures = 0;
         self.tasks.clear();
         self.html_detail_key = None;
         self.selected_asset_key = None;
+    }
+
+    /// Resets per-session media probe state on thread/workspace/remote switches (`WO-165`).
+    pub fn reset_media_probes(&mut self) {
+        self.missing_media_keys.clear();
+        self.checked_media_keys.clear();
+        self.in_flight_media_probes.clear();
+        self.last_probe_epoch = None;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.tasks.retain(|k, _| !k.starts_with("probe:"));
+    }
+
+    /// Marks previously checked media keys stale for fresh background revalidation while keeping
+    /// current `missing_media_keys` until the new probe confirms presence (avoiding flicker for
+    /// still-missing files while recovering newly regenerated files, `WO-165`).
+    pub fn revalidate_media_probes(&mut self) {
+        self.checked_media_keys.clear();
+        self.in_flight_media_probes.clear();
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.tasks.retain(|k, _| !k.starts_with("probe:"));
+    }
+
+    /// Manually re-probes local media assets and refreshes cached local image thumbnails (`WO-165`).
+    pub fn refresh_media_probes(&mut self, cx: &mut App) {
+        self.revalidate_media_probes();
+        self.thumb_generation = self.thumb_generation.wrapping_add(1);
+        let media_thumb_keys: Vec<String> = self
+            .thumb_cache
+            .iter()
+            .filter_map(|(k, entry)| {
+                (entry.owns_gpu_asset
+                    && entry.html_skeleton.is_none()
+                    && AssetKind::from_path(k).is_media()
+                    && !self.tasks.contains_key(&format!("html:{k}")))
+                .then(|| k.clone())
+            })
+            .collect();
+        for key in media_thumb_keys {
+            if let Some(mut entry) = self.thumb_cache.remove(&key)
+                && let Some(img) = entry.image.take()
+            {
+                img.remove_asset(cx);
+            }
+            self.in_flight_thumbs.remove(&key);
+            self.tasks.remove(&format!("img:{key}"));
+        }
+        let in_flight_img_keys: Vec<String> = self
+            .in_flight_thumbs
+            .iter()
+            .filter(|k| self.tasks.contains_key(&format!("img:{k}")))
+            .cloned()
+            .collect();
+        for key in in_flight_img_keys {
+            self.in_flight_thumbs.remove(&key);
+            self.tasks.remove(&format!("img:{key}"));
+        }
+    }
+
+    /// Clears cached missing/checked state for a single key so clicking a fresh link re-probes it.
+    pub fn clear_media_probe_for_key(&mut self, key: &str) {
+        self.missing_media_keys.remove(key);
+        self.checked_media_keys.remove(key);
+        self.in_flight_media_probes.remove(key);
+    }
+
+    /// Pure state transition applying background media probe outcomes (`WO-165`).
+    fn apply_media_probe_outcomes_raw(
+        &mut self,
+        expected_generation: u64,
+        outcomes: &[(String, DiskMediaProbeOutcome)],
+    ) -> (bool, Vec<Arc<Image>>) {
+        if self.probe_generation != expected_generation {
+            return (false, Vec::new());
+        }
+        let mut changed = false;
+        let mut evicted_images = Vec::new();
+        for (key, outcome) in outcomes {
+            self.in_flight_media_probes.remove(key);
+            self.checked_media_keys.insert(key.clone());
+            match outcome {
+                DiskMediaProbeOutcome::Missing => {
+                    if self.missing_media_keys.insert(key.clone()) {
+                        changed = true;
+                    }
+                    if let Some(prev) = self.thumb_cache.remove(key) {
+                        if prev.owns_gpu_asset
+                            && let Some(old_img) = prev.image
+                        {
+                            evicted_images.push(old_img);
+                        }
+                        changed = true;
+                    }
+                    if self.selected_asset_key.as_deref() == Some(key.as_str()) {
+                        self.selected_asset_key = None;
+                        changed = true;
+                    }
+                }
+                DiskMediaProbeOutcome::Present => {
+                    if self.missing_media_keys.remove(key) {
+                        changed = true;
+                    }
+                    if self.thumb_cache.get(key).is_some_and(|e| e.failed)
+                        && let Some(prev) = self.thumb_cache.remove(key)
+                    {
+                        if prev.owns_gpu_asset
+                            && let Some(old_img) = prev.image
+                        {
+                            evicted_images.push(old_img);
+                        }
+                        changed = true;
+                    }
+                }
+                DiskMediaProbeOutcome::Indeterminate => {}
+            }
+        }
+        (changed, evicted_images)
+    }
+
+    /// Applies background media probe outcomes and releases any evicted GPU images (`WO-165`).
+    pub fn apply_media_probe_outcomes(
+        &mut self,
+        expected_generation: u64,
+        outcomes: &[(String, DiskMediaProbeOutcome)],
+        cx: &mut App,
+    ) -> bool {
+        let (changed, evicted) = self.apply_media_probe_outcomes_raw(expected_generation, outcomes);
+        for img in evicted {
+            img.remove_asset(cx);
+        }
+        changed
+    }
+
+    /// Marks one local disk-backed media key as missing and releases any cached GPU thumbnail.
+    pub fn mark_media_key_missing(&mut self, key: &str, cx: &mut App) -> bool {
+        self.checked_media_keys.insert(key.to_string());
+        self.in_flight_media_probes.remove(key);
+        let mut changed = self.missing_media_keys.insert(key.to_string());
+        if let Some(prev) = self.thumb_cache.remove(key) {
+            if prev.owns_gpu_asset
+                && let Some(old_img) = prev.image
+            {
+                old_img.remove_asset(cx);
+            }
+            changed = true;
+        }
+        if self.selected_asset_key.as_deref() == Some(key) {
+            self.selected_asset_key = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Pure state transition handling preview `NotFound` errors (`WO-165`).
+    /// Returns `(Some(hidden_key), evicted_gpu_images)` only for local disk-backed media paths.
+    fn record_preview_not_found_raw(
+        &mut self,
+        raw_path: &str,
+        workspace_root: Option<&str>,
+        is_remote: bool,
+    ) -> (Option<String>, Vec<Arc<Image>>) {
+        if is_remote {
+            return (None, Vec::new());
+        }
+        let Some(key) = normalize_media_asset_key(raw_path, workspace_root) else {
+            return (None, Vec::new());
+        };
+        self.checked_media_keys.insert(key.clone());
+        self.in_flight_media_probes.remove(&key);
+        self.missing_media_keys.insert(key.clone());
+        let mut evicted = Vec::new();
+        if let Some(prev) = self.thumb_cache.remove(&key)
+            && prev.owns_gpu_asset
+            && let Some(old_img) = prev.image
+        {
+            evicted.push(old_img);
+        }
+        if self.selected_asset_key.as_deref() == Some(key.as_str()) {
+            self.selected_asset_key = None;
+        }
+        (Some(key), evicted)
+    }
+
+    /// Fallback handler when opening/previewing a local media path triggers `FileBrowseError::NotFound`.
+    pub(crate) fn record_preview_not_found(
+        &mut self,
+        raw_path: &str,
+        workspace_root: Option<&str>,
+        is_remote: bool,
+        cx: &mut App,
+    ) -> Option<String> {
+        let (marked, evicted) = self.record_preview_not_found_raw(raw_path, workspace_root, is_remote);
+        for img in evicted {
+            img.remove_asset(cx);
+        }
+        marked
     }
 
     pub fn is_context_dismissed(&self, thread_scope: &str, item_key: &str) -> bool {
@@ -2208,10 +2713,86 @@ impl LibraryPanelState {
             .insert(item_key);
     }
 
+    fn schedule_media_existence_probes(
+        &mut self,
+        targets: Vec<(String, MediaDiskProbeTarget)>,
+        expected_root: Option<String>,
+        expected_thread: Option<String>,
+        shell: WeakEntity<WorkbenchShell>,
+        cx: &mut Context<Self>,
+    ) {
+        let batch: Vec<(String, MediaDiskProbeTarget)> = targets
+            .into_iter()
+            .filter(|(key, _)| {
+                !self.checked_media_keys.contains(key) && !self.in_flight_media_probes.contains(key)
+            })
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        for (key, _) in &batch {
+            self.in_flight_media_probes.insert(key.clone());
+        }
+        let expected_gen = self.probe_generation;
+        let task_seq = TMP_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let task_key = format!("probe:{expected_gen}:{task_seq}");
+        let task_key_cb = task_key.clone();
+        let task = cx.spawn(async move |weak, cx| {
+            let outcomes = cx
+                .background_executor()
+                .spawn(async move { probe_media_disk_targets_blocking(batch) })
+                .await;
+
+            let _ = shell.update(cx, |shell_this, cx| {
+                let scope_matches = !shell_this.store().is_remote_composer_target()
+                    && shell_this.eligible_local_files_root() == expected_root
+                    && shell_this
+                        .store()
+                        .active_display_thread()
+                        .map(|t| t.id.as_str())
+                        == expected_thread.as_deref();
+                let mut needs_shell_notify = false;
+                let mut missing_keys_to_clear: Vec<String> = Vec::new();
+                let _ = weak.update(cx, |this, cx| {
+                    this.tasks.remove(&task_key_cb);
+                    if this.probe_generation != expected_gen {
+                        return;
+                    }
+                    if !scope_matches {
+                        for (key, _) in &outcomes {
+                            this.in_flight_media_probes.remove(key);
+                        }
+                        return;
+                    }
+                    let changed = this.apply_media_probe_outcomes(expected_gen, &outcomes, cx);
+                    if changed {
+                        missing_keys_to_clear = outcomes
+                            .iter()
+                            .filter_map(|(k, out)| {
+                                (*out == DiskMediaProbeOutcome::Missing).then(|| k.clone())
+                            })
+                            .collect();
+                        needs_shell_notify = true;
+                        cx.notify();
+                    }
+                });
+                for key in missing_keys_to_clear {
+                    shell_this.clear_revealed_file_if_key(&key);
+                }
+                if needs_shell_notify {
+                    cx.notify();
+                }
+            });
+        });
+        self.tasks.insert(task_key, task);
+    }
+
     fn schedule_image_thumb_load(
         &mut self,
         asset_key: String,
         preview: WorkspacePreview,
+        expected_root: Option<String>,
+        expected_thread: Option<String>,
         shell: WeakEntity<WorkbenchShell>,
         cx: &mut Context<Self>,
     ) {
@@ -2219,40 +2800,97 @@ impl LibraryPanelState {
             return;
         }
         self.in_flight_thumbs.insert(asset_key.clone());
+        let expected_probe_gen = self.probe_generation;
+        let expected_thumb_gen = self.thumb_generation;
         let task_key = format!("img:{asset_key}");
         let key_cb = asset_key.clone();
         let task = cx.spawn(async move |weak, cx| {
-            let image = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let path = preview.resolve_blocking()?;
-                    load_preview_image_blocking(&path)
+                    match preview.probe_blocking() {
+                        WorkspaceMediaProbe::Present(path) => {
+                            ThumbLoadOutcome::Present(load_preview_image_blocking(&path))
+                        }
+                        WorkspaceMediaProbe::Missing => ThumbLoadOutcome::Missing,
+                        WorkspaceMediaProbe::Indeterminate => ThumbLoadOutcome::Indeterminate,
+                    }
                 })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
-                this.in_flight_thumbs.remove(&key_cb);
-                this.tasks.remove(&format!("img:{key_cb}"));
-                if let Some(prev) = this.thumb_cache.remove(&key_cb)
-                    && prev.owns_gpu_asset
-                    && let Some(old_img) = prev.image
-                {
-                    old_img.remove_asset(cx);
+            let _ = shell.update(cx, |shell_this, cx| {
+                let scope_matches = !shell_this.store().is_remote_composer_target()
+                    && shell_this.eligible_local_files_root() == expected_root
+                    && shell_this
+                        .store()
+                        .active_display_thread()
+                        .map(|t| t.id.as_str())
+                        == expected_thread.as_deref();
+                let mut clear_revealed_key: Option<String> = None;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.thumb_generation != expected_thumb_gen {
+                        return;
+                    }
+                    this.in_flight_thumbs.remove(&key_cb);
+                    this.tasks.remove(&format!("img:{key_cb}"));
+                    if !scope_matches {
+                        return;
+                    }
+                    match outcome {
+                        ThumbLoadOutcome::Missing => {
+                            if this.probe_generation == expected_probe_gen {
+                                this.mark_media_key_missing(&key_cb, cx);
+                                clear_revealed_key = Some(key_cb.clone());
+                            }
+                        }
+                        ThumbLoadOutcome::Present(image) => {
+                            this.checked_media_keys.insert(key_cb.clone());
+                            this.missing_media_keys.remove(&key_cb);
+                            if let Some(prev) = this.thumb_cache.remove(&key_cb)
+                                && prev.owns_gpu_asset
+                                && let Some(old_img) = prev.image
+                            {
+                                old_img.remove_asset(cx);
+                            }
+                            let failed = image.is_none();
+                            this.thumb_cache.insert(
+                                key_cb,
+                                CachedThumbEntry {
+                                    image,
+                                    html_skeleton: None,
+                                    cache_hit: false,
+                                    failed,
+                                    owns_gpu_asset: true,
+                                },
+                            );
+                        }
+                        ThumbLoadOutcome::Indeterminate => {
+                            this.checked_media_keys.insert(key_cb.clone());
+                            if let Some(prev) = this.thumb_cache.remove(&key_cb)
+                                && prev.owns_gpu_asset
+                                && let Some(old_img) = prev.image
+                            {
+                                old_img.remove_asset(cx);
+                            }
+                            this.thumb_cache.insert(
+                                key_cb,
+                                CachedThumbEntry {
+                                    image: None,
+                                    html_skeleton: None,
+                                    cache_hit: false,
+                                    failed: true,
+                                    owns_gpu_asset: true,
+                                },
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+                if let Some(key) = clear_revealed_key {
+                    shell_this.clear_revealed_file_if_key(&key);
                 }
-                let failed = image.is_none();
-                this.thumb_cache.insert(
-                    key_cb,
-                    CachedThumbEntry {
-                        image,
-                        html_skeleton: None,
-                        cache_hit: false,
-                        failed,
-                        owns_gpu_asset: true,
-                    },
-                );
                 cx.notify();
             });
-            let _ = shell.update(cx, |_, cx| cx.notify());
         });
         self.tasks.insert(task_key, task);
     }
@@ -2343,6 +2981,18 @@ enum LightboxSource {
     Attachment(PathBuf),
 }
 
+enum LightboxLoadOutcome {
+    Loaded(Option<Arc<Image>>),
+    MissingOnDisk,
+}
+
+struct LightboxMissingObserver {
+    asset_key: String,
+    expected_root: Option<String>,
+    expected_thread: Option<String>,
+    shell: WeakEntity<WorkbenchShell>,
+}
+
 /// Full-window darkroom lightbox for `Library` media assets (`PNG/JPG/WebP/GIF/SVG`).
 #[derive(Default)]
 pub struct LibraryLightbox {
@@ -2382,6 +3032,7 @@ impl LibraryLightbox {
             display_path,
             resolved_path.map(LightboxSource::Attachment),
             fallback_image,
+            None,
             window,
             cx,
         );
@@ -2395,12 +3046,14 @@ impl LibraryLightbox {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_path(
         &mut self,
         title: String,
         display_path: String,
         source: Option<LightboxSource>,
         fallback_image: Option<Arc<Image>>,
+        missing_observer: Option<LightboxMissingObserver>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2433,30 +3086,69 @@ impl LibraryLightbox {
             self.image = fallback_image;
             self.owns_image_asset = false;
             self.load_task = Some(cx.spawn(async move |weak, cx| {
-                let loaded = cx
+                let outcome = cx
                     .background_executor()
                     .spawn(async move {
-                        let path = match source {
-                            LightboxSource::Workspace(preview) => preview.resolve_blocking()?,
-                            LightboxSource::Attachment(path) => path,
-                        };
-                        load_preview_image_blocking(&path)
+                        match source {
+                            LightboxSource::Workspace(preview) => match preview.probe_blocking() {
+                                WorkspaceMediaProbe::Present(path) => {
+                                    LightboxLoadOutcome::Loaded(load_preview_image_blocking(&path))
+                                }
+                                WorkspaceMediaProbe::Missing => LightboxLoadOutcome::MissingOnDisk,
+                                WorkspaceMediaProbe::Indeterminate => {
+                                    LightboxLoadOutcome::Loaded(None)
+                                }
+                            },
+                            LightboxSource::Attachment(path) => {
+                                LightboxLoadOutcome::Loaded(load_preview_image_blocking(&path))
+                            }
+                        }
                     })
                     .await;
+                let mut mark_missing = false;
                 let _ = weak.update(cx, |view, cx| {
                     view.loading = false;
                     view.load_task = None;
-                    if let Some(img) = loaded {
-                        let prev_owned = view.owns_image_asset;
-                        if let Some(old) = view.image.replace(img)
-                            && prev_owned
-                        {
-                            old.remove_asset(cx);
+                    match outcome {
+                        LightboxLoadOutcome::Loaded(Some(img)) => {
+                            let prev_owned = view.owns_image_asset;
+                            if let Some(old) = view.image.replace(img)
+                                && prev_owned
+                            {
+                                old.remove_asset(cx);
+                            }
+                            view.owns_image_asset = true;
                         }
-                        view.owns_image_asset = true;
+                        LightboxLoadOutcome::Loaded(None) => {}
+                        LightboxLoadOutcome::MissingOnDisk => {
+                            if let Some(old) = view.image.take()
+                                && view.owns_image_asset
+                            {
+                                old.remove_asset(cx);
+                            }
+                            view.owns_image_asset = false;
+                            mark_missing = true;
+                        }
                     }
                     cx.notify();
                 });
+                if mark_missing
+                    && let Some(observer) = missing_observer
+                {
+                    let _ = observer.shell.update(cx, |shell, cx| {
+                        if shell.store().is_remote_composer_target()
+                            || shell.eligible_local_files_root() != observer.expected_root
+                            || shell
+                                .store()
+                                .active_display_thread()
+                                .map(|t| t.id.as_str())
+                                != observer.expected_thread.as_deref()
+                        {
+                            return;
+                        }
+                        shell.mark_library_media_key_missing(&observer.asset_key, cx);
+                    });
+                }
             }));
         } else {
             self.loading = false;
@@ -4108,11 +4800,13 @@ pub fn render_library_tab(
 ) -> impl IntoElement {
     let library_entity = props.files.library.clone();
     let lightbox_entity = props.files.lightbox.clone();
-    let thread_scope = props
-        .store
-        .active_display_thread()
-        .map(|t| t.id.clone())
-        .unwrap_or_else(|| "__draft__".to_string());
+    let thread_scope = library_thread_scope(props.store);
+    let probe_epoch = build_library_media_probe_epoch(
+        props.store,
+        props.workspace_path,
+        props.files.panel.changes_revision,
+        &thread_scope,
+    );
 
     // 1. If a read-only file preview is open (local or remote), render the full-height preview pane
     //    with `← 返回` navigation.
@@ -4156,16 +4850,16 @@ pub fn render_library_tab(
         }
     }
 
-    let mut all_assets = collect_session_assets(props.store, props.workspace_path);
+    let mut raw_assets = collect_session_assets(props.store, props.workspace_path);
     let revealed = props
         .files
         .revealed_file
         .as_ref()
         .filter(|_| !props.is_remote);
     if let Some(file) = revealed
-        && !all_assets.iter().any(|a| a.key == file.asset.key)
+        && !raw_assets.iter().any(|a| a.key == file.asset.key)
     {
-        all_assets.push(file.asset.clone());
+        raw_assets.push(file.asset.clone());
     }
 
     // Snapshot state from LibraryPanelState without mutating during render.
@@ -4177,6 +4871,12 @@ pub fn render_library_tab(
         scroll_handle,
         html_detail_key,
         last_thread_key,
+        last_probe_epoch,
+        missing_media_keys,
+        checked_media_keys,
+        in_flight_media_probes,
+        cached_thumb_keys,
+        in_flight_thumbs,
     ) = {
         let lib = library_entity.read(cx);
         (
@@ -4187,8 +4887,45 @@ pub fn render_library_tab(
             lib.scroll.clone(),
             lib.html_detail_key.clone(),
             lib.last_thread_key.clone(),
+            lib.last_probe_epoch.clone(),
+            lib.missing_media_keys.clone(),
+            lib.checked_media_keys.clone(),
+            lib.in_flight_media_probes.clone(),
+            lib.thumb_cache.keys().cloned().collect::<BTreeSet<String>>(),
+            lib.in_flight_thumbs.clone(),
         )
     };
+    let thread_changed = last_thread_key.as_deref() != Some(thread_scope.as_str());
+    let epoch_changed = !thread_changed && last_probe_epoch.as_ref() != Some(&probe_epoch);
+
+    let empty_keys = BTreeSet::new();
+    let effective_missing = if thread_changed || props.is_remote {
+        &empty_keys
+    } else {
+        &missing_media_keys
+    };
+    let effective_checked = if thread_changed || epoch_changed {
+        &empty_keys
+    } else {
+        &checked_media_keys
+    };
+    let effective_in_flight_probes = if thread_changed || epoch_changed {
+        &empty_keys
+    } else {
+        &in_flight_media_probes
+    };
+
+    // Plan non-blocking background disk existence probes on raw assets (before hiding
+    // `effective_missing` so revalidation after regeneration or manual refresh can recover them).
+    let probe_targets = plan_media_existence_probes(
+        &raw_assets,
+        effective_checked,
+        effective_in_flight_probes,
+        props.is_remote,
+        props.workspace_path,
+    );
+    let all_assets = filter_existing_library_assets(raw_assets, effective_missing, props.is_remote);
+
     // Exact 16:10 thumbnail height for the media grid derived from panel width.
     let inner_w = (props.panel_width - 32.0).max(240.0);
     let col_w = ((inner_w - 10.0) / 2.0).max(112.0);
@@ -4207,22 +4944,9 @@ pub fn render_library_tab(
         });
     }
 
-    // Reset thread-scoped inline HTML detail & selection when active thread changes.
-    if last_thread_key.as_deref() != Some(thread_scope.as_str()) {
-        let lib_for_defer = library_entity.clone();
-        let next_scope = thread_scope.clone();
-        cx.defer(move |cx| {
-            lib_for_defer.update(cx, |lib, cx| {
-                lib.last_thread_key = Some(next_scope);
-                lib.html_detail_key = None;
-                lib.selected_asset_key = None;
-                cx.notify();
-            });
-        });
-    }
-
     // 2. Inline HTML static-snapshot detail view (opened on-demand when clicking an HTML list row).
-    if let Some(ref detail_key) = html_detail_key
+    if !thread_changed
+        && let Some(ref detail_key) = html_detail_key
         && let Some(asset) = all_assets.iter().find(|a| &a.key == detail_key)
     {
         return render_html_detail_view(
@@ -4250,35 +4974,85 @@ pub fn render_library_tab(
     // Schedule lazy non-blocking thumbnail loads ONLY for visible media assets (max 24/batch).
     // Non-media files (code/docs/HTML/other) never trigger background thumbnail or snippet reads.
     // Remote sessions strictly skip ALL local disk reads including attachment thumbnails.
-    if !props.is_remote {
-        let lib_snap = library_entity.read(cx);
-        let cached_keys: BTreeSet<String> = lib_snap.thumb_cache.keys().cloned().collect();
-        let prefetch = plan_media_thumb_prefetch(
+    let thumb_prefetch = if !props.is_remote {
+        plan_media_thumb_prefetch(
             &layout.media_grid,
             visible_start,
-            &cached_keys,
-            &lib_snap.in_flight_thumbs,
+            &cached_thumb_keys,
+            &in_flight_thumbs,
             props.is_remote,
             props.workspace_path,
-        );
+        )
+    } else {
+        MediaThumbPrefetchPlan::default()
+    };
 
-        if !prefetch.local_images.is_empty() || !prefetch.attachments.is_empty() {
-            let lib_for_defer = library_entity.clone();
-            let shell_for_defer = props.shell.clone();
-            let root = props.workspace_path.map(str::to_owned);
-            let thread = props.store.active_display_thread().map(|t| t.id.clone());
-            cx.defer(move |cx| {
-                let _ = shell_for_defer.update(cx, |shell, cx| {
-                    if shell.store().is_remote_composer_target()
-                        || shell.eligible_local_files_root() != root
-                        || shell.store().active_display_thread().map(|t| t.id.as_str())
-                            != thread.as_deref()
+    let needs_defer = thread_changed
+        || epoch_changed
+        || !probe_targets.is_empty()
+        || !thumb_prefetch.local_images.is_empty()
+        || !thumb_prefetch.attachments.is_empty();
+    if needs_defer {
+        let lib_for_defer = library_entity.clone();
+        let shell_for_defer = props.shell.clone();
+        let expected_is_remote = props.is_remote;
+        let expected_root =
+            RightPanelFilesState::eligible_local_root(props.is_remote, props.workspace_path);
+        let expected_thread = props.store.active_display_thread().map(|t| t.id.clone());
+        let next_scope = thread_scope.clone();
+        let next_epoch = probe_epoch;
+        cx.defer(move |cx| {
+            let _ = shell_for_defer.update(cx, |shell, cx| {
+                let still_same_remote =
+                    shell.store().is_remote_composer_target() == expected_is_remote;
+                let still_same_thread = shell
+                    .store()
+                    .active_display_thread()
+                    .map(|t| t.id.as_str())
+                    == expected_thread.as_deref();
+                let still_same_root = if expected_is_remote {
+                    true
+                } else {
+                    shell.eligible_local_files_root() == expected_root
+                };
+                if !still_same_remote || !still_same_thread || !still_same_root {
+                    return;
+                }
+                let weak = cx.weak_entity();
+                let mut shell_notify = false;
+                lib_for_defer.update(cx, |lib, cx| {
+                    if thread_changed
+                        && lib.last_thread_key.as_deref() != Some(next_scope.as_str())
                     {
-                        return;
+                        lib.reset_media_probes();
+                        lib.last_thread_key = Some(next_scope);
+                        lib.last_probe_epoch = Some(next_epoch);
+                        lib.html_detail_key = None;
+                        lib.selected_asset_key = None;
+                        shell_notify = true;
+                    } else if epoch_changed && lib.last_probe_epoch.as_ref() != Some(&next_epoch) {
+                        lib.revalidate_media_probes();
+                        lib.last_probe_epoch = Some(next_epoch);
+                    } else if lib.last_probe_epoch.is_none() {
+                        lib.last_probe_epoch = Some(next_epoch);
                     }
-                    let weak = cx.weak_entity();
-                    lib_for_defer.update(cx, |lib, cx| {
-                        for (key, attachment) in prefetch.attachments {
+
+                    if !expected_is_remote {
+                        if !probe_targets.is_empty() {
+                            lib.schedule_media_existence_probes(
+                                probe_targets,
+                                expected_root.clone(),
+                                expected_thread.clone(),
+                                weak.clone(),
+                                cx,
+                            );
+                        }
+                        if !thumb_prefetch.attachments.is_empty()
+                            || !thumb_prefetch.local_images.is_empty()
+                        {
+                            shell_notify = true;
+                        }
+                        for (key, attachment) in thumb_prefetch.attachments {
                             let image = shell.ensure_thread_thumbnail(&attachment);
                             let ok = image.is_some();
                             lib.thumb_cache.insert(
@@ -4292,18 +5066,27 @@ pub fn render_library_tab(
                                 },
                             );
                         }
-                        for (key, preview) in prefetch.local_images {
-                            lib.schedule_image_thumb_load(key, preview, weak.clone(), cx);
+                        for (key, preview) in thumb_prefetch.local_images {
+                            lib.schedule_image_thumb_load(
+                                key,
+                                preview,
+                                expected_root.clone(),
+                                expected_thread.clone(),
+                                weak.clone(),
+                                cx,
+                            );
                         }
-                        cx.notify();
-                    });
+                    }
                     cx.notify();
                 });
+                if shell_notify {
+                    cx.notify();
+                }
             });
-        }
+        });
     }
 
-    // Sticky top header: `会话文件` + `shown / total` + inline search + 5 semantic filter chips.
+    // Sticky top header: `会话文件` + `shown / total` + manual refresh + inline search + 5 chips.
     let has_library_query = !query.trim().is_empty();
     let header_bar = div()
         .id("library-head")
@@ -4332,11 +5115,45 @@ pub fn render_library_tab(
                 )
                 .child(
                     div()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text_faint)
-                        .child(format!("{} / {}", total_shown, all_assets.len())),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_faint)
+                                .child(format!("{} / {}", total_shown, all_assets.len())),
+                        )
+                        .when(!props.is_remote, |row| {
+                            row.child(
+                                div()
+                                    .id("btn-library-refresh")
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("重新检测会话资源库中的本机媒体文件")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_right_panel_library_media(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(12.))
+                                            .text_color(theme.text_muted),
+                                    ),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -5200,6 +6017,8 @@ fn render_asset_quick_actions(
     let open_rel = asset
         .is_workspace_relative()
         .then(|| asset.display_path.clone());
+    let missing_media_key_open =
+        is_local_disk_backed_media_asset(asset, is_remote).then(|| asset.key.clone());
     let name_open = asset.name.clone();
     let name_reveal = asset.name.clone();
     let btn_w = if scope == "grid" { px(22.) } else { px(24.) };
@@ -5300,6 +6119,7 @@ fn render_asset_quick_actions(
                             this,
                             Some(format!("已调用系统应用打开 {name_open}")),
                             open_rel.clone(),
+                            missing_media_key_open.clone(),
                             cx,
                         );
                     } else if let Some(ref rel) = open_rel {
@@ -5348,6 +6168,7 @@ fn render_asset_quick_actions(
                             this,
                             Some(format!("已打开所在位置：{name_reveal}")),
                             None,
+                            None,
                             cx,
                         );
                     } else {
@@ -5395,12 +6216,24 @@ fn open_library_asset_preview(
     }
     match asset.kind {
         AssetKind::Image => {
-            let source = if let Some(attachment) = &asset.image_attachment {
-                shell_this
-                    .original_image_path(&attachment.rel_path)
-                    .map(LightboxSource::Attachment)
+            let (source, missing_observer) = if let Some(attachment) = &asset.image_attachment {
+                (
+                    shell_this
+                        .original_image_path(&attachment.rel_path)
+                        .map(LightboxSource::Attachment),
+                    None,
+                )
             } else {
-                preview.map(LightboxSource::Workspace)
+                let observer = preview.as_ref().map(|_| LightboxMissingObserver {
+                    asset_key: asset.key.clone(),
+                    expected_root: shell_this.eligible_local_files_root(),
+                    expected_thread: shell_this
+                        .store()
+                        .active_display_thread()
+                        .map(|t| t.id.clone()),
+                    shell: shell_weak.clone(),
+                });
+                (preview.map(LightboxSource::Workspace), observer)
             };
             lightbox_entity.update(cx, |lb, cx| {
                 lb.open_path(
@@ -5408,6 +6241,7 @@ fn open_library_asset_preview(
                     asset.display_path.clone(),
                     source,
                     cached_image,
+                    missing_observer,
                     window,
                     cx,
                 );
@@ -5416,10 +6250,13 @@ fn open_library_asset_preview(
         }
         AssetKind::Video | AssetKind::Audio => {
             if let Some(preview) = preview {
+                let missing_key =
+                    is_local_disk_backed_media_asset(asset, is_remote).then(|| asset.key.clone());
                 FileAction::Play(preview).schedule(
                     shell_this,
                     Some(format!("已调用系统应用打开 {}", asset.name)),
                     None,
+                    missing_key,
                     cx,
                 );
             }
@@ -5673,6 +6510,7 @@ fn render_html_detail_view(
                                                     this,
                                                     Some(format!("已在浏览器打开 {name_open}")),
                                                     None,
+                                                    None,
                                                     cx,
                                                 );
                                             }))
@@ -5706,6 +6544,7 @@ fn render_html_detail_view(
                                                 FileAction::Reveal(p.clone()).schedule(
                                                     this,
                                                     Some(format!("已打开所在位置：{name_reveal}")),
+                                                    None,
                                                     None,
                                                     cx,
                                                 );
@@ -5986,7 +6825,8 @@ fn render_file_preview_pane(
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        FileAction::Open(p.clone()).schedule(this, None, None, cx);
+                                        FileAction::Open(p.clone())
+                                            .schedule(this, None, None, None, cx);
                                     }))
                                     .child(
                                         svg()
@@ -6010,7 +6850,7 @@ fn render_file_preview_pane(
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         FileAction::Reveal(p.clone())
-                                            .schedule(this, None, None, cx);
+                                            .schedule(this, None, None, None, cx);
                                     }))
                                     .child(
                                         svg()
@@ -8319,5 +9159,537 @@ mod tests {
             build_reveal_command_spec(Path::new("C:/Work/a,b/report.html"), RevealPlatform::Windows);
         assert_eq!(bin, "explorer.exe");
         assert_eq!(args, vec![r"C:\Work\a,b"]);
+    }
+
+    fn make_wo165_temp_workspace(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "p4d-wo165-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        strip_windows_verbatim_prefix(dir.canonicalize().unwrap())
+    }
+
+    #[test]
+    fn wo165_local_missing_media_hidden_with_counts_sections_and_empty_state() {
+        let root = make_wo165_temp_workspace("missing-counts");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("docs/notes.md"), "# Notes\n").unwrap();
+
+        let mut store = WorkbenchStore::with_demo_data();
+        if let Some(thread) = store.active_thread_mut() {
+            thread.turn_changes.clear();
+            thread.archived_history_pages.clear();
+            thread.transcript = vec![
+                TranscriptItem::user(
+                    "u-wo165-1",
+                    "请检查 @src/main.rs 和 @docs/notes.md",
+                    "10:00",
+                ),
+                TranscriptItem::assistant(
+                    "a-wo165-1",
+                    "参考截图 `runs/diag039/00_privacy_popup.png` 与录屏 `runs/diag039/clip.mp4`",
+                    "10:01",
+                    false,
+                ),
+            ];
+        }
+
+        let raw_assets = collect_session_assets(&store, root.to_str());
+        assert_eq!(raw_assets.len(), 4);
+        assert!(
+            raw_assets
+                .iter()
+                .any(|a| a.display_path == "runs/diag039/00_privacy_popup.png")
+        );
+        assert!(
+            raw_assets
+                .iter()
+                .any(|a| a.display_path == "runs/diag039/clip.mp4")
+        );
+
+        let mut lib = LibraryPanelState::default();
+        lib.selected_asset_key = Some("runs/diag039/00_privacy_popup.png".to_string());
+
+        let targets = plan_media_existence_probes(
+            &raw_assets,
+            &lib.checked_media_keys,
+            &lib.in_flight_media_probes,
+            false,
+            root.to_str(),
+        );
+        let planned_keys: BTreeSet<String> = targets.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            planned_keys,
+            [
+                "runs/diag039/00_privacy_popup.png".to_string(),
+                "runs/diag039/clip.mp4".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            "only disk-backed local media assets should be probed, never non-media code/docs"
+        );
+
+        let outcomes = probe_media_disk_targets_blocking(targets);
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, out)| *out == DiskMediaProbeOutcome::Missing)
+        );
+        let (changed, evicted) = lib.apply_media_probe_outcomes_raw(lib.probe_generation, &outcomes);
+        assert!(changed);
+        assert!(evicted.is_empty());
+        assert_eq!(lib.selected_asset_key, None);
+        assert!(lib.missing_media_keys.contains("runs/diag039/00_privacy_popup.png"));
+        assert!(lib.missing_media_keys.contains("runs/diag039/clip.mp4"));
+
+        // Subsequent planning skips already-checked missing keys without respawning probes.
+        assert!(
+            plan_media_existence_probes(
+                &raw_assets,
+                &lib.checked_media_keys,
+                &lib.in_flight_media_probes,
+                false,
+                root.to_str(),
+            )
+            .is_empty()
+        );
+
+        // Hiding missing media updates counts, section headers, and Media filter empty state.
+        let visible = filter_existing_library_assets(raw_assets, &lib.missing_media_keys, false);
+        assert_eq!(visible.len(), 2);
+        let all_layout = partition_library_assets(&visible, LibraryFilter::All, "");
+        assert!(all_layout.media_grid.is_empty());
+        assert_eq!(all_layout.file_list.len(), 2);
+        assert_eq!(all_layout.total_len(), 2);
+        assert!(
+            !all_layout.show_section_headers,
+            "section headers must collapse once media section becomes empty"
+        );
+        let media_layout = partition_library_assets(&visible, LibraryFilter::Media, "");
+        assert!(media_layout.is_empty());
+        assert_eq!(media_layout.total_len(), 0);
+
+        // Media-only session transitions completely to empty state (`0 / 0`) when all media are missing.
+        let media_only = vec![
+            SessionAsset::referenced("runs/diag039/00_privacy_popup.png", root.to_str(), false)
+                .unwrap(),
+            SessionAsset::referenced("runs/diag039/clip.mp4", root.to_str(), false).unwrap(),
+        ];
+        let media_only_visible =
+            filter_existing_library_assets(media_only, &lib.missing_media_keys, false);
+        assert!(media_only_visible.is_empty());
+        assert!(partition_library_assets(&media_only_visible, LibraryFilter::All, "").is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo165_existing_local_media_and_memory_attachments_are_preserved() {
+        let root = make_wo165_temp_workspace("preserve-existing-and-mem");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("assets/present.png"), PNG_SIGNATURE).unwrap();
+        std::fs::write(root.join("media/present.mp4"), b"ftypmp42").unwrap();
+        std::fs::write(root.join("src/app.rs"), "pub fn ok() {}\n").unwrap();
+
+        let pasted_att = ImageAttachment {
+            id: "att-wo165".into(),
+            rel_path: "img-wo165-mem.png".into(),
+            file_name: Some("pasted.png".into()),
+            mime_type: "image/png".into(),
+            byte_len: 64,
+            sha256: "wo165sha".into(),
+            width: 16,
+            height: 16,
+        };
+
+        let mut store = WorkbenchStore::with_demo_data();
+        if let Some(thread) = store.active_thread_mut() {
+            thread.turn_changes.clear();
+            thread.archived_history_pages.clear();
+            thread.transcript = vec![
+                TranscriptItem::UserMessage {
+                    id: "u-wo165-mem".into(),
+                    content: "看看粘贴图和 @src/app.rs".into(),
+                    timestamp: "10:00".into(),
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    images: vec![pasted_att],
+                },
+                TranscriptItem::assistant(
+                    "a-wo165-mem",
+                    "有效截图 `assets/present.png`，有效视频 `media/present.mp4`，缺失截图 `runs/diag039/00_privacy_popup.png`",
+                    "10:01",
+                    false,
+                ),
+            ];
+        }
+
+        let raw_assets = collect_session_assets(&store, root.to_str());
+        let pasted_asset = raw_assets
+            .iter()
+            .find(|a| a.display_path == "attachments/pasted.png")
+            .expect("in-memory attachment must be collected");
+        assert!(pasted_asset.image_attachment.is_some());
+        assert!(!is_local_disk_backed_media_asset(pasted_asset, false));
+
+        let mut lib = LibraryPanelState::default();
+        let targets = plan_media_existence_probes(
+            &raw_assets,
+            &lib.checked_media_keys,
+            &lib.in_flight_media_probes,
+            false,
+            root.to_str(),
+        );
+        assert!(
+            !targets.iter().any(|(k, _)| k == "attachments/pasted.png"),
+            "in-memory image attachment must never be probed against workspace disk"
+        );
+        assert_eq!(targets.len(), 3);
+
+        let outcomes = probe_media_disk_targets_blocking(targets);
+        let outcome_map: BTreeMap<String, DiskMediaProbeOutcome> = outcomes.iter().cloned().collect();
+        assert_eq!(
+            outcome_map.get("assets/present.png"),
+            Some(&DiskMediaProbeOutcome::Present)
+        );
+        assert_eq!(
+            outcome_map.get("media/present.mp4"),
+            Some(&DiskMediaProbeOutcome::Present)
+        );
+        assert_eq!(
+            outcome_map.get("runs/diag039/00_privacy_popup.png"),
+            Some(&DiskMediaProbeOutcome::Missing)
+        );
+
+        let _ = lib.apply_media_probe_outcomes_raw(lib.probe_generation, &outcomes);
+        // Even if the attachment key were somehow injected into `missing_media_keys`, the safety
+        // guard must still preserve every `image_attachment.is_some()` asset.
+        lib.missing_media_keys
+            .insert("attachments/pasted.png".to_string());
+
+        let visible = filter_existing_library_assets(raw_assets, &lib.missing_media_keys, false);
+        assert_eq!(visible.len(), 4);
+        assert!(
+            !visible
+                .iter()
+                .any(|a| a.display_path == "runs/diag039/00_privacy_popup.png")
+        );
+        assert!(visible.iter().any(|a| a.display_path == "assets/present.png"));
+        assert!(visible.iter().any(|a| a.display_path == "media/present.mp4"));
+        assert!(
+            visible
+                .iter()
+                .any(|a| a.display_path == "attachments/pasted.png")
+        );
+
+        let layout = partition_library_assets(&visible, LibraryFilter::All, "");
+        assert_eq!(layout.media_grid.len(), 3);
+        assert_eq!(layout.file_list.len(), 1);
+        assert!(layout.show_section_headers);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo165_preview_not_found_triggers_media_hide_and_skips_non_media_and_remote() {
+        use workbench_core::model::{DEFAULT_MAX_FILE_PREVIEW_BYTES, read_workspace_file_preview};
+
+        let root = make_wo165_temp_workspace("preview-not-found");
+        let err = read_workspace_file_preview(
+            &root,
+            "runs/diag039/00_privacy_popup.png",
+            DEFAULT_MAX_FILE_PREVIEW_BYTES,
+        )
+        .expect_err("missing media file must return NotFound");
+        assert!(matches!(err, FileBrowseError::NotFound(_)));
+        assert!(err.to_string().contains("文件或目录不存在"));
+
+        let assets = vec![
+            SessionAsset::referenced("runs/diag039/00_privacy_popup.png", root.to_str(), false)
+                .unwrap(),
+            SessionAsset::referenced("docs/missing.md", root.to_str(), false).unwrap(),
+        ];
+
+        let mut lib = LibraryPanelState::default();
+        lib.selected_asset_key = Some("runs/diag039/00_privacy_popup.png".to_string());
+
+        // Non-media NotFound must NOT be added to `missing_media_keys`.
+        let (non_media_marked, _) =
+            lib.record_preview_not_found_raw("docs/missing.md", root.to_str(), false);
+        assert_eq!(non_media_marked, None);
+        assert!(lib.missing_media_keys.is_empty());
+
+        // Remote session NotFound must NEVER touch local `missing_media_keys`.
+        let (remote_marked, _) = lib.record_preview_not_found_raw(
+            "runs/diag039/00_privacy_popup.png",
+            root.to_str(),
+            true,
+        );
+        assert_eq!(remote_marked, None);
+        assert!(lib.missing_media_keys.is_empty());
+
+        // Local media NotFound (even with mixed case / backslashes) immediately marks & hides it.
+        let (marked, _) = lib.record_preview_not_found_raw(
+            r"Runs\Diag039\00_Privacy_Popup.PNG",
+            root.to_str(),
+            false,
+        );
+        assert_eq!(marked.as_deref(), Some("runs/diag039/00_privacy_popup.png"));
+        assert_eq!(lib.selected_asset_key, None);
+        assert!(lib.missing_media_keys.contains("runs/diag039/00_privacy_popup.png"));
+        assert!(lib.checked_media_keys.contains("runs/diag039/00_privacy_popup.png"));
+
+        let visible = filter_existing_library_assets(assets, &lib.missing_media_keys, false);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].display_path, "docs/missing.md");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo165_remote_host_media_never_probed_or_hidden_by_local_disk() {
+        use workbench_core::model::{
+            ActiveRemoteThreadState, HarnessKind, ThreadRunState, TranscriptPage,
+        };
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let local_empty_root = make_wo165_temp_workspace("remote-guard");
+        let mut store = WorkbenchStore::with_demo_data();
+        let local_tid = store.active_thread_id.clone().expect("local active thread");
+        let local_scope = library_thread_scope(&store);
+
+        let mut remote_state = ActiveRemoteThreadState::from_opened(
+            "peer-remote-1".into(),
+            "Remote Mac".into(),
+            RemoteThreadSummary {
+                host_id: "peer-remote-1".into(),
+                shared_workspace_id: "sw-1".into(),
+                thread_id: local_tid.clone(),
+                title: "Remote Session".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 0,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+            },
+            TranscriptPage {
+                thread_id: local_tid,
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                has_newer: false,
+                payload_blobs: Vec::new(),
+            },
+            1,
+        );
+        remote_state.thread.transcript = vec![TranscriptItem::assistant(
+            "remote-a-1",
+            "远端截图 `runs/diag039/00_privacy_popup.png`、视频 `clips/demo.mp4` 和源码 `src/lib.rs`",
+            "10:05",
+            false,
+        )];
+        store.active_remote_thread = Some(remote_state);
+
+        assert!(store.is_remote_composer_target());
+        assert_ne!(
+            local_scope,
+            library_thread_scope(&store),
+            "remote and local sessions with identical thread_id must produce distinct scopes"
+        );
+
+        let assets = collect_session_assets(&store, local_empty_root.to_str());
+        assert!(assets.iter().any(|a| {
+            a.display_path == "runs/diag039/00_privacy_popup.png" && a.resolved_path.is_none()
+        }));
+        assert!(assets.iter().any(|a| {
+            a.display_path == "clips/demo.mp4" && a.resolved_path.is_none()
+        }));
+
+        // Remote session MUST NEVER schedule local disk existence probes.
+        let targets = plan_media_existence_probes(
+            &assets,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            true,
+            local_empty_root.to_str(),
+        );
+        assert!(targets.is_empty());
+        assert!(
+            assets
+                .iter()
+                .all(|a| !is_local_disk_backed_media_asset(a, true))
+        );
+
+        // Even if `missing_media_keys` contains the same relative keys, remote assets are kept.
+        let stale_local_missing: BTreeSet<String> = [
+            "runs/diag039/00_privacy_popup.png".to_string(),
+            "clips/demo.mp4".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let visible = filter_existing_library_assets(assets, &stale_local_missing, true);
+        let layout = partition_library_assets(&visible, LibraryFilter::All, "");
+        assert_eq!(layout.media_grid.len(), 2);
+        assert_eq!(layout.file_list.len(), 1);
+        assert!(layout.show_section_headers);
+
+        let _ = std::fs::remove_dir_all(&local_empty_root);
+    }
+
+    #[test]
+    fn wo165_refresh_regeneration_thread_switch_recover_media_and_skip_unc() {
+        use gpui::AssetSource as _;
+
+        // Refresh button icon must remain in the embedded SVG allowlist.
+        assert!(
+            crate::WorkbenchIcons
+                .load(IconName::RotateCcw.path().as_ref())
+                .expect("load RotateCcw")
+                .is_some()
+        );
+
+        let root = make_wo165_temp_workspace("recover-and-unc");
+        let missing_rel = "runs/diag039/00_privacy_popup.png";
+        let assets = vec![
+            SessionAsset::referenced(missing_rel, root.to_str(), false).unwrap(),
+            SessionAsset::referenced("//server/share/remote_unc.png", root.to_str(), false)
+                .unwrap(),
+            SessionAsset::referenced("../outside_escape.png", root.to_str(), false).unwrap(),
+        ];
+
+        // UNC and parent-traversal media paths must never be scheduled for local disk probing.
+        let mut lib = LibraryPanelState::default();
+        let first_targets = plan_media_existence_probes(
+            &assets,
+            &lib.checked_media_keys,
+            &lib.in_flight_media_probes,
+            false,
+            root.to_str(),
+        );
+        assert_eq!(first_targets.len(), 1);
+        assert_eq!(first_targets[0].0, missing_rel);
+
+        let first_gen = lib.probe_generation;
+        let first_outcomes = probe_media_disk_targets_blocking(first_targets);
+        let (changed, _) = lib.apply_media_probe_outcomes_raw(first_gen, &first_outcomes);
+        assert!(changed);
+        assert!(lib.missing_media_keys.contains(missing_rel));
+        assert!(
+            !filter_existing_library_assets(assets.clone(), &lib.missing_media_keys, false)
+                .iter()
+                .any(|a| a.display_path == missing_rel)
+        );
+
+        // Recreate the media file on disk and trigger revalidation (same-thread regeneration / refresh).
+        let disk_file = root.join(missing_rel);
+        std::fs::create_dir_all(disk_file.parent().unwrap()).unwrap();
+        std::fs::write(&disk_file, PNG_SIGNATURE).unwrap();
+
+        lib.revalidate_media_probes();
+        assert!(lib.checked_media_keys.is_empty());
+        assert_ne!(lib.probe_generation, first_gen);
+        // Existing `missing_media_keys` stays intact until fresh probe confirms presence (no flicker).
+        assert!(lib.missing_media_keys.contains(missing_rel));
+
+        // Stale outcome from the older generation must be rejected.
+        let (stale_changed, _) = lib.apply_media_probe_outcomes_raw(
+            first_gen,
+            &[(missing_rel.to_string(), DiskMediaProbeOutcome::Missing)],
+        );
+        assert!(!stale_changed);
+
+        // Fresh probe detects the regenerated file and restores it automatically.
+        let retry_targets = plan_media_existence_probes(
+            &assets,
+            &lib.checked_media_keys,
+            &lib.in_flight_media_probes,
+            false,
+            root.to_str(),
+        );
+        assert_eq!(retry_targets.len(), 1);
+        let retry_outcomes = probe_media_disk_targets_blocking(retry_targets);
+        assert_eq!(
+            retry_outcomes,
+            vec![(missing_rel.to_string(), DiskMediaProbeOutcome::Present)]
+        );
+        let (recovered, _) = lib.apply_media_probe_outcomes_raw(lib.probe_generation, &retry_outcomes);
+        assert!(recovered);
+        assert!(!lib.missing_media_keys.contains(missing_rel));
+        assert!(
+            filter_existing_library_assets(assets.clone(), &lib.missing_media_keys, false)
+                .iter()
+                .any(|a| a.display_path == missing_rel)
+        );
+
+        // Switching sessions (`reset_media_probes`) clears all missing/checked state immediately.
+        lib.missing_media_keys.insert(missing_rel.to_string());
+        lib.checked_media_keys.insert(missing_rel.to_string());
+        lib.reset_media_probes();
+        assert!(lib.missing_media_keys.is_empty());
+        assert!(lib.checked_media_keys.is_empty());
+        assert!(lib.last_probe_epoch.is_none());
+
+        // Probe epoch ignores streaming deltas and advances when a tool succeeds.
+        let mut store = WorkbenchStore::with_demo_data();
+        if let Some(thread) = store.active_thread_mut() {
+            thread.transcript = vec![
+                TranscriptItem::ToolCall(ToolCallRecord {
+                    id: "t-run".into(),
+                    category: ToolCategory::Exec,
+                    tool_name: "run_command".into(),
+                    summary: "capture".into(),
+                    status: ToolStatus::Running,
+                    line_count: None,
+                    duration_ms: None,
+                    payload: ToolPayload::Text {
+                        detail: String::new(),
+                    },
+                    expanded: false,
+                }),
+                TranscriptItem::assistant("a-stream", "partial", "10:00", true),
+            ];
+        }
+        let scope = library_thread_scope(&store);
+        let epoch_streaming_1 = build_library_media_probe_epoch(&store, root.to_str(), 1, &scope);
+        if let Some(thread) = store.active_thread_mut()
+            && let Some(TranscriptItem::AssistantMessage { content, .. }) =
+                thread.transcript.get_mut(1)
+        {
+            content.push_str(" more tokens");
+        }
+        let epoch_streaming_2 = build_library_media_probe_epoch(&store, root.to_str(), 1, &scope);
+        assert_eq!(
+            epoch_streaming_1, epoch_streaming_2,
+            "streaming token deltas must not trigger redundant re-probes"
+        );
+        if let Some(thread) = store.active_thread_mut()
+            && let Some(TranscriptItem::ToolCall(rec)) = thread.transcript.get_mut(0)
+        {
+            rec.status = ToolStatus::Succeeded;
+        }
+        let epoch_tool_done = build_library_media_probe_epoch(&store, root.to_str(), 1, &scope);
+        assert_ne!(
+            epoch_streaming_2, epoch_tool_done,
+            "completed tool execution must advance probe epoch to recover regenerated media"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
