@@ -1,14 +1,15 @@
-//! Right-panel `Library` asset gallery (`WO-051` / `WO-017`) & `V3-17` read-only file preview:
+//! Right-panel `Library` asset gallery (`WO-051` / `WO-017` / `WO-179`) & `V3-17` read-only file preview:
 //! - Automatic session asset aggregation (generated/modified files, `@` mentions, read tools,
 //!   attached images, and generated HTML/report artifacts) with filter chips (`全部 / 已产生 /
 //!   已引用 / 媒体 / 文件`).
-//! - Semantic dual layout: previewable media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) render in a
-//!   2-column 16:10 thumbnail grid with async image decoding and full-window `LibraryLightbox`,
-//!   while external references and non-media files render in a compact, thumbnail-free
+//! - Semantic dual layout: previewable media & HTML assets (`PNG/JPG/WebP/GIF/SVG/HTML/音视频`,
+//!   including external local non-UNC absolute paths) render in a 2-column 16:10 thumbnail grid
+//!   with async image/HTML-snapshot decoding and full-window `LibraryLightbox`, while UNC/network
+//!   paths, parent-traversal paths, and non-media files render in a compact, thumbnail-free
 //!   single-column list without background thumbnail or snippet preloading.
-//! - On-demand zero-WebView HTML static snapshot cache keyed by `(path, mtime, len)` under system
-//!   cache `thumbs/<hash>.png` when the user opens an HTML detail preview, plus cross-platform
-//!   "直接打开文件" / "打开所在位置" actions.
+//! - Zero-WebView HTML static snapshot cache keyed by `(path, mtime, len)` under system cache
+//!   `thumbs/<hash>.png` with concurrency-throttled background capture and `HtmlSkeletonPreview`
+//!   mini-card fallback, plus cross-platform "直接打开文件" / "打开所在位置" actions.
 //! - Preserves `GitGroup`, `GitRow`, `GitSnapshot`, `CachedFilePreview`, and `RightPanelFilesState`
 //!   fields/methods for zero-breaking compatibility with `layout/*` and `thread/annotations.rs`.
 
@@ -382,9 +383,10 @@ impl AssetKind {
         }
     }
 
-    /// Returns `true` for media assets (`Image` / `Video` / `Audio`) rendered in the thumbnail grid.
+    /// Returns `true` for visual/media assets (`Image` / `Video` / `Audio` / `Html`) rendered in
+    /// the thumbnail grid and grouped under the「媒体」filter (`WO-179`).
     pub const fn is_media(self) -> bool {
-        matches!(self, Self::Image | Self::Video | Self::Audio)
+        matches!(self, Self::Image | Self::Video | Self::Audio | Self::Html)
     }
 
     /// Returns `true` when this asset kind supports async GPUI raster/SVG thumbnail decoding.
@@ -392,7 +394,12 @@ impl AssetKind {
         matches!(self, Self::Image)
     }
 
-    /// Semantic display mode: media assets use `Grid` + thumbnails, non-media files use `List`.
+    /// Returns `true` when this asset kind supports async headless HTML snapshot thumbnails (`WO-179`).
+    pub const fn supports_html_thumbnail(self) -> bool {
+        matches!(self, Self::Html)
+    }
+
+    /// Semantic display mode: media & HTML assets use `Grid` + thumbnails, other files use `List`.
     pub const fn view_mode(self) -> LibraryViewMode {
         if self.is_media() {
             LibraryViewMode::Grid
@@ -557,11 +564,27 @@ impl SessionAsset {
         self.kind.is_media() || self.image_attachment.is_some()
     }
 
+    fn is_unc_asset(&self) -> bool {
+        self.resolved_path
+            .as_deref()
+            .is_some_and(is_unc_or_network_path)
+            || is_unc_or_network_path(Path::new(&self.display_path))
+    }
+
+    fn has_parent_dir_escape(&self) -> bool {
+        !self.is_workspace_relative()
+            && self.resolved_path.as_deref().is_some_and(|p| {
+                p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            })
+    }
+
     pub fn view_mode(&self) -> LibraryViewMode {
         if self.image_attachment.is_some() {
             LibraryViewMode::Grid
-        } else if self.resolved_path.is_some() && is_absolute_asset_path(&self.display_path) {
-            // The compact row provides the path and explicit copy/open/reveal actions.
+        } else if self.is_unc_asset() || self.has_parent_dir_escape() {
+            // Keep UNC/network shares and parent-traversal paths in compact list rows so they
+            // never render as broken grid tiles or trigger background network/disk I/O (`WO-143` / `WO-179`).
             LibraryViewMode::List
         } else {
             self.kind.view_mode()
@@ -583,10 +606,40 @@ impl SessionAsset {
             && normalize_workspace_relative_path(Path::new(&self.display_path)).is_some()
     }
 
+    /// Returns a safe local disk target for workspace-relative assets or local non-UNC absolute
+    /// paths without parent-directory traversal (`WO-165` / `WO-179`).
+    /// Strictly returns `None` for remote sessions, in-memory image attachments, UNC/network
+    /// shares, and relative `..` escape paths.
+    fn local_disk_media_target(
+        &self,
+        workspace_root: Option<&str>,
+        is_remote: bool,
+    ) -> Option<MediaDiskProbeTarget> {
+        if is_remote || self.image_attachment.is_some() {
+            return None;
+        }
+        if let Some(preview) = self.workspace_preview(workspace_root) {
+            return Some(MediaDiskProbeTarget::Workspace(preview));
+        }
+        let resolved = self.resolved_path.as_ref()?;
+        if !is_absolute_asset_path(&self.display_path)
+            || is_unc_or_network_path(resolved)
+            || is_unc_or_network_path(Path::new(&self.display_path))
+            || resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(MediaDiskProbeTarget::LocalAbsolute(resolved.clone()))
+    }
+
     // Lexical eligibility only. Actual reads must check canonical paths in the worker.
     fn allows_inline_preview(&self) -> bool {
         self.image_attachment.is_some()
             || self.is_workspace_relative()
+            || (matches!(self.kind, AssetKind::Image | AssetKind::Html)
+                && self.local_disk_media_target(None, false).is_some())
             || (is_markdown_path(&self.display_path)
                 && self
                     .resolved_path
@@ -661,6 +714,7 @@ impl WorkspacePreview {
         }
     }
 
+    #[cfg(test)]
     fn resolve_blocking(&self) -> Option<PathBuf> {
         match self.probe_blocking() {
             WorkspaceMediaProbe::Present(path) => Some(path),
@@ -670,26 +724,46 @@ impl WorkspacePreview {
 }
 
 impl MediaDiskProbeTarget {
-    fn probe_blocking(&self) -> DiskMediaProbeOutcome {
+    fn probe_path_blocking(&self) -> WorkspaceMediaProbe {
         match self {
-            Self::Workspace(preview) => match preview.probe_blocking() {
-                WorkspaceMediaProbe::Present(_) => DiskMediaProbeOutcome::Present,
-                WorkspaceMediaProbe::Missing => DiskMediaProbeOutcome::Missing,
-                WorkspaceMediaProbe::Indeterminate => DiskMediaProbeOutcome::Indeterminate,
-            },
-            Self::LocalAbsolute(path) => match std::fs::metadata(path) {
-                Ok(meta) if meta.is_file() => DiskMediaProbeOutcome::Present,
-                Ok(_) => DiskMediaProbeOutcome::Indeterminate,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
+            Self::Workspace(preview) => preview.probe_blocking(),
+            Self::LocalAbsolute(path) => {
+                if is_unc_or_network_path(path)
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
                 {
-                    DiskMediaProbeOutcome::Missing
+                    return WorkspaceMediaProbe::Indeterminate;
                 }
-                Err(_) => DiskMediaProbeOutcome::Indeterminate,
-            },
+                match std::fs::metadata(path) {
+                    Ok(meta) if meta.is_file() => WorkspaceMediaProbe::Present(path.clone()),
+                    Ok(_) => WorkspaceMediaProbe::Indeterminate,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        WorkspaceMediaProbe::Missing
+                    }
+                    Err(_) => WorkspaceMediaProbe::Indeterminate,
+                }
+            }
+        }
+    }
+
+    fn probe_blocking(&self) -> DiskMediaProbeOutcome {
+        match self.probe_path_blocking() {
+            WorkspaceMediaProbe::Present(_) => DiskMediaProbeOutcome::Present,
+            WorkspaceMediaProbe::Missing => DiskMediaProbeOutcome::Missing,
+            WorkspaceMediaProbe::Indeterminate => DiskMediaProbeOutcome::Indeterminate,
+        }
+    }
+
+    fn display_disk_path(&self) -> PathBuf {
+        match self {
+            Self::Workspace(preview) => preview.root.join(&preview.relative_path),
+            Self::LocalAbsolute(path) => path.clone(),
         }
     }
 }
@@ -771,19 +845,7 @@ fn media_disk_probe_target(
     if !is_local_disk_backed_media_asset(asset, is_remote) {
         return None;
     }
-    if let Some(preview) = asset.workspace_preview(workspace_root) {
-        return Some(MediaDiskProbeTarget::Workspace(preview));
-    }
-    let resolved = asset.resolved_path.as_ref()?;
-    if !is_absolute_asset_path(&asset.display_path)
-        || is_unc_or_network_path(resolved)
-        || resolved
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return None;
-    }
-    Some(MediaDiskProbeTarget::LocalAbsolute(resolved.clone()))
+    asset.local_disk_media_target(workspace_root, is_remote)
 }
 
 /// Plans non-blocking background existence probes for local disk-backed media assets (`WO-165`).
@@ -943,13 +1005,15 @@ pub fn partition_library_assets<'a>(
     }
 }
 
-/// Prefetch plan computed for the visible media viewport of the Library tab.
-/// Strictly queues only media image assets (`AssetKind::Image` / image attachments) and never
-/// triggers background thumbnail or text snippet reads for non-media files.
+/// Prefetch plan computed for the visible media viewport of the Library tab (`WO-017` / `WO-179`).
+/// Queues visible image attachments, local images (workspace-relative and safe non-UNC absolute
+/// paths), and concurrency-throttled local HTML snapshots; strictly skips UNC/network paths,
+/// parent-traversal escapes, non-media files, and all remote sessions.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MediaThumbPrefetchPlan {
     attachments: Vec<(String, ImageAttachment)>,
-    local_images: Vec<(String, WorkspacePreview)>,
+    local_images: Vec<(String, MediaDiskProbeTarget)>,
+    local_htmls: Vec<(String, MediaDiskProbeTarget)>,
 }
 
 fn plan_media_thumb_prefetch(
@@ -957,6 +1021,7 @@ fn plan_media_thumb_prefetch(
     visible_start: usize,
     cached_keys: &BTreeSet<String>,
     in_flight_keys: &BTreeSet<String>,
+    active_html_captures: usize,
     is_remote: bool,
     workspace_root: Option<&str>,
 ) -> MediaThumbPrefetchPlan {
@@ -964,9 +1029,15 @@ fn plan_media_thumb_prefetch(
     if is_remote {
         return plan;
     }
+    let mut remaining_html_slots =
+        MAX_CONCURRENT_HTML_CAPTURES.saturating_sub(active_html_captures);
+    let mut seen = BTreeSet::new();
     let window_start = visible_start.saturating_sub(2).min(media_grid.len());
     for asset in media_grid.iter().skip(window_start).take(24) {
-        if cached_keys.contains(&asset.key) || in_flight_keys.contains(&asset.key) {
+        if cached_keys.contains(&asset.key)
+            || in_flight_keys.contains(&asset.key)
+            || !seen.insert(asset.key.clone())
+        {
             continue;
         }
         if let Some(ref att) = asset.image_attachment {
@@ -974,9 +1045,17 @@ fn plan_media_thumb_prefetch(
             continue;
         }
         if asset.kind.supports_image_thumbnail()
-            && let Some(preview) = asset.workspace_preview(workspace_root)
+            && let Some(target) = asset.local_disk_media_target(workspace_root, is_remote)
         {
-            plan.local_images.push((asset.key.clone(), preview));
+            plan.local_images.push((asset.key.clone(), target));
+            continue;
+        }
+        if asset.kind.supports_html_thumbnail()
+            && remaining_html_slots > 0
+            && let Some(target) = asset.local_disk_media_target(workspace_root, is_remote)
+        {
+            plan.local_htmls.push((asset.key.clone(), target));
+            remaining_html_slots -= 1;
         }
     }
     plan
@@ -1384,22 +1463,57 @@ fn is_valid_png_bytes(bytes: &[u8]) -> bool {
     bytes.len() > PNG_SIGNATURE.len() && bytes.starts_with(PNG_SIGNATURE)
 }
 
+/// Reads up to 24 KiB of a local HTML file on a background thread and extracts its lightweight
+/// `HtmlSkeletonPreview` without loading huge HTML bundles entirely into memory (`WO-179`).
+fn read_html_skeleton_blocking(html_path: &Path) -> Option<HtmlSkeletonPreview> {
+    use std::io::Read as _;
+    if is_unc_or_network_path(html_path) {
+        return None;
+    }
+    let fallback_title = html_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("index.html");
+    let file = std::fs::File::open(html_path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_SNIPPET_READ_BYTES * 4) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    Some(parse_html_skeleton(&text, fallback_title))
+}
+
+/// Extracts the display title and up to 2 concise deduplicated structural preview lines for an
+/// HTML grid card's `HtmlSkeletonPreview` fallback stage when headless capture is unavailable (`WO-179`).
+fn html_skeleton_card_preview(skeleton: &HtmlSkeletonPreview) -> (String, Vec<String>) {
+    let title = skeleton.title.trim().to_string();
+    let mut lines: Vec<String> = Vec::new();
+    for item in skeleton.headings.iter().chain(skeleton.lines.iter()) {
+        let trimmed = item.trim();
+        if trimmed.is_empty()
+            || trimmed == title.as_str()
+            || lines.iter().any(|existing| existing.as_str() == trimmed)
+        {
+            continue;
+        }
+        lines.push(trimmed.to_string());
+        if lines.len() >= 2 {
+            break;
+        }
+    }
+    (title, lines)
+}
+
 /// Background-thread worker: checks disk cache `thumbs/<hash>.png` first (0ms hit), otherwise
 /// spawns low-priority headless Edge/Chromium to capture a `320×200` PNG and caches it atomically.
 fn load_or_capture_html_snapshot_blocking(
     html_path: &Path,
     force_refresh: bool,
 ) -> (Option<Vec<u8>>, bool, Option<HtmlSkeletonPreview>) {
-    let fallback_title = html_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("index.html");
-
-    let skeleton = std::fs::read(html_path).ok().map(|raw| {
-        let slice = &raw[..raw.len().min(MAX_SNIPPET_READ_BYTES * 4)];
-        let text = String::from_utf8_lossy(slice);
-        parse_html_skeleton(&text, fallback_title)
-    });
+    if is_unc_or_network_path(html_path) {
+        return (None, false, None);
+    }
+    let skeleton = read_html_skeleton_blocking(html_path);
 
     let Some((mtime_secs, mtime_nanos, len)) = file_cache_fingerprint(html_path) else {
         return (None, false, skeleton);
@@ -2462,9 +2576,9 @@ fn media_card_stage_height(thumb_h: f32, has_loaded_image: bool, is_loading: boo
     }
 }
 
-/// Returns the optional lightweight corner badge for a media thumbnail card (`WO-171`).
+/// Returns the optional lightweight corner badge for a media thumbnail card (`WO-171` / `WO-179`).
 /// Suppresses redundant `PNG`/`JPG`/`WEBP`/`GIF`/`SVG` badges on regular image files while
-/// keeping compact format tags for video, audio, or extensionless assets.
+/// keeping compact format tags for HTML, video, audio, or extensionless assets.
 pub fn media_thumbnail_corner_badge(asset: &SessionAsset) -> Option<String> {
     let ext = asset
         .resolved_path
@@ -2481,6 +2595,7 @@ pub fn media_thumbnail_corner_badge(asset: &SessionAsset) -> Option<String> {
         .map(|s| s.to_ascii_uppercase());
 
     match asset.kind {
+        AssetKind::Html => Some("HTML".to_string()),
         AssetKind::Video => Some(ext.unwrap_or_else(|| "VIDEO".to_string())),
         AssetKind::Audio => Some(ext.unwrap_or_else(|| "AUDIO".to_string())),
         AssetKind::Image => match ext {
@@ -2492,6 +2607,23 @@ pub fn media_thumbnail_corner_badge(asset: &SessionAsset) -> Option<String> {
             None => Some("FILE".to_string()),
         },
     }
+}
+
+/// Returns `true` when a media grid card should show the built-in lightbox preview action (`WO-179`).
+fn grid_card_supports_lightbox(asset: &SessionAsset) -> bool {
+    matches!(asset.kind, AssetKind::Image | AssetKind::Html) || asset.image_attachment.is_some()
+}
+
+/// Returns `true` when a media grid card has a loaded visual surface (decoded raster/SVG/HTML
+/// snapshot image or parsed HTML skeleton mini-card) so the stage retains full 16:10 height (`WO-179`).
+fn media_card_has_loaded_visual(
+    asset: &SessionAsset,
+    thumb_entry: Option<&CachedThumbEntry>,
+) -> bool {
+    grid_card_supports_lightbox(asset)
+        && thumb_entry.is_some_and(|e| {
+            e.image.is_some() || (asset.kind == AssetKind::Html && e.html_skeleton.is_some())
+        })
 }
 
 /// Pure in-memory session progress fingerprint used to revalidate missing media files whenever
@@ -2547,6 +2679,16 @@ fn build_library_media_probe_epoch(
 
 enum ThumbLoadOutcome {
     Present(Option<LoadedPreviewImage>),
+    Missing,
+    Indeterminate,
+}
+
+enum HtmlThumbLoadOutcome {
+    Present {
+        loaded: Option<LoadedPreviewImage>,
+        cache_hit: bool,
+        skeleton: Option<HtmlSkeletonPreview>,
+    },
     Missing,
     Indeterminate,
 }
@@ -2619,7 +2761,7 @@ impl LibraryPanelState {
         self.tasks.retain(|k, _| !k.starts_with("probe:"));
     }
 
-    /// Manually re-probes local media assets and refreshes cached local image thumbnails (`WO-165`).
+    /// Manually re-probes local media assets and refreshes cached local image & HTML thumbnails (`WO-165` / `WO-179`).
     pub fn refresh_media_probes(&mut self, cx: &mut App) {
         self.revalidate_media_probes();
         self.thumb_generation = self.thumb_generation.wrapping_add(1);
@@ -2627,11 +2769,7 @@ impl LibraryPanelState {
             .thumb_cache
             .iter()
             .filter_map(|(k, entry)| {
-                (entry.owns_gpu_asset
-                    && entry.html_skeleton.is_none()
-                    && AssetKind::from_path(k).is_media()
-                    && !self.tasks.contains_key(&format!("html:{k}")))
-                .then(|| k.clone())
+                (entry.owns_gpu_asset && AssetKind::from_path(k).is_media()).then(|| k.clone())
             })
             .collect();
         for key in media_thumb_keys {
@@ -2642,17 +2780,23 @@ impl LibraryPanelState {
             }
             self.in_flight_thumbs.remove(&key);
             self.tasks.remove(&format!("img:{key}"));
+            self.tasks.remove(&format!("html:{key}"));
         }
-        let in_flight_img_keys: Vec<String> = self
+        let in_flight_media_keys: Vec<String> = self
             .in_flight_thumbs
             .iter()
-            .filter(|k| self.tasks.contains_key(&format!("img:{k}")))
+            .filter(|k| {
+                self.tasks.contains_key(&format!("img:{k}"))
+                    || self.tasks.contains_key(&format!("html:{k}"))
+            })
             .cloned()
             .collect();
-        for key in in_flight_img_keys {
+        for key in in_flight_media_keys {
             self.in_flight_thumbs.remove(&key);
             self.tasks.remove(&format!("img:{key}"));
+            self.tasks.remove(&format!("html:{key}"));
         }
+        self.active_html_captures = 0;
     }
 
     /// Clears cached missing/checked state for a single key so clicking a fresh link re-probes it.
@@ -2884,7 +3028,7 @@ impl LibraryPanelState {
     fn schedule_image_thumb_load(
         &mut self,
         asset_key: String,
-        preview: WorkspacePreview,
+        target: MediaDiskProbeTarget,
         expected_root: Option<String>,
         expected_thread: Option<String>,
         shell: WeakEntity<WorkbenchShell>,
@@ -2902,7 +3046,7 @@ impl LibraryPanelState {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    match preview.probe_blocking() {
+                    match target.probe_path_blocking() {
                         WorkspaceMediaProbe::Present(path) => {
                             ThumbLoadOutcome::Present(load_preview_image_blocking(&path))
                         }
@@ -3001,11 +3145,14 @@ impl LibraryPanelState {
         self.tasks.insert(task_key, task);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn schedule_html_snapshot_load(
         &mut self,
         asset_key: String,
-        preview: WorkspacePreview,
+        target: MediaDiskProbeTarget,
         force_refresh: bool,
+        expected_root: Option<String>,
+        expected_thread: Option<String>,
         shell: WeakEntity<WorkbenchShell>,
         cx: &mut Context<Self>,
     ) {
@@ -3020,49 +3167,123 @@ impl LibraryPanelState {
         }
         self.in_flight_thumbs.insert(asset_key.clone());
         self.active_html_captures += 1;
+        let expected_probe_gen = self.probe_generation;
+        let expected_thumb_gen = self.thumb_generation;
         let task_key = format!("html:{asset_key}");
         let key_cb = asset_key.clone();
         let task = cx.spawn(async move |weak, cx| {
-            let result = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(path) = preview.resolve_blocking() else {
-                        return (None, false, None);
-                    };
-                    let (png_bytes, cache_hit, skeleton) =
-                        load_or_capture_html_snapshot_blocking(&path, force_refresh);
-                    let image = png_bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)));
-                    (image, cache_hit, skeleton)
+                    match target.probe_path_blocking() {
+                        WorkspaceMediaProbe::Present(path) => {
+                            let (png_bytes, cache_hit, skeleton) =
+                                load_or_capture_html_snapshot_blocking(&path, force_refresh);
+                            let loaded = png_bytes
+                                .and_then(|b| prepare_preview_image_bytes(ImageFormat::Png, b));
+                            HtmlThumbLoadOutcome::Present {
+                                loaded,
+                                cache_hit,
+                                skeleton,
+                            }
+                        }
+                        WorkspaceMediaProbe::Missing => HtmlThumbLoadOutcome::Missing,
+                        WorkspaceMediaProbe::Indeterminate => HtmlThumbLoadOutcome::Indeterminate,
+                    }
                 })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
-                this.in_flight_thumbs.remove(&key_cb);
-                this.active_html_captures = this.active_html_captures.saturating_sub(1);
-                this.tasks.remove(&format!("html:{key_cb}"));
-                let (image, cache_hit, skeleton) = result;
-                if let Some(prev) = this.thumb_cache.remove(&key_cb)
-                    && prev.owns_gpu_asset
-                    && let Some(old_img) = prev.image
-                {
-                    old_img.remove_asset(cx);
+            let _ = shell.update(cx, |shell_this, cx| {
+                let scope_matches = !shell_this.store().is_remote_composer_target()
+                    && shell_this.eligible_local_files_root() == expected_root
+                    && shell_this
+                        .store()
+                        .active_display_thread()
+                        .map(|t| t.id.as_str())
+                        == expected_thread.as_deref();
+                let mut clear_revealed_key: Option<String> = None;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.thumb_generation != expected_thumb_gen {
+                        return;
+                    }
+                    this.in_flight_thumbs.remove(&key_cb);
+                    this.active_html_captures = this.active_html_captures.saturating_sub(1);
+                    this.tasks.remove(&format!("html:{key_cb}"));
+                    if !scope_matches {
+                        cx.notify();
+                        return;
+                    }
+                    match outcome {
+                        HtmlThumbLoadOutcome::Missing => {
+                            if this.probe_generation == expected_probe_gen {
+                                this.mark_media_key_missing(&key_cb, cx);
+                                clear_revealed_key = Some(key_cb.clone());
+                            }
+                        }
+                        HtmlThumbLoadOutcome::Present {
+                            loaded,
+                            cache_hit,
+                            skeleton,
+                        } => {
+                            this.checked_media_keys.insert(key_cb.clone());
+                            this.missing_media_keys.remove(&key_cb);
+                            if let Some(prev) = this.thumb_cache.remove(&key_cb)
+                                && prev.owns_gpu_asset
+                                && let Some(old_img) = prev.image
+                            {
+                                old_img.remove_asset(cx);
+                            }
+                            let (image, natural_width, natural_height) = match loaded {
+                                Some(loaded) => (
+                                    Some(loaded.image),
+                                    loaded.natural_width,
+                                    loaded.natural_height,
+                                ),
+                                None => (None, None, None),
+                            };
+                            let failed = image.is_none();
+                            this.thumb_cache.insert(
+                                key_cb,
+                                CachedThumbEntry {
+                                    image,
+                                    natural_width,
+                                    natural_height,
+                                    html_skeleton: skeleton,
+                                    cache_hit,
+                                    failed,
+                                    owns_gpu_asset: true,
+                                },
+                            );
+                        }
+                        HtmlThumbLoadOutcome::Indeterminate => {
+                            this.checked_media_keys.insert(key_cb.clone());
+                            if let Some(prev) = this.thumb_cache.remove(&key_cb)
+                                && prev.owns_gpu_asset
+                                && let Some(old_img) = prev.image
+                            {
+                                old_img.remove_asset(cx);
+                            }
+                            this.thumb_cache.insert(
+                                key_cb,
+                                CachedThumbEntry {
+                                    image: None,
+                                    natural_width: None,
+                                    natural_height: None,
+                                    html_skeleton: None,
+                                    cache_hit: false,
+                                    failed: true,
+                                    owns_gpu_asset: true,
+                                },
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+                if let Some(key) = clear_revealed_key {
+                    shell_this.clear_revealed_file_if_key(&key);
                 }
-                let failed = image.is_none();
-                this.thumb_cache.insert(
-                    key_cb,
-                    CachedThumbEntry {
-                        image,
-                        natural_width: None,
-                        natural_height: None,
-                        html_skeleton: skeleton,
-                        cache_hit,
-                        failed,
-                        owns_gpu_asset: true,
-                    },
-                );
                 cx.notify();
             });
-            let _ = shell.update(cx, |_, cx| cx.notify());
         });
         self.tasks.insert(task_key, task);
     }
@@ -3282,6 +3503,9 @@ fn prepare_preview_image_bytes(fmt: ImageFormat, bytes: Vec<u8>) -> Option<Loade
 }
 
 fn load_preview_image_blocking(path: &Path) -> Option<LoadedPreviewImage> {
+    if is_unc_or_network_path(path) {
+        return None;
+    }
     let fmt = AssetKind::image_format_for_path(path)?;
     let max_bytes = if fmt == ImageFormat::Svg {
         MAX_SVG_PREVIEW_BYTES
@@ -3297,6 +3521,9 @@ fn load_preview_image_blocking(path: &Path) -> Option<LoadedPreviewImage> {
 }
 
 fn load_original_image_blocking(path: &Path) -> Option<Arc<Image>> {
+    if is_unc_or_network_path(path) {
+        return None;
+    }
     let fmt = AssetKind::image_format_for_path(path)?;
     let max_bytes = if fmt == ImageFormat::Svg {
         MAX_SVG_PREVIEW_BYTES
@@ -3312,13 +3539,19 @@ fn load_original_image_blocking(path: &Path) -> Option<Arc<Image>> {
 }
 
 // Only actual image attachments may use the application's private attachment store.
+// Local images & HTML snapshots accept workspace-relative or safe local non-UNC absolute paths.
 enum LightboxSource {
-    Workspace(WorkspacePreview),
+    LocalImage(MediaDiskProbeTarget),
+    HtmlSnapshot(MediaDiskProbeTarget),
     Attachment(PathBuf),
 }
 
 enum LightboxLoadOutcome {
-    Loaded(Option<Arc<Image>>),
+    LoadedImage(Option<Arc<Image>>),
+    LoadedHtml {
+        image: Option<Arc<Image>>,
+        skeleton: Option<HtmlSkeletonPreview>,
+    },
     MissingOnDisk,
 }
 
@@ -3329,7 +3562,7 @@ struct LightboxMissingObserver {
     shell: WeakEntity<WorkbenchShell>,
 }
 
-/// Full-window darkroom lightbox for `Library` media assets (`PNG/JPG/WebP/GIF/SVG`).
+/// Full-window darkroom lightbox for `Library` media & HTML assets (`PNG/JPG/WebP/GIF/SVG/HTML`).
 #[derive(Default)]
 pub struct LibraryLightbox {
     open: bool,
@@ -3338,6 +3571,7 @@ pub struct LibraryLightbox {
     display_path: String,
     resolved_path: Option<PathBuf>,
     image: Option<Arc<Image>>,
+    html_skeleton: Option<HtmlSkeletonPreview>,
     owns_image_asset: bool,
     loading: bool,
     zoom: usize,
@@ -3369,6 +3603,7 @@ impl LibraryLightbox {
             resolved_path.map(LightboxSource::Attachment),
             fallback_image,
             None,
+            None,
             window,
             cx,
         );
@@ -3389,6 +3624,7 @@ impl LibraryLightbox {
         display_path: String,
         source: Option<LightboxSource>,
         fallback_image: Option<Arc<Image>>,
+        fallback_skeleton: Option<HtmlSkeletonPreview>,
         missing_observer: Option<LightboxMissingObserver>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3399,13 +3635,16 @@ impl LibraryLightbox {
             old.remove_asset(cx);
         }
         self.image = None;
+        self.html_skeleton = fallback_skeleton;
         self.owns_image_asset = false;
         self.open = true;
         self.source_attachment_id = None;
         self.title = title;
         self.display_path = display_path;
         self.resolved_path = source.as_ref().map(|source| match source {
-            LightboxSource::Workspace(preview) => preview.root.join(&preview.relative_path),
+            LightboxSource::LocalImage(target) | LightboxSource::HtmlSnapshot(target) => {
+                target.display_disk_path()
+            }
             LightboxSource::Attachment(path) => path.clone(),
         });
         self.zoom = 0;
@@ -3426,18 +3665,45 @@ impl LibraryLightbox {
                     .background_executor()
                     .spawn(async move {
                         match source {
-                            LightboxSource::Workspace(preview) => match preview.probe_blocking() {
-                                WorkspaceMediaProbe::Present(path) => {
-                                    LightboxLoadOutcome::Loaded(load_original_image_blocking(&path))
+                            LightboxSource::LocalImage(target) => {
+                                match target.probe_path_blocking() {
+                                    WorkspaceMediaProbe::Present(path) => {
+                                        LightboxLoadOutcome::LoadedImage(
+                                            load_original_image_blocking(&path),
+                                        )
+                                    }
+                                    WorkspaceMediaProbe::Missing => {
+                                        LightboxLoadOutcome::MissingOnDisk
+                                    }
+                                    WorkspaceMediaProbe::Indeterminate => {
+                                        LightboxLoadOutcome::LoadedImage(None)
+                                    }
                                 }
-                                WorkspaceMediaProbe::Missing => LightboxLoadOutcome::MissingOnDisk,
-                                WorkspaceMediaProbe::Indeterminate => {
-                                    LightboxLoadOutcome::Loaded(None)
-                                }
-                            },
-                            LightboxSource::Attachment(path) => {
-                                LightboxLoadOutcome::Loaded(load_original_image_blocking(&path))
                             }
+                            LightboxSource::HtmlSnapshot(target) => {
+                                match target.probe_path_blocking() {
+                                    WorkspaceMediaProbe::Present(path) => {
+                                        let (png_bytes, _cache_hit, skeleton) =
+                                            load_or_capture_html_snapshot_blocking(&path, false);
+                                        let image = png_bytes.map(|b| {
+                                            Arc::new(Image::from_bytes(ImageFormat::Png, b))
+                                        });
+                                        LightboxLoadOutcome::LoadedHtml { image, skeleton }
+                                    }
+                                    WorkspaceMediaProbe::Missing => {
+                                        LightboxLoadOutcome::MissingOnDisk
+                                    }
+                                    WorkspaceMediaProbe::Indeterminate => {
+                                        LightboxLoadOutcome::LoadedHtml {
+                                            image: None,
+                                            skeleton: None,
+                                        }
+                                    }
+                                }
+                            }
+                            LightboxSource::Attachment(path) => LightboxLoadOutcome::LoadedImage(
+                                load_original_image_blocking(&path),
+                            ),
                         }
                     })
                     .await;
@@ -3446,7 +3712,7 @@ impl LibraryLightbox {
                     view.loading = false;
                     view.load_task = None;
                     match outcome {
-                        LightboxLoadOutcome::Loaded(Some(img)) => {
+                        LightboxLoadOutcome::LoadedImage(Some(img)) => {
                             let prev_owned = view.owns_image_asset;
                             if let Some(old) = view.image.replace(img)
                                 && prev_owned
@@ -3455,13 +3721,28 @@ impl LibraryLightbox {
                             }
                             view.owns_image_asset = true;
                         }
-                        LightboxLoadOutcome::Loaded(None) => {}
+                        LightboxLoadOutcome::LoadedImage(None) => {}
+                        LightboxLoadOutcome::LoadedHtml { image, skeleton } => {
+                            if let Some(sk) = skeleton {
+                                view.html_skeleton = Some(sk);
+                            }
+                            if let Some(img) = image {
+                                let prev_owned = view.owns_image_asset;
+                                if let Some(old) = view.image.replace(img)
+                                    && prev_owned
+                                {
+                                    old.remove_asset(cx);
+                                }
+                                view.owns_image_asset = true;
+                            }
+                        }
                         LightboxLoadOutcome::MissingOnDisk => {
                             if let Some(old) = view.image.take()
                                 && view.owns_image_asset
                             {
                                 old.remove_asset(cx);
                             }
+                            view.html_skeleton = None;
                             view.owns_image_asset = false;
                             mark_missing = true;
                         }
@@ -3502,6 +3783,7 @@ impl LibraryLightbox {
         self.loading = false;
         self.load_task = None;
         self.drag = None;
+        self.html_skeleton = None;
         if let Some(img) = self.image.take()
             && self.owns_image_asset
         {
@@ -3621,21 +3903,97 @@ impl Render for LibraryLightbox {
                 )
             })
             .when(self.image.is_none(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(vh / 2.))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .text_size(theme.fonts.ui_sm())
-                        .text_color(gpui::rgb(0xededef))
-                        .child(if self.loading {
-                            "正在异步解码原图…"
-                        } else {
-                            "图片文件缺失或暂不支持解码"
-                        }),
-                )
+                if let Some(sk) = self.html_skeleton.clone() {
+                    let card_w = (vw - 96.).clamp(280., 560.);
+                    let card_h = (vh - 180.).clamp(180., 420.);
+                    el.child(
+                        div()
+                            .id("library-lightbox-html-skeleton")
+                            .absolute()
+                            .left(px((vw - card_w) / 2.))
+                            .top(px((vh - card_h) / 2. + 24.))
+                            .w(px(card_w))
+                            .max_h(px(card_h))
+                            .rounded(px(12.))
+                            .bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .shadow(theme.sh_floating.clone())
+                            .p(px(18.))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Globe.path())
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .text_color(theme.brand),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(theme.fonts.ui_sm())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(sk.title),
+                                    ),
+                            )
+                            .children(sk.headings.into_iter().take(3).map(|h| {
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .truncate()
+                                    .child(h)
+                            }))
+                            .children(sk.lines.into_iter().take(6).map(|line| {
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(line)
+                            }))
+                            .child(
+                                div()
+                                    .pt(px(6.))
+                                    .border_t_1()
+                                    .border_color(theme.line)
+                                    .text_size(theme.fonts.micro_label())
+                                    .text_color(theme.text_faint)
+                                    .child(if self.loading {
+                                        "正在后台生成静态快照… 可点击右上角「直接打开」在浏览器查看完整页面"
+                                    } else {
+                                        "当前环境无可用无头浏览器快照，已展示 HTML 结构预览 · 点击右上角「直接打开」在浏览器查看"
+                                    }),
+                            ),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(vh / 2.))
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .text_size(theme.fonts.ui_sm())
+                            .text_color(gpui::rgb(0xededef))
+                            .child(if self.loading {
+                                "正在异步解码原图…"
+                            } else {
+                                "图片文件缺失或暂不支持解码"
+                            }),
+                    )
+                }
             })
             // Floating darkroom toolbar
             .child(
@@ -5158,11 +5516,12 @@ pub fn render_files_tab(
     render_no_workspace_state(theme).into_any_element()
 }
 
-/// Renders the `Library` tab (`WO-051` / `WO-017`):
-/// - Media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) always render in a 2-column 16:10 thumbnail
-///   grid with async decoding and full-window `LibraryLightbox` preview;
-/// - Non-media files (`代码 / 文档 / HTML / 其他`) always render in a compact, thumbnail-free
-///   single-column list without background thumbnail or text snippet preloading;
+/// Renders the `Library` tab (`WO-051` / `WO-017` / `WO-179`):
+/// - Media & HTML assets (`PNG/JPG/WebP/GIF/SVG/HTML/音视频`, including local non-UNC absolute
+///   paths) render in a 2-column 16:10 thumbnail grid with async decoding/snapshot capture and
+///   full-window `LibraryLightbox` preview;
+/// - Non-media files (`代码 / 文档 / 其他`) and UNC/parent-escape paths render in a compact,
+///   thumbnail-free single-column list without background thumbnail or text snippet preloading;
 /// - Filter chips (`全部 / 已产生 / 已引用 / 媒体 / 文件`) and inline search keep both sections
 ///   consistent and hide empty sections automatically.
 pub fn render_library_tab(
@@ -5249,6 +5608,7 @@ pub fn render_library_tab(
         in_flight_media_probes,
         cached_thumb_keys,
         in_flight_thumbs,
+        active_html_captures,
     ) = {
         let lib = library_entity.read(cx);
         (
@@ -5265,6 +5625,7 @@ pub fn render_library_tab(
             lib.in_flight_media_probes.clone(),
             lib.thumb_cache.keys().cloned().collect::<BTreeSet<String>>(),
             lib.in_flight_thumbs.clone(),
+            lib.active_html_captures,
         )
     };
     let thread_changed = last_thread_key.as_deref() != Some(thread_scope.as_str());
@@ -5343,8 +5704,9 @@ pub fn render_library_tab(
                 .map(|asset| file.with_metadata(asset))
         });
 
-    // Schedule lazy non-blocking thumbnail loads ONLY for visible media assets (max 24/batch).
-    // Non-media files (code/docs/HTML/other) never trigger background thumbnail or snippet reads.
+    // Schedule lazy non-blocking thumbnail loads ONLY for visible media/HTML assets (max 24/batch,
+    // with HTML snapshot concurrency capped at `MAX_CONCURRENT_HTML_CAPTURES`).
+    // Non-media files (code/docs/other) and UNC paths never trigger background thumbnail reads.
     // Remote sessions strictly skip ALL local disk reads including attachment thumbnails.
     let thumb_prefetch = if !props.is_remote {
         plan_media_thumb_prefetch(
@@ -5352,6 +5714,7 @@ pub fn render_library_tab(
             visible_start,
             &cached_thumb_keys,
             &in_flight_thumbs,
+            active_html_captures,
             props.is_remote,
             props.workspace_path,
         )
@@ -5363,6 +5726,7 @@ pub fn render_library_tab(
         || epoch_changed
         || !probe_targets.is_empty()
         || !thumb_prefetch.local_images.is_empty()
+        || !thumb_prefetch.local_htmls.is_empty()
         || !thumb_prefetch.attachments.is_empty();
     if needs_defer {
         let lib_for_defer = library_entity.clone();
@@ -5421,6 +5785,7 @@ pub fn render_library_tab(
                         }
                         if !thumb_prefetch.attachments.is_empty()
                             || !thumb_prefetch.local_images.is_empty()
+                            || !thumb_prefetch.local_htmls.is_empty()
                         {
                             shell_notify = true;
                         }
@@ -5442,10 +5807,21 @@ pub fn render_library_tab(
                                 },
                             );
                         }
-                        for (key, preview) in thumb_prefetch.local_images {
+                        for (key, target) in thumb_prefetch.local_images {
                             lib.schedule_image_thumb_load(
                                 key,
-                                preview,
+                                target,
+                                expected_root.clone(),
+                                expected_thread.clone(),
+                                weak.clone(),
+                                cx,
+                            );
+                        }
+                        for (key, target) in thumb_prefetch.local_htmls {
+                            lib.schedule_html_snapshot_load(
+                                key,
+                                target,
+                                false,
                                 expected_root.clone(),
                                 expected_thread.clone(),
                                 weak.clone(),
@@ -6059,9 +6435,10 @@ fn render_media_grid_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
-    let is_image_asset = asset.kind == AssetKind::Image || asset.image_attachment.is_some();
-    let has_loaded_image = is_image_asset && thumb_entry.and_then(|e| e.image.as_ref()).is_some();
-    let stage_h = media_card_stage_height(thumb_h, has_loaded_image, is_loading);
+    let has_loaded_visual = media_card_has_loaded_visual(asset, thumb_entry);
+    let is_loading_or_queued =
+        is_loading || (!is_remote && asset.kind == AssetKind::Html && thumb_entry.is_none());
+    let stage_h = media_card_stage_height(thumb_h, has_loaded_visual, is_loading_or_queued);
 
     let preview_surface = render_media_thumbnail_surface(
         theme,
@@ -6075,14 +6452,13 @@ fn render_media_grid_card(
 
     let card_asset = asset.clone();
     let card_lib = library_entity.clone();
-    let lightbox_action = (asset.kind == AssetKind::Image || asset.image_attachment.is_some())
-        .then(|| GridLightboxAction {
-            asset: asset.clone(),
-            cached_image: thumb_entry.and_then(|e| e.image.clone()),
-            library_entity: library_entity.clone(),
-            lightbox_entity: lightbox_entity.clone(),
-            shell,
-        });
+    let lightbox_action = grid_card_supports_lightbox(asset).then(|| GridLightboxAction {
+        asset: asset.clone(),
+        cached_image: thumb_entry.and_then(|e| e.image.clone()),
+        library_entity: library_entity.clone(),
+        lightbox_entity: lightbox_entity.clone(),
+        shell,
+    });
     let name_tooltip = asset.display_path.clone();
 
     div()
@@ -6385,7 +6761,7 @@ fn render_media_thumbnail_surface(
 ) -> gpui::AnyElement {
     let corner_badge = media_thumbnail_corner_badge(asset);
 
-    if (asset.kind == AssetKind::Image || asset.image_attachment.is_some())
+    if grid_card_supports_lightbox(asset)
         && let Some(image) = thumb_entry.and_then(|e| e.image.clone())
     {
         let (stage_bg, checker_color) = match theme.mode {
@@ -6442,6 +6818,107 @@ fn render_media_thumbnail_surface(
             .into_any_element();
     }
 
+    if asset.kind == AssetKind::Html
+        && let Some(skeleton) = thumb_entry.and_then(|e| e.html_skeleton.as_ref())
+    {
+        let (title, preview_lines) = html_skeleton_card_preview(skeleton);
+        let display_title = if title.is_empty() {
+            asset.name.clone()
+        } else {
+            title
+        };
+        let has_preview_lines = !preview_lines.is_empty();
+        return div()
+            .relative()
+            .size_full()
+            .bg(theme.inset)
+            .p(px(MEDIA_THUMB_STAGE_PADDING_PX))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(5.))
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.line)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(16.))
+                            .px(px(6.))
+                            .bg(theme.subtle_fill())
+                            .border_b_1()
+                            .border_color(theme.line)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                svg()
+                                    .path(IconName::Globe.path())
+                                    .size(px(10.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.brand),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme.fonts.engine_badge())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(display_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .px(px(6.))
+                            .py(px(5.))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .children(preview_lines.into_iter().enumerate().map(|(i, line)| {
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(theme.fonts.engine_badge())
+                                    .font_weight(if i == 0 {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if i == 0 {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_faint
+                                    })
+                                    .child(line)
+                            }))
+                            .when(!has_preview_lines, |body| {
+                                body.child(
+                                    div()
+                                        .text_size(theme.fonts.engine_badge())
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child("点击在浏览器打开"),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(corner_badge, |stage, badge| {
+                stage.child(render_corner_badge(theme, badge))
+            })
+            .into_any_element();
+    }
+
     let (placeholder_icon, placeholder_label) = match asset.kind {
         AssetKind::Image => {
             if is_loading {
@@ -6452,6 +6929,15 @@ fn render_media_thumbnail_surface(
                 (IconName::EyeOff, "无法预览")
             } else {
                 (IconName::Palette, "图片预览")
+            }
+        }
+        AssetKind::Html => {
+            if is_loading {
+                (IconName::Globe, "生成快照…")
+            } else if is_remote {
+                (IconName::Globe, "远端 HTML")
+            } else {
+                (IconName::Globe, "HTML 页面")
             }
         }
         AssetKind::Video => (IconName::Palette, "视频文件"),
@@ -6748,11 +7234,13 @@ fn open_library_asset_preview(
         return;
     }
 
-    let preview = asset.workspace_preview(shell_this.eligible_local_files_root().as_deref());
+    let local_root = shell_this.eligible_local_files_root();
+    let preview = asset.workspace_preview(local_root.as_deref());
     if !asset.allows_inline_preview() || (asset.is_workspace_relative() && preview.is_none()) {
         shell_this.show_toast(ToastTone::Info, "工作区外文件可通过右侧按钮定位或打开", cx);
         return;
     }
+    let local_target = asset.local_disk_media_target(local_root.as_deref(), false);
     match asset.kind {
         AssetKind::Image => {
             let (source, missing_observer) = if let Some(attachment) = &asset.image_attachment {
@@ -6763,16 +7251,16 @@ fn open_library_asset_preview(
                     None,
                 )
             } else {
-                let observer = preview.as_ref().map(|_| LightboxMissingObserver {
+                let observer = local_target.as_ref().map(|_| LightboxMissingObserver {
                     asset_key: asset.key.clone(),
-                    expected_root: shell_this.eligible_local_files_root(),
+                    expected_root: local_root.clone(),
                     expected_thread: shell_this
                         .store()
                         .active_display_thread()
                         .map(|t| t.id.clone()),
                     shell: shell_weak.clone(),
                 });
-                (preview.map(LightboxSource::Workspace), observer)
+                (local_target.map(LightboxSource::LocalImage), observer)
             };
             lightbox_entity.update(cx, |lb, cx| {
                 lb.open_path(
@@ -6780,6 +7268,7 @@ fn open_library_asset_preview(
                     asset.display_path.clone(),
                     source,
                     cached_image,
+                    None,
                     missing_observer,
                     window,
                     cx,
@@ -6801,12 +7290,35 @@ fn open_library_asset_preview(
             }
         }
         AssetKind::Html => {
-            let Some(preview) = preview else { return };
-            let key = asset.key.clone();
-            library_entity.update(cx, |lib, cx| {
-                lib.html_detail_key = Some(key.clone());
-                lib.schedule_html_snapshot_load(key, preview, false, shell_weak, cx);
-                cx.notify();
+            let Some(target) = local_target else {
+                shell_this.show_toast(ToastTone::Info, "工作区外文件可通过右侧按钮定位或打开", cx);
+                return;
+            };
+            let fallback_skeleton = library_entity
+                .read(cx)
+                .thumb_cache
+                .get(&asset.key)
+                .and_then(|e| e.html_skeleton.clone());
+            let observer = Some(LightboxMissingObserver {
+                asset_key: asset.key.clone(),
+                expected_root: local_root.clone(),
+                expected_thread: shell_this
+                    .store()
+                    .active_display_thread()
+                    .map(|t| t.id.clone()),
+                shell: shell_weak.clone(),
+            });
+            lightbox_entity.update(cx, |lb, cx| {
+                lb.open_path(
+                    asset.name.clone(),
+                    asset.display_path.clone(),
+                    Some(LightboxSource::HtmlSnapshot(target)),
+                    cached_image,
+                    fallback_skeleton,
+                    observer,
+                    window,
+                    cx,
+                );
             });
             cx.notify();
         }
@@ -6889,47 +7401,57 @@ fn render_html_detail_view(
                         }))
                         .child("← 返回文件库"),
                 )
-                .when(!is_remote && asset.is_workspace_relative(), |bar| {
-                    let sh = shell.clone();
-                    bar.child(
-                        div()
-                            .id("btn-html-detail-refresh")
-                            .h(px(26.))
-                            .px(px(8.))
-                            .rounded(theme.r_control)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_muted)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(preview) = refresh_asset
-                                    .workspace_preview(this.eligible_local_files_root().as_deref())
-                                else {
-                                    return;
-                                };
-                                lib_refresh.update(cx, |lib, cx| {
-                                    lib.schedule_html_snapshot_load(
-                                        refresh_asset.key.clone(),
-                                        preview,
-                                        true,
-                                        sh.clone(),
-                                        cx,
-                                    );
-                                });
-                                cx.notify();
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::RotateCcw.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child("重截快照"),
-                    )
-                }),
+                .when(
+                    !is_remote && !asset.is_unc_asset() && !asset.has_parent_dir_escape(),
+                    |bar| {
+                        let sh = shell.clone();
+                        bar.child(
+                            div()
+                                .id("btn-html-detail-refresh")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let expected_root = this.eligible_local_files_root();
+                                    let Some(target) = refresh_asset
+                                        .local_disk_media_target(expected_root.as_deref(), false)
+                                    else {
+                                        return;
+                                    };
+                                    let expected_thread = this
+                                        .store()
+                                        .active_display_thread()
+                                        .map(|t| t.id.clone());
+                                    lib_refresh.update(cx, |lib, cx| {
+                                        lib.schedule_html_snapshot_load(
+                                            refresh_asset.key.clone(),
+                                            target,
+                                            true,
+                                            expected_root,
+                                            expected_thread,
+                                            sh.clone(),
+                                            cx,
+                                        );
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::RotateCcw.path())
+                                        .size(px(12.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child("重截快照"),
+                        )
+                    },
+                ),
         )
         .child(
             div()
@@ -7118,7 +7640,7 @@ fn render_library_empty_state(
             LibraryFilter::All => "当前会话暂无文件资产",
             LibraryFilter::Produced => "暂无已产生的文件",
             LibraryFilter::Referenced => "暂无已引用的文件",
-            LibraryFilter::Media => "暂无图片或媒体文件",
+            LibraryFilter::Media => "暂无图片、HTML 或媒体文件",
             LibraryFilter::Files => "暂无文本或代码文件",
         }
     };
@@ -8495,37 +9017,76 @@ mod tests {
             SessionAsset::referenced(r"\\?\UNC\server\share\img.png", Some("C:/repo"), false)
                 .unwrap(),
         );
+        // WO-179: local non-UNC absolute images (`C:/outside/private.png`) and workspace images
+        // (`img/local.png`) enter the thumbnail grid, while UNC shares and `..` traversal stay in
+        // compact list rows and are strictly excluded from thumbnail prefetching.
         let layout = partition_library_assets(&assets, LibraryFilter::Media, "");
-        assert_eq!(layout.media_grid.len(), 1);
-        assert_eq!(layout.file_list.len(), assets.len() - 1);
-        // Verify the scheduler also rejects them independently of the choice of view.
+        assert_eq!(layout.media_grid.len(), 2);
+        assert_eq!(layout.file_list.len(), assets.len() - 2);
+        let grid_keys: Vec<&str> = layout.media_grid.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(grid_keys, ["c:/outside/private.png", "img/local.png"]);
+
+        // Verify the scheduler also rejects UNC & parent-traversal independently of view mode.
         let all: Vec<_> = assets.iter().collect();
         let plan = plan_media_thumb_prefetch(
             &all,
             0,
             &BTreeSet::new(),
             &BTreeSet::new(),
+            0,
             false,
             Some("C:/repo"),
         );
-        assert_eq!(plan.local_images.len(), 1);
-        assert_eq!(plan.local_images[0].0, "img/local.png");
+        assert_eq!(plan.local_images.len(), 2);
+        assert_eq!(plan.local_images[0].0, "c:/outside/private.png");
+        assert_eq!(
+            plan.local_images[0].1,
+            MediaDiskProbeTarget::LocalAbsolute(PathBuf::from("C:/outside/private.png"))
+        );
+        assert_eq!(plan.local_images[1].0, "img/local.png");
+        assert_eq!(
+            plan.local_images[1].1,
+            MediaDiskProbeTarget::Workspace(WorkspacePreview {
+                root: PathBuf::from("C:/repo"),
+                relative_path: "img/local.png".into(),
+            })
+        );
     }
 
     #[test]
     fn wo_143_external_html_and_media_offer_only_explicit_os_actions() {
-        for name in [
-            "report.html",
-            "secret.png",
-            "audio.mp3",
-            "movie.mp4",
-            "app.apk",
-            "plain.md",
-        ] {
+        for name in ["audio.mp3", "movie.mp4", "app.apk", "plain.md"] {
             let link = LocalFileLink::parse(&format!("file:///C:/outside/{name}")).unwrap();
             let asset = FileReveal::from_link(link, Some("C:/repo")).unwrap().asset;
             assert!(!asset.allows_inline_preview(), "{name}");
             assert!(asset.workspace_preview(Some("C:/repo")).is_none(), "{name}");
+        }
+        // WO-179: external local non-UNC Image and HTML support safe inline thumbnail/lightbox
+        // preview while remaining non-workspace paths (`workspace_preview == None`).
+        for name in ["report.html", "secret.png"] {
+            let link = LocalFileLink::parse(&format!("file:///C:/outside/{name}")).unwrap();
+            let asset = FileReveal::from_link(link, Some("C:/repo")).unwrap().asset;
+            assert!(asset.allows_inline_preview(), "{name}");
+            assert!(asset.workspace_preview(Some("C:/repo")).is_none(), "{name}");
+            assert!(
+                asset
+                    .local_disk_media_target(Some("C:/repo"), false)
+                    .is_some(),
+                "{name}"
+            );
+        }
+        // UNC paths remain strictly blocked from inline preview and local disk targets.
+        for unc in ["file://server/share/report.html", "file://server/share/secret.png"] {
+            let link = LocalFileLink::parse(unc).unwrap();
+            let asset = FileReveal::from_link(link, Some("C:/repo")).unwrap().asset;
+            assert!(!asset.allows_inline_preview(), "{unc}");
+            assert!(asset.workspace_preview(Some("C:/repo")).is_none(), "{unc}");
+            assert!(
+                asset
+                    .local_disk_media_target(Some("C:/repo"), false)
+                    .is_none(),
+                "{unc}"
+            );
         }
         let report = SessionAsset::referenced("reports/out.html", Some("C:/repo"), false).unwrap();
         assert!(report.workspace_preview(Some("C:/repo")).is_some());
@@ -8610,7 +9171,17 @@ mod tests {
         );
         assert_eq!(pinned.lines, Some(20..=20));
         assert_eq!(pinned.asset.origin, AssetOrigin::Generated);
-        assert!(!pinned.asset.allows_inline_preview());
+        assert!(pinned.asset.workspace_preview(Some("C:/repo")).is_none());
+        assert!(pinned.asset.allows_inline_preview());
+
+        // Non-media external file on key collision still never steals inline preview authorization.
+        let md_link = LocalFileLink::parse("file:///C:/Outside/Notes.MD#L5").unwrap();
+        let md_clicked = FileReveal::from_link(md_link, Some("C:/repo")).unwrap();
+        let mut md_other =
+            SessionAsset::referenced("C:/outside/notes.md", Some("C:/repo"), false).unwrap();
+        md_other.origin = AssetOrigin::Generated;
+        let md_pinned = md_clicked.with_metadata(&md_other);
+        assert!(!md_pinned.asset.allows_inline_preview());
     }
 
     #[test]
@@ -8791,7 +9362,17 @@ mod tests {
             .iter()
             .filter(|a| LibraryFilter::Media.matches(a))
             .collect();
-        assert!(media_only.iter().all(|a| a.kind == AssetKind::Image));
+        assert!(media_only.iter().any(|a| a.display_path == "assets/logo.svg"));
+        assert!(
+            media_only
+                .iter()
+                .any(|a| a.display_path == "reports/layout-check.html")
+        );
+        assert!(
+            media_only
+                .iter()
+                .all(|a| matches!(a.kind, AssetKind::Image | AssetKind::Html))
+        );
 
         let sk = parse_html_skeleton(
             "<html><head><title>回归报告</title><style>body{color:red}</style></head><body><h1>布局通过</h1><p>1600x900 验收完成</p></body></html>",
@@ -8840,19 +9421,23 @@ mod tests {
             "clips/walkthrough.webm",
             "audio/voice.mp3",
             "audio/beep.wav",
+            "web/index.html",
+            "pages/report.htm",
         ] {
             let kind = AssetKind::from_path(media_path);
-            assert!(kind.is_media(), "{media_path} must be classified as media");
+            assert!(kind.is_media(), "{media_path} must be classified as media/grid");
             assert_eq!(kind.view_mode(), LibraryViewMode::Grid);
         }
 
         assert!(AssetKind::Image.supports_image_thumbnail());
+        assert!(!AssetKind::Image.supports_html_thumbnail());
+        assert!(AssetKind::Html.supports_html_thumbnail());
+        assert!(!AssetKind::Html.supports_image_thumbnail());
         assert!(!AssetKind::Video.supports_image_thumbnail());
         assert!(!AssetKind::Audio.supports_image_thumbnail());
 
         for non_media_path in [
             "src/main.rs",
-            "web/index.html",
             "docs/README.md",
             "notes.txt",
             "config/app.toml",
@@ -8865,6 +9450,7 @@ mod tests {
                 "{non_media_path} must be classified as non-media file"
             );
             assert!(!kind.supports_image_thumbnail());
+            assert!(!kind.supports_html_thumbnail());
             assert_eq!(kind.view_mode(), LibraryViewMode::List);
         }
     }
@@ -8879,31 +9465,32 @@ mod tests {
             make_test_asset("reports/check.html", AssetOrigin::Generated, false),
         ];
 
-        // 1. All filter: both media and non-media present -> split cleanly with section headers.
+        // 1. All filter: media/HTML and non-media files present -> split cleanly with section headers.
         let all = partition_library_assets(&assets, LibraryFilter::All, "");
-        assert_eq!(all.media_grid.len(), 2);
-        assert_eq!(all.file_list.len(), 3);
+        assert_eq!(all.media_grid.len(), 3);
+        assert_eq!(all.file_list.len(), 2);
         assert!(all.show_section_headers);
         assert!(all.media_grid.iter().all(|a| a.view_mode() == LibraryViewMode::Grid));
         assert!(all.file_list.iter().all(|a| a.view_mode() == LibraryViewMode::List));
 
-        // 2. Media filter: strictly media grid, empty file list, no redundant section header.
+        // 2. Media filter: includes Image/Video/Audio/Html in Grid, empty file list.
         let media = partition_library_assets(&assets, LibraryFilter::Media, "");
-        assert_eq!(media.media_grid.len(), 2);
+        assert_eq!(media.media_grid.len(), 3);
         assert!(media.file_list.is_empty());
         assert!(!media.show_section_headers);
 
-        // 3. Files filter: strictly non-media list (including HTML/code/doc), empty media grid.
+        // 3. Files filter: strictly non-media list (code/docs/other), empty media grid.
         let files = partition_library_assets(&assets, LibraryFilter::Files, "");
         assert!(files.media_grid.is_empty());
-        assert_eq!(files.file_list.len(), 3);
+        assert_eq!(files.file_list.len(), 2);
         assert!(!files.show_section_headers);
 
-        // 4. Produced filter: keeps produced media in grid and produced files in list.
+        // 4. Produced filter: keeps produced media & HTML in grid and produced files in list.
         let produced = partition_library_assets(&assets, LibraryFilter::Produced, "");
-        assert_eq!(produced.media_grid.len(), 1);
+        assert_eq!(produced.media_grid.len(), 2);
         assert_eq!(produced.media_grid[0].display_path, "assets/banner.png");
-        assert_eq!(produced.file_list.len(), 2);
+        assert_eq!(produced.media_grid[1].display_path, "reports/check.html");
+        assert_eq!(produced.file_list.len(), 1);
         assert!(produced.show_section_headers);
 
         // 5. Search query narrowing to only non-media hides media section & section headers.
@@ -8949,12 +9536,13 @@ mod tests {
         let cached: BTreeSet<String> = ["assets/b.svg".to_string()].into_iter().collect();
         let in_flight: BTreeSet<String> = BTreeSet::new();
 
-        // Local session: queues only uncached Image & attachment; Video and all non-media excluded.
+        // Local session: queues uncached Image, attachment, and HTML; Video and non-media excluded.
         let plan = plan_media_thumb_prefetch(
             &layout.media_grid,
             0,
             &cached,
             &in_flight,
+            0,
             false,
             Some("/repo"),
         );
@@ -8971,6 +9559,8 @@ mod tests {
         assert!(pinned.asset.image_attachment.is_none());
         assert_eq!(plan.local_images.len(), 1);
         assert_eq!(plan.local_images[0].0, "assets/a.png");
+        assert_eq!(plan.local_htmls.len(), 1);
+        assert_eq!(plan.local_htmls[0].0, "reports/index.html");
 
         // Remote session: strictly zero local disk/thumbnail prefetches.
         let remote_plan = plan_media_thumb_prefetch(
@@ -8978,11 +9568,13 @@ mod tests {
             0,
             &BTreeSet::new(),
             &in_flight,
+            0,
             true,
             Some("/repo"),
         );
         assert!(remote_plan.attachments.is_empty());
         assert!(remote_plan.local_images.is_empty());
+        assert!(remote_plan.local_htmls.is_empty());
 
         // Compact list metadata formatting.
         assert_eq!(
@@ -10566,5 +11158,479 @@ mod tests {
             let svg_str = std::str::from_utf8(bytes.as_ref()).expect("valid UTF-8 SVG");
             assert!(svg_str.contains("<svg") && svg_str.contains("</svg>"));
         }
+    }
+
+    #[test]
+    fn wo179_external_local_non_unc_images_enter_grid_prefetch_decode_and_hide_when_missing() {
+        let workspace_root = make_wo165_temp_workspace("wo179-ws");
+        let external_dir = make_wo165_temp_workspace("wo179-ext-temp");
+
+        let present_ext_png = external_dir.join("capture_960x480.png");
+        let missing_ext_png = external_dir.join("deleted_shot.png");
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            960,
+            480,
+            image::Rgba([64, 160, 255, 220]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        std::fs::write(&present_ext_png, &png_bytes).unwrap();
+
+        let present_raw = present_ext_png.to_string_lossy().to_string();
+        let missing_raw = missing_ext_png.to_string_lossy().to_string();
+        let present_asset =
+            SessionAsset::referenced(&present_raw, workspace_root.to_str(), false).unwrap();
+        let missing_asset =
+            SessionAsset::referenced(&missing_raw, workspace_root.to_str(), false).unwrap();
+
+        // External local non-UNC images force Grid mode and allow inline lightbox preview
+        // even without belonging to workspace_root (including when workspace_root is None).
+        for asset in [&present_asset, &missing_asset] {
+            assert!(!asset.is_workspace_relative());
+            assert!(asset.workspace_preview(workspace_root.to_str()).is_none());
+            assert!(asset.is_media());
+            assert_eq!(asset.view_mode(), LibraryViewMode::Grid);
+            assert!(asset.allows_inline_preview());
+            assert!(is_local_disk_backed_media_asset(asset, false));
+            assert!(!is_local_disk_backed_media_asset(asset, true));
+        }
+        let no_ws_asset = SessionAsset::referenced(&present_raw, None, false).unwrap();
+        assert_eq!(no_ws_asset.view_mode(), LibraryViewMode::Grid);
+        assert!(no_ws_asset.local_disk_media_target(None, false).is_some());
+
+        let assets = vec![present_asset.clone(), missing_asset.clone()];
+        let all_layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        assert_eq!(all_layout.media_grid.len(), 2);
+        assert!(all_layout.file_list.is_empty());
+        let media_layout = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert_eq!(media_layout.media_grid.len(), 2);
+        assert!(media_layout.file_list.is_empty());
+
+        // Prefetch plan schedules safe LocalAbsolute targets for external local non-UNC PNGs.
+        let plan = plan_media_thumb_prefetch(
+            &all_layout.media_grid,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(plan.local_images.len(), 2);
+        assert_eq!(plan.local_images[0].0, present_asset.key);
+        assert!(matches!(
+            plan.local_images[0].1,
+            MediaDiskProbeTarget::LocalAbsolute(_)
+        ));
+        assert_eq!(plan.local_images[1].0, missing_asset.key);
+
+        // Present external PNG passes probe and runs WO-171 Lanczos3 <=480px downscale + natural dims.
+        let present_path = match plan.local_images[0].1.probe_path_blocking() {
+            WorkspaceMediaProbe::Present(p) => p,
+            other => panic!("expected Present for external PNG, got {other:?}"),
+        };
+        let loaded = load_preview_image_blocking(&present_path).expect("external PNG must decode");
+        assert_eq!(loaded.natural_width, Some(960));
+        assert_eq!(loaded.natural_height, Some(480));
+        let (tw, th) = image::ImageReader::with_format(
+            std::io::Cursor::new(loaded.image.bytes()),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .unwrap();
+        assert_eq!((tw, th), (480, 240));
+        assert!(tw.max(th) <= LIBRARY_THUMB_MAX_EDGE);
+        assert!(load_original_image_blocking(&present_path).is_some());
+
+        // Missing external PNG reports Missing and triggers WO-165 automatic hiding.
+        assert_eq!(
+            plan.local_images[1].1.probe_path_blocking(),
+            WorkspaceMediaProbe::Missing
+        );
+        let mut lib = LibraryPanelState::default();
+        let probe_targets = plan_media_existence_probes(
+            &assets,
+            &lib.checked_media_keys,
+            &lib.in_flight_media_probes,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(probe_targets.len(), 2);
+        let probe_outcomes = probe_media_disk_targets_blocking(probe_targets);
+        let (changed, _) =
+            lib.apply_media_probe_outcomes_raw(lib.probe_generation, &probe_outcomes);
+        assert!(changed);
+        assert!(!lib.missing_media_keys.contains(&present_asset.key));
+        assert!(lib.missing_media_keys.contains(&missing_asset.key));
+        let visible =
+            filter_existing_library_assets(assets.clone(), &lib.missing_media_keys, false);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].key, present_asset.key);
+
+        // Remote session strictly performs zero local disk prefetch or existence probing.
+        let remote_plan = plan_media_thumb_prefetch(
+            &all_layout.media_grid,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+            true,
+            workspace_root.to_str(),
+        );
+        assert!(remote_plan.attachments.is_empty());
+        assert!(remote_plan.local_images.is_empty());
+        assert!(remote_plan.local_htmls.is_empty());
+        assert!(
+            plan_media_existence_probes(
+                &visible,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                true,
+                workspace_root.to_str(),
+            )
+            .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace_root);
+        let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn wo179_unc_network_and_parent_traversal_paths_strictly_blocked_from_grid_and_prefetch() {
+        let unsafe_paths = [
+            "//server/share/photo.png",
+            "//server/share/report.html",
+            r"\\server\share\shot.png",
+            r"\\?\UNC\server\share\index.html",
+            "../escape.png",
+            "../escape.html",
+        ];
+        let assets: Vec<SessionAsset> = unsafe_paths
+            .iter()
+            .map(|p| SessionAsset::referenced(p, Some("C:/repo"), false).unwrap())
+            .collect();
+
+        for asset in &assets {
+            assert_eq!(
+                asset.view_mode(),
+                LibraryViewMode::List,
+                "{} must never enter thumbnail Grid",
+                asset.display_path
+            );
+            assert!(
+                !asset.allows_inline_preview(),
+                "{} must not allow inline preview",
+                asset.display_path
+            );
+            assert!(
+                asset
+                    .local_disk_media_target(Some("C:/repo"), false)
+                    .is_none(),
+                "{} must never yield a local disk target",
+                asset.display_path
+            );
+        }
+
+        let layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        assert!(layout.media_grid.is_empty());
+        assert_eq!(layout.file_list.len(), assets.len());
+
+        // Even if passed directly into the thumbnail/probe planners, UNC and `..` are rejected.
+        let refs: Vec<&SessionAsset> = assets.iter().collect();
+        let plan = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+            false,
+            Some("C:/repo"),
+        );
+        assert!(plan.attachments.is_empty());
+        assert!(plan.local_images.is_empty());
+        assert!(plan.local_htmls.is_empty());
+        assert!(
+            plan_media_existence_probes(
+                &assets,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                false,
+                Some("C:/repo"),
+            )
+            .is_empty()
+        );
+
+        // Direct blocking loaders also reject UNC paths before touching the filesystem/network.
+        assert!(load_preview_image_blocking(Path::new("//server/share/photo.png")).is_none());
+        assert!(load_original_image_blocking(Path::new(r"\\server\share\shot.png")).is_none());
+        assert_eq!(
+            load_or_capture_html_snapshot_blocking(Path::new("//server/share/report.html"), false),
+            (None, false, None)
+        );
+        assert_eq!(
+            MediaDiskProbeTarget::LocalAbsolute(PathBuf::from("//server/share/photo.png"))
+                .probe_path_blocking(),
+            WorkspaceMediaProbe::Indeterminate
+        );
+    }
+
+    #[test]
+    fn wo179_html_assets_match_image_grid_filter_badge_and_prefetch_behavior() {
+        use gpui::AssetSource as _;
+
+        let workspace_root = make_wo165_temp_workspace("wo179-html-ws");
+        let external_dir = make_wo165_temp_workspace("wo179-html-ext");
+        let ext_html = external_dir.join("summary.htm");
+        std::fs::write(&ext_html, "<html><title>External Report</title></html>").unwrap();
+
+        let ws_html =
+            SessionAsset::referenced("reports/dashboard.html", workspace_root.to_str(), false)
+                .unwrap();
+        let ext_html_asset = SessionAsset::referenced(
+            &ext_html.to_string_lossy(),
+            workspace_root.to_str(),
+            false,
+        )
+        .unwrap();
+        let ws_png =
+            SessionAsset::referenced("assets/shot.png", workspace_root.to_str(), false).unwrap();
+        let ws_mp4 =
+            SessionAsset::referenced("clips/demo.mp4", workspace_root.to_str(), false).unwrap();
+        let ws_rs =
+            SessionAsset::referenced("src/lib.rs", workspace_root.to_str(), false).unwrap();
+
+        for html in [&ws_html, &ext_html_asset] {
+            assert_eq!(html.kind, AssetKind::Html);
+            assert!(html.is_media());
+            assert_eq!(html.view_mode(), LibraryViewMode::Grid);
+            assert!(html.allows_inline_preview());
+            assert!(grid_card_supports_lightbox(html));
+            assert_eq!(media_thumbnail_corner_badge(html), Some("HTML".to_string()));
+            assert!(is_local_disk_backed_media_asset(html, false));
+        }
+        assert!(grid_card_supports_lightbox(&ws_png));
+        assert_eq!(media_thumbnail_corner_badge(&ws_png), None);
+        assert!(!grid_card_supports_lightbox(&ws_mp4));
+
+        // HTML is included in both `All` and `Media` Grid sections and excluded from `Files`.
+        let assets = vec![
+            ws_html.clone(),
+            ext_html_asset.clone(),
+            ws_png.clone(),
+            ws_rs.clone(),
+        ];
+        let all_layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        assert_eq!(all_layout.media_grid.len(), 3);
+        assert_eq!(all_layout.file_list.len(), 1);
+        assert!(all_layout.show_section_headers);
+
+        let media_layout = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert_eq!(media_layout.media_grid.len(), 3);
+        assert!(media_layout.file_list.is_empty());
+
+        let files_layout = partition_library_assets(&assets, LibraryFilter::Files, "");
+        assert!(files_layout.media_grid.is_empty());
+        assert_eq!(files_layout.file_list.len(), 1);
+        assert_eq!(files_layout.file_list[0].display_path, "src/lib.rs");
+
+        // Prefetch queues both workspace-relative and external local non-UNC HTML snapshots.
+        let plan = plan_media_thumb_prefetch(
+            &media_layout.media_grid,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(plan.local_images.len(), 1);
+        assert_eq!(plan.local_images[0].0, ws_png.key);
+        assert_eq!(plan.local_htmls.len(), 2);
+        assert_eq!(plan.local_htmls[0].0, ws_html.key);
+        assert!(matches!(
+            plan.local_htmls[0].1,
+            MediaDiskProbeTarget::Workspace(_)
+        ));
+        assert_eq!(plan.local_htmls[1].0, ext_html_asset.key);
+        assert!(matches!(
+            plan.local_htmls[1].1,
+            MediaDiskProbeTarget::LocalAbsolute(_)
+        ));
+
+        // Ensure HTML card icons (Globe + lightbox/jump/reveal) exist in WorkbenchIcons.
+        for icon in [
+            IconName::Globe,
+            LIBRARY_LIGHTBOX_PREVIEW_ICON,
+            LIBRARY_JUMP_TO_SOURCE_ICON,
+            IconName::FolderOpen,
+        ] {
+            let bytes = crate::WorkbenchIcons
+                .load(icon.path().as_ref())
+                .expect("load icon")
+                .expect("icon must be embedded");
+            assert!(std::str::from_utf8(bytes.as_ref()).unwrap().contains("<svg"));
+        }
+
+        let _ = std::fs::remove_dir_all(&workspace_root);
+        let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn wo179_html_snapshot_concurrency_throttling_and_skeleton_fallback() {
+        let workspace_root = make_wo165_temp_workspace("wo179-html-throttle");
+        let external_dir = make_wo165_temp_workspace("wo179-html-throttle-ext");
+        std::fs::create_dir_all(workspace_root.join("reports")).unwrap();
+
+        let html_file = external_dir.join("audit_report.html");
+        std::fs::write(
+            &html_file,
+            "<!doctype html><html><head><title>性能回归报告</title>\
+             <style>body{background:#000}</style><script>console.log('ignore')</script></head>\
+             <body><h1>首页渲染达标</h1><h2>首屏 42ms</h2><p>全部 18 项检查通过</p></body></html>",
+        )
+        .unwrap();
+
+        // Build 5 HTML assets (4 workspace + 1 external local non-UNC) to verify concurrency cap.
+        let assets = vec![
+            SessionAsset::referenced("reports/p1.html", workspace_root.to_str(), false).unwrap(),
+            SessionAsset::referenced("reports/p2.html", workspace_root.to_str(), false).unwrap(),
+            SessionAsset::referenced("reports/p3.html", workspace_root.to_str(), false).unwrap(),
+            SessionAsset::referenced("reports/p4.html", workspace_root.to_str(), false).unwrap(),
+            SessionAsset::referenced(&html_file.to_string_lossy(), workspace_root.to_str(), false)
+                .unwrap(),
+        ];
+        let refs: Vec<&SessionAsset> = assets.iter().collect();
+
+        // 1. At 0 active captures, planner caps batch to MAX_CONCURRENT_HTML_CAPTURES (2).
+        let batch_1 = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            0,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(batch_1.local_htmls.len(), MAX_CONCURRENT_HTML_CAPTURES);
+        assert_eq!(batch_1.local_htmls[0].0, assets[0].key);
+        assert_eq!(batch_1.local_htmls[1].0, assets[1].key);
+
+        // 2. At 1 active capture with p1 in-flight, only 1 slot remains -> queues p2 only.
+        let in_flight_1: BTreeSet<String> = [assets[0].key.clone()].into_iter().collect();
+        let batch_partial = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &BTreeSet::new(),
+            &in_flight_1,
+            1,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(batch_partial.local_htmls.len(), 1);
+        assert_eq!(batch_partial.local_htmls[0].0, assets[1].key);
+
+        // 3. When saturated (`active == MAX_CONCURRENT_HTML_CAPTURES`), queues 0 additional HTMLs.
+        let batch_full = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &BTreeSet::new(),
+            &in_flight_1,
+            MAX_CONCURRENT_HTML_CAPTURES,
+            false,
+            workspace_root.to_str(),
+        );
+        assert!(batch_full.local_htmls.is_empty());
+
+        // 4. As earlier captures finish into `cached_keys`, remaining HTML cards drain cleanly.
+        let cached_2: BTreeSet<String> = [assets[0].key.clone(), assets[1].key.clone()]
+            .into_iter()
+            .collect();
+        let batch_2 = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &cached_2,
+            &BTreeSet::new(),
+            0,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(batch_2.local_htmls.len(), 2);
+        assert_eq!(batch_2.local_htmls[0].0, assets[2].key);
+        assert_eq!(batch_2.local_htmls[1].0, assets[3].key);
+
+        let cached_4: BTreeSet<String> = assets[..4].iter().map(|a| a.key.clone()).collect();
+        let batch_3 = plan_media_thumb_prefetch(
+            &refs,
+            0,
+            &cached_4,
+            &BTreeSet::new(),
+            0,
+            false,
+            workspace_root.to_str(),
+        );
+        assert_eq!(batch_3.local_htmls.len(), 1);
+        assert_eq!(batch_3.local_htmls[0].0, assets[4].key);
+
+        // 5. Skeleton fallback extracts clean title & structural lines (excluding script/style)
+        //    and preserves full 16:10 thumbnail stage height even when screenshot image is None.
+        let skeleton = read_html_skeleton_blocking(&html_file).expect("skeleton must parse");
+        assert_eq!(skeleton.title, "性能回归报告");
+        let (card_title, card_lines) = html_skeleton_card_preview(&skeleton);
+        assert_eq!(card_title, "性能回归报告");
+        assert_eq!(card_lines.len(), 2);
+        assert_eq!(card_lines[0], "首页渲染达标");
+        assert_eq!(card_lines[1], "首屏 42ms");
+        assert!(card_lines.iter().all(|l| !l.contains("console.log")));
+
+        let skeleton_only_entry = CachedThumbEntry {
+            image: None,
+            natural_width: None,
+            natural_height: None,
+            html_skeleton: Some(skeleton),
+            cache_hit: false,
+            failed: true,
+            owns_gpu_asset: true,
+        };
+        assert!(media_card_has_loaded_visual(
+            &assets[4],
+            Some(&skeleton_only_entry)
+        ));
+        assert_eq!(
+            media_card_stage_height(
+                110.0,
+                media_card_has_loaded_visual(&assets[4], Some(&skeleton_only_entry)),
+                false,
+            ),
+            110.0
+        );
+
+        // 6. When a 320x200 PNG snapshot IS cached, prepare_preview_image_bytes records exact
+        //    natural dimensions so ObjectFit::Contain scale-down preserves 16:10 aspect ratio.
+        let mut snap_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            320,
+            200,
+            image::Rgba([245, 245, 250, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut snap_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let decoded_snap = prepare_preview_image_bytes(ImageFormat::Png, snap_png)
+            .expect("html snapshot png must prepare");
+        assert_eq!(decoded_snap.natural_width, Some(320));
+        assert_eq!(decoded_snap.natural_height, Some(200));
+        let (sw, sh) = compute_media_thumb_scale_down_size(320, 200, 148.0, 88.0).unwrap();
+        assert!((sh - 88.0).abs() < 1e-3);
+        assert!((sw - 140.8).abs() < 1e-2);
+        assert!((sw / sh - 1.6).abs() < 1e-3);
+
+        let _ = std::fs::remove_dir_all(&workspace_root);
+        let _ = std::fs::remove_dir_all(&external_dir);
     }
 }
