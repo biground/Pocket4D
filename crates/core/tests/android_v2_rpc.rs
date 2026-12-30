@@ -166,6 +166,7 @@ fn make_draft(
         allowed_models.insert(*h, models.iter().map(|m| (*m).to_string()).collect());
     }
     PeerGrantDraft {
+        allow_all_workspaces: false,
         allowed_workspace_ids: workspaces.iter().map(|w| (*w).to_string()).collect(),
         allowed_harnesses,
         allowed_models,

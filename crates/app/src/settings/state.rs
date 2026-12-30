@@ -697,12 +697,15 @@ pub fn format_permissioned_invite_summary_from_code(code: &str) -> String {
                     .collect::<Vec<_>>()
                     .join(" / ")
             };
+            let ws_label = if payload.summary.allow_all_workspaces {
+                "全部工作区（自动纳入新建）".to_string()
+            } else {
+                format!("{} 个工作区", payload.summary.workspace_count)
+            };
             format!(
-                "{} 个工作区 · {} 个引擎 · {} 个模型 · 权限：{}",
-                payload.summary.workspace_count,
+                "{ws_label} · {} 个引擎 · {} 个模型 · 权限：{cap_label}",
                 payload.summary.harness_count,
                 payload.summary.model_count,
-                cap_label
             )
         }
         Err(_) => "已生成一次性分权限配对码".to_string(),
@@ -2641,6 +2644,7 @@ mod tests {
         let mut allowed_models = BTreeMap::new();
         allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
         let draft = PeerGrantDraft {
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-alpha".into()],
             allowed_harnesses: vec![HarnessKind::Codex],
             allowed_models: allowed_models.clone(),
@@ -2691,6 +2695,7 @@ mod tests {
             bound_fp: "a".repeat(64),
             version: 1,
             source_invite_id: Some("inv-119a2".into()),
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-alpha".into()],
             allowed_harnesses: vec![HarnessKind::Codex],
             allowed_models: allowed_models.clone(),
@@ -2879,6 +2884,7 @@ mod tests {
             bound_fp: "b".repeat(64),
             version: 1,
             source_invite_id: source_invite_id.map(str::to_string),
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-1".into()],
             allowed_harnesses: vec![HarnessKind::Codex],
             allowed_models: BTreeMap::from([(HarnessKind::Codex, vec!["gpt-5.4".into()])]),

@@ -61,13 +61,15 @@ impl PeerInviteStatus {
     }
 }
 
-/// Persisted row in `peer_invites` (`Schema v16`).
+/// Persisted row in `peer_invites` (`Schema v16` / `Schema v25`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInviteRecord {
     pub invite_id: String,
     pub secret_hash: String,
     pub issuer_host_id: String,
     pub issuer_fp: String,
+    #[serde(default)]
+    pub allow_all_workspaces: bool,
     pub grant_snapshot_json: String,
     pub grant_digest: String,
     pub expires_at_ms: i64,
@@ -191,6 +193,7 @@ fn decode_peer_grant_row(
         String,
         i64,
         Option<String>,
+        bool,
         String,
         String,
         String,
@@ -205,6 +208,7 @@ fn decode_peer_grant_row(
         bound_fp,
         version,
         source_invite_id,
+        allow_all_workspaces,
         capabilities_json,
         allowed_harnesses_json,
         allowed_models_json,
@@ -224,6 +228,7 @@ fn decode_peer_grant_row(
         bound_fp,
         version,
         source_invite_id,
+        allow_all_workspaces,
         allowed_workspace_ids,
         allowed_harnesses,
         allowed_models,
@@ -241,8 +246,8 @@ fn get_peer_grant_in_conn(
     let row = conn
         .query_row(
             "SELECT peer_id, grant_id, bound_fp, version, source_invite_id,
-                    capabilities_json, allowed_harnesses_json, allowed_models_json,
-                    expires_at_ms, revoked_at_ms, updated_at_ms
+                    allow_all_workspaces, capabilities_json, allowed_harnesses_json,
+                    allowed_models_json, expires_at_ms, revoked_at_ms, updated_at_ms
              FROM peer_grants
              WHERE peer_id = ?1",
             params![peer_id.trim()],
@@ -253,12 +258,13 @@ fn get_peer_grant_in_conn(
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(5)? != 0,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, String>(8)?,
                     row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, i64>(11)?,
                 ))
             },
         )
@@ -299,7 +305,9 @@ pub(super) fn invalidate_peer_grant_workspaces_for_shared_id_in_conn(
     }
     let grant_ids: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT grant_id FROM peer_grant_workspaces WHERE shared_workspace_id = ?1",
+            "SELECT DISTINCT grant_id FROM peer_grant_workspaces WHERE shared_workspace_id = ?1
+             UNION
+             SELECT grant_id FROM peer_grants WHERE allow_all_workspaces = 1",
         )?;
         let rows = stmt.query_map(params![sw_id], |r| r.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -336,7 +344,9 @@ pub(super) fn invalidate_peer_grant_workspaces_for_project_in_conn(
     }
     let grant_ids: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT grant_id FROM peer_grant_workspaces WHERE project_id = ?1",
+            "SELECT DISTINCT grant_id FROM peer_grant_workspaces WHERE project_id = ?1
+             UNION
+             SELECT grant_id FROM peer_grants WHERE allow_all_workspaces = 1",
         )?;
         let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -394,19 +404,22 @@ impl WorkbenchDb {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let _ = resolve_enabled_workspace_bindings_in_conn(&tx, &draft.allowed_workspace_ids)?;
+        if !draft.allow_all_workspaces {
+            let _ = resolve_enabled_workspace_bindings_in_conn(&tx, &draft.allowed_workspace_ids)?;
+        }
         let grant_snapshot_json = serde_json::to_string(&draft)?;
         tx.execute(
             "INSERT INTO peer_invites (
                 invite_id, secret_hash, issuer_host_id, issuer_fp,
-                grant_snapshot_json, grant_digest, expires_at_ms, status,
+                allow_all_workspaces, grant_snapshot_json, grant_digest, expires_at_ms, status,
                 redeemed_peer_id, redeemed_fp, redeemed_at_ms, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', NULL, NULL, NULL, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', NULL, NULL, NULL, ?9)",
             params![
                 invite_id,
                 secret_hash,
                 issuer_host_id,
                 issuer_fp,
+                i64::from(draft.allow_all_workspaces),
                 grant_snapshot_json,
                 expected_digest,
                 req.expires_at_ms,
@@ -425,7 +438,7 @@ impl WorkbenchDb {
             .conn
             .query_row(
                 "SELECT invite_id, secret_hash, issuer_host_id, issuer_fp,
-                        grant_snapshot_json, grant_digest, expires_at_ms, status,
+                        allow_all_workspaces, grant_snapshot_json, grant_digest, expires_at_ms, status,
                         redeemed_peer_id, redeemed_fp, redeemed_at_ms, created_at_ms
                  FROM peer_invites
                  WHERE invite_id = ?1",
@@ -436,14 +449,15 @@ impl WorkbenchDb {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(4)? != 0,
                         row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
                         row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<i64>>(10)?,
-                        row.get::<_, i64>(11)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<i64>>(11)?,
+                        row.get::<_, i64>(12)?,
                     ))
                 },
             )
@@ -453,6 +467,7 @@ impl WorkbenchDb {
             secret_hash,
             issuer_host_id,
             issuer_fp,
+            allow_all_workspaces,
             grant_snapshot_json,
             grant_digest,
             expires_at_ms,
@@ -470,6 +485,7 @@ impl WorkbenchDb {
             secret_hash,
             issuer_host_id,
             issuer_fp,
+            allow_all_workspaces,
             grant_snapshot_json,
             grant_digest,
             expires_at_ms,
@@ -668,8 +684,11 @@ impl WorkbenchDb {
             )));
         }
 
-        let workspace_bindings =
-            resolve_enabled_workspace_bindings_in_conn(&tx, &validated_draft.allowed_workspace_ids)?;
+        let workspace_bindings = if validated_draft.allow_all_workspaces {
+            Vec::new()
+        } else {
+            resolve_enabled_workspace_bindings_in_conn(&tx, &validated_draft.allowed_workspace_ids)?
+        };
 
         // Atomic single-use transition: MUST match exactly 1 active row.
         let redeemed_rows = tx.execute(
@@ -757,15 +776,17 @@ impl WorkbenchDb {
                 "UPDATE peer_grants
                  SET version = version + 1,
                      source_invite_id = ?1,
-                     capabilities_json = ?2,
-                     allowed_harnesses_json = ?3,
-                     allowed_models_json = ?4,
-                     expires_at_ms = ?5,
+                     allow_all_workspaces = ?2,
+                     capabilities_json = ?3,
+                     allowed_harnesses_json = ?4,
+                     allowed_models_json = ?5,
+                     expires_at_ms = ?6,
                      revoked_at_ms = NULL,
-                     updated_at_ms = ?6
-                 WHERE peer_id = ?7",
+                     updated_at_ms = ?7
+                 WHERE peer_id = ?8",
                 params![
                     invite_id,
+                    i64::from(validated_draft.allow_all_workspaces),
                     capabilities_json,
                     allowed_harnesses_json,
                     allowed_models_json,
@@ -780,14 +801,15 @@ impl WorkbenchDb {
             tx.execute(
                 "INSERT INTO peer_grants (
                     peer_id, grant_id, bound_fp, version, source_invite_id,
-                    capabilities_json, allowed_harnesses_json, allowed_models_json,
-                    expires_at_ms, revoked_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
+                    allow_all_workspaces, capabilities_json, allowed_harnesses_json,
+                    allowed_models_json, expires_at_ms, revoked_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
                 params![
                     peer_host_id,
                     new_grant_id,
                     peer_fp,
                     invite_id,
+                    i64::from(validated_draft.allow_all_workspaces),
                     capabilities_json,
                     allowed_harnesses_json,
                     allowed_models_json,
@@ -815,8 +837,8 @@ impl WorkbenchDb {
         let rows = {
             let mut stmt = self.conn.prepare(
                 "SELECT peer_id, grant_id, bound_fp, version, source_invite_id,
-                        capabilities_json, allowed_harnesses_json, allowed_models_json,
-                        expires_at_ms, revoked_at_ms, updated_at_ms
+                        allow_all_workspaces, capabilities_json, allowed_harnesses_json,
+                        allowed_models_json, expires_at_ms, revoked_at_ms, updated_at_ms
                  FROM peer_grants
                  ORDER BY updated_at_ms DESC, peer_id ASC",
             )?;
@@ -827,12 +849,13 @@ impl WorkbenchDb {
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(5)? != 0,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, String>(8)?,
                     row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, i64>(11)?,
                 ))
             })?;
             let mut list = Vec::new();
@@ -891,8 +914,11 @@ impl WorkbenchDb {
             )));
         }
 
-        let workspace_bindings =
-            resolve_enabled_workspace_bindings_in_conn(&tx, &validated_draft.allowed_workspace_ids)?;
+        let workspace_bindings = if validated_draft.allow_all_workspaces {
+            Vec::new()
+        } else {
+            resolve_enabled_workspace_bindings_in_conn(&tx, &validated_draft.allowed_workspace_ids)?
+        };
 
         let capabilities_json = serde_json::to_string(&validated_draft.capabilities)?;
         let allowed_harnesses_json = serde_json::to_string(&validated_draft.allowed_harnesses)?;
@@ -917,13 +943,14 @@ impl WorkbenchDb {
                 tx.execute(
                     "INSERT INTO peer_grants (
                         peer_id, grant_id, bound_fp, version, source_invite_id,
-                        capabilities_json, allowed_harnesses_json, allowed_models_json,
-                        expires_at_ms, revoked_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5, ?6, ?7, NULL, ?8)",
+                        allow_all_workspaces, capabilities_json, allowed_harnesses_json,
+                        allowed_models_json, expires_at_ms, revoked_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
                     params![
                         peer_id,
                         new_grant_id,
                         peer_fp,
+                        i64::from(validated_draft.allow_all_workspaces),
                         capabilities_json,
                         allowed_harnesses_json,
                         allowed_models_json,
@@ -947,14 +974,16 @@ impl WorkbenchDb {
                 let updated = tx.execute(
                     "UPDATE peer_grants
                      SET version = version + 1,
-                         capabilities_json = ?1,
-                         allowed_harnesses_json = ?2,
-                         allowed_models_json = ?3,
-                         expires_at_ms = ?4,
+                         allow_all_workspaces = ?1,
+                         capabilities_json = ?2,
+                         allowed_harnesses_json = ?3,
+                         allowed_models_json = ?4,
+                         expires_at_ms = ?5,
                          revoked_at_ms = NULL,
-                         updated_at_ms = ?5
-                     WHERE peer_id = ?6 AND version = ?7",
+                         updated_at_ms = ?6
+                     WHERE peer_id = ?7 AND version = ?8",
                     params![
+                        i64::from(validated_draft.allow_all_workspaces),
                         capabilities_json,
                         allowed_harnesses_json,
                         allowed_models_json,
@@ -1012,7 +1041,9 @@ impl WorkbenchDb {
             .iter()
             .map(String::as_str)
             .collect();
-        if allowed_ws.is_empty() || grant.allowed_harnesses.is_empty() {
+        if (!grant.allow_all_workspaces && allowed_ws.is_empty())
+            || grant.allowed_harnesses.is_empty()
+        {
             return Ok(SharedWorkspaceThreadsPage {
                 threads: Vec::new(),
                 next_cursor: None,
@@ -1024,7 +1055,7 @@ impl WorkbenchDb {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(sw) = sw_filter
-            && !allowed_ws.contains(sw)
+            && !grant.allows_workspace(sw)
         {
             return Ok(SharedWorkspaceThreadsPage {
                 threads: Vec::new(),
@@ -1084,12 +1115,17 @@ impl WorkbenchDb {
                 sw.shared_workspace_id
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
-             INNER JOIN peer_grant_workspaces pgw
-                 ON pgw.grant_id = ?1
-                AND pgw.shared_workspace_id = sw.shared_workspace_id
-                AND pgw.project_id = sw.project_id
              WHERE t.archived_at_ms IS NULL
                AND t.is_handoff_head = 1
+               AND (
+                   ?6 = 1
+                   OR EXISTS (
+                       SELECT 1 FROM peer_grant_workspaces pgw
+                       WHERE pgw.grant_id = ?1
+                         AND pgw.shared_workspace_id = sw.shared_workspace_id
+                         AND pgw.project_id = sw.project_id
+                   )
+               )
                AND (?2 IS NULL OR sw.shared_workspace_id = ?2)
                AND (?3 IS NULL OR t.title LIKE ?3 ESCAPE '\\' COLLATE NOCASE)
                AND (?4 IS NULL OR (t.updated_at_ms < ?4 OR (t.updated_at_ms = ?4 AND t.id > ?5)))
@@ -1097,7 +1133,14 @@ impl WorkbenchDb {
         )?;
 
         let rows = stmt.query_map(
-            params![&grant.grant_id, sw_filter, like_pattern, cursor_ts, cursor_id],
+            params![
+                &grant.grant_id,
+                sw_filter,
+                like_pattern,
+                cursor_ts,
+                cursor_id,
+                i64::from(grant.allow_all_workspaces)
+            ],
             |row| {
                 let summary_opt = parse_thread_summary_row_strict(row, now_ms)?;
                 let shared_ws_id: String = row.get(20)?;
@@ -1268,13 +1311,18 @@ impl WorkbenchDb {
                     "SELECT sw.shared_workspace_id, t.harness, t.model_id
                      FROM threads t
                      INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
-                     INNER JOIN peer_grant_workspaces pgw
-                         ON pgw.grant_id = ?1
-                        AND pgw.shared_workspace_id = sw.shared_workspace_id
-                        AND pgw.project_id = sw.project_id
                      WHERE t.id = ?2
-                       AND t.archived_at_ms IS NULL",
-                    params![&grant.grant_id, pid],
+                       AND t.archived_at_ms IS NULL
+                       AND (
+                           ?3 = 1
+                           OR EXISTS (
+                               SELECT 1 FROM peer_grant_workspaces pgw
+                               WHERE pgw.grant_id = ?1
+                                 AND pgw.shared_workspace_id = sw.shared_workspace_id
+                                 AND pgw.project_id = sw.project_id
+                           )
+                       )",
+                    params![&grant.grant_id, pid, i64::from(grant.allow_all_workspaces)],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
@@ -1352,7 +1400,7 @@ impl WorkbenchDb {
         candidate_ids: &[String],
     ) -> Result<Vec<String>, StoreError> {
         if candidate_ids.is_empty()
-            || grant.allowed_workspace_ids.is_empty()
+            || (!grant.allow_all_workspaces && grant.allowed_workspace_ids.is_empty())
             || grant.allowed_harnesses.is_empty()
         {
             return Ok(Vec::new());
@@ -1361,13 +1409,18 @@ impl WorkbenchDb {
             "SELECT sw.shared_workspace_id, t.harness, t.model_id
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
-             INNER JOIN peer_grant_workspaces pgw
-                 ON pgw.grant_id = ?1
-                AND pgw.shared_workspace_id = sw.shared_workspace_id
-                AND pgw.project_id = sw.project_id
              WHERE t.id = ?2
                AND t.archived_at_ms IS NULL
-               AND t.is_handoff_head = 1",
+               AND t.is_handoff_head = 1
+               AND (
+                   ?3 = 1
+                   OR EXISTS (
+                       SELECT 1 FROM peer_grant_workspaces pgw
+                       WHERE pgw.grant_id = ?1
+                         AND pgw.shared_workspace_id = sw.shared_workspace_id
+                         AND pgw.project_id = sw.project_id
+                   )
+               )",
         )?;
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
@@ -1377,9 +1430,10 @@ impl WorkbenchDb {
                 continue;
             }
             let row: Option<(String, String, Option<String>)> = stmt
-                .query_row(params![&grant.grant_id, id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
+                .query_row(
+                    params![&grant.grant_id, id, i64::from(grant.allow_all_workspaces)],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?;
             if let Some((sw_id, harness_code, model_id)) = row {
                 let Some(harness) = HarnessKind::from_code(&harness_code) else {
@@ -2203,7 +2257,9 @@ impl WorkbenchDb {
         grant: &PeerPermissionGrant,
         sw_filter: Option<&str>,
     ) -> Result<AuthorizedThreadGraph, StoreError> {
-        if grant.allowed_workspace_ids.is_empty() || grant.allowed_harnesses.is_empty() {
+        if (!grant.allow_all_workspaces && grant.allowed_workspace_ids.is_empty())
+            || grant.allowed_harnesses.is_empty()
+        {
             return Ok(AuthorizedThreadGraph::empty());
         }
         let mut stmt = self.conn.prepare(
@@ -2264,16 +2320,23 @@ impl WorkbenchDb {
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
              INNER JOIN projects p ON p.id = t.project_id
-             INNER JOIN peer_grant_workspaces pgw
-                 ON pgw.grant_id = ?1
-                AND pgw.shared_workspace_id = sw.shared_workspace_id
-                AND pgw.project_id = sw.project_id
              WHERE t.archived_at_ms IS NULL
                AND t.is_handoff_head = 1
+               AND (
+                   ?3 = 1
+                   OR EXISTS (
+                       SELECT 1 FROM peer_grant_workspaces pgw
+                       WHERE pgw.grant_id = ?1
+                         AND pgw.shared_workspace_id = sw.shared_workspace_id
+                         AND pgw.project_id = sw.project_id
+                   )
+               )
                AND (?2 IS NULL OR sw.shared_workspace_id = ?2)",
         )?;
 
-        let rows = stmt.query_map(params![&grant.grant_id, sw_filter], |row| {
+        let rows = stmt.query_map(
+            params![&grant.grant_id, sw_filter, i64::from(grant.allow_all_workspaces)],
+            |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

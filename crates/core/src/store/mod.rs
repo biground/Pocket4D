@@ -1582,7 +1582,9 @@ impl WorkbenchDb {
         Ok(ids)
     }
 
-    /// Inserts or updates a workspace project record.
+    /// Inserts or updates a workspace project record, automatically registering it in
+    /// `shared_workspaces` with `enabled = 1` via `INSERT OR IGNORE` (`WO-177`, never overwriting
+    /// an explicit user `enabled = 0` opt-out).
     pub fn upsert_project(
         &mut self,
         project: &WorkspaceProject,
@@ -1606,6 +1608,7 @@ impl WorkbenchDb {
                 project.worktree_policy.code(),
             ],
         )?;
+        ensure_shared_workspace_default_enabled_in_conn(&self.conn, &project.id, now_ms)?;
         Ok(())
     }
 
@@ -1653,6 +1656,7 @@ impl WorkbenchDb {
                 "UPDATE projects SET name = ?1, last_active_at_ms = ?2 WHERE id = ?3",
                 params![display_name, now_ms, id],
             )?;
+            ensure_shared_workspace_default_enabled_in_conn(&self.conn, &id, now_ms)?;
             let is_unity_project = !is_uncategorized && detect_unity_project(&path);
             return Ok(WorkspaceProject {
                 id,
@@ -2680,6 +2684,7 @@ impl WorkbenchDb {
                     project.worktree_policy.code(),
                 ],
             )?;
+            ensure_shared_workspace_default_enabled_in_conn(&tx, &project.id, now_ms)?;
             let pid = project.id.clone();
             (pid, Some(project))
         };
@@ -9554,6 +9559,7 @@ fn ensure_uncategorized_project_in_conn(
                 UNCATEGORIZED_WORKSPACE_ID,
             ],
         )?;
+        ensure_shared_workspace_default_enabled_in_conn(conn, UNCATEGORIZED_WORKSPACE_ID, now_ms)?;
         return Ok(WorkspaceProject {
             id: UNCATEGORIZED_WORKSPACE_ID.to_string(),
             name: UNCATEGORIZED_WORKSPACE_NAME.to_string(),
@@ -9581,7 +9587,30 @@ fn ensure_uncategorized_project_in_conn(
             project.worktree_policy.code(),
         ],
     )?;
+    ensure_shared_workspace_default_enabled_in_conn(conn, &project.id, now_ms)?;
     Ok(project)
+}
+
+/// Ensures a local project has a default `enabled = 1` row in `shared_workspaces` (`WO-177`).
+/// Uses `INSERT OR IGNORE` keyed on `UNIQUE(project_id)` so an explicit user `enabled = 0`
+/// opt-out or an existing `shared_workspace_id` is NEVER overwritten.
+fn ensure_shared_workspace_default_enabled_in_conn(
+    conn: &Connection,
+    project_id: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Ok(());
+    }
+    let shared_workspace_id = next_unique_id("sws", now_ms);
+    conn.execute(
+        "INSERT OR IGNORE INTO shared_workspaces (
+            shared_workspace_id, project_id, enabled, updated_at_ms
+         ) VALUES (?1, ?2, 1, ?3)",
+        params![shared_workspace_id, pid, now_ms],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -343,6 +343,7 @@ fn grant_full_relay_test_access(handle: &CoreHandle, peer_id: &str, shared_ws_id
             peer_id: peer_id.to_string(),
             expected_version: existing_version,
             draft: workbench_core::peer::PeerGrantDraft {
+                allow_all_workspaces: false,
                 allowed_workspace_ids: shared_ws_ids.iter().map(|s| (*s).to_string()).collect(),
                 allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
                 allowed_models,

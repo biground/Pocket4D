@@ -491,6 +491,7 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
             "peer-pi-only",
             0,
             &PeerGrantDraft {
+                allow_all_workspaces: false,
                 allowed_workspace_ids: vec![sw.shared_workspace_id.clone()],
                 allowed_harnesses: vec![HarnessKind::Pi],
                 allowed_models: pi_models.clone(),
@@ -514,6 +515,7 @@ fn wo_154_peer_infectious_least_privilege_blocks_partial_harness_grant() {
             "peer-pi-only",
             pi_only_grant.version,
             &PeerGrantDraft {
+                allow_all_workspaces: false,
                 allowed_workspace_ids: vec![sw.shared_workspace_id],
                 allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi],
                 allowed_models: both_models,

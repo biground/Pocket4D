@@ -148,6 +148,7 @@ fn wo_131_mobile_bridge_enroll_connect_list_and_notify_e2e() {
     let mut allowed_models = BTreeMap::new();
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
     let draft = PeerGrantDraft {
+        allow_all_workspaces: false,
         allowed_workspace_ids: vec!["sws-mobile-e2e".into()],
         allowed_harnesses: vec![HarnessKind::Codex],
         allowed_models,
@@ -998,6 +999,7 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
     caps.allow_create_thread = true;
     caps.allow_send = true;
     let draft = PeerGrantDraft {
+        allow_all_workspaces: false,
         allowed_workspace_ids: vec!["sws-v2".into()],
         allowed_harnesses: vec![HarnessKind::Codex],
         allowed_models,
@@ -1208,6 +1210,7 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
             peer_id: mobile_host_id.clone(),
             expected_version: 1,
             draft: PeerGrantDraft {
+                allow_all_workspaces: false,
                 allowed_workspace_ids: vec!["sws-v2".into()],
                 allowed_harnesses: vec![HarnessKind::Codex],
                 allowed_models: allowed_models_v2,

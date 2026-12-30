@@ -114,20 +114,24 @@ fn wo164_schema_v24_migration_and_idempotency() {
     let now = unix_epoch_ms();
     seed_v23_db_on_disk(&db_path, now);
 
-    // 1. Opening a v23 DB upgrades cleanly to v24 and produces a verified pre-v24 backup.
-    let mut db = WorkbenchDb::open(&db_path).expect("upgrade v23 -> v24");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 24);
-    assert_eq!(db.schema_version(), 24);
+    // 1. Opening a v23 DB upgrades cleanly to current (>= v24) and produces a verified pre-upgrade backup.
+    let mut db = WorkbenchDb::open(&db_path).expect("upgrade v23 -> current");
+    assert!(CURRENT_SCHEMA_VERSION >= 24);
+    assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
 
+    let pre_backup_marker = format!(".pre-v{CURRENT_SCHEMA_VERSION}.");
     let bak_count = std::fs::read_dir(&root)
         .unwrap()
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            n.contains(".pre-v24.") && n.ends_with(".bak")
+            n.contains(&pre_backup_marker) && n.ends_with(".bak")
         })
         .count();
-    assert_eq!(bak_count, 1, "v23 -> v24 upgrade must create 1 verified pre-v24 backup");
+    assert_eq!(
+        bak_count, 1,
+        "v23 -> current upgrade must create 1 verified pre-upgrade backup"
+    );
 
     // 2. Verify all v24 additive columns exist.
     for (table, col) in [

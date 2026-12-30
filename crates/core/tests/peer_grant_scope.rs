@@ -210,6 +210,7 @@ fn make_draft(
         models.iter().map(|m| (*m).to_string()).collect(),
     );
     PeerGrantDraft {
+        allow_all_workspaces: false,
         allowed_workspace_ids: workspaces.iter().map(|w| (*w).to_string()).collect(),
         allowed_harnesses: vec![harness],
         allowed_models,
@@ -2534,5 +2535,784 @@ fn wo_130_p4dpair2_remote_enrollment_over_tls_and_mtls_followup() {
     );
 
     server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo177_unrestricted_peer_dynamically_sees_new_workspaces_and_threads_while_restricted_rejects() {
+    let dir = temp_test_dir("wo177-dynamic-ws");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_open, peer_open_id, peer_open_addr) = spawn_peer_node(&dir, "peer-open");
+    let (peer_restricted, peer_restricted_id, peer_restricted_addr) =
+        spawn_peer_node(&dir, "peer-restricted");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_open, &peer_open_id, peer_open_addr),
+    );
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_restricted, &peer_restricted_id, peer_restricted_addr),
+    );
+
+    // 1. Initial workspace W1 exists at pairing time.
+    let proj_w1 = open_and_share_workspace(&server, &dir.join("ws-initial-1"), "sws-wo177-w1");
+    let thr_w1 = create_thread_with_model(
+        &server,
+        &proj_w1,
+        "Initial W1 Thread",
+        HarnessKind::Codex,
+        Some("M1"),
+    );
+
+    // Peer Open gets dynamic `allow_all_workspaces = true` with empty static whitelist.
+    let mut open_draft = make_draft(
+        &[],
+        HarnessKind::Codex,
+        &["M1"],
+        PeerCapabilities::all(),
+    );
+    open_draft.allow_all_workspaces = true;
+    let g_open = update_grant(&server, &peer_open_id, 0, open_draft.clone());
+    assert!(g_open.allow_all_workspaces);
+    assert_eq!(g_open.version, 1);
+
+    // Verify generating a `p4dpair2:` invite with `allow_all_workspaces = true` embeds the flag.
+    server
+        .try_send(UiCommand::GeneratePermissionedPairingCode {
+            draft: open_draft,
+            ttl_ms: Some(120_000),
+            endpoints_override: None,
+            relay_url_override: None,
+        })
+        .unwrap();
+    let (gen_code, gen_digest) = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PermissionedPairingCodeGenerated {
+            code, grant_digest, ..
+        } => Some((code, grant_digest)),
+        _ => None,
+    });
+    let decoded_open_invite = decode_pairing_v2_code(&gen_code).expect("decode open p4dpair2");
+    assert!(decoded_open_invite.summary.allow_all_workspaces);
+    assert_eq!(decoded_open_invite.grant_digest, gen_digest);
+    assert_eq!(g_open.digest_hex(), gen_digest);
+
+    // Peer Restricted gets explicit whitelist ONLY for `sws-wo177-w1` (`allow_all_workspaces = false`).
+    let g_restricted = update_grant(
+        &server,
+        &peer_restricted_id,
+        0,
+        make_draft(
+            &["sws-wo177-w1"],
+            HarnessKind::Codex,
+            &["M1"],
+            PeerCapabilities::all(),
+        ),
+    );
+    assert!(!g_restricted.allow_all_workspaces);
+
+    // 2. AFTER pairing, open a brand-new local workspace W2 WITHOUT manually calling SetSharedWorkspaceEnabled!
+    let w2_dir = dir.join("ws-created-after-pair");
+    std::fs::create_dir_all(&w2_dir).unwrap();
+    std::fs::write(w2_dir.join("hello.txt"), "dynamic workspace file content").unwrap();
+    server
+        .try_send(UiCommand::OpenWorkspace {
+            path: w2_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let proj_w2 = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+    let thr_w2 = create_thread_with_model(
+        &server,
+        &proj_w2,
+        "Post-Pair W2 Thread",
+        HarnessKind::Codex,
+        Some("M1"),
+    );
+
+    // Confirm W2 was auto-inserted into `shared_workspaces` with `enabled = true`.
+    server
+        .try_send(UiCommand::ListSharedWorkspaces { only_enabled: true })
+        .unwrap();
+    let shared_list = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspacesLoaded(list) => Some(list),
+        _ => None,
+    });
+    let w2_sw = shared_list
+        .iter()
+        .find(|sw| sw.project_id == proj_w2)
+        .expect("newly opened workspace must be auto-added to shared_workspaces");
+    assert!(w2_sw.enabled);
+    let w2_sw_id = w2_sw.shared_workspace_id.clone();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client_open = PeerRpcClient::connect_tcp(
+            &peer_open.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect peer_open");
+        let client_restricted = PeerRpcClient::connect_tcp(
+            &peer_restricted.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect peer_restricted");
+
+        // 3. Unrestricted peer immediately sees W1 + W2, both threads, capabilities, file reads, and thread creation.
+        let open_ws = client_open
+            .list_shared_workspaces()
+            .await
+            .expect("open list_shared_workspaces");
+        let open_ws_ids: Vec<&str> = open_ws
+            .workspaces
+            .iter()
+            .map(|w| w.shared_workspace_id.as_str())
+            .collect();
+        assert!(open_ws_ids.contains(&"sws-wo177-w1"));
+        assert!(
+            open_ws_ids.contains(&w2_sw_id.as_str()),
+            "allow_all_workspaces peer must immediately see post-pair workspace {w2_sw_id}; got {open_ws_ids:?}"
+        );
+
+        let open_threads = client_open
+            .list_threads(&Default::default())
+            .await
+            .expect("open list_threads");
+        let open_tids: Vec<&str> = open_threads
+            .threads
+            .iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert!(open_tids.contains(&thr_w1.as_str()));
+        assert!(
+            open_tids.contains(&thr_w2.as_str()),
+            "allow_all_workspaces peer must immediately see post-pair thread {thr_w2}; got {open_tids:?}"
+        );
+
+        let open_w2_threads = client_open
+            .call_raw("list_threads", json!({ "shared_workspace_id": w2_sw_id }))
+            .await
+            .expect("open list_threads filtered to W2");
+        assert_eq!(open_w2_threads["threads"].as_array().unwrap().len(), 1);
+
+        let open_caps = client_open
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some(w2_sw_id.clone()),
+            })
+            .await
+            .expect("open get_capabilities on W2");
+        assert_eq!(
+            open_caps.shared_workspace_id.as_deref(),
+            Some(w2_sw_id.as_str())
+        );
+
+        let open_file = client_open
+            .call_raw(
+                "read_file",
+                json!({ "shared_workspace_id": w2_sw_id, "relative_path": "hello.txt" }),
+            )
+            .await
+            .expect("open read_file on W2");
+        assert_eq!(open_file["content"], json!("dynamic workspace file content"));
+
+        let created = client_open
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: w2_sw_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: None,
+                first_prompt: "remote prompt on new workspace".into(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: None,
+            })
+            .await
+            .expect("open create_thread on W2");
+        assert_eq!(created.shared_workspace_id, w2_sw_id);
+
+        // 4. Restricted peer (`allow_all_workspaces = false`) strictly rejects the newly created W2!
+        let rest_ws = client_restricted
+            .list_shared_workspaces()
+            .await
+            .expect("restricted list_shared_workspaces");
+        assert_eq!(rest_ws.workspaces.len(), 1);
+        assert_eq!(rest_ws.workspaces[0].shared_workspace_id, "sws-wo177-w1");
+
+        let rest_threads = client_restricted
+            .list_threads(&Default::default())
+            .await
+            .expect("restricted list_threads");
+        assert_eq!(rest_threads.threads.len(), 1);
+        assert_eq!(rest_threads.threads[0].thread_id, thr_w1);
+
+        let rest_read_w2 = client_restricted
+            .call_raw(
+                "read_thread",
+                json!({ "thread_id": thr_w2, "view": "messages" }),
+            )
+            .await
+            .expect_err("restricted peer must not read new W2 thread");
+        assert_eq!(rest_read_w2.status_code, 404);
+        assert_eq!(rest_read_w2.code, "not_found");
+
+        let rest_file_w2 = client_restricted
+            .call_raw(
+                "read_file",
+                json!({ "shared_workspace_id": w2_sw_id, "relative_path": "hello.txt" }),
+            )
+            .await
+            .expect_err("restricted peer must not read files in new W2");
+        assert_eq!(rest_file_w2.status_code, 404);
+        assert_eq!(rest_file_w2.code, "not_found");
+
+        let rest_create_w2 = client_restricted
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: w2_sw_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: None,
+                first_prompt: "should be denied".into(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: None,
+            })
+            .await
+            .expect_err("restricted peer must not create thread in new W2");
+        assert_eq!(rest_create_w2.status_code, 404);
+        assert_eq!(rest_create_w2.code, "not_found");
+    });
+
+    peer_open.shutdown_sync();
+    peer_restricted.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo177_explicitly_disabled_workspace_stays_isolated_for_allow_all_and_never_overwritten() {
+    let dir = temp_test_dir("wo177-disabled-iso");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_open, peer_open_id, peer_open_addr) = spawn_peer_node(&dir, "peer-open");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_open, &peer_open_id, peer_open_addr),
+    );
+
+    let mut open_draft = make_draft(&[], HarnessKind::Codex, &["M1"], PeerCapabilities::all());
+    open_draft.allow_all_workspaces = true;
+    let _ = update_grant(&server, &peer_open_id, 0, open_draft);
+
+    let w1_dir = dir.join("ws-enabled");
+    let w2_dir = dir.join("ws-manual-disabled");
+    std::fs::create_dir_all(&w1_dir).unwrap();
+    std::fs::create_dir_all(&w2_dir).unwrap();
+    std::fs::write(w2_dir.join("secret.txt"), "private content").unwrap();
+
+    server
+        .try_send(UiCommand::OpenWorkspace {
+            path: w1_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let proj_w1 = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+    server
+        .try_send(UiCommand::OpenWorkspace {
+            path: w2_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let proj_w2 = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+
+    let thr_w1 = create_thread_with_model(&server, &proj_w1, "Visible W1", HarnessKind::Codex, Some("M1"));
+    let thr_w2 = create_thread_with_model(&server, &proj_w2, "Hidden W2", HarnessKind::Codex, Some("M1"));
+
+    // Manually disable W2 (`shared_workspaces.enabled = 0`).
+    server
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: proj_w2.clone(),
+            shared_workspace_id: None,
+            enabled: false,
+        })
+        .unwrap();
+    let disabled_sw = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+            if workspace.project_id == proj_w2 && !workspace.enabled =>
+        {
+            Some(workspace)
+        }
+        _ => None,
+    });
+
+    // Re-opening W2 MUST NOT overwrite the explicit `enabled = 0` setting (`INSERT OR IGNORE`).
+    server
+        .try_send(UiCommand::OpenWorkspace {
+            path: w2_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let _ = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } if project.id == proj_w2 => Some(()),
+        _ => None,
+    });
+    server
+        .try_send(UiCommand::ListSharedWorkspaces {
+            only_enabled: false,
+        })
+        .unwrap();
+    let all_sw = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspacesLoaded(list) => Some(list),
+        _ => None,
+    });
+    let w2_record = all_sw
+        .iter()
+        .find(|sw| sw.project_id == proj_w2)
+        .expect("W2 shared_workspaces row exists");
+    assert!(
+        !w2_record.enabled,
+        "re-opening a workspace must never overwrite explicit enabled=0"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client_open = PeerRpcClient::connect_tcp(
+            &peer_open.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect peer_open");
+
+        let ws_resp = client_open
+            .list_shared_workspaces()
+            .await
+            .expect("list_shared_workspaces");
+        assert_eq!(ws_resp.workspaces.len(), 1);
+        assert_ne!(
+            ws_resp.workspaces[0].shared_workspace_id,
+            disabled_sw.shared_workspace_id
+        );
+
+        let threads_resp = client_open
+            .list_threads(&Default::default())
+            .await
+            .expect("list_threads");
+        assert_eq!(threads_resp.threads.len(), 1);
+        assert_eq!(threads_resp.threads[0].thread_id, thr_w1);
+
+        let err_read = client_open
+            .call_raw(
+                "read_thread",
+                json!({ "thread_id": thr_w2, "view": "messages" }),
+            )
+            .await
+            .expect_err("disabled workspace thread must remain isolated even for allow_all_workspaces=true");
+        assert_eq!(err_read.status_code, 404);
+        assert_eq!(err_read.code, "not_found");
+
+        let err_file = client_open
+            .call_raw(
+                "read_file",
+                json!({
+                    "shared_workspace_id": disabled_sw.shared_workspace_id,
+                    "relative_path": "secret.txt"
+                }),
+            )
+            .await
+            .expect_err("disabled workspace files must remain isolated");
+        assert_eq!(err_file.status_code, 404);
+        assert_eq!(err_file.code, "not_found");
+    });
+
+    peer_open.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo177_online_grant_edit_toggles_allow_all_workspaces_and_capabilities_immediately() {
+    let dir = temp_test_dir("wo177-online-edit");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+
+    let proj_w1 = open_and_share_workspace(&server, &dir.join("ws-edit-1"), "sws-edit-w1");
+    let w2_dir = dir.join("ws-edit-2");
+    std::fs::create_dir_all(&w2_dir).unwrap();
+    server
+        .try_send(UiCommand::OpenWorkspace {
+            path: w2_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let proj_w2 = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+
+    let thr_w1 = create_thread_with_model(&server, &proj_w1, "Edit W1", HarnessKind::Codex, Some("M1"));
+    let thr_w2 = create_thread_with_model(&server, &proj_w2, "Edit W2", HarnessKind::Codex, Some("M1"));
+
+    // v1: restricted to `sws-edit-w1`, read-only (`allow_all_workspaces = false`).
+    let g1 = update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-edit-w1"],
+            HarnessKind::Codex,
+            &["M1"],
+            PeerCapabilities::read_only(),
+        ),
+    );
+    assert_eq!(g1.version, 1);
+    assert!(!g1.allow_all_workspaces);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Keep ONE persistent mTLS connection across all online grant mutations (no reconnect).
+        let client_a = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect peer_a");
+
+        // Under v1: sees only W1, cannot read W2, cannot send on W1.
+        let ws_v1 = client_a.list_shared_workspaces().await.unwrap();
+        assert_eq!(ws_v1.workspaces.len(), 1);
+        assert_eq!(ws_v1.workspaces[0].shared_workspace_id, "sws-edit-w1");
+
+        let read_w2_v1 = client_a
+            .call_raw("read_thread", json!({ "thread_id": thr_w2, "view": "messages" }))
+            .await
+            .expect_err("v1 must reject W2");
+        assert_eq!(read_w2_v1.status_code, 404);
+
+        let send_w1_v1 = client_a
+            .thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: Some("sws-edit-w1".into()),
+                thread_id: thr_w1.clone(),
+                message: "denied in v1".into(),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect_err("v1 read_only must reject send");
+        assert_eq!(send_w1_v1.status_code, 403);
+
+        // Online edit v1 -> v2: flip `allow_all_workspaces: true` + `PeerCapabilities::all()`.
+        let mut draft_v2 = make_draft(&[], HarnessKind::Codex, &["M1"], PeerCapabilities::all());
+        draft_v2.allow_all_workspaces = true;
+        let g2 = update_grant(&server, &peer_a_id, g1.version, draft_v2);
+        assert_eq!(g2.version, 2);
+        assert!(g2.allow_all_workspaces);
+
+        // Immediately effective on the SAME connection: both W1 & W2 visible, send on W2 works.
+        let ws_v2 = client_a.list_shared_workspaces().await.unwrap();
+        assert_eq!(ws_v2.workspaces.len(), 2);
+
+        let threads_v2 = client_a.list_threads(&Default::default()).await.unwrap();
+        assert_eq!(threads_v2.threads.len(), 2);
+
+        let send_w2_v2 = client_a
+            .thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: None,
+                thread_id: thr_w2.clone(),
+                message: "allowed in v2".into(),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect("v2 allow_all_workspaces + full caps must allow send on W2");
+        assert_eq!(send_w2_v2["ok"], json!(true));
+
+        // Online edit v2 -> v3: flip back `allow_all_workspaces: false` (`sws-edit-w1` only) + read_only.
+        let g3 = update_grant(
+            &server,
+            &peer_a_id,
+            g2.version,
+            make_draft(
+                &["sws-edit-w1"],
+                HarnessKind::Codex,
+                &["M1"],
+                PeerCapabilities::read_only(),
+            ),
+        );
+        assert_eq!(g3.version, 3);
+        assert!(!g3.allow_all_workspaces);
+
+        // Immediately effective on the SAME connection: W2 hidden again and send denied again.
+        let ws_v3 = client_a.list_shared_workspaces().await.unwrap();
+        assert_eq!(ws_v3.workspaces.len(), 1);
+        assert_eq!(ws_v3.workspaces[0].shared_workspace_id, "sws-edit-w1");
+
+        let read_w2_v3 = client_a
+            .call_raw("read_thread", json!({ "thread_id": thr_w2, "view": "messages" }))
+            .await
+            .expect_err("v3 must immediately hide W2");
+        assert_eq!(read_w2_v3.status_code, 404);
+
+        let send_w1_v3 = client_a
+            .thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: Some("sws-edit-w1".into()),
+                thread_id: thr_w1.clone(),
+                message: "denied again in v3".into(),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect_err("v3 read_only must immediately deny send");
+        assert_eq!(send_w1_v3.status_code, 403);
+
+        let read_w1_v3 = client_a
+            .call_raw("read_thread", json!({ "thread_id": thr_w1, "view": "messages" }))
+            .await
+            .expect("v3 read_only still allows reading W1");
+        assert_eq!(read_w1_v3["ok"], json!(true));
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo177_schema_v24_to_v25_migration_is_idempotent_and_preserves_legacy_restricted_grants() {
+    use rusqlite::{Connection, params};
+    use workbench_core::store::schema::{
+        CURRENT_SCHEMA_VERSION, apply_migration_025_in_tx, apply_pragmas, migrate,
+    };
+
+    let dir = temp_test_dir("wo177-v24-v25");
+    let db_path = dir.join("workbench.db");
+    let now = unix_epoch_ms();
+    let peer_fp = "a".repeat(64);
+    let issuer_fp = "b".repeat(64);
+    let secret = generate_pairing_v2_secret_hex().unwrap();
+    let secret_hash = hash_pairing_secret_hex(&secret);
+
+    let legacy_caps_json = serde_json::to_string(&PeerCapabilities::read_only()).unwrap();
+    let legacy_harnesses_json = serde_json::to_string(&vec![HarnessKind::Codex]).unwrap();
+    let legacy_models_json = serde_json::to_string(&BTreeMap::from([(
+        HarnessKind::Codex,
+        vec!["gpt-5.4".to_string()],
+    )]))
+    .unwrap();
+    let legacy_snapshot_json = json!({
+        "allowed_workspace_ids": ["sws-v24"],
+        "allowed_harnesses": ["Codex"],
+        "allowed_models": { "Codex": ["gpt-5.4"] },
+        "capabilities": PeerCapabilities::read_only(),
+    })
+    .to_string();
+    let legacy_draft: PeerGrantDraft = serde_json::from_str(&legacy_snapshot_json).unwrap();
+    let legacy_digest = legacy_draft.digest_hex();
+
+    // 1. Seed an authentic Schema v24 DB without v25 `allow_all_workspaces` columns.
+    {
+        let mut conn = Connection::open(&db_path).expect("open raw sqlite");
+        apply_pragmas(&conn).expect("apply pragmas");
+        migrate(&mut conn, now).expect("bootstrap schema");
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS peer_grant_workspaces;
+             DROP TABLE IF EXISTS peer_grants;
+             DROP TABLE IF EXISTS peer_invites;
+             DELETE FROM schema_migrations WHERE version >= 25;
+
+             CREATE TABLE peer_invites (
+                 invite_id TEXT PRIMARY KEY,
+                 secret_hash TEXT NOT NULL,
+                 issuer_host_id TEXT NOT NULL,
+                 issuer_fp TEXT NOT NULL,
+                 grant_snapshot_json TEXT NOT NULL,
+                 grant_digest TEXT NOT NULL,
+                 expires_at_ms INTEGER NOT NULL,
+                 status TEXT NOT NULL,
+                 redeemed_peer_id TEXT,
+                 redeemed_fp TEXT,
+                 redeemed_at_ms INTEGER,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE peer_grants (
+                 peer_id TEXT PRIMARY KEY REFERENCES paired_peers(host_id) ON DELETE CASCADE,
+                 grant_id TEXT NOT NULL UNIQUE,
+                 bound_fp TEXT NOT NULL,
+                 version INTEGER NOT NULL DEFAULT 1,
+                 source_invite_id TEXT,
+                 capabilities_json TEXT NOT NULL,
+                 allowed_harnesses_json TEXT NOT NULL,
+                 allowed_models_json TEXT NOT NULL,
+                 expires_at_ms INTEGER,
+                 revoked_at_ms INTEGER,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE peer_grant_workspaces (
+                 grant_id TEXT NOT NULL REFERENCES peer_grants(grant_id) ON DELETE CASCADE,
+                 shared_workspace_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 root_identity TEXT NOT NULL,
+                 root_version INTEGER NOT NULL DEFAULT 1,
+                 PRIMARY KEY (grant_id, shared_workspace_id)
+             );",
+        )
+        .expect("downgrade peer tables to v24 layout");
+
+        conn.execute(
+            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
+             VALUES ('ws-v24-proj', 'V24Proj', '/tmp/wo177-v24', 'V4', ?1, 'allow')",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO shared_workspaces (shared_workspace_id, project_id, enabled, updated_at_ms)
+             VALUES ('sws-v24', 'ws-v24-proj', 1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO paired_peers (host_id, display_name, cert_sha256, endpoints_json, relay_url, paired_at_ms, revoked, updated_at_ms)
+             VALUES ('wb-v24-peer', 'Legacy Peer', ?1, '[]', NULL, ?2, 0, ?2)",
+            params![peer_fp, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_grants (
+                peer_id, grant_id, bound_fp, version, source_invite_id,
+                capabilities_json, allowed_harnesses_json, allowed_models_json,
+                expires_at_ms, revoked_at_ms, updated_at_ms
+             ) VALUES ('wb-v24-peer', 'pgr-v24', ?1, 2, NULL, ?2, ?3, ?4, NULL, NULL, ?5)",
+            params![
+                peer_fp,
+                legacy_caps_json,
+                legacy_harnesses_json,
+                legacy_models_json,
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_grant_workspaces (grant_id, shared_workspace_id, project_id, root_identity, root_version)
+             VALUES ('pgr-v24', 'sws-v24', 'ws-v24-proj', 'root-id-v24', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_invites (
+                invite_id, secret_hash, issuer_host_id, issuer_fp,
+                grant_snapshot_json, grant_digest, expires_at_ms, status, created_at_ms
+             ) VALUES ('inv-v24', ?1, 'wb-issuer-v24', ?2, ?3, ?4, ?5, 'active', ?6)",
+            params![
+                secret_hash,
+                issuer_fp,
+                legacy_snapshot_json,
+                legacy_digest,
+                now + 600_000,
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    // 2. Opening with `WorkbenchDb::open` upgrades v24 -> v25 losslessly, keeping legacy grants restricted.
+    {
+        let mut db = WorkbenchDb::open(&db_path).expect("upgrade v24 -> v25");
+        assert!(CURRENT_SCHEMA_VERSION >= 25);
+        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
+
+        let migrated_grant = db
+            .get_peer_grant("wb-v24-peer")
+            .unwrap()
+            .expect("v24 grant survived");
+        assert_eq!(migrated_grant.version, 2);
+        assert!(
+            !migrated_grant.allow_all_workspaces,
+            "legacy v24 grant MUST keep allow_all_workspaces = false"
+        );
+        assert_eq!(migrated_grant.allowed_workspace_ids, vec!["sws-v24"]);
+        assert!(migrated_grant.allows_workspace("sws-v24"));
+        assert!(!migrated_grant.allows_workspace("sws-brand-new"));
+
+        let migrated_invite = db
+            .get_peer_invite("inv-v24")
+            .unwrap()
+            .expect("v24 invite survived");
+        assert!(
+            !migrated_invite.allow_all_workspaces,
+            "legacy v24 invite MUST keep allow_all_workspaces = false"
+        );
+        let parsed_snapshot: PeerGrantDraft =
+            serde_json::from_str(&migrated_invite.grant_snapshot_json).unwrap();
+        assert!(!parsed_snapshot.allow_all_workspaces);
+
+        // Verify auto-shared creation & `INSERT OR IGNORE` protection on `open_or_create_project`.
+        let auto_dir = dir.join("auto-shared-proj");
+        std::fs::create_dir_all(&auto_dir).unwrap();
+        let proj = db
+            .open_or_create_project(&auto_dir.to_string_lossy(), now + 10)
+            .expect("create project");
+        let sw = db
+            .get_shared_workspace_by_project(&proj.id)
+            .unwrap()
+            .expect("auto shared_workspaces row");
+        assert!(sw.enabled);
+        assert!(
+            db.set_shared_workspace_enabled(&sw.shared_workspace_id, false, now + 20)
+                .unwrap()
+        );
+        let _ = db
+            .open_or_create_project(&auto_dir.to_string_lossy(), now + 30)
+            .expect("reopen project");
+        let sw_after = db
+            .get_shared_workspace_by_project(&proj.id)
+            .unwrap()
+            .expect("shared_workspaces row preserved");
+        assert!(
+            !sw_after.enabled,
+            "INSERT OR IGNORE must never overwrite user's explicit enabled=0"
+        );
+    }
+
+    // 3. Re-running `apply_migration_025_in_tx` on an already-v25 DB is strictly idempotent.
+    {
+        let mut conn = Connection::open(&db_path).expect("reopen raw sqlite");
+        for table in ["peer_grants", "peer_invites"] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                cols.iter().any(|c| c == "allow_all_workspaces"),
+                "v25 migration missing {table}.allow_all_workspaces"
+            );
+        }
+        let tx = conn.transaction().unwrap();
+        apply_migration_025_in_tx(&tx).expect("apply_migration_025_in_tx must be idempotent");
+        tx.commit().unwrap();
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

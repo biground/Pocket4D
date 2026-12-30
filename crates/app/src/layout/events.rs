@@ -259,6 +259,9 @@ impl WorkbenchShell {
                 }
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
+                self.dispatch_core_command(UiCommand::ListSharedWorkspaces {
+                    only_enabled: false,
+                });
                 if !self.is_one_shot_automation {
                     self.ensure_slash_sources_loaded(cx);
                 }
@@ -2635,6 +2638,11 @@ impl WorkbenchShell {
                 );
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
+                if !outcome.created_workspaces.is_empty() && self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::ListSharedWorkspaces {
+                        only_enabled: false,
+                    });
+                }
                 if outcome.imported_count > 0 && self.core_handle.is_some() {
                     // Refresh the sidebar's own SQLite search/pagination view without disturbing Ctrl+K palette.
                     self.dispatch_search_now(0);

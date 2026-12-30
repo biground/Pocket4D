@@ -131,6 +131,7 @@ fn sample_grant_draft(ws_ids: &[&str], capabilities: PeerCapabilities) -> PeerGr
     let mut allowed_models = BTreeMap::new();
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
     PeerGrantDraft {
+        allow_all_workspaces: false,
         allowed_workspace_ids: ws_ids.iter().map(|s| (*s).to_string()).collect(),
         allowed_harnesses: vec![HarnessKind::Codex],
         allowed_models,

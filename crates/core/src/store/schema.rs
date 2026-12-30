@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 24;
+pub const CURRENT_SCHEMA_VERSION: i64 = 25;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -755,6 +755,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 24;
     }
 
+    if current < 25 {
+        let tx = conn.transaction()?;
+        apply_migration_025_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![25_i64, "025_peer_grants_allow_all_workspaces", now_ms],
+        )?;
+        tx.commit()?;
+        current = 25;
+    }
+
     Ok(current)
 }
 
@@ -1257,6 +1268,25 @@ pub fn apply_migration_024_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
 
     tx.execute_batch(MIGRATION_024_TABLES_SQL)?;
+    Ok(())
+}
+
+/// Applies Schema v25 dynamic all-workspaces authorization columns onto `peer_grants` and
+/// `peer_invites` idempotently inside `tx` (`WO-177`).
+///
+/// Pre-existing restricted grants and invites default to `allow_all_workspaces = 0` (`false`)
+/// with zero data loss.
+pub fn apply_migration_025_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !table_has_column(tx, "peer_grants", "allow_all_workspaces")? {
+        tx.execute_batch(
+            "ALTER TABLE peer_grants ADD COLUMN allow_all_workspaces INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !table_has_column(tx, "peer_invites", "allow_all_workspaces")? {
+        tx.execute_batch(
+            "ALTER TABLE peer_invites ADD COLUMN allow_all_workspaces INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(())
 }
 

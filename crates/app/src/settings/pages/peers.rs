@@ -462,19 +462,16 @@ fn is_issued_invite_full_open(
     snap: &SettingsSnapshot,
 ) -> bool {
     let full_draft = PeerGrantDraftState::default().to_core_draft_for_snapshot(snap);
-    if !full_draft.allowed_workspace_ids.is_empty() && invite.grant_digest == full_draft.digest_hex()
-    {
+    if invite.grant_digest == full_draft.digest_hex() {
         return true;
     }
     if let Ok(payload) = decode_pairing_v2_code(&invite.code) {
-        let enabled_ws_count = snap.shared_workspaces.iter().filter(|w| w.enabled).count();
         let expected_models_count: usize = GRANT_HARNESS_ORDER
             .iter()
             .map(|&h| expected_full_models_for_harness(h, Some(snap)).len())
             .sum();
         let full_tags = PeerCapabilities::all().summary_tags();
-        return payload.summary.workspace_count >= enabled_ws_count
-            && enabled_ws_count > 0
+        return payload.summary.allow_all_workspaces
             && payload.summary.harness_count >= GRANT_HARNESS_ORDER.len()
             && payload.summary.model_count >= expected_models_count
             && payload.summary.capability_tags == full_tags;
@@ -483,14 +480,19 @@ fn is_issued_invite_full_open(
 }
 
 /// Interactive draft state shared between the permissioned pairing generator and the inline
-/// paired-peer grant editor (`WO-119A-2` / `WO-136`).
+/// paired-peer grant editor (`WO-119A-2` / `WO-136` / `WO-177`).
 ///
-/// Defaults to `restricted = false` (full open access to all enabled shared workspaces, all
-/// engines & models, and `PeerCapabilities::all()`), expanding fine-grained selectors only when
-/// the user opts into `限制访问范围`.
+/// Defaults to `restricted = false` (full open access with `allow_all_workspaces = true` so
+/// newly created workspaces are included automatically, all engines & models, and
+/// `PeerCapabilities::all()`), expanding fine-grained selectors when `restricted = true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerGrantDraftState {
     pub restricted: bool,
+    /// Workspace mode when `restricted == true`:
+    /// - `true`: 「全部工作区（自动纳入新建）」(`allow_all_workspaces = true`)
+    /// - `false`: 「仅指定工作区」（explicit `selected_workspace_ids` whitelist）
+    /// When `restricted == false`, [`Self::effective_allow_all_workspaces`] is always `true`.
+    pub allow_all_workspaces: bool,
     pub selected_workspace_ids: BTreeSet<String>,
     pub selected_harnesses: BTreeSet<HarnessKind>,
     pub selected_models: BTreeMap<HarnessKind, BTreeSet<String>>,
@@ -503,6 +505,7 @@ impl Default for PeerGrantDraftState {
     fn default() -> Self {
         Self {
             restricted: false,
+            allow_all_workspaces: false,
             selected_workspace_ids: BTreeSet::new(),
             selected_harnesses: BTreeSet::new(),
             selected_models: BTreeMap::new(),
@@ -514,6 +517,11 @@ impl Default for PeerGrantDraftState {
 }
 
 impl PeerGrantDraftState {
+    /// Returns `true` when saving or issuing this draft enables dynamic all-workspaces access.
+    pub const fn effective_allow_all_workspaces(&self) -> bool {
+        !self.restricted || self.allow_all_workspaces
+    }
+
     pub fn from_grant(grant: &PeerPermissionGrant) -> Self {
         let mut selected_models = BTreeMap::new();
         for (harness, list) in &grant.allowed_models {
@@ -537,10 +545,14 @@ impl PeerGrantDraftState {
             .iter()
             .all(|h| grant.allowed_harnesses.contains(h));
         let covers_all_models = covers_all_expected_models(&selected_models, None);
-        let restricted = !(is_full_caps && covers_all_harnesses && covers_all_models);
+        let restricted = !(grant.allow_all_workspaces
+            && is_full_caps
+            && covers_all_harnesses
+            && covers_all_models);
         let custom_caps_expanded = PeerGrantPreset::detect(&capabilities).is_none();
         Self {
             restricted,
+            allow_all_workspaces: grant.allow_all_workspaces,
             selected_workspace_ids: grant.allowed_workspace_ids.iter().cloned().collect(),
             selected_harnesses: grant.allowed_harnesses.iter().copied().collect(),
             selected_models,
@@ -552,24 +564,15 @@ impl PeerGrantDraftState {
 
     pub fn from_grant_for_snapshot(grant: &PeerPermissionGrant, snap: &SettingsSnapshot) -> Self {
         let mut state = Self::from_grant(grant);
-        let enabled_ws: BTreeSet<&str> = snap
-            .shared_workspaces
-            .iter()
-            .filter(|w| w.enabled)
-            .map(|w| w.shared_workspace_id.as_str())
-            .collect();
-        let covers_all_ws = !enabled_ws.is_empty()
-            && enabled_ws
-                .iter()
-                .all(|id| state.selected_workspace_ids.contains(*id));
         let is_full_caps = state.capabilities == PeerCapabilities::all();
         let covers_all_harnesses = GRANT_HARNESS_ORDER
             .iter()
             .all(|h| grant.allowed_harnesses.contains(h));
         let covers_all_models = covers_all_expected_models(&state.selected_models, Some(snap));
-        state.restricted = !(is_full_caps
+        state.allow_all_workspaces = grant.allow_all_workspaces;
+        state.restricted = !(grant.allow_all_workspaces
+            && is_full_caps
             && covers_all_harnesses
-            && (enabled_ws.is_empty() || covers_all_ws)
             && covers_all_models);
         state
     }
@@ -578,6 +581,18 @@ impl PeerGrantDraftState {
     /// subsequent pairing / invite re-generation always requires explicit opt-in (`P1-R4-01`).
     pub fn reset_read_file_bytes_for_next_pairing(&mut self) {
         self.capabilities.allow_read_file_bytes = false;
+    }
+
+    pub fn set_allow_all_workspaces(&mut self, allow_all: bool, snap: &SettingsSnapshot) {
+        self.allow_all_workspaces = allow_all;
+        // Workspace scope mutations always reset opt-in binary file reads (`P1-R3-01`).
+        self.capabilities.allow_read_file_bytes = false;
+        if !allow_all && self.selected_workspace_ids.is_empty() {
+            for rec in snap.shared_workspaces.iter().filter(|w| w.enabled) {
+                self.selected_workspace_ids
+                    .insert(rec.shared_workspace_id.clone());
+            }
+        }
     }
 
     pub fn set_restricted(&mut self, restricted: bool, snap: &SettingsSnapshot) {
@@ -590,7 +605,7 @@ impl PeerGrantDraftState {
             self.custom_caps_expanded = false;
             return;
         }
-        if self.selected_workspace_ids.is_empty() {
+        if !self.allow_all_workspaces && self.selected_workspace_ids.is_empty() {
             for rec in snap.shared_workspaces.iter().filter(|w| w.enabled) {
                 self.selected_workspace_ids
                     .insert(rec.shared_workspace_id.clone());
@@ -621,6 +636,7 @@ impl PeerGrantDraftState {
         if trimmed.is_empty() {
             return;
         }
+        self.allow_all_workspaces = false;
         if !self.selected_workspace_ids.remove(trimmed) {
             self.selected_workspace_ids.insert(trimmed.to_string());
         }
@@ -702,6 +718,7 @@ impl PeerGrantDraftState {
                 allowed_models.insert(harness, set.into_iter().collect());
             }
             return PeerGrantDraft {
+                allow_all_workspaces: true,
                 allowed_workspace_ids: self.selected_workspace_ids.iter().cloned().collect(),
                 allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
                 allowed_models,
@@ -722,7 +739,12 @@ impl PeerGrantDraftState {
             }
         }
         PeerGrantDraft {
-            allowed_workspace_ids: self.selected_workspace_ids.iter().cloned().collect(),
+            allow_all_workspaces: self.allow_all_workspaces,
+            allowed_workspace_ids: if self.allow_all_workspaces {
+                Vec::new()
+            } else {
+                self.selected_workspace_ids.iter().cloned().collect()
+            },
             allowed_harnesses: self.selected_harnesses.iter().copied().collect(),
             allowed_models,
             capabilities: self.capabilities.clone(),
@@ -759,6 +781,7 @@ impl PeerGrantDraftState {
             }
 
             return PeerGrantDraft {
+                allow_all_workspaces: true,
                 allowed_workspace_ids: ws_set.into_iter().collect(),
                 allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
                 allowed_models,
@@ -775,14 +798,11 @@ impl PeerGrantDraftState {
     pub fn validate(&self) -> Result<PeerGrantDraft, Vec<String>> {
         if !self.restricted {
             let draft = self.to_core_draft();
-            if draft.allowed_workspace_ids.is_empty() {
-                return Err(vec!["请至少勾选 1 个已共享的工作区".to_string()]);
-            }
             return validate_grant_draft(&draft).map_err(|err| vec![err.to_string()]);
         }
 
         let mut missing = Vec::new();
-        if self.selected_workspace_ids.is_empty() {
+        if !self.allow_all_workspaces && self.selected_workspace_ids.is_empty() {
             missing.push("请至少勾选 1 个已共享的工作区".to_string());
         }
         if self.selected_harnesses.is_empty() {
@@ -807,11 +827,6 @@ impl PeerGrantDraftState {
     pub fn validate_for_snapshot(&self, snap: &SettingsSnapshot) -> Result<PeerGrantDraft, Vec<String>> {
         if !self.restricted {
             let draft = self.to_core_draft_for_snapshot(snap);
-            if draft.allowed_workspace_ids.is_empty() {
-                return Err(vec![
-                    "当前尚无已启用共享的工作区，请先前往「工作区」页开启项目共享白名单。".to_string(),
-                ]);
-            }
             return validate_grant_draft(&draft).map_err(|err| vec![err.to_string()]);
         }
         self.validate()
@@ -819,12 +834,16 @@ impl PeerGrantDraftState {
 
     pub fn summary_line(&self) -> String {
         if !self.restricted {
-            return "默认完全开放（全部已共享工作区 · 全部引擎与模型 · 完整控制 · 原件读取已关闭）"
+            return "默认完全开放（全部工作区（自动纳入新建） · 全部引擎与模型 · 完整控制 · 原件读取已关闭）"
                 .to_string();
         }
+        let ws_part = if self.allow_all_workspaces {
+            "全部工作区（自动纳入新建）".to_string()
+        } else {
+            format!("已选 {} 个工作区", self.selected_workspace_ids.len())
+        };
         let base = format!(
-            "已选 {} 个工作区 · {} 个引擎 · {} 个模型 · {}",
-            self.selected_workspace_ids.len(),
+            "{ws_part} · {} 个引擎 · {} 个模型 · {}",
             self.selected_harnesses.len(),
             self.selected_model_count(),
             capability_preset_label(&self.capabilities)
@@ -850,6 +869,7 @@ pub enum PairingCodePreview {
         host_id: String,
         display_name: String,
         fingerprint_prefix_12: String,
+        allow_all_workspaces: bool,
         workspace_count: usize,
         harness_count: usize,
         model_count: usize,
@@ -908,6 +928,7 @@ pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview 
                 host_id: payload.issuer_host_id,
                 display_name: payload.issuer_display_name,
                 fingerprint_prefix_12: prefix_12(&payload.issuer_fp),
+                allow_all_workspaces: payload.summary.allow_all_workspaces,
                 workspace_count: payload.summary.workspace_count,
                 harness_count: payload.summary.harness_count,
                 model_count: payload.summary.model_count,
@@ -3881,6 +3902,7 @@ fn render_compact_consume_pairing_card(
             host_id,
             display_name,
             fingerprint_prefix_12,
+            allow_all_workspaces,
             workspace_count,
             harness_count,
             model_count,
@@ -3971,9 +3993,15 @@ fn render_compact_consume_pairing_card(
                     .child(render_kv_row(
                         theme,
                         "授权摘要",
-                        format!(
-                            "{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}"
-                        ),
+                        if allow_all_workspaces {
+                            format!(
+                                "全部工作区（自动纳入新建） · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}"
+                            )
+                        } else {
+                            format!(
+                                "{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}"
+                            )
+                        },
                         false,
                     ))
                     .child(render_kv_row(
@@ -4075,14 +4103,14 @@ fn render_compact_consume_pairing_card(
     card
 }
 
-fn render_peer_permission_summary_tag(
-    theme: &GpuiTheme,
+/// Formats the semantic priority and Chinese summary tag displayed on each paired peer card (`WO-177`).
+pub fn format_peer_permission_summary_tag(
     peer_revoked: bool,
     grant: Option<&PeerPermissionGrant>,
     snap: &SettingsSnapshot,
     now_ms: i64,
-) -> impl IntoElement {
-    let (sig_priority, badge_label) = if peer_revoked {
+) -> (SignalPriority, String) {
+    if peer_revoked {
         (SignalPriority::Error, "已吊销".to_string())
     } else {
         match grant {
@@ -4098,16 +4126,26 @@ fn render_peer_permission_summary_tag(
                 } else {
                     ""
                 };
-                if !draft_state.restricted {
-                    (
-                        SignalPriority::Success,
-                        format!("完全开放{file_bytes_suffix}"),
-                    )
+                if g.allow_all_workspaces {
+                    if !draft_state.restricted {
+                        (
+                            SignalPriority::Success,
+                            format!("全部工作区（自动纳入新建） · 完全开放{file_bytes_suffix}"),
+                        )
+                    } else {
+                        (
+                            SignalPriority::Success,
+                            format!(
+                                "全部工作区（自动纳入新建） · {}{file_bytes_suffix}",
+                                peer_grant_read_write_tag(&g.capabilities)
+                            ),
+                        )
+                    }
                 } else {
                     (
                         SignalPriority::Pending,
                         format!(
-                            "受限授权 · {} 工作区 · {}{file_bytes_suffix}",
+                            "仅指定工作区 · {} 个 · {}{file_bytes_suffix}",
                             g.allowed_workspace_ids.len(),
                             peer_grant_read_write_tag(&g.capabilities)
                         ),
@@ -4115,7 +4153,18 @@ fn render_peer_permission_summary_tag(
                 }
             }
         }
-    };
+    }
+}
+
+fn render_peer_permission_summary_tag(
+    theme: &GpuiTheme,
+    peer_revoked: bool,
+    grant: Option<&PeerPermissionGrant>,
+    snap: &SettingsSnapshot,
+    now_ms: i64,
+) -> impl IntoElement {
+    let (sig_priority, badge_label) =
+        format_peer_permission_summary_tag(peer_revoked, grant, snap, now_ms);
     let sig = theme.signal(sig_priority);
 
     div()
@@ -4855,6 +4904,115 @@ fn render_paired_peers_card(
                             cx,
                         )),
                 );
+            } else {
+                editor = editor.child(
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child("工作区范围"),
+                                )
+                                .child(
+                                    render_segmented_tray(theme)
+                                        .child(render_choice_pill(
+                                            ("settings-edit-open-ws-all", idx),
+                                            "全部工作区（自动纳入新建）",
+                                            true,
+                                            theme,
+                                        ))
+                                        .child(
+                                            render_choice_pill(
+                                                ("settings-edit-open-ws-specific", idx),
+                                                "仅指定工作区",
+                                                false,
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.enter_editing_grant_specific_workspaces(cx);
+                                            })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child("能力权限"),
+                                )
+                                .child(
+                                    render_segmented_tray(theme).children(
+                                        PeerGrantPreset::ALL.into_iter().enumerate().map(
+                                            |(p_idx, preset)| {
+                                                render_choice_pill(
+                                                    SharedString::from(format!(
+                                                        "settings-edit-open-preset-{idx}-{p_idx}"
+                                                    )),
+                                                    preset.label(),
+                                                    preset == PeerGrantPreset::FullControl,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if preset != PeerGrantPreset::FullControl {
+                                                        this.enter_editing_grant_restricted_with_preset(
+                                                            preset, cx,
+                                                        );
+                                                    }
+                                                }))
+                                            },
+                                        ),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("settings-edit-open-expand-custom", idx))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.enter_editing_grant_custom_scope(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::SlidersHorizontal.path())
+                                        .size(px(12.))
+                                        .text_color(theme.brand),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.brand)
+                                        .child("展开自定义引擎、模型与 18 项细粒度能力开关 →"),
+                                ),
+                        ),
+                );
             }
 
             editor = editor
@@ -5035,36 +5193,112 @@ fn render_grant_scope_editor(
         .cloned()
         .collect();
 
-    // Section 1: Workspaces
-    let mut step1_body = div().flex().flex_col().gap(px(8.)).child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(theme.typo.ui_sm_size))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child("可访问工作区"),
-            )
-            .child(
-                div()
-                    .font(theme.fonts.mono_font.clone())
-                    .font_features(theme.tabular_nums())
-                    .text_size(px(theme.typo.caption_size))
-                    .text_color(theme.text_faint)
-                    .child(format!(
-                        "已选 {} / {} 个已共享工作区",
-                        draft.selected_workspace_ids.len(),
-                        enabled_shared.len()
-                    )),
-            ),
-    );
+    // Section 1: Workspaces (`WO-177`: dynamic all-workspaces vs explicit whitelist)
+    let mut step1_body = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("可访问工作区"),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .child(if draft.allow_all_workspaces {
+                            format!(
+                                "动态全工作区（当前 {} 个已共享，自动纳入新建）",
+                                enabled_shared.len()
+                            )
+                        } else {
+                            format!(
+                                "已选 {} / {} 个已共享工作区",
+                                draft.selected_workspace_ids.len(),
+                                enabled_shared.len()
+                            )
+                        }),
+                ),
+        )
+        .child(
+            render_segmented_tray(theme)
+                .child(
+                    render_choice_pill(
+                        SharedString::from(format!("{id_prefix}-ws-mode-all")),
+                        "全部工作区（自动纳入新建）",
+                        draft.allow_all_workspaces,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| match mode {
+                        GrantEditorMode::PairingGenerator => {
+                            this.set_pairing_grant_allow_all_workspaces(true, cx);
+                        }
+                        GrantEditorMode::InlinePeerEdit => {
+                            this.set_editing_grant_allow_all_workspaces(true, cx);
+                        }
+                    })),
+                )
+                .child(
+                    render_choice_pill(
+                        SharedString::from(format!("{id_prefix}-ws-mode-specific")),
+                        "仅指定工作区",
+                        !draft.allow_all_workspaces,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| match mode {
+                        GrantEditorMode::PairingGenerator => {
+                            this.set_pairing_grant_allow_all_workspaces(false, cx);
+                        }
+                        GrantEditorMode::InlinePeerEdit => {
+                            this.set_editing_grant_allow_all_workspaces(false, cx);
+                        }
+                    })),
+                ),
+        );
 
-    if enabled_shared.is_empty() && stale_selected_ws.is_empty() {
+    if draft.allow_all_workspaces {
+        let ok_sig = theme.signal(SignalPriority::Success);
+        step1_body = step1_body.child(
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_control)
+                .bg(ok_sig.bg)
+                .border_1()
+                .border_color(ok_sig.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(IconName::ShieldCheck.path())
+                        .size(px(14.))
+                        .text_color(ok_sig.ink)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(ok_sig.ink)
+                        .child("所有已启用共享的本地工作区（含后续新建或导入的工作区）都会自动向该设备开放；如需单独隔离某个项目，可在「工作区」页关闭其共享开关。"),
+                ),
+        );
+    } else if enabled_shared.is_empty() && stale_selected_ws.is_empty() {
         step1_body = step1_body.child(
             div()
                 .p(px(10.))
@@ -7475,6 +7709,7 @@ mod tests {
             bound_fp: "b".repeat(64),
             version: 2,
             source_invite_id: None,
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-enabled-1".into()],
             allowed_harnesses: vec![HarnessKind::Codex],
             allowed_models: models_map,
@@ -7655,6 +7890,7 @@ mod tests {
             bound_fp: "a".repeat(64),
             version: 1,
             source_invite_id: None,
+            allow_all_workspaces: true,
             allowed_workspace_ids: vec!["sws-only".into()],
             allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
             allowed_models: allowed_models.clone(),
@@ -7820,6 +8056,7 @@ mod tests {
         allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
         allowed_models.insert(HarnessKind::Agy, vec!["gemini-2.5-pro".into()]);
         let draft = PeerGrantDraft {
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-alpha".into(), "sws-beta".into()],
             allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Agy],
             allowed_models,
@@ -8174,5 +8411,182 @@ mod tests {
             }
             cursor = after;
         }
+    }
+
+    #[test]
+    fn wo177_unrestricted_draft_sets_allow_all_workspaces_and_supports_zero_workspaces() {
+        use crate::settings::state::format_permissioned_invite_summary_from_code;
+
+        let empty_snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        let default_state = PeerGrantDraftState::default();
+        assert!(!default_state.restricted);
+        assert!(default_state.effective_allow_all_workspaces());
+        assert!(
+            default_state
+                .summary_line()
+                .contains("全部工作区（自动纳入新建）"),
+            "unrestricted summary must advertise dynamic all-workspaces mode"
+        );
+
+        let core_draft = default_state
+            .validate_for_snapshot(&empty_snap)
+            .expect("unrestricted draft must validate even when 0 workspaces exist yet");
+        assert!(core_draft.allow_all_workspaces);
+        assert!(core_draft.allowed_workspace_ids.is_empty());
+        assert_eq!(core_draft.capabilities, PeerCapabilities::all());
+
+        // Encode into p4dpair2 and confirm preview + summary text both reflect dynamic all-workspaces.
+        let host = HostIdentity::generate_ephemeral().expect("host identity");
+        let secret = generate_pairing_v2_secret_hex().expect("secret");
+        let expires_at_ms = 1_900_000_000_000_i64;
+        let payload = PairingV2Payload {
+            version: PAIRING_V2_VERSION,
+            invite_id: "inv-wo177-ui".into(),
+            secret,
+            issuer_host_id: host.host_id().to_string(),
+            issuer_display_name: "Studio Host".into(),
+            issuer_fp: host.cert_sha256().to_string(),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            expires_at_ms,
+            summary: PairingV2Summary::from_draft(&core_draft),
+            grant_digest: core_draft.digest_hex(),
+        };
+        let code = encode_pairing_v2_code(&payload).expect("encode allow_all p4dpair2");
+        match parse_pairing_code_preview(&code, expires_at_ms - 60_000) {
+            PairingCodePreview::ValidV2 {
+                allow_all_workspaces,
+                workspace_count,
+                ..
+            } => {
+                assert!(allow_all_workspaces);
+                assert_eq!(workspace_count, 0);
+            }
+            other => panic!("expected ValidV2 preview, got {other:?}"),
+        }
+        let summary_text = format_permissioned_invite_summary_from_code(&code);
+        assert!(
+            summary_text.contains("全部工作区（自动纳入新建）"),
+            "invite summary text must show dynamic all-workspaces label, got: {summary_text}"
+        );
+    }
+
+    #[test]
+    fn wo177_inline_grant_editor_switches_workspace_modes_and_refreshes_summary_tags() {
+        use crate::settings::state::SettingsEvent;
+
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        snap.shared_workspaces = vec![
+            SharedWorkspaceRecord {
+                shared_workspace_id: "sws-1".into(),
+                project_id: "ws-1".into(),
+                enabled: true,
+                updated_at_ms: 100,
+            },
+            SharedWorkspaceRecord {
+                shared_workspace_id: "sws-2".into(),
+                project_id: "ws-2".into(),
+                enabled: true,
+                updated_at_ms: 101,
+            },
+        ];
+
+        let mut allowed_models = BTreeMap::new();
+        for harness in GRANT_HARNESS_ORDER {
+            allowed_models.insert(harness, default_models_for_harness(harness));
+        }
+
+        // 1. Existing restricted grant (`allow_all_workspaces = false`) must stay restricted on load
+        //    and display "仅指定工作区 · 1 个 · 只读".
+        let restricted_grant = PeerPermissionGrant {
+            peer_id: "wb-peer-edit".into(),
+            grant_id: "pgr-edit".into(),
+            bound_fp: "c".repeat(64),
+            version: 1,
+            source_invite_id: None,
+            allow_all_workspaces: false,
+            allowed_workspace_ids: vec!["sws-1".into()],
+            allowed_harnesses: GRANT_HARNESS_ORDER.to_vec(),
+            allowed_models: allowed_models.clone(),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 200,
+        };
+        let (prio_v1, label_v1) =
+            format_peer_permission_summary_tag(false, Some(&restricted_grant), &snap, 300);
+        assert_eq!(prio_v1, SignalPriority::Pending);
+        assert_eq!(label_v1, "仅指定工作区 · 1 个 · 只读");
+
+        let mut edit_state =
+            PeerGrantDraftState::from_grant_for_snapshot(&restricted_grant, &snap);
+        assert!(edit_state.restricted);
+        assert!(!edit_state.allow_all_workspaces);
+
+        // 2. Switch workspace mode online to 「全部工作区（自动纳入新建）」 + enable Collaborate + Approve.
+        edit_state.set_allow_all_workspaces(true, &snap);
+        assert!(edit_state.allow_all_workspaces);
+        assert!(edit_state.summary_line().contains("全部工作区（自动纳入新建）"));
+        edit_state.apply_preset(PeerGrantPreset::Collaborate);
+        edit_state.toggle_capability(PeerCapabilityKind::ResolveApproval);
+
+        let draft_v2 = edit_state
+            .validate_for_snapshot(&snap)
+            .expect("dynamic all-workspaces custom draft must validate");
+        assert!(draft_v2.allow_all_workspaces);
+        assert!(draft_v2.allowed_workspace_ids.is_empty());
+        assert!(draft_v2.capabilities.allow_send);
+        assert!(draft_v2.capabilities.allow_resolve_approval);
+
+        // Simulate PeerGrantUpdated arriving after save (version 1 -> 2) and check UI tag refresh.
+        let grant_v2 = PeerPermissionGrant {
+            version: 2,
+            allow_all_workspaces: draft_v2.allow_all_workspaces,
+            allowed_workspace_ids: draft_v2.allowed_workspace_ids.clone(),
+            capabilities: draft_v2.capabilities.clone(),
+            ..restricted_grant.clone()
+        };
+        let _ = snap.apply_event(SettingsEvent::PeerGrantUpdated(grant_v2.clone()));
+        let stored_v2 = snap
+            .peer_grant_for("wb-peer-edit")
+            .expect("updated grant stored");
+        assert_eq!(stored_v2.version, 2);
+        assert!(stored_v2.allow_all_workspaces);
+        let (prio_v2, label_v2) =
+            format_peer_permission_summary_tag(false, Some(stored_v2), &snap, 300);
+        assert_eq!(prio_v2, SignalPriority::Success);
+        assert_eq!(label_v2, "全部工作区（自动纳入新建） · 读写");
+
+        // 3. Full open grant displays "全部工作区（自动纳入新建） · 完全开放".
+        let open_grant = PeerPermissionGrant {
+            version: 3,
+            allow_all_workspaces: true,
+            allowed_workspace_ids: Vec::new(),
+            capabilities: PeerCapabilities::all(),
+            ..restricted_grant.clone()
+        };
+        let (prio_open, label_open) =
+            format_peer_permission_summary_tag(false, Some(&open_grant), &snap, 300);
+        assert_eq!(prio_open, SignalPriority::Success);
+        assert_eq!(label_open, "全部工作区（自动纳入新建） · 完全开放");
+
+        // 4. Switching back from `allow_all_workspaces = true` to `false` pre-populates enabled
+        //    workspaces and validates strictly as an explicit whitelist.
+        let mut back_to_specific =
+            PeerGrantDraftState::from_grant_for_snapshot(&open_grant, &snap);
+        assert!(!back_to_specific.restricted);
+        back_to_specific.set_restricted(true, &snap);
+        back_to_specific.set_allow_all_workspaces(false, &snap);
+        assert!(!back_to_specific.allow_all_workspaces);
+        assert!(back_to_specific.selected_workspace_ids.contains("sws-1"));
+        assert!(back_to_specific.selected_workspace_ids.contains("sws-2"));
+        let draft_specific = back_to_specific
+            .validate_for_snapshot(&snap)
+            .expect("specific workspace whitelist draft must validate");
+        assert!(!draft_specific.allow_all_workspaces);
+        assert_eq!(
+            draft_specific.allowed_workspace_ids,
+            vec!["sws-1".to_string(), "sws-2".to_string()]
+        );
     }
 }
