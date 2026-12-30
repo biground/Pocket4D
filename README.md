@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.16"><img alt="Latest Release · v0.1.16" src="https://img.shields.io/badge/Release-v0.1.16-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.16/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.16/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.16/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.17"><img alt="Latest Release · v0.1.17" src="https://img.shields.io/badge/Release-v0.1.17-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.17/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.17/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.17/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -52,22 +52,23 @@ Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，
 - **系统级定时任务、多引擎回退与 CLI CRUD** — 基于 Windows Task Scheduler、macOS `launchd` 与 Linux `systemd` / `crontab`（[`crates/core/src/schedule`](./crates/core/src/schedule)），应用关闭或系统重启后仍可按计划独立触发；支持多引擎回退链（按触发条件自动切备用引擎/模型/思考档位）、极简自适应创建/编辑弹窗（含保存确认防误操作守卫与回执归因）以及完整的 `p4d-cli schedule` 命令行 CRUD（`create` / `update` / `delete` / `list` / `status` / `trigger` / `sync`）；侧栏提供「定时任务」独立分区，正常运行静默、失败态强提示。
 - **桌面原生待办与通知直达** — 窗口失焦时弹出系统原生通知，任务栏实时显示待办角标计数；点击 `p4d-notify://` 通知即可直达对应主机、会话或审批卡片。
 - **桌面布局与置顶排序** — 设置窗口默认大小为 1200×800，可拖动边缘调整；置顶主会话保持固定顺序，支持侧栏手动拖拽重排并持久化。侧栏运行摘要与悬停提示各限一行，工具卡保留完整命令。
-- **统一输入坞与全量思考档位** — 切换引擎与模型、按模型实际能力展示并透传 Pi 与 Antigravity（`agy`）支持的全部思考档位（含 `xhigh` / `max` / `ultra` 等），新会话初始权限模式在首轮进程启动前即刻生效；支持编辑排队消息或拖入其他会话引用上下文，只有批注时也可按 `Enter` 提交，按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列立即发送或向运行中的任务追加纠偏指令（Steer）。
+- **统一输入坞、原位 Skill 胶囊与全量思考档位** — 切换引擎与模型、按模型实际能力展示并透传 Pi 与 Antigravity（`agy`）支持的全部思考档位（含 `xhigh` / `max` / `ultra` 等），新会话初始权限模式在首轮进程启动前即刻生效；Antigravity（`agy`）支持按模型族独立规则目录隔离（`~/.p4d-rules/gemini` + 原生 `additionalDirectories` / `--add-dir`，跨族切换自动重建干净原生会话且零 `systemPrompt` 改动）。输入框内置原位原子 `InlineToken` 玉青 Skill 胶囊（配 Zap 闪电图标，不再抽离附件栏，防双空格、不破 Undo，按三引擎原位展开并在用户气泡同源高亮）；支持编辑排队消息或拖入其他会话引用上下文，只有批注时也可按 `Enter` 提交，按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列立即发送或向运行中的任务追加纠偏指令（Steer）。
 - **[输入框智能预测](#输入框智能预测)** — 采用 `dsh-predict` 风格超轻旁路单轮调用在空闲主会话预测下一句指令（零工具、关闭思考、绝不向主会话注入 `[SB1]` 或拿历史输入充当假灰字）；可在「设置 → 引擎与模板」自由指定 Harness（自动优先 Pi / Pi / Codex / agy）与模型，并在「诊断 → 用量统计」独立列账查看预测 Token 与费用。
-- **右栏资源库与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏；会话资源库通过非阻塞异步探测自动隐藏缺失本机媒体文件，草稿纸可跨会话保存和复用正文与附件，调入草稿前若输入框已有内容可先另存再替换。
+- **右栏会话媒体库与全局草稿纸** — 「审阅」「文件」「会话」「草稿纸」四个标签常驻右栏；会话媒体库通过非阻塞异步探测自动隐藏缺失本机媒体文件，图片缩略图采用原比例 `scale-down`（480 px Lanczos3，绝不放大）配明暗透明棋盘格、整卡点击调用系统默认应用打开并保留内置灯箱小图标，顶部路径单行截断且占位态紧凑；草稿纸可跨会话保存和复用正文与附件，调入草稿前若输入框已有内容可先另存再替换。
 - **聊天文件定位** — 点击聊天中的本地路径或 `file:///` 链接，右栏会展开「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外的文件仅提供手动定位或打开操作。
-- **引用、批注与侧栏解释** — 选中正文或嵌套表格内容即可稳定弹出操作气泡完成引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
-- **纯 Rust 富媒体与真 LaTeX 数学公式渲染** — 零 WebView 原生渲染体系：除基于 STIX Two Math 2x HiDPI `RenderImage`（128 条 LRU 与 GPU 纹理回收）的真 LaTeX 行内/块级公式外，完整支持 Mermaid 中文架构图（含灯箱放大与源码切换）、SVG 矢量块、GitHub Callouts、脚注防吞解析、Diff 语义着色与窄视口表格横向滚动防截断，并保持与流式输出、选区复制和批注定位兼容。
+- **引用、批注、固定事实与侧栏解释** — 选中正文或嵌套表格内容即可稳定弹出悬浮批注浮条完成引用、批注、一键固定为「固定事实」（已固定事实支持原地编辑并于下一轮同步生效），或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
+- **对话区右侧「同高实景回溯」** — 对话区右侧提示词导航支持悬停零延迟进入实景回溯，配备对话区隐形右侧 1/3 宽度宽容退场区、单击锁定、`↩` 原处书签与 `Esc` 秒回，并按「正文 → Skill → 批注 → 附件名」智能兜底摘要，彻底消除「（无文本提问）」。
+- **纯 Rust 富媒体与中英混排真 LaTeX 公式渲染** — 零 WebView 原生渲染体系：真 LaTeX 行内/块级公式在保留 STIX Two Math 2x HiDPI `RenderImage` 纯 ASCII 零开销快路径（128 条 LRU 与 GPU 纹理回收）的同时，复用 `latex-rust` SVG + `resvg` 系统 CJK 字体实现中文 CJK 公式原生混合渲染；完整支持 Mermaid 中文架构图（含灯箱放大与源码切换）、SVG 矢量块、GitHub Callouts、脚注防吞解析、Diff 语义着色与窄视口表格横向滚动防截断，并保持与流式输出、选区复制和批注定位兼容。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
 - **额度面板与消耗预测** — 480 px 图标化额度浮层统一展示 Antigravity 与 Codex 窗口卡片，带 2 px 时间基线刻度、按当前速率计算的耗尽倒计时或重置余量、本地费用反推，以及单行上下文、费用与真实活动流窗口 TPS 遥测；会话回收或重启后持久化保留最后采样与快照。
 - **后台看门狗巡检** — 默认以非终结停滞提醒方式自动发现长时间无进展的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
-- **远程访问与一键自建中继** — 在「设置 → 远程访问」中共享本机、连接远程主机或配置 MCP 网关。提供 [`scripts/install-relay.sh`](./scripts/install-relay.sh) 与 [`Dockerfile`](./crates/relay/Dockerfile) / [`docker-compose.yml`](./crates/relay/docker-compose.yml) 一键自建中继方案，通过 `p4d-relay link` 生成 `p4d-relay://` 链接并在桌面设置页一键粘贴导入；桌面端消费 `p4dpair2:` 分权限配对码支持经 Relay 隧道与直连 mTLS 异步远端握手、`issuer_fp` 证书固定与 `grant_digest` 常量时间核验、本地事务写库与信任同步及无 `ListThreads` 权限时的独立在线探测，完整兼容旧版 `p4dpair1:` 与双桌面互配；配对前可限定工作区、引擎、模型和操作权限，配对后随时调整或撤销授权。
+- **远程访问与一键自建中继** — 在「设置 → 远程访问」中共享本机、连接远程主机或配置 MCP 网关。提供 [`scripts/install-relay.sh`](./scripts/install-relay.sh) 与 [`Dockerfile`](./crates/relay/Dockerfile) / [`docker-compose.yml`](./crates/relay/docker-compose.yml) 一键自建中继方案，通过 `p4d-relay link` 生成 `p4d-relay://` 链接并在桌面设置页一键粘贴导入；桌面端消费 `p4dpair2:` 分权限配对码支持经 Relay 隧道与直连 mTLS 异步远端握手、`issuer_fp` 证书固定与 `grant_digest` 常量时间核验、本地事务写库与信任同步及无 `ListThreads` 权限时的独立在线探测，完整兼容旧版 `p4dpair1:` 与双桌面互配；基于 SQLite Schema v25（`allow_all_workspaces`），开启全工作区授权的远程配对可动态自动纳入新建工作区（新工作区以 `INSERT OR IGNORE` 自动共享且不覆盖显式关闭），已配对设备的权限也可随时在线调整并立即生效。
 - **Android 客户端 v2** — 扫描桌面端二维码或粘贴 `p4dpair2:`（兼容旧版 `sbpair2:` / `wbpair2:`）配对码，即可查看流式输出、发送消息和处理审批。前台服务维持后台连接，点击完成或审批通知可直达会话。
 - **Android 主题与会话列表** — 深色哑光石墨与浅色暖纸两套主题沿用桌面配色。首页默认只列主会话，在会话内展开「子会话」抽屉可查看委派层级、筛选「待处理」或查看当前工作区的「定时与自动」任务。
 - **Android 文件预览与下载** — 经[桌面端授权](#远程访问)后，可在应用内预览并下载图片、PDF、文本（含代码和 Markdown）及 HTML 文件。HTML 在禁用脚本和网络访问的沙箱中显示。
 - **外部 MCP 网关** — 通过 Streamable HTTP 接入 ChatGPT Dot、Claude Desktop、Cursor、n8n 等客户端。支持 MCP Events 的客户端可订阅消息、任务完成和待审批事件，无需轮询。
 - **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度；左侧栏主机 Tab 自动隐藏手机端与不可控入站客户端（设置页保留完整管理）。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
-- **会话上下文注入与超长会话优化** — 本地会话默认关闭，点击输入框底部用量条最右侧的「超长会话优化」即可为当前会话开启。基于 SQLite Schema v24，统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，提供 Antigravity 1x 额度保护、两阶段投递回执、跨引擎接力恢复、「必留事实 / 凭证指引」主动审批卡与同一事件时间线去重取最新、人工直接纠正、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏及极简三入口上下文 UI；点击 `?` 可查看当前阈值并进入设置。
+- **会话上下文注入与超长会话优化** — 本地会话默认关闭，点击输入框底部用量条最右侧的「超长会话优化」即可为当前会话开启。统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，提供 Antigravity 1x 额度保护、两阶段投递回执、跨引擎接力恢复、「固定事实 / 凭证指引」主动审批卡、选区悬浮批注浮条一键固定与已固定事实原地编辑下一轮同步生效、同一事件时间线去重取最新、宿主委派双路由与 Codex 严格只读审阅隔离、Live 凭证扫描脱敏及极简三入口上下文 UI；点击 `?` 可查看当前阈值并进入设置。
 - **长运行资源治理** — 桌面端限制视口外 Markdown 实体缓存，并将已完工的工具大载荷卸载至匿名临时文件；空闲子委派会话可自动提前回收，Antigravity 后台任务、双队列出队与跨轮执行计划均结合原生状态校验，避免长时间运行下的内存滞留与假运行积压。
 - **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
@@ -116,17 +117,17 @@ flowchart LR
 
 ## 安装
 
-> **v0.1.16 亮点**：补全正文纯 Rust 富媒体渲染（Mermaid 中文架构图 + 灯箱/源码切换、SVG 矢量块、GitHub Callouts、脚注防吞、Diff 语义着色）并修复窄视口表格右侧截断（WO-163）；超长会话优化升级至 Schema v24，新增「必留事实 / 凭证指引」主动审批卡、同一事件时间线去重取最新与人工直接纠正（WO-164）；会话资源库改为非阻塞异步探测并自动隐藏缺失本机媒体文件（WO-165）；重构输入框预测为 `dsh-predict` 风格超轻旁路单轮调用，支持设置页自由指定 Harness/模型与用量统计独立列账，彻底停用 `[SB1]` 注入与历史假灰字（WO-166）；修复特定正文/嵌套表格选区 `Unmapped` 与下边界裁剪导致批注气泡不弹出（WO-167）；左侧栏主机 Tab 自动隐藏手机与不可控入站客户端并在设置页保留管理（WO-168）；放开跨会话 `thread send` 支持同级与跨工作区主会话通信，仅禁子发父/祖先、自发与只读审阅（WO-169）。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
+> **v0.1.17 亮点**：重构会话媒体库卡片视觉与交互，支持原比例 `scale-down` 不放大、480 px Lanczos3 缩略图、明暗透明棋盘格、整卡点击系统默认应用打开、内置灯箱小图标与单行路径截断（WO-171）；新增 LaTeX 中文 CJK 公式原生混合渲染（复用 `latex-rust` SVG + `resvg` 系统 CJK 字体，纯 ASCII 公式零开销快路径不变，WO-172）；输入框上线原位原子 `InlineToken` 玉青 Skill 胶囊，配 Zap 闪电图标、不再抽离附件栏、防双空格不破 Undo、三引擎原位展开与用户气泡同源高亮（WO-173）；对话区右侧升级为「同高实景回溯」并配隐形右侧 1/3 宽度宽容退出、零延迟进入、单击锁定 + `↩` 原处书签 + `Esc` 秒回及按正文→Skill→批注→附件名智能兜底（WO-174）；Antigravity（`agy`）落地按模型族独立规则目录隔离（`~/.p4d-rules/gemini` + 原生 `additionalDirectories` / `--add-dir`，跨族切换自动重建干净原生会话且零 `systemPrompt` 改动，WO-175）；「必留」全面升级为「固定事实」，固定按钮从消息底部迁入选区悬浮批注浮条且已固定事实原地编辑后下一轮同步生效（WO-176）；远程配对升级至 Schema v25（`allow_all_workspaces`），完全动态自动纳入新建工作区（`INSERT OR IGNORE` 自动共享不覆盖显式关闭）并支持已配对设备权限随时在线调整立即生效（WO-177）。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
 
-| 平台 | [v0.1.16 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.16) | 安装方式 |
+| 平台 | [v0.1.17 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.17) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-windows-x64-v0.1.16-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-windows-x64-v0.1.16.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d_0.1.16_amd64.deb) | `sudo apt install ./p4d_0.1.16_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-linux-x64-v0.1.16.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-macos-arm64-v0.1.16.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-macos-arm64-v0.1.16.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/p4d-android-arm64-v0.1.16.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-windows-x64-v0.1.17-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-windows-x64-v0.1.17.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d_0.1.17_amd64.deb) | `sudo apt install ./p4d_0.1.17_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-linux-x64-v0.1.17.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-macos-arm64-v0.1.17.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-macos-arm64-v0.1.17.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-android-arm64-v0.1.17.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.16/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
@@ -152,7 +153,7 @@ xattr -dr com.apple.quarantine /Applications/Pocket4D.app
 
 在 **设置 → 远程访问** 中，按用途选择标签页。
 
-- **共享本机** — 可选择自建加密中转、同一 Wi-Fi、Tailscale 或自定义公网地址。自建中转支持使用 [`scripts/install-relay.sh`](./scripts/install-relay.sh) 或 Docker Compose 一键部署，通过 `p4d-relay link` 输出 `p4d-relay://` 链接并在设置页一键粘贴导入（也可复制 AI 部署 Prompt）。新配对默认开放所有已共享工作区、引擎、模型和基础操作。生成一次性配对码前可限制授权范围。设备访问总开关同时控制直连与中继。
+- **共享本机** — 可选择自建加密中转、同一 Wi-Fi、Tailscale 或自定义公网地址。自建中转支持使用 [`scripts/install-relay.sh`](./scripts/install-relay.sh) 或 Docker Compose 一键部署，通过 `p4d-relay link` 输出 `p4d-relay://` 链接并在设置页一键粘贴导入（也可复制 AI 部署 Prompt）。新配对默认开启全工作区动态授权（`allow_all_workspaces`），自动纳入后续新建工作区（新建工作区通过 `INSERT OR IGNORE` 自动共享且不覆盖显式关闭）并开放全部引擎、模型与基础操作；生成配对码前可限定范围，配对后也可随时在线调整已配对设备权限并立即生效。设备访问总开关同时控制直连与中继。
 - **读取文件原件** — 此权限（`allow_read_file_bytes`）独立授权，默认关闭。要在 Android 上读取原件，请在「共享本机」中启用「限制访问范围」，展开细粒度权限，勾选「读取文件原件」。传输仅限授权工作区，每块最多 192 KiB，单个文件上限 16 MiB，并校验 SHA-256。
 - **远程主机** — 在另一台桌面设备上粘贴 `p4dpair2:` 配对码，核对权限摘要后确认连接。桌面端内置零依赖二维码生成器，供手机扫码。新版桌面端生成 `p4dpair2:` 和 `p4dpair1:`，仍完全兼容旧版 `sbpair2:`、`sbpair1:`、`wbpair2:` 和 `wbpair1:`。
 - **MCP 网关** — 网关默认关闭。启用后，将本机地址（默认 `http://127.0.0.1:41235/mcp`）和 Bearer Token 填入客户端。页面提供通用 MCP 配置和 ChatGPT Dot 订阅 Prompt。云端客户端可通过 Tailscale Funnel 访问公开的 HTTPS 端点。
