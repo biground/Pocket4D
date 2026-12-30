@@ -506,9 +506,7 @@ fn render_body(
     // 4. Merged authoritative active pinned facts (`WO-164` §5.8).
     if !set.active_facts.is_empty() {
         let mut lines = Vec::with_capacity(set.active_facts.len() + 1);
-        lines.push(
-            "### 必留事实（当前有效最新版本，同主题以本次为准，历史冲突不再适用）".to_string(),
-        );
+        lines.push("### 固定事实（请严格遵守，不可遗忘）".to_string());
         for fact in &set.active_facts {
             let scope = match fact.scope_kind {
                 FactScopeKind::Project => "项目",
@@ -541,7 +539,7 @@ fn render_body(
         }
         parts.push(lines.join("\n"));
     } else if set.revoked_all {
-        parts.push("[必留事实已清空：此前钉住的必留事实均已撤销，不再约束本轮]".to_string());
+        parts.push("[固定事实已清空：此前钉住的固定事实均已撤销，不再约束本轮]".to_string());
     }
 
     // 5. Revocation notices.
@@ -549,7 +547,7 @@ fn render_body(
         RevokedRenderMode::Full(notices) if !notices.is_empty() => {
             let ids: Vec<&str> = notices.iter().map(|n| n.fact_id.as_str()).collect();
             parts.push(format!(
-                "[以下必留事实已撤销，不再适用: {}]",
+                "[以下固定事实已撤销，不再适用: {}]",
                 ids.join(", ")
             ));
         }

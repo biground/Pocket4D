@@ -3275,6 +3275,15 @@ impl CoreWorker {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
                 } else if let Some(pid) = project_id.as_deref() {
+                    for (tid, _, _) in self
+                        .db
+                        .list_threads_for_workspace(pid)
+                        .unwrap_or_default()
+                    {
+                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&tid, now) {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                    }
                     self.build_project_context_event(pid, now).map(Some)
                 } else {
                     Ok(None)
@@ -3343,6 +3352,15 @@ impl CoreWorker {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
                 } else if let Some(pid) = project_id.as_deref().or(revoked.project_id.as_deref()) {
+                    for (tid, _, _) in self
+                        .db
+                        .list_threads_for_workspace(pid)
+                        .unwrap_or_default()
+                    {
+                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&tid, now) {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                    }
                     self.build_project_context_event(pid, now).map(Some)
                 } else {
                     Ok(None)
@@ -3498,17 +3516,37 @@ impl CoreWorker {
                         if let Some(ref pid) = step0_pid {
                             self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
                         }
+                        let mut emitted_tids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         for tid in &mut_res.affected_thread_ids {
-                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                            if emitted_tids.insert(tid.clone())
+                                && let Ok(snap) =
+                                    self.build_thread_context_inspector_snapshot(tid, now)
+                            {
                                 self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
                             }
                         }
                         if existing_fact
                             .as_ref()
                             .is_some_and(|f| f.scope_kind == crate::context::FactScopeKind::Project)
-                            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
                         {
-                            self.emit(ev);
+                            for (tid, _, _) in self
+                                .db
+                                .list_threads_for_workspace(&mut_res.project_id)
+                                .unwrap_or_default()
+                            {
+                                if emitted_tids.insert(tid.clone())
+                                    && let Ok(snap) =
+                                        self.build_thread_context_inspector_snapshot(&tid, now)
+                                {
+                                    self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                                }
+                            }
+                            if let Ok(ev) =
+                                self.build_project_context_event(&mut_res.project_id, now)
+                            {
+                                self.emit(ev);
+                            }
                         }
                         Ok(Some(CoreEvent::ContextMutationResult {
                             operation_id,

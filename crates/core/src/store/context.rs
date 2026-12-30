@@ -953,7 +953,7 @@ impl WorkbenchDb {
     ) -> Result<PinnedFact, StoreError> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
-            return Err(StoreError::InvalidInput("必留事实内容不能为空".into()));
+            return Err(StoreError::InvalidInput("固定事实内容不能为空".into()));
         }
         ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
@@ -962,14 +962,14 @@ impl WorkbenchDb {
             FactScopeKind::Thread => {
                 if thread_id.is_none() || project_id.is_some() {
                     return Err(StoreError::InvalidInput(
-                        "thread 作用域必留事实必须仅指定 thread_id".into(),
+                        "thread 作用域固定事实必须仅指定 thread_id".into(),
                     ));
                 }
             }
             FactScopeKind::Project => {
                 if project_id.is_none() || thread_id.is_some() {
                     return Err(StoreError::InvalidInput(
-                        "project 作用域必留事实必须仅指定 project_id".into(),
+                        "project 作用域固定事实必须仅指定 project_id".into(),
                     ));
                 }
             }
@@ -1067,7 +1067,7 @@ impl WorkbenchDb {
     ) -> Result<PinnedFact, StoreError> {
         let trimmed = new_content.trim();
         if trimmed.is_empty() {
-            return Err(StoreError::InvalidInput("必留事实内容不能为空".into()));
+            return Err(StoreError::InvalidInput("固定事实内容不能为空".into()));
         }
         ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
@@ -1077,7 +1077,7 @@ impl WorkbenchDb {
             .ok_or_else(|| StoreError::NotFound(format!("pinned fact '{fact_id}' not found")))?;
         if existing.status != FactStatus::Active {
             return Err(StoreError::InvalidInput(
-                "仅 active 状态的必留事实可编辑".into(),
+                "仅 active 状态的固定事实可编辑".into(),
             ));
         }
 
@@ -3883,7 +3883,7 @@ impl WorkbenchDb {
         {
             (
                 "stale",
-                "需求必留事实或任务简报在验收期间发生变更/撤销，验收结果已失效（stale）".to_string(),
+                "需求固定事实或任务简报在验收期间发生变更/撤销，验收结果已失效（stale）".to_string(),
             )
         } else {
             match &p.end_workspace_fingerprint {
@@ -4674,7 +4674,7 @@ impl WorkbenchDb {
             crate::context::MAX_PINNED_FACTS_BYTES,
         ) {
             return Err(ContextMutationError::BudgetExceeded(format!(
-                "开启超长会话优化固定审批规则后动态上下文超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分必留事实"
+                "开启超长会话优化固定审批规则后动态上下文超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请先精简或撤销部分固定事实"
             )));
         }
         Ok(())
@@ -5166,12 +5166,12 @@ impl WorkbenchDb {
                 let trimmed = content.trim();
                 if trimmed.is_empty() {
                     return Err(ContextMutationError::InvalidProposal(
-                        "必留事实内容不能为空".into(),
+                        "固定事实内容不能为空".into(),
                     ));
                 }
                 if trimmed.len() > MAX_PROPOSAL_CONTENT_BYTES {
                     return Err(ContextMutationError::InvalidProposal(format!(
-                        "必留事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
+                        "固定事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
                     )));
                 }
                 ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
@@ -5660,12 +5660,12 @@ impl WorkbenchDb {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(ContextMutationError::InvalidProposal(
-                "必留事实内容不能为空".into(),
+                "固定事实内容不能为空".into(),
             ));
         }
         if trimmed.len() > MAX_PROPOSAL_CONTENT_BYTES {
             return Err(ContextMutationError::InvalidProposal(format!(
-                "必留事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
+                "固定事实内容超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
             )));
         }
         ensure_no_managed_secret(trimmed, SecretSurface::PinnedFact)
@@ -5686,12 +5686,12 @@ impl WorkbenchDb {
         };
         if existing.status != FactStatus::Active {
             return Err(ContextMutationError::InvalidProposal(
-                "仅生效中（active）的必留事实允许原地编辑，已撤销或已替换记录不可直接修改".into(),
+                "仅生效中（active）的固定事实允许原地编辑，已撤销或已替换记录不可直接修改".into(),
             ));
         }
         if existing.revision != expected_revision {
             return Err(ContextMutationError::RevisionConflict(format!(
-                "该必留事实已被其他操作修改至 v{}（预期 v{}），请刷新后重试",
+                "该固定事实已被其他操作修改至 v{}（预期 v{}），请刷新后重试",
                 existing.revision, expected_revision
             )));
         }
@@ -5765,7 +5765,7 @@ impl WorkbenchDb {
         )?;
         if changed != 1 {
             return Err(ContextMutationError::RevisionConflict(
-                "必留事实在保存期间被并发修改，已取消写入".into(),
+                "固定事实在保存期间被并发修改，已取消写入".into(),
             ));
         }
 
@@ -6345,7 +6345,7 @@ fn validate_pinned_fact_budget_in_tx(
                     crate::context::MAX_PINNED_FACTS_BYTES,
                 ) {
                     return Err(StoreError::InvalidInput(format!(
-                        "必留事实渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分必留事实后重试"
+                        "固定事实渲染后总字节数超出上限：{actual_bytes} B > {max_bytes} B（超出 {over_by_bytes} B），请精简或撤销部分固定事实后重试"
                     )));
                 }
             }

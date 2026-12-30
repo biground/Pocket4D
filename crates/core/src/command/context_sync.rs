@@ -707,7 +707,7 @@ impl CoreWorker {
                     over_by_bytes,
                 } => {
                     return Err(format!(
-                        "必留事实与动态策略渲染总字节（{actual_bytes} B）超出 {max_bytes} B 上限（超出 {over_by_bytes} B），已拒绝静默裁剪，请先精简或撤销部分必留事实"
+                        "固定事实与动态策略渲染总字节（{actual_bytes} B）超出 {max_bytes} B 上限（超出 {over_by_bytes} B），已拒绝静默裁剪，请先精简或撤销部分固定事实"
                     ));
                 }
             };
@@ -863,7 +863,7 @@ impl CoreWorker {
                 over_by_bytes,
             } => {
                 return Err(format!(
-                    "必留事实与动态策略渲染总字节（{actual_bytes} B）超出 {max_bytes} B 上限（超出 {over_by_bytes} B），已拒绝静默裁剪，请先精简或撤销部分必留事实"
+                    "固定事实与动态策略渲染总字节（{actual_bytes} B）超出 {max_bytes} B 上限（超出 {over_by_bytes} B），已拒绝静默裁剪，请先精简或撤销部分固定事实"
                 ));
             }
         };
@@ -1005,7 +1005,7 @@ impl CoreWorker {
                     },
                     now,
                 )
-                .map_err(|err| format!("暂存必留事实投递回执失败：{err}"))?,
+                .map_err(|err| format!("暂存固定事实投递回执失败：{err}"))?,
         };
 
         let wire_content = wrap_wire_user_prompt(

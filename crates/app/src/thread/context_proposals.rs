@@ -163,7 +163,7 @@ impl ProposalCardDraft {
                         FactScopeKind::Thread => "会话",
                         FactScopeKind::Project => "项目",
                     };
-                    format!("目标预览：将新增{scope}必留事实（v1）")
+                    format!("目标预览：将新增{scope}固定事实（v1）")
                 }
             }
             ExpectedContextTarget::Existing {
@@ -437,7 +437,7 @@ impl ArchivedFactEditState {
         } else {
             self.error_message = Some(
                 message
-                    .unwrap_or("保存必留事实失败，请刷新后重试")
+                    .unwrap_or("保存固定事实失败，请刷新后重试")
                     .to_string(),
             );
             Some(false)
@@ -826,7 +826,7 @@ fn render_readonly_proposal_card(
                 FactScopeKind::Project => "建议：项目事实",
             };
             (
-                format!("必留事实 · {} · {}", fact_kind.short_label(), scope_tag),
+                format!("固定事实 · {} · {}", fact_kind.short_label(), scope_tag),
                 topic_key.clone(),
                 content.clone(),
             )
@@ -1210,7 +1210,7 @@ fn render_editing_proposal_card(
                                         } else {
                                             theme.text_muted
                                         })
-                                        .child("存为必留事实"),
+                                        .child("存为固定事实"),
                                 ),
                         )
                         .child(
@@ -1363,7 +1363,7 @@ fn render_editing_proposal_card(
                         .child(if is_cred {
                             "凭证用途说明 purpose"
                         } else {
-                            "必留事实正文 content"
+                            "固定事实正文 content"
                         }),
                 )
                 .child(Textarea::new(inputs.content_textarea).text_size(font_px)),
@@ -1668,7 +1668,7 @@ mod tests {
         };
         assert_eq!(
             state_with_pending.capsule_label(),
-            "必留 1 · 待审 1 · 第 0 代"
+            "固定事实 1 · 待审 1 · 第 0 代"
         );
         snap.pending_proposals.clear();
         let state_no_pending = ComposerContextFactsState {
@@ -1676,7 +1676,7 @@ mod tests {
             inspector: snap,
             active_tab: ContextFactsPopoverTab::PinnedFacts,
         };
-        assert_eq!(state_no_pending.capsule_label(), "必留 1 · 第 0 代");
+        assert_eq!(state_no_pending.capsule_label(), "固定事实 1 · 第 0 代");
     }
 
     #[test]

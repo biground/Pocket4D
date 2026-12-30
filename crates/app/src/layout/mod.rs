@@ -5,6 +5,8 @@
 
 mod automation;
 mod compose;
+#[cfg(test)]
+pub(crate) use compose::build_pin_selection_fact_command;
 mod events;
 mod files;
 mod handoff;
@@ -1787,7 +1789,7 @@ impl WorkbenchShell {
         });
         let proposal_edit_content_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("编辑必留事实正文或凭证用途说明（禁止录入明文密钥）…")
+                .placeholder("编辑固定事实正文或凭证用途说明（禁止录入明文密钥）…")
                 .auto_grow(2, 6)
                 .submit_on_enter(false)
         });
@@ -1808,7 +1810,7 @@ impl WorkbenchShell {
         });
         let archived_fact_content_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("原地编辑必留事实内容（自动过敏感扫描）…")
+                .placeholder("原地编辑固定事实内容（自动过敏感扫描）…")
                 .auto_grow(2, 6)
                 .submit_on_enter(false)
         });

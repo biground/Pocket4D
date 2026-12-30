@@ -3335,7 +3335,7 @@ pub(crate) fn compute_selection_action_pill_position(
     viewport_height: f32,
 ) -> (f32, f32, f32) {
     const PILL_H: f32 = 36.0;
-    const PILL_MAX_W: f32 = 448.0;
+    const PILL_MAX_W: f32 = 560.0;
     const MIN_Y: f32 = 56.0;
     let max_w = (viewport_width - 24.0).clamp(260.0, PILL_MAX_W);
     let x = anchor_x.clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
@@ -3349,12 +3349,13 @@ pub(crate) fn compute_selection_action_pill_position(
     (x, y, max_w)
 }
 
-/// Renders the redesigned 3-action Selection Action Pill (`WO-120A`):
+/// Renders the redesigned 4-action Selection Action Pill (`WO-120A`, `WO-176`):
 /// - Left: single-line truncated excerpt preview (`“...”`)
-/// - Right: 3 quick actions in ascending intent weight:
+/// - Right: compact quick actions:
 ///   1) **添加到会话** (`Q`) — inserts a pure excerpt quote reference directly into the composer
 ///   2) **批注** (`A`, amber accent) — opens the redesigned annotation popover
-///   3) **侧栏解释** (`B`, violet `#A78BFA` `/btw` accent) — appends to the isolated `/btw` queue
+///   3) **固定事实** (`IconName::Pin`, local thread only) — pins the trimmed selection as a durable thread fact
+///   4) **侧栏解释** (`B`, violet `#A78BFA` `/btw` accent) — appends to the isolated `/btw` queue
 /// - Automatically flips below the selection when too close to the top bar (`raw_y < 56.0`) and
 ///   clamps against the bottom viewport edge (`WO-167`).
 pub fn render_selection_action_pill(
@@ -3371,14 +3372,25 @@ pub fn render_selection_action_pill(
         viewport_width,
         viewport_height,
     );
-    let quote_preview = compact_inline_quote(&selection.quote, 12);
+    let quote_preview = compact_inline_quote(&selection.quote, 10);
+    let can_pin_fact = !selection.quote.trim().is_empty()
+        && cx
+            .try_global::<crate::composer::ComposerContextFactsState>()
+            .is_none_or(|st| {
+                st.thread_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+            });
     let sel_quote = selection.clone();
     let sel_ann = selection.clone();
+    let sel_pin = selection.clone();
     let sel_btw = selection.clone();
 
     let amber = theme.annotation_amber();
     let amber_ink = theme.annotation_amber_ink();
     let amber_soft = theme.annotation_amber_soft();
+    let brand = theme.brand;
+    let brand_soft = theme.accent_soft;
     let aside = theme.aside_accent();
     let aside_soft = theme.aside_soft();
     let aside_border = theme.aside_border();
@@ -3430,9 +3442,10 @@ pub fn render_selection_action_pill(
         .when(!quote_preview.is_empty(), |pill| {
             pill.child(
                 div()
-                    .max_w(px(112.))
+                    .min_w(px(0.))
+                    .max_w(px(96.))
                     .pl(px(7.))
-                    .pr(px(6.))
+                    .pr(px(5.))
                     .text_size(theme.fonts.caption())
                     .text_color(theme.text_faint)
                     .truncate()
@@ -3529,7 +3542,51 @@ pub fn render_selection_action_pill(
                 )
                 .child(kbd_badge("A", theme)),
         )
-        // Action 3: Collect into isolated `/btw` sidebar explain queue (B, violet accent)
+        // Action 3: Pin trimmed selection excerpt directly as a durable thread fact (`WO-176`)
+        .when(can_pin_fact, |pill| {
+            pill.child(
+                div()
+                    .id("btn-selection-pin-fact")
+                    .h(px(28.))
+                    .px(px(7.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(brand_soft))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .tooltip(|window, cx| {
+                        Tooltip::new("将当前选中的精确摘录添加为本会话固定事实").build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.pin_selection_as_fact(sel_pin.clone(), window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::Pin.path())
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(brand),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .whitespace_nowrap()
+                            .child("固定事实"),
+                    ),
+            )
+        })
+        // Action 4: Collect into isolated `/btw` sidebar explain queue (B, violet accent)
         .child(
             div()
                 .id("btn-selection-explain-btw")
@@ -5661,5 +5718,102 @@ mod tests {
             *verified.lock().unwrap(),
             "headless WO-170 GPUI verification must execute"
         );
+    }
+
+    #[test]
+    fn wo176_selection_pin_fact_command_and_floating_pill_migration() {
+        use crate::layout::build_pin_selection_fact_command;
+        use workbench_core::command::UiCommand;
+        use workbench_core::context::{FactKind, FactScopeKind, MAX_PROPOSAL_CONTENT_BYTES};
+
+        // 1. Exact trimmed selection excerpt (including internal newlines) maps to thread-scoped AddPinnedFact.
+        let sel = AnnotatableSelection {
+            target_item_id: "msg-wo176-42".into(),
+            source_range: 4..36,
+            extra_ranges: Vec::new(),
+            quote: "  严禁修改线上端口 8443\n保持数据库完全向后兼容  \n".into(),
+            anchor_point: point(px(320.), px(240.)),
+        };
+        let cmd = build_pin_selection_fact_command("thr-wo176", &sel)
+            .expect("valid excerpt must succeed")
+            .expect("non-empty excerpt must produce AddPinnedFact");
+        assert_eq!(
+            cmd,
+            UiCommand::AddPinnedFact {
+                scope_kind: FactScopeKind::Thread,
+                thread_id: Some("thr-wo176".into()),
+                project_id: None,
+                fact_kind: FactKind::UserVerbatim,
+                content: "严禁修改线上端口 8443\n保持数据库完全向后兼容".into(),
+                source_item_id: Some("msg-wo176-42".into()),
+                source_item_seq: None,
+            }
+        );
+
+        // 2. Whitespace-only selection is a clean no-op (`Ok(None)`).
+        let blank_sel = AnnotatableSelection {
+            quote: "  \n\t  ".into(),
+            ..sel.clone()
+        };
+        assert_eq!(
+            build_pin_selection_fact_command("thr-wo176", &blank_sel),
+            Ok(None)
+        );
+
+        // 3. Managed secret scan blocks leaking credentials with upgraded「固定事实」surface label.
+        let leaky = format!("{}1234567890abcdef1234567890abcdef1234", "ghp_");
+        let secret_sel = AnnotatableSelection {
+            quote: format!("token={leaky}"),
+            ..sel.clone()
+        };
+        let secret_err = build_pin_selection_fact_command("thr-wo176", &secret_sel)
+            .expect_err("secret-bearing selection must be blocked");
+        assert!(
+            secret_err.contains("固定事实"),
+            "secret error should reference upgraded surface label, got: {secret_err}"
+        );
+
+        // 4. Selection exceeding single-fact edit cap is refused without silent truncation.
+        let huge_sel = AnnotatableSelection {
+            quote: "A".repeat(MAX_PROPOSAL_CONTENT_BYTES + 1),
+            ..sel
+        };
+        assert!(
+            build_pin_selection_fact_command("thr-wo176", &huge_sel).is_err(),
+            "oversized selection must be rejected rather than silently truncated"
+        );
+
+        // 5. Floating selection pill carries「固定事实」(with IconName::Pin) alongside「批注」,
+        //    and the old message-bottom pin button is removed from `thread/mod.rs`.
+        let forbidden_legacy = concat!("必", "留");
+        let ann_raw = include_str!("annotations.rs").replace("\r\n", "\n");
+        let ann_prod = ann_raw
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .expect("annotations prod");
+        assert!(ann_prod.contains("btn-selection-annotate"));
+        assert!(ann_prod.contains("btn-selection-pin-fact"));
+        assert!(ann_prod.contains("IconName::Pin"));
+        assert!(ann_prod.contains(".child(\"固定事实\")"));
+        assert!(ann_prod.contains("this.pin_selection_as_fact("));
+        assert!(!ann_prod.contains(forbidden_legacy));
+
+        let thread_raw = include_str!("mod.rs").replace("\r\n", "\n");
+        let thread_prod = thread_raw
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .expect("thread/mod.rs prod");
+        assert!(!thread_prod.contains("render_message_pin_fact_button"));
+        assert!(!thread_prod.contains("btn-pin-fact-msg-"));
+        assert!(!thread_prod.contains(forbidden_legacy));
+
+        let compose_raw = include_str!("../layout/compose.rs").replace("\r\n", "\n");
+        let compose_prod = compose_raw
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .expect("layout/compose.rs prod");
+        assert!(compose_prod.contains("已添加为本会话固定事实（待下一轮同步）"));
+        assert!(compose_prod.contains("TextSelection::clear(window, cx)"));
+        assert!(!compose_prod.contains(forbidden_legacy));
     }
 }
