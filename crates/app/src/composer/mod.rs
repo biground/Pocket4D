@@ -7020,6 +7020,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let remote_ref = remote_summary.to_reference();
         assert!(remote_ref.is_remote());
@@ -7228,6 +7232,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         store.apply_remote_thread_opened(
             "wb-remote-01".into(),

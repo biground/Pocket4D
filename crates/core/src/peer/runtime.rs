@@ -20,7 +20,8 @@ use super::relay_client::{
 };
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
-    PeerPushEvent, PeerRpcError, RemotePendingInteraction, RemoteResolveInteractionResponse,
+    ListRemoteThreadsParams, ListRemoteThreadsResponse, PeerPushEvent, PeerRpcError,
+    RemotePendingInteraction, RemoteResolveInteractionResponse, RemoteSharedWorkspaceInfo,
     RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewParams,
     SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
 };
@@ -1002,6 +1003,254 @@ where
         generation,
         host_id: host_for_handle,
         thread_id: thread_for_handle,
+        cancel_tx: Some(cancel_tx),
+    }
+}
+
+/// Signals emitted by the per-host background `subscribe_thread_index` watcher (`WO-181`).
+#[derive(Debug)]
+pub enum RemoteIndexWatchSignal {
+    Refreshed {
+        host_id: String,
+        transport: PeerTransportKind,
+        shared_workspaces: Option<Vec<RemoteSharedWorkspaceInfo>>,
+        threads_page: Option<ListRemoteThreadsResponse>,
+    },
+    /// Watcher exited cleanly (legacy host does not support `subscribe_thread_index`, grant
+    /// expired/revoked, or reconnect retries exhausted).
+    Stopped {
+        host_id: String,
+        generation: u64,
+    },
+}
+
+/// Handle held by `CoreWorker` to cancel an active per-host `subscribe_thread_index` watcher (`WO-181`).
+pub struct ActiveRemoteIndexSubHandle {
+    pub generation: u64,
+    pub host_id: String,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+impl ActiveRemoteIndexSubHandle {
+    pub fn cancel(mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ActiveRemoteIndexSubHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Spawns a lightweight background watcher subscribed to `subscribe_thread_index` on `target.host_id`
+/// (`WO-181`):
+/// - Gracefully stops with zero errors if an older host returns `404 unknown_method` /
+///   `method_not_found`.
+/// - Whenever the host pushes `PeerPushEvent::ThreadIndexInvalidated`, immediately refreshes BOTH
+///   `list_shared_workspaces` and `list_threads` over the SAME live mTLS stream so newly created
+///   workspaces and sessions become visible on the remote client within sub-second latency without
+///   reconnecting.
+/// - Re-subscribes and refreshes automatically on `ThreadIndexClosed(reason="grant_changed")` or
+///   transient disconnects; stops cleanly on `grant_expired` / `unauthorized` / cancellation.
+pub fn spawn_remote_thread_index_watch_task<F>(
+    rt: &tokio::runtime::Handle,
+    generation: u64,
+    connector: PeerMtlsConnector,
+    target: PeerDialTarget,
+    emit_signal: F,
+) -> ActiveRemoteIndexSubHandle
+where
+    F: Fn(RemoteIndexWatchSignal) + Send + Sync + 'static,
+{
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let host_id = target.host_id.clone();
+    let host_for_handle = host_id.clone();
+
+    rt.spawn(async move {
+        async fn fetch_index_refresh(
+            client: &PeerRpcClient,
+            host_id: &str,
+            transport: PeerTransportKind,
+            emit_signal: &(impl Fn(RemoteIndexWatchSignal) + Send + Sync),
+        ) {
+            let shared_workspaces = client
+                .list_shared_workspaces()
+                .await
+                .ok()
+                .map(|resp| resp.workspaces);
+            let threads_page = client
+                .list_threads(&ListRemoteThreadsParams {
+                    shared_workspace_id: None,
+                    search: None,
+                    cursor: None,
+                    limit: Some(20),
+                    top_level_only: None,
+                })
+                .await
+                .ok();
+            if shared_workspaces.is_some() || threads_page.is_some() {
+                emit_signal(RemoteIndexWatchSignal::Refreshed {
+                    host_id: host_id.to_string(),
+                    transport,
+                    shared_workspaces,
+                    threads_page,
+                });
+            }
+        }
+
+        let connected = match connect_peer_with_fallback(&connector, &target).await {
+            Ok(c) => c,
+            Err(_) => {
+                emit_signal(RemoteIndexWatchSignal::Stopped {
+                    host_id,
+                    generation,
+                });
+                return;
+            }
+        };
+        let mut client = connected.client;
+        let mut current_transport = connected.transport;
+
+        let mut current_sub_id = match client.subscribe_thread_index().await {
+            Ok(resp) => resp.subscription_id,
+            Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
+                emit_signal(RemoteIndexWatchSignal::Stopped {
+                    host_id,
+                    generation,
+                });
+                return;
+            }
+            Err(_) => {
+                emit_signal(RemoteIndexWatchSignal::Stopped {
+                    host_id,
+                    generation,
+                });
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = client.unsubscribe_thread_index(current_sub_id).await;
+                    return;
+                }
+                maybe_ev = client.recv_push_event() => {
+                    match maybe_ev {
+                        Some(PeerPushEvent::ThreadIndexInvalidated { subscription_id, .. }) => {
+                            if subscription_id != current_sub_id {
+                                continue;
+                            }
+                            fetch_index_refresh(&client, &host_id, current_transport, &emit_signal).await;
+                        }
+                        Some(PeerPushEvent::ThreadIndexClosed { subscription_id, reason, .. }) => {
+                            if subscription_id != current_sub_id {
+                                continue;
+                            }
+                            if reason == "grant_changed" {
+                                match client.subscribe_thread_index().await {
+                                    Ok(resp) => {
+                                        current_sub_id = resp.subscription_id;
+                                        fetch_index_refresh(
+                                            &client,
+                                            &host_id,
+                                            current_transport,
+                                            &emit_signal,
+                                        )
+                                        .await;
+                                    }
+                                    Err(_) => {
+                                        emit_signal(RemoteIndexWatchSignal::Stopped {
+                                            host_id,
+                                            generation,
+                                        });
+                                        return;
+                                    }
+                                }
+                            } else {
+                                emit_signal(RemoteIndexWatchSignal::Stopped {
+                                    host_id,
+                                    generation,
+                                });
+                                return;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            let mut delay = REMOTE_STREAM_RECONNECT_INITIAL_DELAY;
+                            let mut reconnected = false;
+                            for _ in 0..REMOTE_STREAM_MAX_RECONNECT_ATTEMPTS {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut cancel_rx => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                                match connect_peer_with_fallback(&connector, &target).await {
+                                    Ok(reconn) => match reconn.client.subscribe_thread_index().await {
+                                        Ok(resp) => {
+                                            current_sub_id = resp.subscription_id;
+                                            current_transport = reconn.transport;
+                                            client = reconn.client;
+                                            fetch_index_refresh(
+                                                &client,
+                                                &host_id,
+                                                current_transport,
+                                                &emit_signal,
+                                            )
+                                            .await;
+                                            reconnected = true;
+                                            break;
+                                        }
+                                        Err(err)
+                                            if err.is_unsupported_method()
+                                                || err.status_code == 403 =>
+                                        {
+                                            emit_signal(RemoteIndexWatchSignal::Stopped {
+                                                host_id,
+                                                generation,
+                                            });
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            delay = (delay * 2)
+                                                .min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
+                                        }
+                                    },
+                                    Err(err) if err.status_code == 403 => {
+                                        emit_signal(RemoteIndexWatchSignal::Stopped {
+                                            host_id,
+                                            generation,
+                                        });
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        delay = (delay * 2).min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
+                                    }
+                                }
+                            }
+                            if !reconnected {
+                                emit_signal(RemoteIndexWatchSignal::Stopped {
+                                    host_id,
+                                    generation,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ActiveRemoteIndexSubHandle {
+        generation,
+        host_id: host_for_handle,
         cancel_tx: Some(cancel_tx),
     }
 }

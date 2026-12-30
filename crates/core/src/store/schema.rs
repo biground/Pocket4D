@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 25;
+pub const CURRENT_SCHEMA_VERSION: i64 = 26;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -766,6 +766,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 25;
     }
 
+    if current < 26 {
+        let tx = conn.transaction()?;
+        apply_migration_026_in_tx(&tx, now_ms)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                26_i64,
+                "026_backfill_shared_workspaces_and_legacy_allow_all_grants",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 26;
+    }
+
     Ok(current)
 }
 
@@ -1287,6 +1302,125 @@ pub fn apply_migration_025_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             "ALTER TABLE peer_invites ADD COLUMN allow_all_workspaces INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    Ok(())
+}
+
+/// Applies Schema v26 idempotently inside `tx` (`WO-181`):
+/// 1. BEFORE backfilling `shared_workspaces`, safely upgrades legacy pre-v0.1.17 unrestricted
+///    `peer_grants` (`allow_all_workspaces = 0`, active/unrevoked/unexpired) ONLY when:
+///    - at least one pre-migration `shared_workspaces` row with `enabled = 1` exists,
+///    - the grant's active `peer_grant_workspaces` bindings are non-empty and cover EVERY
+///      pre-migration `enabled = 1` shared workspace, AND
+///    - the grant carries full default Browse + Execute capabilities (`PeerCapabilities::all()`
+///      modulo opt-in `allow_read_file_bytes`).
+///    Explicitly restricted workspace subsets and read-only grants strictly remain
+///    `allow_all_workspaces = 0`.
+/// 2. Backfills every existing `projects` row lacking a `shared_workspaces` entry with
+///    `INSERT OR IGNORE` (`enabled = 1`), strictly preserving any explicit `enabled = 0` opt-out.
+pub fn apply_migration_026_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<()> {
+    // Step 1: Collect pre-migration enabled shared workspaces and upgrade qualifying legacy
+    // unrestricted full-capability grants before new projects are backfilled.
+    let pre_enabled_sw_ids: std::collections::BTreeSet<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT shared_workspace_id FROM shared_workspaces WHERE enabled = 1",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = std::collections::BTreeSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        set
+    };
+
+    if !pre_enabled_sw_ids.is_empty() {
+        let candidate_grants: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT grant_id, capabilities_json
+                 FROM peer_grants
+                 WHERE allow_all_workspaces = 0
+                   AND revoked_at_ms IS NULL
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![now_ms], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut ws_stmt = tx.prepare(
+            "SELECT pgw.shared_workspace_id
+             FROM peer_grant_workspaces pgw
+             INNER JOIN shared_workspaces sw
+                 ON sw.shared_workspace_id = pgw.shared_workspace_id
+                AND sw.project_id = pgw.project_id
+                AND sw.enabled = 1
+             WHERE pgw.grant_id = ?1",
+        )?;
+
+        for (grant_id, capabilities_json) in candidate_grants {
+            let Ok(caps) = serde_json::from_str::<crate::peer::PeerCapabilities>(&capabilities_json)
+            else {
+                continue;
+            };
+            if caps.wire_compat_projection() != crate::peer::PeerCapabilities::all() {
+                continue;
+            }
+            let grant_sw_ids: std::collections::BTreeSet<String> = {
+                let rows = ws_stmt.query_map(rusqlite::params![&grant_id], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                let mut set = std::collections::BTreeSet::new();
+                for row in rows {
+                    set.insert(row?);
+                }
+                set
+            };
+            if !grant_sw_ids.is_empty() && pre_enabled_sw_ids.is_subset(&grant_sw_ids) {
+                tx.execute(
+                    "UPDATE peer_grants
+                     SET allow_all_workspaces = 1,
+                         version = version + 1,
+                         updated_at_ms = CASE WHEN updated_at_ms < ?1 THEN ?1 ELSE updated_at_ms END
+                     WHERE grant_id = ?2 AND allow_all_workspaces = 0",
+                    rusqlite::params![now_ms, grant_id],
+                )?;
+            }
+        }
+    }
+
+    // Step 2: Idempotently backfill every project without a `shared_workspaces` row (`enabled = 1`),
+    // never overwriting any existing row (including explicit `enabled = 0`).
+    let missing_project_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT p.id
+             FROM projects p
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM shared_workspaces sw WHERE sw.project_id = p.id
+             )
+             ORDER BY p.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    for project_id in missing_project_ids {
+        let shared_workspace_id = super::next_unique_id("sws", now_ms);
+        tx.execute(
+            "INSERT OR IGNORE INTO shared_workspaces (
+                shared_workspace_id, project_id, enabled, updated_at_ms
+             ) VALUES (?1, ?2, 1, ?3)",
+            rusqlite::params![shared_workspace_id, project_id, now_ms],
+        )?;
+    }
+
     Ok(())
 }
 

@@ -58,6 +58,22 @@ pub const METHOD_READ_FILE_BYTES: &str = "read_file_bytes";
 /// Manual desktop UI-only Peer RPC method resolving a pending approval or question on a remote
 /// shared-workspace thread (`V3-06`). NEVER exposed to Codex `dynamicTools` or `workbench-cli`.
 pub const METHOD_RESOLVE_INTERACTION: &str = "resolve_interaction";
+/// Renames a remote thread and locks its title (`WO-181`).
+pub const METHOD_RENAME_THREAD: &str = "rename_thread";
+/// Cascade-archives a remote thread and its recursive descendants (`WO-181`).
+pub const METHOD_ARCHIVE_THREAD: &str = "archive_thread";
+/// Restores an archived remote thread (and optionally its descendants) (`WO-181`).
+pub const METHOD_UNARCHIVE_THREAD: &str = "unarchive_thread";
+/// Syncs pinned state for a remote thread in host `app_preferences["pinned_threads"]` (`WO-181`).
+pub const METHOD_SET_THREAD_PINNED: &str = "set_thread_pinned";
+/// Forks a remote thread at tip or a specific message and returns the new thread summary (`WO-181`).
+pub const METHOD_FORK_THREAD: &str = "fork_thread";
+/// Lists remote scheduled tasks filtered strictly by authorized shared workspaces (`WO-181`).
+pub const METHOD_LIST_SCHEDULED_TASKS: &str = "list_scheduled_tasks";
+/// Triggers an immediate manual run of an authorized remote scheduled task (`WO-181`).
+pub const METHOD_RUN_SCHEDULED_TASK: &str = "run_scheduled_task";
+/// Enables or disables an authorized remote scheduled task (`WO-181`).
+pub const METHOD_TOGGLE_SCHEDULED_TASK: &str = "toggle_scheduled_task";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
@@ -165,6 +181,23 @@ impl PeerRpcError {
 
     pub fn transport(message: impl Into<String>) -> Self {
         Self::new(503, "remote_host_offline", message)
+    }
+
+    /// Returns `true` when the remote host rejected the RPC because it is an older version
+    /// that does not implement the requested method (`404 unknown_method` / `method_not_found` /
+    /// `501`), while strictly distinguishing resource-level `404 not_found` rejections (`WO-181`).
+    pub fn is_unsupported_method(&self) -> bool {
+        let code = self.code.trim().to_ascii_lowercase();
+        code == "unknown_method"
+            || code == "method_not_found"
+            || code == "unimplemented"
+            || self.status_code == 501
+            || (self.status_code == 404
+                && (code.contains("method")
+                    || self
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("unsupported peer rpc method")))
     }
 }
 
@@ -380,6 +413,18 @@ pub struct RemoteThreadSummary {
     pub delegation_phase: Option<DelegationPhase>,
     #[serde(default)]
     pub pending_interaction_count: usize,
+    /// Whether this thread is pinned on the host (`app_preferences["pinned_threads"]`, `WO-181`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_pinned: bool,
+    /// Associated host scheduled task ID when created/run by a scheduled task (`WO-181`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_id: Option<String>,
+    /// Associated host scheduled task display name (`WO-181`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_name: Option<String>,
+    /// Archive timestamp in Unix ms when archived (`None` for active threads, `WO-181`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
 }
 
 impl RemoteThreadSummary {
@@ -404,6 +449,10 @@ impl RemoteThreadSummary {
             delegation_request_id: summary.delegation_request_id.clone(),
             delegation_phase: summary.delegation_phase,
             pending_interaction_count: summary.pending_interactions.len(),
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         }
     }
 
@@ -501,6 +550,200 @@ pub struct RemoteUpdateThreadConfigResponse {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<ThinkingLevel>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request payload for Peer RPC `rename_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteRenameThreadParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub title: String,
+}
+
+/// Response returned by Peer RPC `rename_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRenameThreadResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub title: String,
+}
+
+/// Request payload for Peer RPC `archive_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteArchiveThreadParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+}
+
+/// Response returned by Peer RPC `archive_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteArchiveThreadResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub root_thread_id: String,
+    pub archived_thread_ids: Vec<String>,
+    pub archived_at_ms: i64,
+}
+
+/// Request payload for Peer RPC `unarchive_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUnarchiveThreadParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    #[serde(default = "default_true")]
+    pub include_descendants: bool,
+}
+
+/// Response returned by Peer RPC `unarchive_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUnarchiveThreadResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub root_thread_id: String,
+    pub restored_threads: Vec<RemoteThreadSummary>,
+}
+
+/// Request payload for Peer RPC `set_thread_pinned` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSetThreadPinnedParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub pinned: bool,
+}
+
+/// Response returned by Peer RPC `set_thread_pinned` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSetThreadPinnedResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub is_pinned: bool,
+}
+
+/// Request payload for Peer RPC `fork_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteForkThreadParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub source_thread_id: String,
+    #[serde(default)]
+    pub fork_from_item_seq: Option<i64>,
+    #[serde(default)]
+    pub fork_from_item_id: Option<String>,
+}
+
+/// Response returned by Peer RPC `fork_thread` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteForkThreadResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread: RemoteThreadSummary,
+    pub fork_info: crate::model::ThreadForkInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_draft_text: Option<String>,
+}
+
+/// Sanitized remote scheduled task summary returned across Peer RPC (never exposes host paths, `WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteScheduledTaskSummary {
+    pub host_id: String,
+    pub task_id: String,
+    pub shared_workspace_id: String,
+    pub workspace_name: String,
+    pub name: String,
+    pub prompt: String,
+    pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    pub spec: crate::schedule::ScheduleSpec,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<crate::schedule::ScheduledRunStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result_summary: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    pub updated_at_ms: i64,
+}
+
+/// Request payload for Peer RPC `list_scheduled_tasks` (`WO-181`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteListScheduledTasksParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+}
+
+/// Response returned by Peer RPC `list_scheduled_tasks` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteListScheduledTasksResponse {
+    pub host_id: String,
+    pub tasks: Vec<RemoteScheduledTaskSummary>,
+}
+
+/// Request payload for Peer RPC `run_scheduled_task` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteRunScheduledTaskParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub task_id: String,
+}
+
+/// Response returned by Peer RPC `run_scheduled_task` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRunScheduledTaskResponse {
+    pub host_id: String,
+    pub task: RemoteScheduledTaskSummary,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub status: crate::schedule::ScheduledRunStatus,
+}
+
+/// Request payload for Peer RPC `toggle_scheduled_task` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteToggleScheduledTaskParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub task_id: String,
+    pub enabled: bool,
+}
+
+/// Response returned by Peer RPC `toggle_scheduled_task` (`WO-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteToggleScheduledTaskResponse {
+    pub host_id: String,
+    pub task: RemoteScheduledTaskSummary,
 }
 
 /// Request payload for Peer RPC `list_dir` (`WO-119C-2`).

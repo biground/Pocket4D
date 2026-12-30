@@ -2373,6 +2373,9 @@ impl CoreWorker {
                     self.peer_trust_store
                         .sync_from_db(&self.db)
                         .map_err(|e| e.to_string())?;
+                    if revoked {
+                        self.stop_remote_thread_index_subscription(&host_id);
+                    }
                     let peers = self
                         .db
                         .list_paired_peers(true)
@@ -2395,6 +2398,7 @@ impl CoreWorker {
                         .sync_from_db(&self.db)
                         .map_err(|e| e.to_string())?;
                     self.peer_shared.clear_peer_active_transport(&host_id);
+                    self.stop_remote_thread_index_subscription(&host_id);
                     self.remote_views.clear_host_threads_page(&host_id);
                     if self
                         .remote_views
@@ -2750,6 +2754,96 @@ impl CoreWorker {
                 self.dispatch_reconcile_remote_delegations(&host_id, now);
                 Ok(None)
             }
+            UiCommand::RemoteRenameThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                title,
+            } => {
+                self.dispatch_remote_rename_thread(&host_id, &thread_id, shared_workspace_id, title);
+                Ok(None)
+            }
+            UiCommand::RemoteArchiveThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_remote_archive_thread(&host_id, &thread_id, shared_workspace_id);
+                Ok(None)
+            }
+            UiCommand::RemoteUnarchiveThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                include_descendants,
+            } => {
+                self.dispatch_remote_unarchive_thread(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    include_descendants,
+                );
+                Ok(None)
+            }
+            UiCommand::RemoteSetThreadPinned {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                pinned,
+            } => {
+                self.dispatch_remote_set_thread_pinned(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    pinned,
+                );
+                Ok(None)
+            }
+            UiCommand::RemoteForkThread {
+                host_id,
+                source_thread_id,
+                shared_workspace_id,
+                fork_from_item_seq,
+                fork_from_item_id,
+            } => {
+                self.dispatch_remote_fork_thread(
+                    &host_id,
+                    &source_thread_id,
+                    shared_workspace_id,
+                    fork_from_item_seq,
+                    fork_from_item_id,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteScheduledTasks {
+                host_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_load_remote_scheduled_tasks(&host_id, shared_workspace_id);
+                Ok(None)
+            }
+            UiCommand::RemoteRunScheduledTask {
+                host_id,
+                task_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_remote_run_scheduled_task(&host_id, &task_id, shared_workspace_id);
+                Ok(None)
+            }
+            UiCommand::RemoteToggleScheduledTask {
+                host_id,
+                task_id,
+                shared_workspace_id,
+                enabled,
+            } => {
+                self.dispatch_remote_toggle_scheduled_task(
+                    &host_id,
+                    &task_id,
+                    shared_workspace_id,
+                    enabled,
+                );
+                Ok(None)
+            }
             UiCommand::ForkThread {
                 source_thread_id,
                 fork_from_item_seq,
@@ -2794,115 +2888,14 @@ impl CoreWorker {
                 })
                 .map_err(|e| e.to_string()),
             UiCommand::ArchiveThread { thread_id } => {
-                if self
-                    .db
-                    .get_thread_metadata(&thread_id, now)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    let mut pre_ids = vec![thread_id.clone()];
-                    if let Ok(desc) = self.db.collect_descendant_thread_ids(&thread_id) {
-                        pre_ids.extend(desc);
-                    }
-                    for tid in &pre_ids {
-                        let _ = self.settle_thread_pending_interactions(
-                            tid,
-                            "会话已归档，待确认项已自动结清",
-                            now,
-                        );
-                    }
-                }
-                match self.db.archive_thread_cascade(&thread_id, now) {
-                    Ok(subtree_metas) => {
-                        let archived_thread_ids: Vec<String> =
-                            subtree_metas.iter().map(|m| m.id.clone()).collect();
-                        let mut native_archive_synced_count = 0usize;
-                        for meta in &subtree_metas {
-                            self.thread_mailbox.remove_thread(&meta.id);
-                            self.long_session_states.remove(&meta.id);
-                            if self.long_session_enabled_threads.remove(&meta.id) {
-                                let _ = self.db.set_thread_long_session_enabled(&meta.id, false, now);
-                            }
-                            self.record_delegation_terminal_for_child(
-                                &meta.id,
-                                DelegationPhase::Cancelled,
-                                Some("会话已归档"),
-                                now,
-                            );
-                            // WO-B: Archived parent must never be woken; archived target notifies
-                            // any still-active listening parent with Cancelled.
-                            self.mark_watches_undeliverable_for_unavailable_parent(
-                                &meta.id,
-                                "被通知父会话已归档，未触发新回合",
-                                now,
-                            );
-                            let synced = match meta.harness {
-                                HarnessKind::Codex => self.best_effort_codex_archive_thread(
-                                    &meta.id,
-                                    meta.native_session_id.as_deref(),
-                                    now,
-                                ),
-                                HarnessKind::Agy => {
-                                    self.best_effort_agy_archive_thread(&meta.id, now)
-                                }
-                                HarnessKind::Pi => {
-                                    self.best_effort_pi_archive_thread(&meta.id, now)
-                                }
-                            };
-                            self.retire_thread_caches(&meta.id, false);
-                            self.settle_target_watches_unconditionally(
-                                &meta.id,
-                                WatchTerminalOutcome::Cancelled,
-                                Some("目标会话已归档"),
-                                now,
-                            );
-                            if synced {
-                                native_archive_synced_count += 1;
-                            }
-                        }
-                        let archived_threads = self
-                            .db
-                            .list_archived_threads(now)
-                            .unwrap_or_default();
-                        Ok(Some(CoreEvent::ThreadArchived {
-                            root_thread_id: thread_id,
-                            archived_thread_ids,
-                            archived_threads,
-                            native_archive_synced_count,
-                        }))
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
+                self.execute_archive_thread_cascade(&thread_id, now).map(Some)
             }
             UiCommand::UnarchiveThread {
                 thread_id,
                 include_descendants,
-            } => match self
-                .db
-                .unarchive_thread(&thread_id, include_descendants, now)
-            {
-                Ok(restored_threads) => {
-                    for meta in &restored_threads {
-                        if meta.harness == HarnessKind::Codex {
-                            let _ = self.best_effort_codex_unarchive_thread(
-                                &meta.id,
-                                meta.native_session_id.as_deref(),
-                            );
-                        }
-                    }
-                    let archived_threads = self
-                        .db
-                        .list_archived_threads(now)
-                        .unwrap_or_default();
-                    Ok(Some(CoreEvent::ThreadUnarchived {
-                        root_thread_id: thread_id,
-                        restored_threads,
-                        archived_threads,
-                    }))
-                }
-                Err(e) => Err(e.to_string()),
-            },
+            } => self
+                .execute_unarchive_thread(&thread_id, include_descendants, now)
+                .map(Some),
             UiCommand::ListArchivedThreads => self
                 .db
                 .list_archived_threads(now)
@@ -3683,6 +3676,119 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message,
             }),
+        }
+    }
+
+    /// Executes full local cascade archive (settling interactions, watches, delegations, native
+    /// harness archive, and retiring runtime caches) shared identically by `UiCommand::ArchiveThread`
+    /// and Peer RPC `archive_thread` (`WO-007` / `WO-181`).
+    pub(super) fn execute_archive_thread_cascade(
+        &mut self,
+        thread_id: &str,
+        now: i64,
+    ) -> Result<CoreEvent, String> {
+        if self
+            .db
+            .get_thread_metadata(thread_id, now)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let mut pre_ids = vec![thread_id.to_string()];
+            if let Ok(desc) = self.db.collect_descendant_thread_ids(thread_id) {
+                pre_ids.extend(desc);
+            }
+            for tid in &pre_ids {
+                let _ = self.settle_thread_pending_interactions(
+                    tid,
+                    "会话已归档，待确认项已自动结清",
+                    now,
+                );
+            }
+        }
+        match self.db.archive_thread_cascade(thread_id, now) {
+            Ok(subtree_metas) => {
+                let archived_thread_ids: Vec<String> =
+                    subtree_metas.iter().map(|m| m.id.clone()).collect();
+                let mut native_archive_synced_count = 0usize;
+                for meta in &subtree_metas {
+                    self.thread_mailbox.remove_thread(&meta.id);
+                    self.long_session_states.remove(&meta.id);
+                    if self.long_session_enabled_threads.remove(&meta.id) {
+                        let _ = self.db.set_thread_long_session_enabled(&meta.id, false, now);
+                    }
+                    self.record_delegation_terminal_for_child(
+                        &meta.id,
+                        DelegationPhase::Cancelled,
+                        Some("会话已归档"),
+                        now,
+                    );
+                    self.mark_watches_undeliverable_for_unavailable_parent(
+                        &meta.id,
+                        "被通知父会话已归档，未触发新回合",
+                        now,
+                    );
+                    let synced = match meta.harness {
+                        HarnessKind::Codex => self.best_effort_codex_archive_thread(
+                            &meta.id,
+                            meta.native_session_id.as_deref(),
+                            now,
+                        ),
+                        HarnessKind::Agy => self.best_effort_agy_archive_thread(&meta.id, now),
+                        HarnessKind::Pi => self.best_effort_pi_archive_thread(&meta.id, now),
+                    };
+                    self.retire_thread_caches(&meta.id, false);
+                    self.settle_target_watches_unconditionally(
+                        &meta.id,
+                        WatchTerminalOutcome::Cancelled,
+                        Some("目标会话已归档"),
+                        now,
+                    );
+                    if synced {
+                        native_archive_synced_count += 1;
+                    }
+                }
+                let archived_threads = self.db.list_archived_threads(now).unwrap_or_default();
+                Ok(CoreEvent::ThreadArchived {
+                    root_thread_id: thread_id.to_string(),
+                    archived_thread_ids,
+                    archived_threads,
+                    native_archive_synced_count,
+                })
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Executes full local cascade unarchive shared identically by `UiCommand::UnarchiveThread`
+    /// and Peer RPC `unarchive_thread` (`WO-007` / `WO-181`).
+    pub(super) fn execute_unarchive_thread(
+        &mut self,
+        thread_id: &str,
+        include_descendants: bool,
+        now: i64,
+    ) -> Result<CoreEvent, String> {
+        match self
+            .db
+            .unarchive_thread(thread_id, include_descendants, now)
+        {
+            Ok(restored_threads) => {
+                for meta in &restored_threads {
+                    if meta.harness == HarnessKind::Codex {
+                        let _ = self.best_effort_codex_unarchive_thread(
+                            &meta.id,
+                            meta.native_session_id.as_deref(),
+                        );
+                    }
+                }
+                let archived_threads = self.db.list_archived_threads(now).unwrap_or_default();
+                Ok(CoreEvent::ThreadUnarchived {
+                    root_thread_id: thread_id.to_string(),
+                    restored_threads,
+                    archived_threads,
+                })
+            }
+            Err(e) => Err(e.to_string()),
         }
     }
 

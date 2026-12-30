@@ -12960,6 +12960,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let r2 = RemoteThreadSummary {
             shared_workspace_id: "sws-frontend".into(),
@@ -13239,6 +13243,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let remote_child = RemoteThreadSummary {
             thread_id: "r-lab-child".into(),
@@ -13301,6 +13309,10 @@ mod tests {
                     delegation_request_id: None,
                     delegation_phase: None,
                     pending_interaction_count: 1,
+                    is_pinned: false,
+                    scheduled_task_id: None,
+                    scheduled_task_name: None,
+                    archived_at_ms: None,
                 }],
                 ..Default::default()
             },
@@ -13507,6 +13519,10 @@ mod tests {
             delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
             delegation_phase: phase,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
 
         // Non-active (completed/idle) remote threads stay inside the expanded remote host group.
@@ -13657,6 +13673,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let child1 = RemoteThreadSummary {
             thread_id: "r-child-1".into(),
@@ -13934,6 +13954,10 @@ mod tests {
             delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
 
         // Chaos has: 1 active parent + child, and 1 recent 2-level parent -> child family
@@ -14332,6 +14356,10 @@ mod tests {
                         delegation_request_id: None,
                         delegation_phase: None,
                         pending_interaction_count: 0,
+                        is_pinned: false,
+                        scheduled_task_id: None,
+                        scheduled_task_name: None,
+                        archived_at_ms: None,
                     },
                     RemoteThreadSummary {
                         host_id: "chaos".into(),
@@ -14349,6 +14377,10 @@ mod tests {
                         delegation_request_id: None,
                         delegation_phase: None,
                         pending_interaction_count: 0,
+                        is_pinned: false,
+                        scheduled_task_id: None,
+                        scheduled_task_name: None,
+                        archived_at_ms: None,
                     },
                 ],
                 pending_interactions: vec![RemotePendingInteraction {
@@ -14505,6 +14537,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let r_c1 = RemoteThreadSummary {
             thread_id: "r-c1".into(),
@@ -14924,6 +14960,10 @@ mod tests {
                     delegation_request_id: None,
                     delegation_phase: None,
                     pending_interaction_count: 0,
+                    is_pinned: false,
+                    scheduled_task_id: None,
+                    scheduled_task_name: None,
+                    archived_at_ms: None,
                 }],
                 ..Default::default()
             },
@@ -16216,6 +16256,10 @@ mod tests {
             delegation_request_id: parent.map(|_| format!("req-{id}")),
             delegation_phase: phase,
             pending_interaction_count: pending_count,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
 
         let mut store = WorkbenchStore::empty_state();
@@ -17199,6 +17243,10 @@ mod tests {
                     delegation_request_id: None,
                     delegation_phase: None,
                     pending_interaction_count: 0,
+                    is_pinned: false,
+                    scheduled_task_id: None,
+                    scheduled_task_name: None,
+                    archived_at_ms: None,
                 }],
                 pending_interactions: vec![RemotePendingInteraction {
                     host_id: "chaos".into(),
@@ -17858,6 +17906,10 @@ mod tests {
             delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
             delegation_phase: parent.map(|_| DelegationPhase::Succeeded),
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
 
         let mut store = WorkbenchStore::empty_state();
@@ -18259,6 +18311,10 @@ mod tests {
             delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
             delegation_phase: parent.map(|_| DelegationPhase::Succeeded),
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let remote_threads = vec![
             make_remote("r-root", None),
@@ -18417,6 +18473,10 @@ mod tests {
                 delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
                 delegation_phase: parent.map(|_| DelegationPhase::Accepted),
                 pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
             }
         };
         let rem_pin_root = make_remote("rem-pin-root", None, ThreadRunState::Completed);

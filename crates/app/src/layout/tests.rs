@@ -174,6 +174,10 @@ fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cro
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     };
     let remote_ref = remote_summary.to_reference();
     let local_draft = store
@@ -463,6 +467,10 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         }
     };
 
@@ -1010,6 +1018,10 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 2,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     };
 
     store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
@@ -1766,6 +1778,10 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         }],
         next_cursor: None,
         has_more: false,
@@ -2221,6 +2237,10 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         },
         TranscriptPage {
             thread_id: "remote-thr-1".into(),
@@ -3196,6 +3216,10 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 1,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         }],
         next_cursor: None,
         has_more: false,
@@ -5397,6 +5421,7 @@ fn wo_048_memory_history_ring_storage_summary_and_runtime_monitor_diagnostics() 
             threads: Vec::new(),
             shared_workspaces: Vec::new(),
             pending_interactions: Vec::new(),
+            scheduled_tasks: Vec::new(),
             search: String::new(),
             next_cursor: None,
             has_more: false,
@@ -7093,6 +7118,10 @@ fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_ta
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     });
     store
         .remote_host_states
@@ -7532,6 +7561,10 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     };
     let remote_page = TranscriptPage {
         thread_id: shared_tid.clone(),
@@ -7852,6 +7885,10 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     };
     let mut models_by_harness = BTreeMap::new();
     models_by_harness.insert(
@@ -8198,6 +8235,10 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
         delegation_request_id: None,
         delegation_phase: None,
         pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
     };
     store.apply_remote_thread_opened(
         "host-a".into(),

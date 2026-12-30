@@ -39,28 +39,35 @@ use super::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
-    ListThreadIndexResponse, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_AUTHORIZE_FILE_BYTES,
-    METHOD_AUTHORIZE_THREAD_INDEX,
-    METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD,
-    METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
-    METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR,
+    ListThreadIndexResponse, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_ARCHIVE_THREAD,
+    METHOD_AUTHORIZE_FILE_BYTES, METHOD_AUTHORIZE_THREAD_INDEX, METHOD_AUTHORIZE_THREAD_VIEW,
+    METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
+    METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_FORK_THREAD, METHOD_GET_CAPABILITIES,
+    METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SCHEDULED_TASKS,
     METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,
-    METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
+    METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RENAME_THREAD,
+    METHOD_RESOLVE_INTERACTION, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
     METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
-    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_INDEX,
-    METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG, METHOD_VERIFY_FILE_BYTES_GRANT,
-    METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError,
-    PeerRpcFrame, ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
-    RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
-    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
-    RemoteGetCapabilitiesParams, RemoteListChangesParams, RemoteListChangesResponse,
-    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileBytesParams,
+    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_TOGGLE_SCHEDULED_TASK,
+    METHOD_UNARCHIVE_THREAD, METHOD_UNSUBSCRIBE_THREAD_INDEX, METHOD_UNSUBSCRIBE_THREAD_VIEW,
+    METHOD_UPDATE_THREAD_CONFIG, METHOD_VERIFY_FILE_BYTES_GRANT, METHOD_WATCH_REGISTER,
+    METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
+    ReadRemoteThreadParams, RemoteArchiveThreadParams, RemoteArchiveThreadResponse,
+    RemoteCapabilitiesResponse, RemoteCreateThreadParams, RemoteCreateThreadResponse,
+    RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse, RemoteDelegateStartParams,
+    RemoteDelegateStartResponse, RemoteDelegateStatusParams, RemoteForkThreadParams,
+    RemoteForkThreadResponse, RemoteGetCapabilitiesParams, RemoteListChangesParams,
+    RemoteListChangesResponse, RemoteListDirParams, RemoteListDirResponse,
+    RemoteListScheduledTasksParams, RemoteListScheduledTasksResponse, RemoteReadFileBytesParams,
     RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
-    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
-    RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteUpdateThreadConfigParams,
-    RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
-    SubscribeThreadIndexParams, SubscribeThreadIndexResponse, SubscribeThreadViewParams,
-    SubscribeThreadViewResponse, ThreadIndexVisibilityCheckParams,
+    RemoteRenameThreadParams, RemoteRenameThreadResponse, RemoteResolveInteractionParams,
+    RemoteResolveInteractionResponse, RemoteRunScheduledTaskParams, RemoteRunScheduledTaskResponse,
+    RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteThreadCancelParams,
+    RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteToggleScheduledTaskParams,
+    RemoteToggleScheduledTaskResponse, RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse,
+    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
+    RemoteWatchRegisterResponse, SubscribeThreadIndexParams, SubscribeThreadIndexResponse,
+    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadIndexVisibilityCheckParams,
     ThreadIndexVisibilityCheckResponse, ThreadTranscriptSnapshotParams,
     UnsubscribeThreadIndexParams, UnsubscribeThreadViewParams, VerifyFileBytesGrantParams,
     VerifyFileBytesGrantResponse, WatchTerminalCallbackParams, read_rpc_frame, write_rpc_frame,
@@ -2533,6 +2540,70 @@ impl PeerRpcClient {
         params: &RemoteReadFileBytesParams,
     ) -> Result<RemoteReadFileBytesResponse, PeerRpcError> {
         self.call_typed(METHOD_READ_FILE_BYTES, params).await
+    }
+
+    /// Renames a remote thread and locks its title (`WO-181`).
+    pub async fn rename_thread(
+        &self,
+        params: &RemoteRenameThreadParams,
+    ) -> Result<RemoteRenameThreadResponse, PeerRpcError> {
+        self.call_typed(METHOD_RENAME_THREAD, params).await
+    }
+
+    /// Cascade-archives a remote thread and its recursive descendants (`WO-181`).
+    pub async fn archive_thread(
+        &self,
+        params: &RemoteArchiveThreadParams,
+    ) -> Result<RemoteArchiveThreadResponse, PeerRpcError> {
+        self.call_typed(METHOD_ARCHIVE_THREAD, params).await
+    }
+
+    /// Restores an archived remote thread (and optionally its descendants) (`WO-181`).
+    pub async fn unarchive_thread(
+        &self,
+        params: &RemoteUnarchiveThreadParams,
+    ) -> Result<RemoteUnarchiveThreadResponse, PeerRpcError> {
+        self.call_typed(METHOD_UNARCHIVE_THREAD, params).await
+    }
+
+    /// Sets pinned state for a remote thread in host `app_preferences["pinned_threads"]` (`WO-181`).
+    pub async fn set_thread_pinned(
+        &self,
+        params: &RemoteSetThreadPinnedParams,
+    ) -> Result<RemoteSetThreadPinnedResponse, PeerRpcError> {
+        self.call_typed(METHOD_SET_THREAD_PINNED, params).await
+    }
+
+    /// Forks a remote thread at tip or a specific message and returns the new thread summary (`WO-181`).
+    pub async fn fork_thread(
+        &self,
+        params: &RemoteForkThreadParams,
+    ) -> Result<RemoteForkThreadResponse, PeerRpcError> {
+        self.call_typed(METHOD_FORK_THREAD, params).await
+    }
+
+    /// Lists authorized remote scheduled tasks filtered by workspace permissions (`WO-181`).
+    pub async fn list_scheduled_tasks(
+        &self,
+        params: &RemoteListScheduledTasksParams,
+    ) -> Result<RemoteListScheduledTasksResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_SCHEDULED_TASKS, params).await
+    }
+
+    /// Triggers an immediate manual run of an authorized remote scheduled task (`WO-181`).
+    pub async fn run_scheduled_task(
+        &self,
+        params: &RemoteRunScheduledTaskParams,
+    ) -> Result<RemoteRunScheduledTaskResponse, PeerRpcError> {
+        self.call_typed(METHOD_RUN_SCHEDULED_TASK, params).await
+    }
+
+    /// Enables or disables an authorized remote scheduled task (`WO-181`).
+    pub async fn toggle_scheduled_task(
+        &self,
+        params: &RemoteToggleScheduledTaskParams,
+    ) -> Result<RemoteToggleScheduledTaskResponse, PeerRpcError> {
+        self.call_typed(METHOD_TOGGLE_SCHEDULED_TASK, params).await
     }
 }
 

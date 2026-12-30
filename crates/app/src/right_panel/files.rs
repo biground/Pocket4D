@@ -10617,6 +10617,10 @@ mod tests {
                 delegation_request_id: None,
                 delegation_phase: None,
                 pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
             },
             TranscriptPage {
                 thread_id: local_tid,

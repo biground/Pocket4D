@@ -119,37 +119,45 @@ use crate::model::{
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
-    ActiveRemoteStreamHandle, DEFAULT_REMOTE_FILE_CHUNK_BYTES, FEATURE_CREATION_INTENT_V1,
-    FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1,
-    GetThreadPathParams, GetThreadPathResponse, HostIdentity, HostIdentitySummary,
-    ListRemoteThreadsParams, ListRemoteThreadsResponse, ListSharedWorkspacesResponse,
-    ListThreadIndexParams, LivePeerTrustStore, MAX_REMOTE_FILE_BYTES_TOTAL,
-    MAX_REMOTE_FILE_CHUNK_BYTES, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
-    METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_GET_CAPABILITIES,
-    METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SHARED_WORKSPACES,
+    ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle, DEFAULT_REMOTE_FILE_CHUNK_BYTES,
+    FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+    FEATURE_THREAD_INDEX_V1, GetThreadPathParams, GetThreadPathResponse, HostIdentity,
+    HostIdentitySummary, ListRemoteThreadsParams, ListRemoteThreadsResponse,
+    ListSharedWorkspacesResponse, ListThreadIndexParams, LivePeerTrustStore,
+    MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES, METHOD_ARCHIVE_THREAD,
+    METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
+    METHOD_FORK_THREAD, METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES,
+    METHOD_LIST_DIR, METHOD_LIST_SCHEDULED_TASKS, METHOD_LIST_SHARED_WORKSPACES,
     METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES,
-    METHOD_READ_THREAD, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
-    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
-    METHOD_WATCH_TERMINAL_CALLBACK, PairedPeerRecord, PairingNonceRegistry, PairingV2Payload,
-    PeerDialTarget, PeerError, PeerInviteRedeemError, PeerInviteRedeemResponse,
+    METHOD_READ_THREAD, METHOD_RENAME_THREAD, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
+    METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
+    METHOD_TOGGLE_SCHEDULED_TASK, METHOD_UNARCHIVE_THREAD, METHOD_UPDATE_THREAD_CONFIG,
+    METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK, PairedPeerRecord, PairingNonceRegistry,
+    PairingV2Payload, PeerDialTarget, PeerError, PeerInviteRedeemError, PeerInviteRedeemResponse,
     PeerInviteRedeemValidationError, PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime,
-    PeerRpcBackend, PeerRpcClient,
-    PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams,
-    RelayRegistrationState, RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary,
+    PeerRpcBackend, PeerRpcClient, PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared,
+    ReadRemoteThreadParams, RelayRegistrationState, RelayTlsConfig, RemoteArchiveThreadParams,
+    RemoteArchiveThreadResponse, RemoteCapabilitiesResponse, RemoteChangeSummary,
     RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteDelegateReconcileParams,
     RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
-    RemoteDelegateStatusParams, RemoteDirEntry, RemoteGetCapabilitiesParams, RemoteHostThreadsPage,
-    RemoteHostViewManager, RemoteListChangesParams, RemoteListChangesResponse, RemoteListDirParams,
-    RemoteListDirResponse, RemoteReadFileBytesParams, RemoteReadFileBytesResponse,
-    RemoteReadFileParams, RemoteReadFileResponse, RemoteResyncReason, RemoteSharedWorkspaceInfo,
-    RemoteThreadCancelParams, RemoteThreadPathNode, RemoteThreadSendParams,
-    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
-    RemoteWatchRegisterResponse, RemoteViewPushOutcome, RemoteViewStreamSignal,
+    RemoteDelegateStatusParams, RemoteDirEntry, RemoteForkThreadParams, RemoteForkThreadResponse,
+    RemoteGetCapabilitiesParams, RemoteHostThreadsPage, RemoteHostViewManager,
+    RemoteIndexWatchSignal, RemoteListChangesParams, RemoteListChangesResponse,
+    RemoteListDirParams, RemoteListDirResponse, RemoteListScheduledTasksParams,
+    RemoteListScheduledTasksResponse, RemoteReadFileBytesParams, RemoteReadFileBytesResponse,
+    RemoteReadFileParams, RemoteReadFileResponse, RemoteRenameThreadParams,
+    RemoteRenameThreadResponse, RemoteResyncReason, RemoteRunScheduledTaskParams,
+    RemoteRunScheduledTaskResponse, RemoteScheduledTaskSummary, RemoteSetThreadPinnedParams,
+    RemoteSetThreadPinnedResponse, RemoteSharedWorkspaceInfo, RemoteThreadCancelParams,
+    RemoteThreadPathNode, RemoteThreadSendParams, RemoteToggleScheduledTaskParams,
+    RemoteToggleScheduledTaskResponse, RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse,
+    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteViewPushOutcome,
+    RemoteViewStreamSignal, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
     ScopedFileChunkRequest, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
     WatchTerminalCallbackParams, audit_remote_json_value, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
-    read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_stream_task,
-    validate_opaque_remote_id,
+    read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
+    spawn_remote_thread_stream_task, validate_opaque_remote_id,
 };
 use crate::peer::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
@@ -1589,6 +1597,55 @@ enum WorkerAsyncResult {
     },
     /// Live remote thread view stream signal (Opened / Push / Resynced / Error, `M6-05`).
     RemoteViewStream(RemoteViewStreamSignal),
+    /// Per-host background `subscribe_thread_index` real-time push refresh signal (`WO-181`).
+    RemoteIndexWatch(RemoteIndexWatchSignal),
+    /// Completed UI-initiated remote `rename_thread` RPC (`WO-181`).
+    RemoteThreadRenamed {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemoteRenameThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `archive_thread` RPC (`WO-181`).
+    RemoteThreadArchived {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemoteArchiveThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `unarchive_thread` RPC (`WO-181`).
+    RemoteThreadUnarchived {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemoteUnarchiveThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `set_thread_pinned` RPC (`WO-181`).
+    RemoteThreadPinnedUpdated {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemoteSetThreadPinnedResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `fork_thread` RPC (`WO-181`).
+    RemoteThreadForked {
+        host_id: String,
+        source_thread_id: String,
+        result: Result<RemoteForkThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `list_scheduled_tasks` RPC (`WO-181`).
+    RemoteScheduledTasksLoaded {
+        host_id: String,
+        result: Result<RemoteListScheduledTasksResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `run_scheduled_task` RPC (`WO-181`).
+    RemoteScheduledTaskTriggered {
+        host_id: String,
+        task_id: String,
+        result: Result<RemoteRunScheduledTaskResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `toggle_scheduled_task` RPC (`WO-181`).
+    RemoteScheduledTaskToggled {
+        host_id: String,
+        task_id: String,
+        result: Result<RemoteToggleScheduledTaskResponse, PeerRpcError>,
+    },
     /// Completed remote delegation `delegate_start` RPC initiated by a local tool call (`M6-04`).
     RemoteDelegateStartFinished {
         local_delegation_id: String,
@@ -1910,6 +1967,10 @@ struct CoreWorker {
     active_remote_stream: Option<ActiveRemoteStreamHandle>,
     /// Monotonic generation token guarding against stale signals from closed remote streams.
     remote_stream_gen: u64,
+    /// Per-host background `subscribe_thread_index` watchers for real-time workspace/thread push sync (`WO-181`).
+    remote_index_subscriptions: HashMap<String, ActiveRemoteIndexSubHandle>,
+    /// Monotonic generation token for per-host `remote_index_subscriptions` (`WO-181`).
+    remote_index_sub_gen: u64,
     /// Remote peers subscribed to local thread terminal watch callbacks (`target_thread_id -> list`).
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
     /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).

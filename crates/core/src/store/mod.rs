@@ -38,7 +38,7 @@ pub use scratchpad::GlobalScratchpadDraft;
 
 use search::{escape_like_pattern, insert_transcript_fts_with_stmt, sync_transcript_fts_row};
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,6 +104,8 @@ pub const PREF_TELEMETRY_CODEX_RATE_LIMITS_JSON: &str = "telemetry_last_codex_ra
 pub const PREF_TELEMETRY_QUOTA_BACKCALC_JSON: &str = "telemetry_last_quota_backcalc_json";
 /// Preference key in `app_preferences` storing global delegation routing settings (`WO-160`).
 pub const PREF_DELEGATION_ROUTES_JSON: &str = "delegation_routes_json";
+/// Preference key in `app_preferences` storing pinned local thread IDs for host/remote parity (`WO-181`).
+pub const PREF_PINNED_THREADS: &str = "pinned_threads";
 /// Environment variable overriding Pocket4D's default local data directory (`WO-160`).
 pub const ENV_P4D_DATA_DIR: &str = "P4D_DATA_DIR";
 
@@ -6715,6 +6717,212 @@ impl WorkbenchDb {
         let encoded = serde_json::to_string(&list)?;
         self.set_preference(PREF_LONG_SESSION_ENABLED_THREADS_JSON, &encoded, now_ms)?;
         Ok(list)
+    }
+
+    /// Reads the set of pinned local thread IDs persisted in `app_preferences["pinned_threads"]` (`WO-181`).
+    ///
+    /// Accepts both bare thread IDs (`"thr-1"`) and desktop UI `"local:<id>"` entries, while
+    /// ignoring `"remote:..."` keys and safely falling back to an empty set on missing/corrupt JSON.
+    pub fn list_pinned_thread_ids(&self) -> Result<BTreeSet<String>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_PINNED_THREADS)? else {
+            return Ok(BTreeSet::new());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) else {
+            return Ok(BTreeSet::new());
+        };
+        let mut set = BTreeSet::new();
+        for entry in parsed {
+            let clean = entry.trim();
+            if clean.is_empty() || clean.starts_with("remote:") {
+                continue;
+            }
+            let normalized = clean.strip_prefix("local:").unwrap_or(clean).trim();
+            if !normalized.is_empty() {
+                set.insert(normalized.to_string());
+            }
+        }
+        Ok(set)
+    }
+
+    /// Returns `true` iff `thread_id` is currently pinned in `app_preferences["pinned_threads"]` (`WO-181`).
+    pub fn is_thread_pinned(&self, thread_id: &str) -> Result<bool, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.list_pinned_thread_ids()?.contains(tid))
+    }
+
+    /// Persists pinned or unpinned state for a local `thread_id` inside `app_preferences["pinned_threads"]` (`WO-181`).
+    pub fn set_thread_pinned(
+        &mut self,
+        thread_id: &str,
+        pinned: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(StoreError::InvalidInput("thread_id must not be empty".into()));
+        }
+        let mut set = self.list_pinned_thread_ids()?;
+        if pinned {
+            set.insert(tid.to_string());
+        } else {
+            set.remove(tid);
+        }
+        let list: Vec<String> = set.into_iter().collect();
+        let encoded = serde_json::to_string(&list)?;
+        self.set_preference(PREF_PINNED_THREADS, &encoded, now_ms)?;
+        Ok(pinned)
+    }
+
+    /// Replaces the entire local pinned thread ID set in `app_preferences["pinned_threads"]` (`WO-181`).
+    pub fn replace_pinned_thread_ids(
+        &mut self,
+        thread_ids: &[String],
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut set = BTreeSet::new();
+        for entry in thread_ids {
+            let clean = entry.trim();
+            if clean.is_empty() || clean.starts_with("remote:") {
+                continue;
+            }
+            let normalized = clean.strip_prefix("local:").unwrap_or(clean).trim();
+            if !normalized.is_empty() {
+                set.insert(normalized.to_string());
+            }
+        }
+        let list: Vec<String> = set.into_iter().collect();
+        let encoded = serde_json::to_string(&list)?;
+        self.set_preference(PREF_PINNED_THREADS, &encoded, now_ms)?;
+        Ok(list)
+    }
+
+    /// Resolves `(scheduled_task_id, scheduled_task_name)` for a single thread by checking
+    /// `threads.automation_id`, `scheduled_task_runs.thread_id`, and `scheduled_tasks.last_thread_id` (`WO-181`).
+    pub fn resolve_thread_scheduled_task_info(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        if let Some(pair) = self
+            .conn
+            .query_row(
+                "SELECT st.id, st.name
+                 FROM threads t
+                 INNER JOIN scheduled_tasks st ON st.id = t.automation_id
+                 WHERE t.id = ?1
+                 LIMIT 1",
+                params![tid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(Some(pair));
+        }
+        if let Some(pair) = self
+            .conn
+            .query_row(
+                "SELECT st.id, st.name
+                 FROM scheduled_task_runs str
+                 INNER JOIN scheduled_tasks st ON st.id = str.task_id
+                 WHERE str.thread_id = ?1
+                 ORDER BY str.started_at_ms DESC
+                 LIMIT 1",
+                params![tid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(Some(pair));
+        }
+        self.conn
+            .query_row(
+                "SELECT st.id, st.name
+                 FROM scheduled_tasks st
+                 WHERE st.last_thread_id = ?1
+                 ORDER BY st.updated_at_ms DESC
+                 LIMIT 1",
+                params![tid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Batch-loads a `thread_id -> (scheduled_task_id, scheduled_task_name)` lookup map across
+    /// `threads.automation_id`, `scheduled_task_runs`, and `scheduled_tasks.last_thread_id` (`WO-181`).
+    pub(crate) fn load_thread_scheduled_task_map(
+        &self,
+    ) -> Result<HashMap<String, (String, String)>, StoreError> {
+        let mut map: HashMap<String, (String, String)> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT st.last_thread_id, st.id, st.name
+                 FROM scheduled_tasks st
+                 WHERE st.last_thread_id IS NOT NULL
+                 ORDER BY st.updated_at_ms ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (tid, task_id, task_name) = row?;
+                map.insert(tid, (task_id, task_name));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT str.thread_id, st.id, st.name
+                 FROM scheduled_task_runs str
+                 INNER JOIN scheduled_tasks st ON st.id = str.task_id
+                 WHERE str.thread_id IS NOT NULL
+                 ORDER BY str.started_at_ms ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (tid, task_id, task_name) = row?;
+                map.insert(tid, (task_id, task_name));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, st.id, st.name
+                 FROM threads t
+                 INNER JOIN scheduled_tasks st ON st.id = t.automation_id
+                 WHERE t.automation_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (tid, task_id, task_name) = row?;
+                map.insert(tid, (task_id, task_name));
+            }
+        }
+        Ok(map)
     }
 
     /// Reads the persisted default cloud Relay WSS URL from `app_preferences` (`M7-03`).

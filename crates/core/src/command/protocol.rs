@@ -46,7 +46,7 @@ use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
     RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteDirEntry,
     RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
-    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    RemoteScheduledTaskSummary, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -981,6 +981,59 @@ pub enum UiCommand {
     ReconcileRemoteDelegations {
         host_id: String,
     },
+    /// Renames a remote thread and locks its title over Peer RPC `rename_thread` (`WO-181`).
+    RemoteRenameThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        title: String,
+    },
+    /// Cascade-archives a remote thread and its descendants over Peer RPC `archive_thread` (`WO-181`).
+    RemoteArchiveThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Restores an archived remote thread over Peer RPC `unarchive_thread` (`WO-181`).
+    RemoteUnarchiveThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        include_descendants: bool,
+    },
+    /// Syncs pinned state for a remote thread in host `app_preferences["pinned_threads"]` (`WO-181`).
+    RemoteSetThreadPinned {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        pinned: bool,
+    },
+    /// Forks a remote thread over Peer RPC `fork_thread` and returns the new thread summary (`WO-181`).
+    RemoteForkThread {
+        host_id: String,
+        source_thread_id: String,
+        shared_workspace_id: Option<String>,
+        fork_from_item_seq: Option<i64>,
+        fork_from_item_id: Option<String>,
+    },
+    /// Lists authorized scheduled tasks on a paired remote host (`WO-181`).
+    LoadRemoteScheduledTasks {
+        host_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Triggers an immediate run of an authorized remote scheduled task (`WO-181`).
+    RemoteRunScheduledTask {
+        host_id: String,
+        task_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Enables or disables an authorized remote scheduled task (`WO-181`).
+    RemoteToggleScheduledTask {
+        host_id: String,
+        task_id: String,
+        shared_workspace_id: Option<String>,
+        enabled: bool,
+    },
     /// Branches a local thread from its latest message or a specific completed message (`V3-19`).
     ForkThread {
         source_thread_id: String,
@@ -1284,6 +1337,14 @@ impl UiCommand {
             }
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
+            Self::RemoteRenameThread { .. } => "RemoteRenameThread",
+            Self::RemoteArchiveThread { .. } => "RemoteArchiveThread",
+            Self::RemoteUnarchiveThread { .. } => "RemoteUnarchiveThread",
+            Self::RemoteSetThreadPinned { .. } => "RemoteSetThreadPinned",
+            Self::RemoteForkThread { .. } => "RemoteForkThread",
+            Self::LoadRemoteScheduledTasks { .. } => "LoadRemoteScheduledTasks",
+            Self::RemoteRunScheduledTask { .. } => "RemoteRunScheduledTask",
+            Self::RemoteToggleScheduledTask { .. } => "RemoteToggleScheduledTask",
             Self::ForkThread { .. } => "ForkThread",
             Self::RenameThread { .. } => "RenameThread",
             Self::CountThreadDescendants { .. } => "CountThreadDescendants",
@@ -1491,6 +1552,11 @@ pub enum CoreEvent {
     ThreadTitleUpdated {
         thread_id: String,
         title: String,
+    },
+    /// Local thread pinned state updated in SQLite `app_preferences["pinned_threads"]` (`WO-181`).
+    ThreadPinnedUpdated {
+        thread_id: String,
+        is_pinned: bool,
     },
     /// Operational session mode updated by a Harness (e.g. agy ACP `current_mode_update` / `session/set_mode`).
     SessionModeUpdated {
@@ -1900,6 +1966,71 @@ pub enum CoreEvent {
     RemoteDelegationsReconciled {
         host_id: String,
         updated: Vec<DelegationRecord>,
+    },
+    /// Remote thread renamed on paired host (`WO-181`).
+    RemoteThreadRenamed {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        title: String,
+    },
+    /// Remote thread and descendants cascade-archived on paired host (`WO-181`).
+    RemoteThreadArchived {
+        host_id: String,
+        shared_workspace_id: String,
+        root_thread_id: String,
+        archived_thread_ids: Vec<String>,
+        archived_at_ms: i64,
+    },
+    /// Archived remote thread(s) restored on paired host (`WO-181`).
+    RemoteThreadUnarchived {
+        host_id: String,
+        shared_workspace_id: String,
+        root_thread_id: String,
+        restored_threads: Vec<RemoteThreadSummary>,
+    },
+    /// Remote thread pinned state synced with host `app_preferences["pinned_threads"]` (`WO-181`).
+    RemoteThreadPinnedUpdated {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        is_pinned: bool,
+    },
+    /// Remote thread forked on paired host (`WO-181`).
+    RemoteThreadForked {
+        host_id: String,
+        shared_workspace_id: String,
+        thread: RemoteThreadSummary,
+        fork_info: ThreadForkInfo,
+        excerpt_draft_text: Option<String>,
+    },
+    /// Authorized scheduled tasks loaded from a paired remote host (`WO-181`).
+    /// When talking to a legacy host that lacks `list_scheduled_tasks`, `supported == false`
+    /// with an empty `tasks` vector (graceful degradation without error/crash).
+    RemoteScheduledTasksLoaded {
+        host_id: String,
+        tasks: Vec<RemoteScheduledTaskSummary>,
+        supported: bool,
+    },
+    /// Remote scheduled task triggered on paired host (`WO-181`).
+    RemoteScheduledTaskTriggered {
+        host_id: String,
+        task: RemoteScheduledTaskSummary,
+        run_id: String,
+        thread_id: Option<String>,
+        status: crate::schedule::ScheduledRunStatus,
+    },
+    /// Remote scheduled task enabled/disabled on paired host (`WO-181`).
+    RemoteScheduledTaskToggled {
+        host_id: String,
+        task: RemoteScheduledTaskSummary,
+    },
+    /// Graceful degradation notice emitted when an older remote host does not support a newer
+    /// Peer RPC method (`404 unknown_method` / `method_not_found`, `WO-181`).
+    RemoteRpcUnsupported {
+        host_id: String,
+        method: String,
+        message: String,
     },
     /// A local thread was branched via native harness fork or explicit excerpt fallback (`V3-19`).
     ThreadForked {

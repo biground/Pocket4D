@@ -2393,6 +2393,10 @@ mod tests {
                 updated_at_ms: 2_000,
                 pending_interaction_count: 1,
                 total_transcript_items: 4,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
             });
         }
 
@@ -2585,6 +2589,10 @@ mod tests {
                 updated_at_ms: 3_000,
                 pending_interaction_count: 0,
                 total_transcript_items: 2,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
             });
         }
         let summary = compute_todo_attention_summary(&store);
