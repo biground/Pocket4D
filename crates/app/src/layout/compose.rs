@@ -44,6 +44,44 @@ const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(super) const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "queued::";
 pub(super) const REMOTE_LOCAL_PATH_BLOCKED_MSG: &str = "远端会话不支持直接附加本机绝对路径";
 
+/// Validates and builds a thread-scoped [`UiCommand::AddPinnedFact`] from a finalized text
+/// selection (`WO-176`):
+/// - Preserves the exact trimmed excerpt (`Ok(None)` when whitespace-only).
+/// - Enforces [`workbench_core::context::MAX_PROPOSAL_CONTENT_BYTES`] so every pinned excerpt
+///   remains directly editable in place via `update_pinned_fact_checked`.
+/// - Runs [`workbench_core::context::ensure_no_managed_secret`] before dispatching.
+pub(crate) fn build_pin_selection_fact_command(
+    thread_id: &str,
+    selection: &crate::thread::annotations::AnnotatableSelection,
+) -> Result<Option<UiCommand>, String> {
+    let trimmed = selection.quote.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > workbench_core::context::MAX_PROPOSAL_CONTENT_BYTES {
+        return Err(format!(
+            "选中摘录超出单条固定事实 {} B 上限，请缩短选区后重试",
+            workbench_core::context::MAX_PROPOSAL_CONTENT_BYTES
+        ));
+    }
+    workbench_core::context::ensure_no_managed_secret(
+        trimmed,
+        workbench_core::context::SecretSurface::PinnedFact,
+    )
+    .map_err(|err| err.to_string())?;
+    let source_item_id = (!selection.target_item_id.trim().is_empty())
+        .then(|| selection.target_item_id.clone());
+    Ok(Some(UiCommand::AddPinnedFact {
+        scope_kind: workbench_core::context::FactScopeKind::Thread,
+        thread_id: Some(thread_id.to_string()),
+        project_id: None,
+        fact_kind: workbench_core::context::FactKind::UserVerbatim,
+        content: trimmed.to_string(),
+        source_item_id,
+        source_item_seq: None,
+    }))
+}
+
 /// Composes user text with optional local file path attachments.
 ///
 /// P0 security ban (`WO-119C-1`): when targeting a remote host thread or remote new-thread draft,
@@ -1998,49 +2036,44 @@ impl WorkbenchShell {
         }
     }
 
-    /// Pins a trimmed message excerpt as a durable thread-scoped pinned fact (`WO-160`).
-    pub(crate) fn pin_message_as_fact(
+    /// Pins the exact trimmed text excerpt from a selection as a durable thread-scoped fixed fact
+    /// (`WO-160`, `WO-176`), reusing the `AddPinnedFact` command pipeline, scanning for managed
+    /// secrets, clearing the selection, and immediately marking the thread delivery status `Pending`.
+    pub(crate) fn pin_selection_as_fact(
         &mut self,
-        thread_id: String,
-        item_id: String,
-        raw_content: String,
+        selection: crate::thread::annotations::AnnotatableSelection,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cleaned = raw_content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cleaned.is_empty() {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+        if self.store.is_remote_composer_target() {
             return;
         }
-        let mut excerpt = String::new();
-        for ch in cleaned.chars() {
-            if excerpt.len() + ch.len_utf8() > 512 {
-                break;
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let cmd = match build_pin_selection_fact_command(&thread_id, &selection) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => return,
+            Err(err) => {
+                self.show_toast(crate::theme::ToastTone::Error, err, cx);
+                cx.notify();
+                return;
             }
-            excerpt.push(ch);
+        };
+        self.dispatch_core_command(cmd);
+        gpui_base::TextSelection::clear(window, cx);
+        if let Some(insp) = self.thread_context_inspectors.get_mut(&thread_id) {
+            insp.delivery_status = workbench_core::store::ContextDeliveryStatus::Pending;
         }
-        if let Err(err) = workbench_core::context::ensure_no_managed_secret(
-            &excerpt,
-            workbench_core::context::SecretSurface::PinnedFact,
-        ) {
-            self.show_toast(crate::theme::ToastTone::Error, err.to_string(), cx);
-            return;
-        }
-        self.dispatch_core_command(UiCommand::AddPinnedFact {
-            scope_kind: workbench_core::context::FactScopeKind::Thread,
-            thread_id: Some(thread_id),
-            project_id: None,
-            fact_kind: workbench_core::context::FactKind::UserVerbatim,
-            content: excerpt,
-            source_item_id: Some(item_id),
-            source_item_seq: None,
-        });
         self.show_toast(
             crate::theme::ToastTone::Success,
-            "已钉住为本会话必留事实（待下一轮同步）",
+            "已添加为本会话固定事实（待下一轮同步）",
             cx,
         );
+        cx.notify();
     }
 
     /// Revokes an active pinned fact from the bottom `ContextFacts` popover (`WO-160`).
@@ -2058,7 +2091,7 @@ impl WorkbenchShell {
         });
         self.show_toast(
             crate::theme::ToastTone::Info,
-            "已撤销必留事实（待下一轮同步）",
+            "已撤销固定事实（待下一轮同步）",
             cx,
         );
     }
@@ -2427,8 +2460,10 @@ impl WorkbenchShell {
         self.archived_fact_edit = Some(state);
         self.archived_fact_topic_input
             .update(cx, |i, cx| i.set_value(topic, window, cx));
-        self.archived_fact_content_textarea
-            .update(cx, |ta, cx| ta.set_value(content, window, cx));
+        self.archived_fact_content_textarea.update(cx, |ta, cx| {
+            ta.set_value(content, window, cx);
+            ta.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -2450,24 +2485,42 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn commit_edit_archived_fact(&mut self, cx: &mut Context<Self>) {
-        let Some(edit_snapshot) = self.archived_fact_edit.clone() else {
+        let Some(mut edit_snapshot) = self.archived_fact_edit.clone() else {
             return;
         };
-        let operation_id = self.next_context_operation_id("ctx-edit-fact");
-        if let Some(edit) = self.archived_fact_edit.as_mut() {
-            edit.mark_saving(operation_id.clone());
+        let topic_raw = self
+            .archived_fact_topic_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let content = self
+            .archived_fact_content_textarea
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            if let Some(edit) = self.archived_fact_edit.as_mut() {
+                edit.error_message = Some("固定事实内容不能为空".to_string());
+            }
+            self.show_toast(crate::theme::ToastTone::Error, "固定事实内容不能为空", cx);
+            cx.notify();
+            return;
         }
-        let topic_opt = {
-            let trimmed = edit_snapshot.topic_key.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        };
+        let operation_id = self.next_context_operation_id("ctx-edit-fact");
+        edit_snapshot.topic_key = topic_raw.clone();
+        edit_snapshot.content = content.clone();
+        edit_snapshot.mark_saving(operation_id.clone());
+        self.archived_fact_edit = Some(edit_snapshot.clone());
+        let topic_opt = (!topic_raw.is_empty()).then_some(topic_raw);
         self.dispatch_core_command(UiCommand::UpdatePinnedFact {
             operation_id,
             fact_id: edit_snapshot.fact_id,
             expected_revision: edit_snapshot.expected_revision,
             topic_key: topic_opt,
             fact_kind: edit_snapshot.fact_kind,
-            content: edit_snapshot.content,
+            content,
         });
         cx.notify();
     }

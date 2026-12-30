@@ -515,7 +515,7 @@ fn wo160_prefix_store_canonical_hash_and_mutable_policies_excluded_from_freeze()
     );
     // Mutable credential guides & revocations are structurally absent from FrozenPrefixInput.
     assert!(!pi_rec.content.contains("凭证用途指引"));
-    assert!(!pi_rec.content.contains("必留事实"));
+    assert!(!pi_rec.content.contains("固定事实"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

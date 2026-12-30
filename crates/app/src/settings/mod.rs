@@ -599,13 +599,13 @@ impl SettingsWindow {
         });
         let ws_fact_content_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("编辑项目必留事实正文（自动过敏感扫描）…")
+                .placeholder("编辑项目固定事实正文（自动过敏感扫描）…")
                 .auto_grow(2, 5)
                 .submit_on_enter(false)
         });
         let ws_new_fact_content_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("新增项目级必留事实（对项目内全部会话生效，自动过敏感扫描）…")
+                .placeholder("新增项目级固定事实（对项目内全部会话生效，自动过敏感扫描）…")
                 .auto_grow(2, 5)
                 .submit_on_enter(false)
         });
@@ -1164,8 +1164,10 @@ impl SettingsWindow {
         self.ws_editing_fact = Some(edit);
         self.ws_fact_topic_input
             .update(cx, |i, cx| i.set_value(topic, window, cx));
-        self.ws_fact_content_textarea
-            .update(cx, |ta, cx| ta.set_value(content, window, cx));
+        self.ws_fact_content_textarea.update(cx, |ta, cx| {
+            ta.set_value(content, window, cx);
+            ta.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1198,7 +1200,7 @@ impl SettingsWindow {
             .trim()
             .to_string();
         if content.is_empty() {
-            self.show_toast(crate::theme::ToastTone::Error, "必留事实内容不能为空", cx);
+            self.show_toast(crate::theme::ToastTone::Error, "固定事实内容不能为空", cx);
             return;
         }
         let op_id = self.next_settings_ctx_op_id("settings-edit-fact");
@@ -1234,7 +1236,7 @@ impl SettingsWindow {
             .trim()
             .to_string();
         if content.is_empty() {
-            self.show_toast(crate::theme::ToastTone::Error, "请输入项目必留事实正文", cx);
+            self.show_toast(crate::theme::ToastTone::Error, "请输入项目固定事实正文", cx);
             return;
         }
         if let Err(err) = workbench_core::context::ensure_no_managed_secret(
@@ -1260,7 +1262,7 @@ impl SettingsWindow {
             .update(cx, |ta, cx| ta.set_value("", window, cx));
         self.show_toast(
             crate::theme::ToastTone::Success,
-            "项目级必留事实已新增（待下一轮同步）",
+            "项目级固定事实已新增（待下一轮同步）",
             cx,
         );
     }
@@ -1281,7 +1283,7 @@ impl SettingsWindow {
         );
         self.show_toast(
             crate::theme::ToastTone::Info,
-            "已撤销项目级必留事实（待下一轮同步）",
+            "已撤销项目级固定事实（待下一轮同步）",
             cx,
         );
     }
@@ -1918,7 +1920,7 @@ impl SettingsWindow {
                     self.ws_editing_fact = None;
                     self.show_toast(
                         crate::theme::ToastTone::Success,
-                        "项目必留事实已原地纠正并递增版本（待下一轮同步）",
+                        "项目固定事实已保存并递增版本（待下一轮同步）",
                         cx,
                     );
                 } else if let Some(ref err) = msg {

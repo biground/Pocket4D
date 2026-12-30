@@ -62,9 +62,9 @@ pub enum ContextFactsPopoverTab {
 pub const fn honest_delivery_status_tooltip(status: ContextDeliveryStatus) -> &'static str {
     match status {
         ContextDeliveryStatus::Synced => {
-            "宿主已收到该代次有效必留事实的可靠投递回执（不保证模型主观遵守，亦不代表已核实供应商计费倍率）"
+            "宿主已收到该代次有效固定事实的可靠投递回执（不保证模型主观遵守，亦不代表已核实供应商计费倍率）"
         }
-        ContextDeliveryStatus::Pending => "存在未送达的必留事实或项目约定变更，将在下一轮同步",
+        ContextDeliveryStatus::Pending => "存在未送达的固定事实或项目约定变更，将在下一轮同步",
         ContextDeliveryStatus::Unknown => "上次投递后发生断连或超时，受理状态未知，待对账确认",
         ContextDeliveryStatus::ConservativeRepeat => {
             "当前会话无法直接观测压缩步号，将在必要时采用保守重复同步策略"
@@ -109,13 +109,13 @@ impl ComposerContextFactsState {
     pub fn capsule_label(&self) -> String {
         if self.inspector.pending_proposals.is_empty() {
             format!(
-                "必留 {} · 第 {} 代",
+                "固定事实 {} · 第 {} 代",
                 self.inspector.active_facts.len(),
                 self.inspector.compaction_generation.max(0)
             )
         } else {
             format!(
-                "必留 {} · 待审 {} · 第 {} 代",
+                "固定事实 {} · 待审 {} · 第 {} 代",
                 self.inspector.active_facts.len(),
                 self.inspector.pending_proposals.len(),
                 self.inspector.compaction_generation.max(0)
@@ -980,7 +980,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
         (UsagePopoverKind::LongSessionHelp, _) => "超长会话优化（仅当前会话）",
-        (UsagePopoverKind::ContextFacts, _) => "必留事实与本轮上下文",
+        (UsagePopoverKind::ContextFacts, _) => "固定事实与本轮上下文",
     }
 }
 
@@ -2525,7 +2525,7 @@ fn render_context_facts_popover_body(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child(format!(
-                                    "原地纠正 [{scope_tag} · v{} → v{}]",
+                                    "编辑固定事实 [{scope_tag} · v{} → v{}]",
                                     edit_state.expected_revision,
                                     edit_state.expected_revision + 1
                                 )),
@@ -2618,7 +2618,7 @@ fn render_context_facts_popover_body(
                                                 .text_size(font_px)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.brand_fg)
-                                                .child(if is_saving { "保存中…" } else { "保存纠正" }),
+                                                .child(if is_saving { "保存中…" } else { "保存" }),
                                         ),
                                 )
                                 .child(
@@ -2712,6 +2712,9 @@ fn render_context_facts_popover_body(
                                     .h(px(30.))
                                     .px(px(8.))
                                     .rounded(theme.r_chip)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.hover))
                                     .flex()
@@ -2734,7 +2737,7 @@ fn render_context_facts_popover_body(
                                         div()
                                             .text_size(font_px)
                                             .text_color(theme.text)
-                                            .child("纠正"),
+                                            .child("编辑"),
                                     ),
                             )
                             .child(
@@ -2791,7 +2794,7 @@ fn render_context_facts_popover_body(
                         .py(px(12.))
                         .text_size(font_px)
                         .text_color(theme.text_faint)
-                        .child("当前暂无必留事实。悬停任意消息点击「必留」，或在开启超长会话优化后通过主动审批卡保留关键约束。"),
+                        .child("当前暂无固定事实。选中消息中的关键文本后在悬浮条点击「固定事实」，或在开启超长会话优化后通过主动审批卡保留关键约束。"),
                 )
             })
             .children(fact_rows)
@@ -2925,7 +2928,7 @@ fn render_context_facts_popover_body(
         .flex()
         .flex_col()
         .gap(px(8.))
-        // Header + 2-tab switch ("必留事实" | "本轮上下文")
+        // Header + 2-tab switch ("固定事实" | "本轮上下文")
         .child(
             div()
                 .flex()
@@ -2938,7 +2941,7 @@ fn render_context_facts_popover_body(
                         .text_size(font_px)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("必留事实与本轮上下文"),
+                        .child("固定事实与本轮上下文"),
                 )
                 .child(
                     div()
@@ -2976,7 +2979,7 @@ fn render_context_facts_popover_body(
                                                 theme.text_muted
                                             },
                                         )
-                                        .child(format!("必留事实 ({})", insp.active_facts.len())),
+                                        .child(format!("固定事实 ({})", insp.active_facts.len())),
                                 ),
                         )
                         .child(
@@ -5635,7 +5638,7 @@ mod tests {
         );
         assert_eq!(
             usage_popover_title_for_harness(UsagePopoverKind::ContextFacts, HarnessKind::Codex),
-            "必留事实与本轮上下文"
+            "固定事实与本轮上下文"
         );
 
         // 3. Capsule label, honest tooltips, and `readonly_review` lock detection.
@@ -5653,7 +5656,7 @@ mod tests {
         assert!(!state.is_visible(true));
         assert!(state.is_readonly_review_locked(false));
         assert!(!state.is_readonly_review_locked(true));
-        assert_eq!(state.capsule_label(), "必留 0 · 第 3 代");
+        assert_eq!(state.capsule_label(), "固定事实 0 · 第 3 代");
         let synced_tip = honest_delivery_status_tooltip(ContextDeliveryStatus::Synced);
         assert!(synced_tip.contains("可靠投递回执"));
         assert!(synced_tip.contains("不保证模型主观遵守"));
@@ -5682,5 +5685,150 @@ mod tests {
         let apply = snap.apply_event(forwarded);
         assert!(apply.changed);
         assert_eq!(snap.global_delegation_routes, routes);
+    }
+
+    #[test]
+    fn wo176_capsule_copy_fixed_fact_and_inline_edit_controls() {
+        use crate::thread::context_proposals::ArchivedFactEditState;
+        use workbench_core::context::{
+            ContextProposal, ContextProposalPayload, ContextProposalStatus, FactStatus, PinnedFact,
+        };
+
+        let make_fact = |id: &str,
+                         scope: FactScopeKind,
+                         topic: Option<&str>,
+                         rev: i64,
+                         seq: i64,
+                         kind: FactKind,
+                         content: &str| PinnedFact {
+            fact_id: id.into(),
+            scope_kind: scope,
+            thread_id: (scope == FactScopeKind::Thread).then(|| "thr-wo176".into()),
+            project_id: (scope == FactScopeKind::Project).then(|| "ws-wo176".into()),
+            topic_key: topic.map(str::to_string),
+            content_seq: seq,
+            revision: rev,
+            fact_kind: kind,
+            content: content.into(),
+            byte_len: content.len(),
+            source_item_id: None,
+            source_item_seq: None,
+            status: FactStatus::Active,
+            superseded_by_fact_id: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000 + rev,
+        };
+
+        let sel_fact = make_fact(
+            "fact-sel-1",
+            FactScopeKind::Thread,
+            None,
+            1,
+            10,
+            FactKind::UserVerbatim,
+            "选区摘录：端口固定 8443",
+        );
+        let legacy_fact = make_fact(
+            "fact-legacy-1",
+            FactScopeKind::Thread,
+            None,
+            1,
+            0,
+            FactKind::TaskConstraint,
+            "旧版无 topic_key 固定事实",
+        );
+        let topic_project_fact = make_fact(
+            "fact-proj-1",
+            FactScopeKind::Project,
+            Some("deploy.region"),
+            2,
+            25,
+            FactKind::TaskConstraint,
+            "仅发布至 ap-southeast-1",
+        );
+
+        // 1. Capsule copy uses「固定事实」both without and with pending proposals.
+        let mut insp_two = ThreadContextInspectorSnapshot::default();
+        insp_two.thread_id = "thr-wo176".into();
+        insp_two.compaction_generation = 3;
+        insp_two.active_facts = vec![sel_fact.clone(), topic_project_fact.clone()];
+        let state_two = ComposerContextFactsState {
+            thread_id: Some("thr-wo176".into()),
+            inspector: insp_two,
+            active_tab: ContextFactsPopoverTab::PinnedFacts,
+        };
+        assert_eq!(state_two.capsule_label(), "固定事实 2 · 第 3 代");
+
+        let mut insp_pending = ThreadContextInspectorSnapshot::default();
+        insp_pending.thread_id = "thr-wo176".into();
+        insp_pending.compaction_generation = 0;
+        insp_pending.active_facts = vec![sel_fact.clone()];
+        insp_pending.pending_proposals = vec![ContextProposal {
+            proposal_id: "cp-wo176-1".into(),
+            thread_id: "thr-wo176".into(),
+            project_id: "ws-wo176".into(),
+            proposal_seq: 1,
+            source_item_id: None,
+            source_item_seq: None,
+            payload: ContextProposalPayload::Fact {
+                topic_key: "db.port".into(),
+                fact_kind: FactKind::TaskConstraint,
+                content: "PostgreSQL 端口 5439".into(),
+                suggested_scope: FactScopeKind::Thread,
+            },
+            status: ContextProposalStatus::Pending,
+            created_at_ms: 1_700_000_000_100,
+        }];
+        let state_pending = ComposerContextFactsState {
+            thread_id: Some("thr-wo176".into()),
+            inspector: insp_pending,
+            active_tab: ContextFactsPopoverTab::PinnedFacts,
+        };
+        assert_eq!(state_pending.capsule_label(), "固定事实 1 · 待审 1 · 第 0 代");
+
+        // 2. Popover title and honest tooltips use「固定事实」with zero legacy wording.
+        let forbidden_legacy = concat!("必", "留");
+        assert_eq!(
+            usage_popover_title_for_harness(UsagePopoverKind::ContextFacts, HarnessKind::Codex),
+            "固定事实与本轮上下文"
+        );
+        for status in [ContextDeliveryStatus::Synced, ContextDeliveryStatus::Pending] {
+            let tip = honest_delivery_status_tooltip(status);
+            assert!(tip.contains("固定事实"), "missing 固定事实 in tooltip: {tip}");
+            assert!(!tip.contains(forbidden_legacy));
+        }
+
+        // 3. Inline edit state initializes cleanly for selection-pinned, legacy, and topic-keyed facts.
+        for (fact, expect_topic) in [
+            (&sel_fact, ""),
+            (&legacy_fact, ""),
+            (&topic_project_fact, "deploy.region"),
+        ] {
+            let edit = ArchivedFactEditState::from_fact(fact);
+            assert_eq!(edit.fact_id, fact.fact_id);
+            assert_eq!(edit.expected_revision, fact.revision);
+            assert_eq!(edit.topic_key, expect_topic);
+            assert_eq!(edit.content, fact.content);
+        }
+
+        // 4. Both bottom popover and workspace settings expose visible「编辑」buttons with zero legacy wording.
+        let usage_prod = include_str!("usage_bar.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("usage_bar prod");
+        assert!(usage_prod.contains("btn-edit-fact-"));
+        assert!(usage_prod.contains(".child(\"编辑\")"));
+        assert!(usage_prod.contains("固定事实与本轮上下文"));
+        assert!(!usage_prod.contains(forbidden_legacy));
+
+        let workspaces_prod = include_str!("../settings/pages/workspaces.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("workspaces prod");
+        assert!(workspaces_prod.contains("settings-ws-fact-btn-edit-"));
+        assert!(workspaces_prod.contains(".child(\"编辑\")"));
+        assert!(workspaces_prod.contains("项目固定事实"));
+        assert!(workspaces_prod.contains("新增项目固定事实"));
+        assert!(!workspaces_prod.contains(forbidden_legacy));
     }
 }

@@ -3309,7 +3309,7 @@ impl WorkbenchShell {
                         self.archived_fact_edit = None;
                         self.show_toast(
                             crate::theme::ToastTone::Success,
-                            "必留事实已纠正保存（待下一轮同步）",
+                            "固定事实已保存（待下一轮同步）",
                             cx,
                         );
                     } else if let Some(ref err) = message {

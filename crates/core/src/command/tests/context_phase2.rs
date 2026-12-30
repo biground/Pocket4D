@@ -515,7 +515,7 @@ fn wo160_t05_pi_disposition_queued_does_not_confirm_receipt() {
             None,
             Some(&proj.id),
             FactKind::TaskConstraint,
-            "Pi 必留约束：验证 disposition=queued 不提前确认回执",
+            "Pi 固定约束：验证 disposition=queued 不提前确认回执",
             None,
             None,
             now,
@@ -601,7 +601,7 @@ fn wo160_t06_pi_context_guard_extension_real_node_execution() {
         project_profile_revision: 0,
         effective_digest: "digest-abc-123".into(),
         revoked_all: false,
-        recovery_block: "必留事实：严禁改动线上端口".into(),
+        recovery_block: "固定事实：严禁改动线上端口".into(),
         updated_at_ms: 1_700_000_000_000,
     };
     publish_pi_sidecar_after_tx(&dir, &payload).expect("publish sidecar");
@@ -651,7 +651,7 @@ if (res1.messages[1].role !== "assistant" || res1.messages[2].role !== "toolResu
   throw new Error("toolCall/toolResult pair was split!");
 }}
 const injectedText = JSON.stringify(res1.messages[3]);
-if (!injectedText.includes("必留事实：严禁改动线上端口") || !injectedText.includes("p4d_recovery_digest=digest-abc-123")) {{
+if (!injectedText.includes("固定事实：严禁改动线上端口") || !injectedText.includes("p4d_recovery_digest=digest-abc-123")) {{
   throw new Error("missing recovery block or digest marker: " + injectedText);
 }}
 
@@ -796,7 +796,7 @@ fn wo160_t10_pinned_facts_4096b_overflow_refuses_without_truncation() {
 /// target budget, and Band 0 alone exceeding budget returns an explicit preflight error.
 #[test]
 fn wo160_t11_handoff_band0_reserved_never_truncated_and_overflow_refused() {
-    let band0 = "【必留事实】\n- 严禁修改数据库 schema\n- 发布端口固定为 8443";
+    let band0 = "【固定事实】\n- 严禁修改数据库 schema\n- 发布端口固定为 8443";
     let huge_non_fact = "历史摘要行。".repeat(2000);
     // Target window 8000 tokens -> 15% * 8000 * 4 = 4800 B budget.
     let combined = combine_handoff_band0_and_non_fact_body(Some(band0), &huge_non_fact, Some(8_000))
@@ -1126,7 +1126,7 @@ fn wo160_t20_pi_sidecar_step0_invalidation_and_project_delete_purge() {
         project_profile_revision: 1,
         effective_digest: "dig-1".into(),
         revoked_all: false,
-        recovery_block: "必留事实".into(),
+        recovery_block: "固定事实".into(),
         updated_at_ms: now,
     };
     let sc_path = publish_pi_sidecar_after_tx(&dir, &sidecar_payload).unwrap();
@@ -1146,7 +1146,7 @@ fn wo160_t20_pi_sidecar_step0_invalidation_and_project_delete_purge() {
         None,
         Some(&proj.id),
         FactKind::TaskConstraint,
-        "项目必留",
+        "项目固定事实",
         None,
         None,
         now + 11,
@@ -1449,7 +1449,7 @@ fn wo160_t25_envelope_stripping_preserves_user_authored_lookalikes() {
             receipt_id: "fdr-host-12345".into(),
             channel: "turn_prompt".into(),
         },
-        "【必留事实】\n- 严禁修改端口",
+        "【固定事实】\n- 严禁修改端口",
         "请帮我修这个 bug",
     );
     let known: HashSet<String> = HashSet::from(["fdr-host-12345".to_string()]);
@@ -1775,7 +1775,7 @@ fn wo160_r1_p1_3_p1_5_p2_2_p2_4_pi_step0_scheduled_secrets_budget_preflight_and_
             Some(&src_handoff.id),
             None,
             FactKind::TaskConstraint,
-            "接力必留端口 8443",
+            "接力固定端口 8443",
             None,
             None,
             now + 26,
@@ -2634,7 +2634,7 @@ fn wo160_gpt_r1_p1_03_startup_unknown_receipt_real_reconciliation() {
             Some(&codex_tid),
             None,
             FactKind::TaskConstraint,
-            "启动对账必留约束",
+            "启动对账固定约束",
             None,
             None,
             now + 2,
@@ -3765,7 +3765,7 @@ fn wo160_gpt_r2_p1_04_codex_startup_unknown_never_confirms_older_same_text_turn(
             Some(&codex_tid),
             None,
             FactKind::TaskConstraint,
-            "新必留约束：严禁误认旧回合",
+            "新固定约束：严禁误认旧回合",
             None,
             None,
             now + 3,
@@ -4747,4 +4747,303 @@ fn wo160_gpt_r3_p1_01_active_stop_turn_cancels_agy_handoff_without_restage() {
         );
         drop(pipe_w);
     }
+}
+
+#[test]
+fn wo176_edit_pinned_fact_increments_revision_seq_and_injects_latest_body() {
+    let (mut worker, thread, now) = agy::agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let pid = thread.workspace_id.clone();
+    let native_sid = "native-agy-final";
+    worker
+        .db
+        .bind_thread_frozen_prefix(&tid, None, Some(native_sid), None, now)
+        .unwrap();
+
+    // Helper: dispatch + confirm a staged turn_prompt receipt so thread transitions to Synced.
+    let confirm_synced = |worker: &mut CoreWorker,
+                          prep: &context_sync::PreparedWirePayload,
+                          turn_label: &str,
+                          ts: i64| {
+        let staged = prep
+            .staged_receipt
+            .clone()
+            .expect("expected staged receipt to confirm");
+        worker
+            .mark_receipt_dispatched_before_wire(
+                &tid,
+                Some(staged.clone()),
+                Some(native_sid),
+                None,
+                None,
+                ts,
+            )
+            .unwrap();
+        let eff = worker
+            .db
+            .compute_effective_context_set_for_thread(&tid, Vec::new())
+            .unwrap();
+        let outcome = worker
+            .db
+            .confirm_fact_delivery_receipt_two_phase(
+                &ConfirmFactReceiptParams {
+                    receipt_id: staged.receipt_id.clone(),
+                    thread_id: tid.clone(),
+                    expected_attempt_id: staged.attempt_id.clone(),
+                    live_connection_generation: None,
+                    current_effective_set: eff,
+                    native_message_id: Some(turn_label.into()),
+                    agy_bootstrap_included: staged.agy_bootstrap_included,
+                },
+                ts + 1,
+            )
+            .unwrap();
+        assert_eq!(outcome, ReceiptConfirmOutcome::Accepted);
+        worker.context_runtime.in_flight_receipts.remove(&tid);
+        assert_eq!(
+            worker
+                .db
+                .get_thread_context_state(&tid)
+                .unwrap()
+                .unwrap()
+                .delivery_status,
+            ContextDeliveryStatus::Synced
+        );
+    };
+
+    // 1. Pin a selection excerpt (topic_key = None) and verify Turn 1 injection header & body.
+    let fact_v1 = worker
+        .db
+        .add_pinned_fact(
+            FactScopeKind::Thread,
+            Some(&tid),
+            None,
+            FactKind::UserVerbatim,
+            "原始选区摘录：服务端口固定 8080",
+            Some("msg-sel-wo176"),
+            None,
+            now + 1,
+        )
+        .unwrap();
+    assert_eq!(fact_v1.revision, 1);
+    assert!(fact_v1.topic_key.is_none());
+    assert!(fact_v1.content_seq > 0);
+    assert_eq!(
+        worker
+            .db
+            .get_thread_context_state(&tid)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        ContextDeliveryStatus::Pending
+    );
+
+    let prep1 = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "第一轮普通提问",
+            Some(native_sid),
+            None,
+            now + 2,
+        )
+        .unwrap();
+    assert!(
+        prep1
+            .wire_content
+            .contains("### 固定事实（请严格遵守，不可遗忘）"),
+        "injection block must use upgraded header: {}",
+        prep1.wire_content
+    );
+    assert!(prep1.wire_content.contains("原始选区摘录：服务端口固定 8080"));
+    confirm_synced(&mut worker, &prep1, "turn-wo176-1", now + 3);
+
+    // Clean turn while Synced emits no redundant dynamic injection.
+    let prep_noop = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "同步后的普通提问",
+            Some(native_sid),
+            None,
+            now + 5,
+        )
+        .unwrap();
+    assert!(
+        prep_noop.staged_receipt.is_none(),
+        "already-synced thread without edits should skip redundant injection"
+    );
+
+    // 2. Edit the selection-pinned fact (still topic_key = None) in place via `update_pinned_fact_checked`.
+    let edit_res = worker
+        .db
+        .update_pinned_fact_checked(
+            &fact_v1.fact_id,
+            1,
+            None,
+            FactKind::UserVerbatim,
+            "修改后固定事实：服务端口改为 9090",
+            now + 10,
+        )
+        .unwrap();
+    let fact_v2 = edit_res
+        .resolved_fact
+        .expect("update_pinned_fact_checked must return updated fact");
+    assert_eq!(fact_v2.fact_id, fact_v1.fact_id);
+    assert_eq!(fact_v2.revision, 2);
+    assert!(fact_v2.content_seq > fact_v1.content_seq);
+    assert_eq!(fact_v2.content, "修改后固定事实：服务端口改为 9090");
+    assert_eq!(
+        worker
+            .db
+            .get_thread_context_state(&tid)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        ContextDeliveryStatus::Pending
+    );
+
+    // Next turn_prompt must carry the updated text and drop stale v1 text.
+    let prep2 = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "第二轮继续执行",
+            Some(native_sid),
+            None,
+            now + 12,
+        )
+        .unwrap();
+    assert!(prep2.staged_receipt.is_some());
+    assert!(
+        prep2
+            .wire_content
+            .contains("### 固定事实（请严格遵守，不可遗忘）")
+    );
+    assert!(prep2.wire_content.contains("修改后固定事实：服务端口改为 9090"));
+    assert!(!prep2.wire_content.contains("原始选区摘录：服务端口固定 8080"));
+    confirm_synced(&mut worker, &prep2, "turn-wo176-2", now + 13);
+
+    // 3. Project-scoped pinned fact edited in place (adding topic_key) marks thread Pending & injects latest text.
+    let pf_v1 = worker
+        .db
+        .add_pinned_fact(
+            FactScopeKind::Project,
+            None,
+            Some(&pid),
+            FactKind::TaskConstraint,
+            "项目旧约定：发往 us-west-2",
+            None,
+            None,
+            now + 20,
+        )
+        .unwrap();
+    let prep_proj1 = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "同步项目事实",
+            Some(native_sid),
+            None,
+            now + 21,
+        )
+        .unwrap();
+    confirm_synced(&mut worker, &prep_proj1, "turn-wo176-proj1", now + 22);
+
+    let pf_res = worker
+        .db
+        .update_pinned_fact_checked(
+            &pf_v1.fact_id,
+            1,
+            Some("deploy.region"),
+            FactKind::TaskConstraint,
+            "项目新约定：仅发往 ap-southeast-1",
+            now + 25,
+        )
+        .unwrap();
+    let pf_v2 = pf_res.resolved_fact.expect("updated project fact");
+    assert_eq!(pf_v2.revision, 2);
+    assert!(pf_v2.content_seq > pf_v1.content_seq);
+    assert_eq!(pf_v2.topic_key.as_deref(), Some("deploy.region"));
+    assert_eq!(
+        worker
+            .db
+            .get_thread_context_state(&tid)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        ContextDeliveryStatus::Pending
+    );
+
+    let prep3 = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "第三轮核验项目事实",
+            Some(native_sid),
+            None,
+            now + 27,
+        )
+        .unwrap();
+    assert!(prep3.staged_receipt.is_some());
+    assert!(prep3.wire_content.contains("项目新约定：仅发往 ap-southeast-1"));
+    assert!(!prep3.wire_content.contains("项目旧约定：发往 us-west-2"));
+    confirm_synced(&mut worker, &prep3, "turn-wo176-3", now + 28);
+
+    // 4. Legacy v23 fact (topic_key = NULL, content_seq = 0) supports in-place edit and next-turn sync.
+    let legacy_id = "fact-legacy-wo176";
+    let legacy_body = "旧版约束：保留 v1 接口";
+    worker
+        .db
+        .conn()
+        .execute(
+            "INSERT INTO pinned_facts (
+                fact_id, scope_kind, thread_id, project_id, revision, fact_kind,
+                content, byte_len, source_item_id, source_item_seq,
+                status, superseded_by_fact_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, 'thread', ?2, NULL, 1, 'task_constraint', ?3, ?4, NULL, NULL, 'active', NULL, ?5, ?5)",
+            rusqlite::params![legacy_id, &tid, legacy_body, legacy_body.len() as i64, now + 30],
+        )
+        .unwrap();
+    let legacy_res = worker
+        .db
+        .update_pinned_fact_checked(
+            legacy_id,
+            1,
+            None,
+            FactKind::TaskConstraint,
+            "旧版约束已原地更新：切换至 v2 接口",
+            now + 32,
+        )
+        .unwrap();
+    let legacy_v2 = legacy_res.resolved_fact.expect("updated legacy fact");
+    assert_eq!(legacy_v2.revision, 2);
+    assert!(legacy_v2.content_seq > 0);
+    assert_eq!(
+        worker
+            .db
+            .get_thread_context_state(&tid)
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        ContextDeliveryStatus::Pending
+    );
+
+    let snap = worker
+        .build_thread_context_inspector_snapshot(&tid, now + 33)
+        .unwrap();
+    assert_eq!(snap.delivery_status, ContextDeliveryStatus::Pending);
+    assert!(
+        snap.active_facts
+            .iter()
+            .any(|f| f.fact_id == legacy_id && f.revision == 2 && f.content == "旧版约束已原地更新：切换至 v2 接口")
+    );
+
+    let prep4 = worker
+        .prepare_final_wire_payload_and_stage_receipt(
+            &thread,
+            "第四轮核验旧版事实更新",
+            Some(native_sid),
+            None,
+            now + 34,
+        )
+        .unwrap();
+    assert!(prep4.staged_receipt.is_some());
+    assert!(prep4.wire_content.contains("旧版约束已原地更新：切换至 v2 接口"));
+    assert!(!prep4.wire_content.contains("旧版约束：保留 v1 接口"));
 }
