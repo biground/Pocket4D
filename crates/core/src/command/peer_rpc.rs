@@ -2912,11 +2912,34 @@ impl CoreWorker {
         local_host_id: &str,
     ) -> Result<AuthorizedFileBytesScope, Box<PeerRpcControlReply>> {
         let workspace = self.authorize_peer_workspace(grant, shared_workspace_id)?;
-        let binding = match self
+        let stored_root_identity = match self
             .db
             .get_peer_grant_workspace_binding(&grant.grant_id, &workspace.shared_workspace_id)
         {
-            Ok(Some(b)) => b,
+            Ok(Some((bound_project_id, root_identity))) => {
+                if bound_project_id != workspace.project_id || root_identity.trim().is_empty() {
+                    return Err(Box::new(PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        "workspace binding mismatch; re-authorization on host is required",
+                    )));
+                }
+                root_identity
+            }
+            Ok(None) if grant.allow_all_workspaces => {
+                match crate::peer::compute_workspace_root_identity(std::path::Path::new(
+                    &workspace.local_path,
+                )) {
+                    Ok(root_id) if !root_id.trim().is_empty() => root_id,
+                    _ => {
+                        return Err(Box::new(PeerRpcControlReply::err(
+                            403,
+                            "permission_denied",
+                            "workspace root identity could not be verified",
+                        )));
+                    }
+                }
+            }
             Ok(None) => {
                 return Err(Box::new(PeerRpcControlReply::err(
                     404,
@@ -2932,14 +2955,6 @@ impl CoreWorker {
                 )));
             }
         };
-        let (bound_project_id, stored_root_identity) = binding;
-        if bound_project_id != workspace.project_id || stored_root_identity.trim().is_empty() {
-            return Err(Box::new(PeerRpcControlReply::err(
-                403,
-                "permission_denied",
-                "workspace binding mismatch; re-authorization on host is required",
-            )));
-        }
         // NOTE (`P2-06`): Live disk `root_identity` verification runs off CoreWorker inside the
         // semaphore-bounded `spawn_blocking` file-I/O worker (`PeerRpcServer` + `scoped_fs`).
         Ok(AuthorizedFileBytesScope {

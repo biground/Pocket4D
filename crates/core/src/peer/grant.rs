@@ -287,6 +287,8 @@ impl PeerCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerGrantDraft {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_all_workspaces: bool,
     pub allowed_workspace_ids: Vec<String>,
     pub allowed_harnesses: Vec<HarnessKind>,
     pub allowed_models: BTreeMap<HarnessKind, Vec<String>>,
@@ -315,6 +317,7 @@ impl PeerGrantDraft {
             models.insert(*harness, set.into_iter().collect());
         }
         Self {
+            allow_all_workspaces: self.allow_all_workspaces,
             allowed_workspace_ids: workspaces.into_iter().collect(),
             allowed_harnesses: harnesses.into_iter().collect(),
             allowed_models: models,
@@ -324,6 +327,12 @@ impl PeerGrantDraft {
     }
 
     /// Computes a deterministic SHA-256 hex digest over the canonicalized grant scope.
+    ///
+    /// When `allow_all_workspaces == false`, omits the field so canonical JSON and pre-upgrade
+    /// `grant_digest` remain 100% byte-identical to legacy schemas (`WO-177`).
+    /// When `allow_all_workspaces == true`, commits `"allow_all_workspaces": true` with an empty
+    /// static workspace list so invite generation and redemption produce identical digests even
+    /// if local workspaces are added or toggled in between.
     pub fn digest_hex(&self) -> String {
         let norm = self.normalized();
         let harnesses_codes: Vec<&'static str> =
@@ -332,14 +341,26 @@ impl PeerGrantDraft {
         for (h, ms) in &norm.allowed_models {
             models_by_code.insert(h.code(), ms.clone());
         }
-        let canonical = json!({
-            "version": 1,
-            "allowed_workspace_ids": norm.allowed_workspace_ids,
-            "allowed_harnesses": harnesses_codes,
-            "allowed_models": models_by_code,
-            "capabilities": norm.capabilities,
-            "expires_at_ms": norm.expires_at_ms,
-        })
+        let canonical = if norm.allow_all_workspaces {
+            json!({
+                "version": 1,
+                "allow_all_workspaces": true,
+                "allowed_workspace_ids": [],
+                "allowed_harnesses": harnesses_codes,
+                "allowed_models": models_by_code,
+                "capabilities": norm.capabilities,
+                "expires_at_ms": norm.expires_at_ms,
+            })
+        } else {
+            json!({
+                "version": 1,
+                "allowed_workspace_ids": norm.allowed_workspace_ids,
+                "allowed_harnesses": harnesses_codes,
+                "allowed_models": models_by_code,
+                "capabilities": norm.capabilities,
+                "expires_at_ms": norm.expires_at_ms,
+            })
+        }
         .to_string();
         sha256_hex(canonical.as_bytes())
     }
@@ -348,7 +369,8 @@ impl PeerGrantDraft {
 /// Validates and canonicalizes a [`PeerGrantDraft`].
 ///
 /// Enforces:
-/// - At least one valid opaque `shared_workspace_id` in `allowed_workspace_ids`.
+/// - At least one valid opaque `shared_workspace_id` in `allowed_workspace_ids` when
+///   `allow_all_workspaces == false` (when `true`, `allowed_workspace_ids` may be empty).
 /// - At least one harness in `allowed_harnesses`.
 /// - Every allowed harness has at least one non-empty model ID in `allowed_models`, and no
 ///   disallowed harness appears in `allowed_models`.
@@ -368,7 +390,7 @@ pub fn validate_grant_draft(draft: &PeerGrantDraft) -> Result<PeerGrantDraft, Pe
             .map_err(|rej| PeerError::InvalidInput(rej.reason))?;
         clean_workspaces.insert(validated);
     }
-    if clean_workspaces.is_empty() {
+    if !draft.allow_all_workspaces && clean_workspaces.is_empty() {
         return Err(PeerError::InvalidInput(
             "grant draft must include at least one shared_workspace_id".into(),
         ));
@@ -424,6 +446,7 @@ pub fn validate_grant_draft(draft: &PeerGrantDraft) -> Result<PeerGrantDraft, Pe
     }
 
     Ok(PeerGrantDraft {
+        allow_all_workspaces: draft.allow_all_workspaces,
         allowed_workspace_ids: clean_workspaces.into_iter().collect(),
         allowed_harnesses: clean_harnesses.into_iter().collect(),
         allowed_models: clean_models,
@@ -442,6 +465,8 @@ pub struct PeerPermissionGrant {
     pub version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_invite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_all_workspaces: bool,
     pub allowed_workspace_ids: Vec<String>,
     pub allowed_harnesses: Vec<HarnessKind>,
     pub allowed_models: BTreeMap<HarnessKind, Vec<String>>,
@@ -474,11 +499,17 @@ impl PeerPermissionGrant {
         constant_time_eq_ascii(&norm_bound_fp, &norm_caller_fp)
     }
 
-    /// Returns `true` iff `shared_workspace_id` is explicitly present in this grant's whitelist.
+    /// Returns `true` iff `shared_workspace_id` is authorized by this grant:
+    /// - When `allow_all_workspaces == true`: allows any non-empty shared workspace ID
+    ///   (callers still verify `shared_workspaces.enabled = 1` in SQLite).
+    /// - When `allow_all_workspaces == false`: enforces strict membership in `allowed_workspace_ids`.
     pub fn allows_workspace(&self, shared_workspace_id: &str) -> bool {
         let trimmed = shared_workspace_id.trim();
         if trimmed.is_empty() {
             return false;
+        }
+        if self.allow_all_workspaces {
+            return true;
         }
         self.allowed_workspace_ids.iter().any(|ws| ws == trimmed)
     }
@@ -522,6 +553,7 @@ impl PeerPermissionGrant {
     /// Projects this grant's scope back into a [`PeerGrantDraft`].
     pub fn to_draft(&self) -> PeerGrantDraft {
         PeerGrantDraft {
+            allow_all_workspaces: self.allow_all_workspaces,
             allowed_workspace_ids: self.allowed_workspace_ids.clone(),
             allowed_harnesses: self.allowed_harnesses.clone(),
             allowed_models: self.allowed_models.clone(),
@@ -556,6 +588,8 @@ pub struct PairingV2Summary {
     pub harness_count: usize,
     pub model_count: usize,
     pub capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_all_workspaces: bool,
 }
 
 impl PairingV2Summary {
@@ -567,6 +601,7 @@ impl PairingV2Summary {
             harness_count: norm.allowed_harnesses.len(),
             model_count,
             capability_tags: norm.capabilities.summary_tags(),
+            allow_all_workspaces: norm.allow_all_workspaces,
         }
     }
 }
@@ -679,7 +714,7 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
             "p4dpair2 expires_at_ms must be positive".into(),
         ));
     }
-    if payload.summary.workspace_count == 0
+    if (!payload.summary.allow_all_workspaces && payload.summary.workspace_count == 0)
         || payload.summary.harness_count == 0
         || payload.summary.model_count == 0
     {
@@ -1041,6 +1076,7 @@ mod tests {
         let mut allowed_models = BTreeMap::new();
         allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
         PeerGrantDraft {
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-alpha".into()],
             allowed_harnesses: vec![HarnessKind::Codex],
             allowed_models,
@@ -1087,6 +1123,7 @@ mod tests {
             bound_fp: fp.clone(),
             version: 1,
             source_invite_id: None,
+            allow_all_workspaces: false,
             allowed_workspace_ids: draft.allowed_workspace_ids.clone(),
             allowed_harnesses: draft.allowed_harnesses.clone(),
             allowed_models: draft.allowed_models.clone(),
@@ -1261,5 +1298,134 @@ mod tests {
             pre_upgrade_digest,
             "upgraded digest must remain 100% byte-identical to pre-upgrade 17-field invite digest"
         );
+    }
+
+    #[test]
+    fn wo177_allow_all_workspaces_predicate_codec_and_legacy_json_compat() {
+        // 1. Legacy JSON without `allow_all_workspaces` defaults safely to `false`.
+        let legacy_caps = serde_json::to_value(PeerCapabilities::read_only()).unwrap();
+        let legacy_draft_json = json!({
+            "allowed_workspace_ids": ["sws-legacy"],
+            "allowed_harnesses": ["Codex"],
+            "allowed_models": { "Codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps,
+        })
+        .to_string();
+        let decoded_draft: PeerGrantDraft =
+            serde_json::from_str(&legacy_draft_json).expect("legacy PeerGrantDraft must decode");
+        assert!(!decoded_draft.allow_all_workspaces);
+        let reserialized_draft = serde_json::to_string(&decoded_draft).unwrap();
+        assert!(
+            !reserialized_draft.contains("allow_all_workspaces"),
+            "allow_all_workspaces=false should be omitted for wire/digest backward compat"
+        );
+
+        let legacy_grant_json = json!({
+            "peer_id": "wb-legacy-peer",
+            "grant_id": "pgr-legacy",
+            "bound_fp": "a".repeat(64),
+            "version": 1,
+            "allowed_workspace_ids": ["sws-legacy"],
+            "allowed_harnesses": ["Codex"],
+            "allowed_models": { "Codex": ["gpt-5.4"] },
+            "capabilities": legacy_caps,
+            "updated_at_ms": 1_700_000_000_000_i64,
+        })
+        .to_string();
+        let decoded_grant: PeerPermissionGrant = serde_json::from_str(&legacy_grant_json)
+            .expect("legacy PeerPermissionGrant must decode");
+        assert!(!decoded_grant.allow_all_workspaces);
+        assert!(decoded_grant.allows_workspace("sws-legacy"));
+        assert!(!decoded_grant.allows_workspace("sws-brand-new"));
+
+        let legacy_summary_json = json!({
+            "workspace_count": 1,
+            "harness_count": 1,
+            "model_count": 1,
+            "capability_tags": ["browse"],
+        })
+        .to_string();
+        let decoded_summary: PairingV2Summary = serde_json::from_str(&legacy_summary_json)
+            .expect("legacy PairingV2Summary must decode");
+        assert!(!decoded_summary.allow_all_workspaces);
+
+        // 2. Dynamic `allow_all_workspaces = true` validates with zero workspaces and produces
+        //    a workspace-list-invariant digest distinct from `allow_all_workspaces = false`.
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+        let open_empty = PeerGrantDraft {
+            allow_all_workspaces: true,
+            allowed_workspace_ids: Vec::new(),
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: allowed_models.clone(),
+            capabilities: PeerCapabilities::all(),
+            expires_at_ms: None,
+        };
+        let validated_open =
+            validate_grant_draft(&open_empty).expect("allow_all_workspaces draft with 0 ws valid");
+        assert!(validated_open.allow_all_workspaces);
+        assert!(validated_open.allowed_workspace_ids.is_empty());
+
+        let mut open_with_seed = open_empty.clone();
+        open_with_seed.allowed_workspace_ids = vec!["sws-alpha".into()];
+        assert_eq!(
+            open_empty.digest_hex(),
+            open_with_seed.digest_hex(),
+            "allow_all_workspaces=true digest must stay invariant across workspace additions"
+        );
+
+        let mut restricted_with_seed = open_with_seed.clone();
+        restricted_with_seed.allow_all_workspaces = false;
+        assert_ne!(
+            open_with_seed.digest_hex(),
+            restricted_with_seed.digest_hex(),
+            "allow_all_workspaces must be bound into grant_digest"
+        );
+
+        // 3. p4dpair2 codec accepts `workspace_count == 0` when `allow_all_workspaces == true`.
+        let host = HostIdentity::generate_ephemeral().expect("host identity");
+        let secret = generate_pairing_v2_secret_hex().expect("secret");
+        let payload = PairingV2Payload {
+            version: PAIRING_V2_VERSION,
+            invite_id: "inv-wo177-open".into(),
+            secret,
+            issuer_host_id: host.host_id().to_string(),
+            issuer_display_name: "Dynamic Host".into(),
+            issuer_fp: host.cert_sha256().to_string(),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            expires_at_ms: 1_900_000_000_000,
+            summary: PairingV2Summary::from_draft(&validated_open),
+            grant_digest: validated_open.digest_hex(),
+        };
+        assert!(payload.summary.allow_all_workspaces);
+        assert_eq!(payload.summary.workspace_count, 0);
+        let encoded = encode_pairing_v2_code(&payload).expect("encode allow_all p4dpair2");
+        assert!(encoded.starts_with(PAIRING_V2_PREFIX));
+        let roundtrip = decode_pairing_v2_code(&encoded).expect("decode allow_all p4dpair2");
+        assert!(roundtrip.summary.allow_all_workspaces);
+        assert_eq!(roundtrip, payload);
+
+        // 4. `PeerPermissionGrant::allows_workspace` allows any non-empty ID when true, rejects blank.
+        let open_grant = PeerPermissionGrant {
+            peer_id: "wb-open".into(),
+            grant_id: "pgr-open".into(),
+            bound_fp: "b".repeat(64),
+            version: 1,
+            source_invite_id: Some("inv-wo177-open".into()),
+            allow_all_workspaces: true,
+            allowed_workspace_ids: Vec::new(),
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models,
+            capabilities: PeerCapabilities::all(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        assert!(open_grant.allows_workspace("sws-any-future-ws"));
+        assert!(open_grant.allows_workspace("sws-second-ws"));
+        assert!(!open_grant.allows_workspace(""));
+        assert!(!open_grant.allows_workspace("   "));
+        assert_eq!(open_grant.digest_hex(), validated_open.digest_hex());
     }
 }

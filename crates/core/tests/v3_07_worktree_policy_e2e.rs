@@ -605,6 +605,7 @@ fn v3_07_forbid_policy_hard_rejects_worktree_across_local_cli_codex_and_peer_rpc
                 peer_id: host_a_id.clone(),
                 expected_version: 0,
                 draft: workbench_core::peer::PeerGrantDraft {
+                    allow_all_workspaces: false,
                     allowed_workspace_ids: vec!["sws-unity-forbid".into()],
                     allowed_harnesses: vec![HarnessKind::Codex],
                     allowed_models,

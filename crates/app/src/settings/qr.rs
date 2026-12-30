@@ -632,6 +632,7 @@ mod tests {
         allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
         allowed_models.insert(HarnessKind::Agy, vec!["gemini-2.5-pro".into()]);
         let draft = PeerGrantDraft {
+            allow_all_workspaces: false,
             allowed_workspace_ids: vec!["sws-alpha".into(), "sws-beta".into()],
             allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Agy],
             allowed_models,

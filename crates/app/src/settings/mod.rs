@@ -2975,9 +2975,67 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn set_pairing_grant_allow_all_workspaces(
+        &mut self,
+        allow_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pairing_grant_draft
+            .set_allow_all_workspaces(allow_all, &self.snapshot);
+        let _ = self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
     pub fn toggle_editing_grant_restricted(&mut self, cx: &mut Context<Self>) {
         let next = !self.editing_grant_draft.restricted;
         self.editing_grant_draft.set_restricted(next, &self.snapshot);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn set_editing_grant_allow_all_workspaces(
+        &mut self,
+        allow_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_grant_draft
+            .set_allow_all_workspaces(allow_all, &self.snapshot);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn enter_editing_grant_specific_workspaces(&mut self, cx: &mut Context<Self>) {
+        if !self.editing_grant_draft.restricted {
+            self.editing_grant_draft.set_restricted(true, &self.snapshot);
+        }
+        self.editing_grant_draft
+            .set_allow_all_workspaces(false, &self.snapshot);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn enter_editing_grant_restricted_with_preset(
+        &mut self,
+        preset: pages::peers::PeerGrantPreset,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing_grant_draft.restricted {
+            self.editing_grant_draft
+                .set_allow_all_workspaces(true, &self.snapshot);
+            self.editing_grant_draft.set_restricted(true, &self.snapshot);
+        }
+        self.editing_grant_draft.apply_preset(preset);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn enter_editing_grant_custom_scope(&mut self, cx: &mut Context<Self>) {
+        if !self.editing_grant_draft.restricted {
+            self.editing_grant_draft
+                .set_allow_all_workspaces(true, &self.snapshot);
+            self.editing_grant_draft.set_restricted(true, &self.snapshot);
+        }
+        self.editing_grant_draft.custom_caps_expanded = true;
         self.editing_grant_error = None;
         cx.notify();
     }
