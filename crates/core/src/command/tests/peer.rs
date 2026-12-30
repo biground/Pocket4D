@@ -738,6 +738,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
                 annotations: Vec::new(),
                 images: Vec::new(),
                 files: Vec::new(),
+                inline_tokens: Vec::new(),
             },
         })
         .unwrap();

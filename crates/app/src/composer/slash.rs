@@ -5,15 +5,16 @@
 //! identically in both `CenteredEmpty` and `BottomDock` placements.
 
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+    App, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::input::{InlineTokenContext, Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AgyCommandsSource, AgySlashCommand, HarnessKind, HarnessSlashCommand, SlashMenuProjection,
     SlashPromptTemplate, SlashSkillEntry, SlashSkillSource, SlashTriggerMatch, ThinkingLevel,
-    format_skill_invocation_text,
+    format_skill_invocation_text, resolve_user_home_dir,
 };
 
 use crate::layout::WorkbenchShell;
@@ -40,6 +41,7 @@ pub enum ConfirmedSlashKind {
     HarnessCommand {
         harness: HarnessKind,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
     Skill {
         source: SlashSkillSource,
     },
@@ -120,6 +122,438 @@ pub struct ConfirmedSlashCommandState {
 }
 
 impl gpui::Global for ConfirmedSlashCommandState {}
+
+/// Pointer-hovered in-place Skill capsule snapshot tracked on `WorkbenchShell` (`WO-173`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoveredInlineSkill {
+    pub token_id: String,
+    pub skill_name: String,
+    pub source_hint: Option<SlashSkillSource>,
+    pub range: std::ops::Range<usize>,
+    pub bounds: Bounds<Pixels>,
+}
+
+/// Per-render global snapshot allowing the `Textarea::token` closure to highlight the hovered
+/// capsule with strict 0px layout shift (`WO-173`).
+#[derive(Debug, Clone, Default)]
+pub struct HoveredInlineSkillState {
+    pub active: Option<HoveredInlineSkill>,
+}
+
+impl gpui::Global for HoveredInlineSkillState {}
+
+fn skill_source_badge_icon(source: SlashSkillSource) -> IconName {
+    match source {
+        SlashSkillSource::Workspace => IconName::Folder,
+        SlashSkillSource::UserAgents => IconName::Globe,
+        SlashSkillSource::UserGemini => IconName::Zap,
+        SlashSkillSource::UserCodex => IconName::Terminal,
+        SlashSkillSource::UserPi => IconName::Cpu,
+    }
+}
+
+fn compact_hover_description(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Shortens an absolute `SKILL.md` path for the floating inspector card by stripping the active
+/// workspace root or user home prefix (`WO-173`).
+pub fn abbreviate_skill_md_path(raw_path: &str, workspace_root: Option<&str>) -> String {
+    let norm = raw_path.trim().replace('\\', "/");
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_norm = ws.replace('\\', "/").trim_end_matches('/').to_string();
+        if let Some(rel) = strip_path_prefix_case_aware(&norm, &ws_norm) {
+            return rel.to_string();
+        }
+    }
+    if let Some(home) = resolve_user_home_dir() {
+        let home_norm = home
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        if let Some(rel) = strip_path_prefix_case_aware(&norm, &home_norm) {
+            return format!("~/{rel}");
+        }
+    }
+    norm
+}
+
+fn strip_path_prefix_case_aware<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() || path.len() <= prefix.len() {
+        return None;
+    }
+    let prefix_match = if cfg!(windows) {
+        path.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    } else {
+        path.starts_with(prefix)
+    };
+    if !prefix_match {
+        return None;
+    }
+    let rest = path.get(prefix.len()..)?;
+    rest.strip_prefix('/')
+}
+
+/// Renders one in-place jade-cyan Skill capsule inside the composer `Textarea` (`WO-173`).
+///
+/// Enforces the 0px layout-shift invariant across all five states (default, hover, selected,
+/// readonly, disabled): constant `1px` border, constant `FontWeight::MEDIUM`, fixed vertical
+/// geometry (`capsule_h = (line_h - 4).clamp(18, (line_h - 2).max(18))`), and zero dynamic buttons.
+pub fn render_inline_skill_token(ctx: &InlineTokenContext, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.try_global::<GpuiTheme>().cloned().unwrap_or_else(|| {
+        GpuiTheme::new(
+            workbench_core::theme::ThemeMode::Dark,
+            crate::theme::FontConfig::detect(cx),
+        )
+    });
+    let colors = theme.inline_skill_token_colors();
+    let is_disabled = ctx.is_disabled();
+    let is_readonly = ctx.is_readonly() && !is_disabled;
+    let is_selected = ctx.is_selected() && !is_disabled;
+    let is_hovered = !is_disabled
+        && cx
+            .try_global::<HoveredInlineSkillState>()
+            .and_then(|st| st.active.as_ref())
+            .is_some_and(|h| {
+                h.range == ctx.range() && h.token_id == ctx.token().id().as_ref()
+            });
+
+    let (bg, border, icon_color, slash_color, fg) = if is_disabled {
+        (
+            colors.bg_disabled,
+            colors.border_disabled,
+            colors.fg_disabled,
+            colors.fg_disabled,
+            colors.fg_disabled,
+        )
+    } else if is_selected {
+        (
+            colors.bg_selected,
+            colors.border_selected,
+            colors.icon_selected,
+            colors.slash_selected,
+            colors.fg_selected,
+        )
+    } else if is_readonly {
+        if is_hovered {
+            (
+                colors.bg_hover,
+                colors.border_hover,
+                colors.icon_readonly,
+                colors.slash,
+                colors.fg_readonly,
+            )
+        } else {
+            (
+                colors.bg_readonly,
+                colors.border_readonly,
+                colors.icon_readonly,
+                colors.slash,
+                colors.fg_readonly,
+            )
+        }
+    } else if is_hovered {
+        (
+            colors.bg_hover,
+            colors.border_hover,
+            colors.icon,
+            colors.slash,
+            colors.fg_hover,
+        )
+    } else {
+        (
+            colors.bg,
+            colors.border,
+            colors.icon,
+            colors.slash,
+            colors.fg,
+        )
+    };
+
+    let line_h_f32 = f32::from(ctx.line_height());
+    let capsule_h = (line_h_f32 - 4.0).clamp(18.0, (line_h_f32 - 2.0).max(18.0));
+    let max_capsule_w = (f32::from(ctx.available_width()) - 2.0)
+        .max(48.0)
+        .min(260.0);
+    let token_font_size =
+        (theme.typo.ui_size - 1.5).max(workbench_core::theme::MIN_CODE_DIP);
+
+    let raw_label = ctx.token().label().as_ref();
+    let skill_name = raw_label.strip_prefix('/').unwrap_or(raw_label).to_string();
+
+    div()
+        .h(ctx.line_height())
+        .px(px(1.))
+        .flex()
+        .items_center()
+        .when(is_disabled, |el| el.opacity(0.62))
+        .child(
+            div()
+                .h(px(capsule_h))
+                .max_w(px(max_capsule_w))
+                .pl(px(5.))
+                .pr(px(6.))
+                .rounded(theme.r_chip)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.5))
+                .child(
+                    svg()
+                        .path(IconName::Zap.path())
+                        .size(px(12.))
+                        .text_color(icon_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(0.5))
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(token_font_size))
+                        .line_height(px((capsule_h - 2.0).max(16.0)))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(div().flex_shrink_0().text_color(slash_color).child("/"))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(fg)
+                                .child(skill_name),
+                        ),
+                ),
+        )
+}
+
+/// Renders the non-focus-stealing floating Skill inspector card anchored above (or below when
+/// viewport headroom is < 120 DIP) the hovered in-place Skill capsule (`WO-173`).
+pub fn render_inline_skill_hover_card(
+    theme: &GpuiTheme,
+    hovered: &HoveredInlineSkill,
+    resolved: Option<&SlashSkillEntry>,
+    workspace_root: Option<&str>,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> impl IntoElement + use<> {
+    let colors = theme.inline_skill_token_colors();
+    let card_w = (viewport_w - 24.0).clamp(200.0, 320.0);
+    let left = f32::from(hovered.bounds.left()).clamp(12.0, (viewport_w - card_w - 12.0).max(12.0));
+    let anchor_top = f32::from(hovered.bounds.top());
+    let anchor_bottom = f32::from(hovered.bounds.bottom());
+    let place_above = anchor_top >= 120.0;
+
+    let display_command = format!(
+        "/{}",
+        resolved
+            .map(|s| s.name.as_str())
+            .unwrap_or(hovered.skill_name.as_str())
+    );
+    let source = resolved.map(|s| s.source).or(hovered.source_hint);
+    let is_workspace = source == Some(SlashSkillSource::Workspace);
+    let desc_text = resolved.map(|s| {
+        if s.description.trim().is_empty() {
+            "已安装 Skill（未填写 SKILL.md 描述）".to_string()
+        } else {
+            compact_hover_description(&s.description, 160)
+        }
+    });
+    let path_label = resolved
+        .and_then(|s| s.skill_md_path.as_deref())
+        .map(|p| abbreviate_skill_md_path(p, workspace_root))
+        .unwrap_or_else(|| "SKILL.md".to_string());
+
+    div()
+        .id("inline-skill-hover-card")
+        .absolute()
+        .left(px(left))
+        .when(place_above, |el| {
+            el.bottom(px((viewport_h - anchor_top + 6.0).max(12.0)))
+        })
+        .when(!place_above, |el| {
+            el.top(px((anchor_bottom + 6.0).min((viewport_h - 80.0).max(12.0))))
+        })
+        .w(px(card_w))
+        .p(px(10.))
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        // 1. Header row: Zap icon + full untruncated `/skill-name` + source badge
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            svg()
+                                .path(IconName::Zap.path())
+                                .size(px(13.))
+                                .text_color(colors.accent)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(display_command),
+                        ),
+                )
+                .when_some(source, |row, src| {
+                    let badge_icon = skill_source_badge_icon(src);
+                    row.child(
+                        div()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .rounded(theme.r_chip)
+                            .bg(if is_workspace { colors.bg } else { theme.inset })
+                            .border_1()
+                            .border_color(if is_workspace {
+                                colors.border
+                            } else {
+                                theme.line
+                            })
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                svg()
+                                    .path(badge_icon.path())
+                                    .size(px(11.))
+                                    .text_color(if is_workspace {
+                                        colors.accent
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if is_workspace {
+                                        colors.accent
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(src.badge_label()),
+                            ),
+                    )
+                }),
+        )
+        // 2. Description or missing-skill warning
+        .child(if let Some(desc) = desc_text {
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(desc)
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(5.))
+                .child(
+                    svg()
+                        .path(IconName::CircleAlert.path())
+                        .size(px(12.))
+                        .mt(px(2.))
+                        .text_color(theme.signal_pending_ink)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.signal_pending_ink)
+                        .child("当前工作区未扫描到此 Skill，发送时仍按对应引擎触发语法提交"),
+                )
+        })
+        // 3. Footer meta row: relative SKILL.md path + Backspace hint
+        .child(
+            div()
+                .pt(px(2.))
+                .border_t_1()
+                .border_color(theme.line_subtle)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            svg()
+                                .path(IconName::FileText.path())
+                                .size(px(11.))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(path_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .child("Backspace 删除"),
+                ),
+        )
+}
 
 /// Removes the triggering `/query` span when confirming a `/` command chip, preserving any other
 /// arguments/text around it cleanly.

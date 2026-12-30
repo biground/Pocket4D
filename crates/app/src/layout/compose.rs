@@ -5,19 +5,24 @@ use std::time::{Duration, Instant};
 use gpui::{
     ClipboardEntry, ClipboardItem, Context, Focusable as _, ImageFormat, KeyDownEvent, Window,
 };
-use gpui_component::input::{Backspace, Enter, Escape, IndentInline, MoveDown, MoveUp};
+use gpui_component::input::{
+    Backspace, Enter, Escape, IndentInline, InlineToken, InlineTokenClickEvent,
+    InlineTokenHoverEvent, InputContent, MoveDown, MoveUp,
+};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftAnnotation,
-    DraftPayload, FilePathAttachment, HarnessKind, ImageAttachment, MentionKeyAction,
-    MentionMenuItem, SlashKeyAction, SlashMenuItem, SlashPromptTemplate, SlashSkillEntry,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
-    ThreadSummary, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
-    compose_prompt_with_file_paths, decide_mention_key_action, decide_slash_key_action,
-    detect_mention_trigger, detect_slash_trigger, format_file_mention_token,
-    format_manual_thread_excerpt_block, ingest_image_bytes, is_supported_image_file_extension,
-    parse_slash_template_markdown, remove_mention_trigger, replace_mention_trigger,
-    scan_installed_skills, scan_workspace_files,
+    DraftInlineToken, DraftPayload, FilePathAttachment, HarnessKind, ImageAttachment,
+    MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem, SlashPromptTemplate,
+    SlashSkillEntry, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSummary, TrailingSpaceAction, TranscriptItem, WorkbenchStore,
+    append_excerpt_to_draft_text, compose_prompt_with_file_paths, decide_mention_key_action,
+    decide_slash_key_action, decide_trailing_space_after_inline_token, detect_mention_trigger,
+    detect_slash_trigger, expand_inline_skill_tokens_for_harness, format_file_mention_token,
+    format_manual_thread_excerpt_block, ingest_image_bytes, inline_skill_token_id,
+    is_supported_image_file_extension, parse_inline_skill_token_id, parse_slash_template_markdown,
+    remove_mention_trigger, replace_mention_trigger, scan_installed_skills, scan_workspace_files,
+    slash_trigger_overlaps_token_ranges,
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
@@ -25,7 +30,8 @@ use crate::composer::ComposerPredictionView;
 use crate::composer::mention::MentionMenuOverlayState;
 use crate::composer::prediction::PredictionInput;
 use crate::composer::slash::{
-    ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState, strip_slash_trigger_for_chip,
+    ConfirmedSlashCommand, ConfirmedSlashKind, HoveredInlineSkill, SlashMenuOverlayState,
+    strip_slash_trigger_for_chip,
 };
 use crate::composer::{
     ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu, UsagePopoverKind,
@@ -43,6 +49,88 @@ pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(super) const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "queued::";
 pub(super) const REMOTE_LOCAL_PATH_BLOCKED_MSG: &str = "远端会话不支持直接附加本机绝对路径";
+
+/// Extracts serializable [`DraftInlineToken`] spans from a live `TextareaState::content()` snapshot
+/// (`WO-173`).
+pub(crate) fn extract_draft_inline_tokens(content: &InputContent) -> Vec<DraftInlineToken> {
+    content
+        .tokens()
+        .iter()
+        .map(|span| {
+            let range = span.range();
+            let tok = span.token();
+            DraftInlineToken {
+                start: range.start,
+                end: range.end,
+                id: tok.id().to_string(),
+                text: tok.text().to_string(),
+                label: tok.label().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Rebuilds a coherent [`InputContent`] from persisted draft text and [`DraftInlineToken`] spans
+/// (`WO-173`). Any out-of-bounds, overlapping, or text-mismatched record degrades safely to plain
+/// text without panicking.
+pub(crate) fn build_input_content_from_draft(
+    text: &str,
+    tokens: &[DraftInlineToken],
+) -> InputContent {
+    let mut content = InputContent::new(text.to_string());
+    for tok in tokens {
+        let token = InlineToken::new(tok.id.clone(), tok.text.clone()).with_label(tok.label.clone());
+        match content.clone().with_token(tok.start..tok.end, token) {
+            Ok(next) => content = next,
+            Err(_) => continue,
+        }
+    }
+    content
+}
+
+/// Adjusts persisted inline token byte ranges after a range edit `(edit_range -> replacement_len)`
+/// on `next_text`, dropping tokens overlapped by the edit and keeping intact tokens synchronized
+/// (`WO-173`).
+pub(super) fn shift_inline_tokens_for_edit(
+    tokens: &[DraftInlineToken],
+    edit_range: std::ops::Range<usize>,
+    replacement_len: usize,
+    next_text: &str,
+) -> Vec<DraftInlineToken> {
+    let delta = replacement_len as isize - edit_range.len() as isize;
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if tok.start < edit_range.end && edit_range.start < tok.end {
+            continue;
+        }
+        let (start, end) = if tok.start >= edit_range.end {
+            let Some(s) = tok.start.checked_add_signed(delta) else {
+                continue;
+            };
+            let Some(e) = tok.end.checked_add_signed(delta) else {
+                continue;
+            };
+            (s, e)
+        } else {
+            (tok.start, tok.end)
+        };
+        if start < end
+            && end <= next_text.len()
+            && next_text.is_char_boundary(start)
+            && next_text.is_char_boundary(end)
+            && &next_text[start..end] == tok.text.as_str()
+        {
+            out.push(DraftInlineToken {
+                start,
+                end,
+                id: tok.id.clone(),
+                text: tok.text.clone(),
+                label: tok.label.clone(),
+            });
+        }
+    }
+    out
+}
 
 /// Composes user text with optional local file path attachments.
 ///
@@ -218,6 +306,7 @@ pub(super) struct QueuedMessage {
     pub id: u64,
     /// Raw textarea text prior to slash command composition so Edit restores exact input.
     pub text: String,
+    pub inline_tokens: Vec<DraftInlineToken>,
     pub references: Vec<ThreadReference>,
     pub annotations: Vec<DraftAnnotation>,
     pub images: Vec<ImageAttachment>,
@@ -292,9 +381,11 @@ pub(super) fn merge_queued_messages_for_target(
     let mut images: Vec<ImageAttachment> = Vec::new();
 
     for item in items {
+        let expanded_text =
+            expand_inline_skill_tokens_for_harness(&item.text, &item.inline_tokens, harness);
         let composed = match item.confirmed_slash {
-            Some(ref chip) => chip.compose_submit_text_for_harness(harness, &item.text),
-            None => item.text.clone(),
+            Some(ref chip) => chip.compose_submit_text_for_harness(harness, &expanded_text),
+            None => expanded_text,
         };
         let composed = if is_remote {
             composed
@@ -422,12 +513,37 @@ impl ThreadMessageQueueState {
         files: Vec<FilePathAttachment>,
         confirmed_slash: Option<ConfirmedSlashCommand>,
     ) -> Option<QueuedMessage> {
+        self.enqueue_with_inline_tokens(
+            thread_key,
+            text,
+            Vec::new(),
+            references,
+            annotations,
+            images,
+            files,
+            confirmed_slash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_with_inline_tokens(
+        &mut self,
+        thread_key: &str,
+        text: String,
+        inline_tokens: Vec<DraftInlineToken>,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        files: Vec<FilePathAttachment>,
+        confirmed_slash: Option<ConfirmedSlashCommand>,
+    ) -> Option<QueuedMessage> {
         if thread_key.trim().is_empty() {
             return None;
         }
         let candidate = QueuedMessage {
             id: 0,
             text,
+            inline_tokens,
             references,
             annotations,
             images,
@@ -607,9 +723,10 @@ pub(super) fn enqueue_draft_into_queue(
     let confirmed_slash = confirmed_slash_commands
         .get(&Some(thread_key.to_string()))
         .cloned();
-    let queued = queue.enqueue_with_files(
+    let queued = queue.enqueue_with_inline_tokens(
         thread_key,
         textarea_text,
+        draft_payload.inline_tokens,
         draft_payload.references,
         draft_payload.annotations,
         draft_payload.images,
@@ -639,6 +756,7 @@ pub(super) fn restore_queued_message_to_store_draft(
         annotations: item.annotations,
         images: item.images,
         files: item.files,
+        inline_tokens: item.inline_tokens,
         version: next_ver,
     };
     store.hydrate_draft_from_db(Some(thread_key), Some(restored_payload.clone()));
@@ -693,6 +811,7 @@ pub(super) struct OptimisticRollbackPayload {
     pub temp_thread_id: String,
     pub saved_workspace_id: String,
     pub saved_draft_text: String,
+    pub saved_draft_inline_tokens: Vec<DraftInlineToken>,
     pub saved_draft_references: Vec<ThreadReference>,
     pub saved_draft_annotations: Vec<DraftAnnotation>,
     pub saved_draft_images: Vec<ImageAttachment>,
@@ -790,6 +909,7 @@ pub(super) enum PendingSubmitKind {
         temp_thread_id: String,
         saved_workspace_id: String,
         saved_draft_text: String,
+        saved_draft_inline_tokens: Vec<DraftInlineToken>,
         saved_draft_references: Vec<ThreadReference>,
         saved_draft_annotations: Vec<DraftAnnotation>,
         saved_draft_images: Vec<ImageAttachment>,
@@ -959,6 +1079,7 @@ impl SubmitGuardState {
                     temp_thread_id,
                     saved_workspace_id,
                     saved_draft_text,
+                    saved_draft_inline_tokens,
                     saved_draft_references,
                     saved_draft_annotations,
                     saved_draft_images,
@@ -974,6 +1095,7 @@ impl SubmitGuardState {
                         temp_thread_id,
                         saved_workspace_id,
                         saved_draft_text,
+                        saved_draft_inline_tokens,
                         saved_draft_references,
                         saved_draft_annotations,
                         saved_draft_images,
@@ -1101,6 +1223,7 @@ pub(super) fn apply_optimistic_rollback_scoped(
 
     let mut recovered = store.draft_payload_for(None);
     recovered.text = payload.saved_draft_text;
+    recovered.inline_tokens = payload.saved_draft_inline_tokens;
     recovered.references = payload.saved_draft_references;
     recovered.annotations = payload.saved_draft_annotations;
     recovered.images = payload.saved_draft_images;
@@ -1310,6 +1433,7 @@ impl WorkbenchShell {
                     temp_thread_id,
                     saved_workspace_id,
                     saved_draft_text,
+                    saved_draft_inline_tokens,
                     saved_draft_references,
                     saved_draft_annotations,
                     saved_draft_images,
@@ -1322,6 +1446,7 @@ impl WorkbenchShell {
                             temp_thread_id,
                             saved_workspace_id,
                             saved_draft_text,
+                            saved_draft_inline_tokens,
                             saved_draft_references,
                             saved_draft_annotations,
                             saved_draft_images,
@@ -1403,6 +1528,11 @@ impl WorkbenchShell {
     }
 
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.hovered_inline_skill = None;
+        let inline_tokens = {
+            let snapshot = self.composer_textarea.read(cx);
+            extract_draft_inline_tokens(&snapshot.content())
+        };
         if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
             self.predictions.draft_changed(owner, &text);
         }
@@ -1413,11 +1543,11 @@ impl WorkbenchShell {
         }
         if !self.editor_matches_target() {
             // Windows can commit the outgoing editor's marked range after navigation.
-            // Keep the final text with the owner, including an empty workspace draft.
+            // Keep the final text & tokens with the owner, including an empty workspace draft.
             if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
                 if let Some(ws) = owner.strip_prefix("empty::") {
                     if self.empty_drafts.owner_workspace_id.as_deref() == Some(ws) {
-                        let payload = self.store.set_draft_text(None, text);
+                        let payload = self.store.set_draft_content(None, text, inline_tokens);
                         if self.core_handle.is_some() {
                             self.dispatch_core_command(UiCommand::SaveDraft { payload });
                         }
@@ -1431,9 +1561,12 @@ impl WorkbenchShell {
                                 confirmed_slash: None,
                             });
                         draft.payload.text = text;
+                        draft.payload.inline_tokens = inline_tokens;
                     }
                 } else {
-                    let payload = self.store.set_draft_text(Some(owner), text);
+                    let payload = self
+                        .store
+                        .set_draft_content(Some(owner), text, inline_tokens);
                     if self.core_handle.is_some() {
                         self.dispatch_core_command(UiCommand::SaveDraft { payload });
                     }
@@ -1455,25 +1588,40 @@ impl WorkbenchShell {
         if self.mention_menu_dismissed_text.as_deref() != Some(text.as_str()) {
             self.mention_menu_dismissed_text = None;
         }
-        let cursor = self.composer_textarea.read(cx).cursor();
+        let (cursor, token_ranges) = {
+            let snapshot = self.composer_textarea.read(cx);
+            (
+                snapshot.cursor(),
+                snapshot
+                    .tokens()
+                    .iter()
+                    .map(|span| span.range())
+                    .collect::<Vec<_>>(),
+            )
+        };
         if detect_mention_trigger(&text, cursor).is_some()
             && self.mention_menu_dismissed_text.as_deref() != Some(text.as_str())
         {
             self.ensure_mention_sources_loaded(cx);
         }
-        if detect_slash_trigger(&text, cursor).is_some()
+        if let Some(tr) = detect_slash_trigger(&text, cursor)
+            && !slash_trigger_overlaps_token_ranges(&tr, &token_ranges)
             && self.slash_menu_dismissed_text.as_deref() != Some(text.as_str())
         {
             self.ensure_slash_sources_loaded(cx);
         }
         let active_key = self.store.active_composer_draft_key();
-        if self.store.draft_for(active_key.as_deref()) == text {
+        if self.store.draft_for(active_key.as_deref()) == text
+            && self.store.draft_inline_tokens_for(active_key.as_deref()) == inline_tokens.as_slice()
+        {
             if interrupted_ignition {
                 cx.notify();
             }
             return;
         }
-        let payload = self.store.set_draft_text(active_key.as_deref(), text);
+        let payload = self
+            .store
+            .set_draft_content(active_key.as_deref(), text, inline_tokens);
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
@@ -1867,16 +2015,24 @@ impl WorkbenchShell {
             &excerpt.excerpt,
             excerpt.truncated,
         );
-        let current_text = self.composer_textarea.read(cx).value().to_string();
+        let current_content = self.composer_textarea.read(cx).content();
+        let current_text = current_content.text().to_string();
+        let current_tokens = extract_draft_inline_tokens(&current_content);
         let merged = append_excerpt_to_draft_text(&current_text, &block);
-        let payload = self
-            .store
-            .set_draft_text(active_key_opt.as_deref(), merged.clone());
+        let payload = self.store.set_draft_content(
+            active_key_opt.as_deref(),
+            merged.clone(),
+            current_tokens.clone(),
+        );
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
-        self.composer_textarea
-            .update(cx, |textarea, cx| textarea.set_value(merged, window, cx));
+        let next_content = build_input_content_from_draft(&merged, &current_tokens);
+        self.hovered_inline_skill = None;
+        self.composer_textarea.update(cx, |textarea, cx| {
+            textarea.set_value(next_content, window, cx);
+            textarea.set_selected_range(merged.len()..merged.len(), cx);
+        });
         true
     }
 
@@ -1885,6 +2041,7 @@ impl WorkbenchShell {
             self.toggle_usage_popover(kind, cx);
             return;
         }
+        self.hovered_inline_skill = None;
         self.cold_start_ignition.interrupt();
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
@@ -3018,7 +3175,12 @@ impl WorkbenchShell {
                 || detect_mention_trigger(draft, cursor).is_some(),
             slash: self.slash_menu_manual_open
                 || self.active_confirmed_slash_command().is_some()
-                || detect_slash_trigger(draft, cursor).is_some(),
+                || detect_slash_trigger(draft, cursor).is_some_and(|tr| {
+                    !slash_trigger_overlaps_token_ranges(
+                        &tr,
+                        editor.tokens().iter().map(|s| s.range()),
+                    )
+                }),
             single_caret: PredictionInput::single_caret(&editor.selections()),
             at_end: cursor == draft.len(),
         }
@@ -3216,6 +3378,7 @@ impl WorkbenchShell {
                 temp_thread_id,
                 saved_workspace_id,
                 saved_draft_text,
+                saved_draft_inline_tokens,
                 saved_draft_references,
                 saved_draft_annotations,
                 saved_draft_images,
@@ -3228,6 +3391,7 @@ impl WorkbenchShell {
                         temp_thread_id,
                         saved_workspace_id,
                         saved_draft_text,
+                        saved_draft_inline_tokens,
                         saved_draft_references,
                         saved_draft_annotations,
                         saved_draft_images,
@@ -3244,7 +3408,9 @@ impl WorkbenchShell {
         if self.submit_guard.is_submitting() || !self.can_submit_current_draft(cx) {
             return;
         }
-        let textarea_text = self.composer_textarea.read(cx).value().to_string();
+        let textarea_content = self.composer_textarea.read(cx).content();
+        let textarea_text = textarea_content.text().to_string();
+        let textarea_tokens = extract_draft_inline_tokens(&textarea_content);
         // D1 unified action gate: `send_or_queue` shares the exact same `resolve_composer_actions`
         // state machine as the rendered buttons/hints so stopping, disconnected remote hosts,
         // pending interactions, archived threads, remote images, and stale annotations NEVER
@@ -3269,13 +3435,20 @@ impl WorkbenchShell {
         }
         let active_draft_key = self.store.active_composer_draft_key();
         let active_harness = self.store.active_harness();
+        let expanded_textarea_text = expand_inline_skill_tokens_for_harness(
+            &textarea_text,
+            &textarea_tokens,
+            active_harness,
+        );
         let confirmed_slash = self
             .confirmed_slash_commands
             .get(&active_draft_key)
             .cloned();
         let raw_without_files = match confirmed_slash {
-            Some(ref chip) => chip.compose_submit_text_for_harness(active_harness, &textarea_text),
-            None => textarea_text.clone(),
+            Some(ref chip) => {
+                chip.compose_submit_text_for_harness(active_harness, &expanded_textarea_text)
+            }
+            None => expanded_textarea_text,
         };
         let draft_files = self
             .store
@@ -3313,6 +3486,11 @@ impl WorkbenchShell {
                 );
                 return;
             };
+            let _ = self.store.set_draft_content(
+                Some(&key),
+                textarea_text.clone(),
+                textarea_tokens.clone(),
+            );
             let Some((_, cleared)) = enqueue_draft_into_queue(
                 &mut self.store,
                 &mut self.confirmed_slash_commands,
@@ -3331,6 +3509,7 @@ impl WorkbenchShell {
             }
             None
         };
+        self.hovered_inline_skill = None;
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;
@@ -3528,6 +3707,7 @@ impl WorkbenchShell {
                         temp_thread_id: temp_thread_id.clone(),
                         saved_workspace_id: workspace_id.clone(),
                         saved_draft_text: textarea_text.clone(),
+                        saved_draft_inline_tokens: textarea_tokens.clone(),
                         saved_draft_references: references.clone(),
                         saved_draft_annotations: annotations.clone(),
                         saved_draft_images: images.clone(),
@@ -3544,6 +3724,7 @@ impl WorkbenchShell {
                             temp_thread_id,
                             saved_workspace_id: workspace_id,
                             saved_draft_text: textarea_text,
+                            saved_draft_inline_tokens: textarea_tokens,
                             saved_draft_references: references,
                             saved_draft_annotations: annotations,
                             saved_draft_images: images,
@@ -3640,6 +3821,7 @@ impl WorkbenchShell {
                                     temp_thread_id,
                                     saved_workspace_id,
                                     saved_draft_text,
+                                    saved_draft_inline_tokens,
                                     saved_draft_references,
                                     saved_draft_annotations,
                                     saved_draft_images,
@@ -3654,6 +3836,7 @@ impl WorkbenchShell {
                                     temp_thread_id,
                                     saved_workspace_id,
                                     saved_draft_text,
+                                    saved_draft_inline_tokens,
                                     saved_draft_references,
                                     saved_draft_annotations,
                                     saved_draft_images,
@@ -4101,10 +4284,12 @@ impl WorkbenchShell {
             return;
         }
         self.composer_menu = None;
+        self.hovered_inline_skill = None;
         let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
             return;
         };
         let restored_text = item.text.clone();
+        let restored_tokens = item.inline_tokens.clone();
         let restored_payload = restore_queued_message_to_store_draft(
             &mut self.store,
             &mut self.confirmed_slash_commands,
@@ -4114,8 +4299,10 @@ impl WorkbenchShell {
         if self.core_handle.is_some() {
             self.schedule_draft_save(restored_payload, cx);
         }
+        let restored_content = build_input_content_from_draft(&restored_text, &restored_tokens);
         self.composer_textarea.update(cx, |textarea, cx| {
-            textarea.set_value(restored_text, window, cx);
+            textarea.set_value(restored_content, window, cx);
+            textarea.set_selected_range(restored_text.len()..restored_text.len(), cx);
             textarea.focus(window, cx);
         });
         self.sync_composer_placeholder(window, cx);
@@ -4235,7 +4422,9 @@ impl WorkbenchShell {
         if self.submit_guard.is_submitting() || !self.can_submit_current_draft(cx) {
             return;
         }
-        let textarea_text = self.composer_textarea.read(cx).value().to_string();
+        let textarea_content = self.composer_textarea.read(cx).content();
+        let textarea_text = textarea_content.text().to_string();
+        let textarea_tokens = extract_draft_inline_tokens(&textarea_content);
         if self.store.is_viewing_archived_thread() {
             self.show_toast(
                 crate::theme::ToastTone::Error,
@@ -4278,6 +4467,7 @@ impl WorkbenchShell {
         let composer_item = QueuedMessage {
             id: 0,
             text: textarea_text,
+            inline_tokens: textarea_tokens,
             references: draft_payload.references.clone(),
             annotations: draft_payload.annotations.clone(),
             images: draft_payload.images.clone(),
@@ -4305,6 +4495,7 @@ impl WorkbenchShell {
             return;
         }
 
+        self.hovered_inline_skill = None;
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;
@@ -4626,25 +4817,36 @@ impl WorkbenchShell {
             .queued_messages
             .switch_editor(owner, snapshot.selections());
         let key = self.store.active_composer_draft_key();
-        let draft = self.store.draft_for(key.as_deref());
+        let draft_payload = self.store.draft_payload_for(key.as_deref());
+        let current_tokens = extract_draft_inline_tokens(&snapshot.content());
+        let text_differs = snapshot.value().as_ref() != draft_payload.text.as_str();
+        let tokens_differ = current_tokens != draft_payload.inline_tokens;
         // Even equal strings need an undo boundary when the editor changes owner.
-        if restore.is_some() || snapshot.value().as_ref() != draft {
+        if restore.is_some() || text_differs || tokens_differ {
+            self.hovered_inline_skill = None;
             let sync_rows = if self.last_composer_max_rows >= 2 {
                 self.last_composer_max_rows.clamp(2, 6)
             } else {
                 6
             };
+            let draft_len = draft_payload.text.len();
+            let has_inline_tokens = !draft_payload.inline_tokens.is_empty();
+            let input_content =
+                build_input_content_from_draft(&draft_payload.text, &draft_payload.inline_tokens);
             self.composer_textarea.update(cx, |input, cx| {
                 if first_sync {
                     input.set_auto_grow(2, sync_rows, cx);
                 }
-                input.set_value(draft.to_string(), window, cx);
+                input.set_value(input_content, window, cx);
                 if let Some(selection) = restore.filter(|ranges| !ranges.is_empty()) {
                     input.set_selections(selection, cx);
                 } else {
-                    input.set_selected_range(draft.len()..draft.len(), cx);
+                    input.set_selected_range(draft_len..draft_len, cx);
                 }
             });
+            if has_inline_tokens && self.store.active_remote_thread.is_none() {
+                self.ensure_slash_sources_loaded(cx);
+            }
         }
     }
 
@@ -4653,6 +4855,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hovered_inline_skill = None;
         self.slash_menu_manual_open = false;
         self.slash_menu_dismissed_text = None;
         self.slash_menu_selected_index = 0;
@@ -4678,7 +4881,9 @@ impl WorkbenchShell {
         let snapshot = self.composer_textarea.read(cx);
         let text = snapshot.value().to_string();
         let cursor = snapshot.cursor();
-        let trigger = detect_slash_trigger(&text, cursor);
+        let trigger = detect_slash_trigger(&text, cursor).filter(|tr| {
+            !slash_trigger_overlaps_token_ranges(tr, snapshot.tokens().iter().map(|s| s.range()))
+        });
 
         let (open, query) = if let Some(ref tr) = trigger {
             let dismissed = self.slash_menu_dismissed_text.as_deref() == Some(text.as_str());
@@ -4746,6 +4951,7 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_slash_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered_inline_skill = None;
         self.composer_menu = None;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
@@ -4981,6 +5187,7 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_mention_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered_inline_skill = None;
         self.composer_menu = None;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
@@ -5015,57 +5222,88 @@ impl WorkbenchShell {
         };
 
         let snapshot = self.composer_textarea.read(cx);
-        let current_text = snapshot.value().to_string();
+        let current_content = snapshot.content();
+        let current_text = current_content.text().to_string();
+        let current_tokens = extract_draft_inline_tokens(&current_content);
         let cursor = snapshot.cursor();
         let trigger = detect_mention_trigger(&current_text, cursor);
         let active_key = self.store.active_composer_draft_key();
 
-        let (new_text, attached_ref): (String, Option<ThreadReference>) = match item {
+        let (new_text, next_tokens, attached_ref): (
+            String,
+            Vec<DraftInlineToken>,
+            Option<ThreadReference>,
+        ) = match item {
             MentionMenuItem::File { relative_path } => {
                 // Strictly insert ONLY the lightweight relative-path hint (NEVER embed file content).
                 let inserted = format_file_mention_token(&relative_path);
-                let updated = if let Some(ref tr) = trigger {
-                    replace_mention_trigger(&current_text, tr, &inserted).0
+                let (updated, tokens) = if let Some(ref tr) = trigger {
+                    let next = replace_mention_trigger(&current_text, tr, &inserted).0;
+                    let shifted = shift_inline_tokens_for_edit(
+                        &current_tokens,
+                        tr.start_byte..tr.end_byte,
+                        inserted.len(),
+                        &next,
+                    );
+                    (next, shifted)
                 } else if current_text.is_empty() || current_text.ends_with(char::is_whitespace) {
-                    format!("{current_text}{inserted}")
+                    (format!("{current_text}{inserted}"), current_tokens.clone())
                 } else {
-                    format!("{current_text} {inserted}")
+                    (format!("{current_text} {inserted}"), current_tokens.clone())
                 };
-                (updated, None)
+                (updated, tokens, None)
             }
             MentionMenuItem::Thread(cand) => {
                 // Reuse existing lightweight ThreadReference chip bound to draft_version.
-                let updated = if let Some(ref tr) = trigger {
-                    remove_mention_trigger(&current_text, tr).0
+                let (updated, tokens) = if let Some(ref tr) = trigger {
+                    let next = remove_mention_trigger(&current_text, tr).0;
+                    let removed_len = current_text.len().saturating_sub(next.len());
+                    let edit_end = (tr.start_byte + removed_len).min(current_text.len());
+                    let shifted = shift_inline_tokens_for_edit(
+                        &current_tokens,
+                        tr.start_byte..edit_end,
+                        0,
+                        &next,
+                    );
+                    (next, shifted)
                 } else {
-                    current_text.clone()
+                    (current_text.clone(), current_tokens.clone())
                 };
-                (updated, Some(cand.reference))
+                (updated, tokens, Some(cand.reference))
             }
             MentionMenuItem::PinnedMessage(cand) => {
                 // Insert compact `@msg:<thread_short>#<item_seq>` anchor AND attach pinned chip.
                 let inserted = format!("{} ", cand.anchor_token());
-                let updated = if let Some(ref tr) = trigger {
-                    replace_mention_trigger(&current_text, tr, &inserted).0
+                let (updated, tokens) = if let Some(ref tr) = trigger {
+                    let next = replace_mention_trigger(&current_text, tr, &inserted).0;
+                    let shifted = shift_inline_tokens_for_edit(
+                        &current_tokens,
+                        tr.start_byte..tr.end_byte,
+                        inserted.len(),
+                        &next,
+                    );
+                    (next, shifted)
                 } else if current_text.is_empty() || current_text.ends_with(char::is_whitespace) {
-                    format!("{current_text}{inserted}")
+                    (format!("{current_text}{inserted}"), current_tokens.clone())
                 } else {
-                    format!("{current_text} {inserted}")
+                    (format!("{current_text} {inserted}"), current_tokens.clone())
                 };
-                (updated, Some(cand.to_pinned_reference()))
+                (updated, tokens, Some(cand.to_pinned_reference()))
             }
         };
 
+        self.hovered_inline_skill = None;
         self.mention_menu_manual_open = false;
         self.mention_menu_dismissed_text = Some(new_text.clone());
         self.mention_menu_selected_index = 0;
 
         let mut draft_payload: Option<DraftPayload> = None;
-        if new_text != current_text {
-            draft_payload = Some(
-                self.store
-                    .set_draft_text(active_key.as_deref(), new_text.clone()),
-            );
+        if new_text != current_text || next_tokens != current_tokens {
+            draft_payload = Some(self.store.set_draft_content(
+                active_key.as_deref(),
+                new_text.clone(),
+                next_tokens.clone(),
+            ));
         }
         if let Some(reference) = attached_ref
             && let Some(payload) = self
@@ -5079,9 +5317,12 @@ impl WorkbenchShell {
         {
             self.schedule_draft_save(payload, cx);
         }
-        if new_text != current_text {
+        if new_text != current_text || next_tokens != current_tokens {
+            let next_content = build_input_content_from_draft(&new_text, &next_tokens);
+            let next_len = new_text.len();
             self.composer_textarea.update(cx, |textarea, cx| {
-                textarea.set_value(new_text, window, cx);
+                textarea.set_value(next_content, window, cx);
+                textarea.set_selected_range(next_len..next_len, cx);
                 textarea.focus(window, cx);
             });
         } else {
@@ -5925,6 +6166,62 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Handles click on an in-place Skill capsule inside the composer (`WO-173`):
+    /// preserves `gpui-base`'s atomic selection and keeps focus on the textarea without opening a modal.
+    pub fn on_inline_skill_token_click(
+        &mut self,
+        _event: &InlineTokenClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Handles pointer enter/leave on an in-place Skill capsule inside the composer (`WO-173`),
+    /// respecting `gpui-base`'s enter-before-exit ordering so an older exit never clears a newer hover.
+    pub fn on_inline_skill_token_hover(
+        &mut self,
+        event: &InlineTokenHoverEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let token_id = event.token().id().to_string();
+        let range = event.range();
+        if event.is_hovered() {
+            let (source_hint, parsed_name) = parse_inline_skill_token_id(&token_id)
+                .map(|(src, name)| (src, name.to_string()))
+                .unwrap_or_else(|| {
+                    let raw = event.token().label().as_ref();
+                    (None, raw.strip_prefix('/').unwrap_or(raw).to_string())
+                });
+            let next = HoveredInlineSkill {
+                token_id,
+                skill_name: parsed_name,
+                source_hint,
+                range,
+                bounds: event.bounds(),
+            };
+            if self.hovered_inline_skill.as_ref() != Some(&next) {
+                self.hovered_inline_skill = Some(next);
+                if self.slash_discovered_skills.is_empty()
+                    && !self.slash_skills_scan_in_flight
+                    && self.store.active_remote_thread.is_none()
+                {
+                    self.ensure_slash_sources_loaded(cx);
+                }
+                cx.notify();
+            }
+        } else if self
+            .hovered_inline_skill
+            .as_ref()
+            .is_some_and(|h| h.range == range && h.token_id == token_id)
+        {
+            self.hovered_inline_skill = None;
+            cx.notify();
+        }
+    }
+
     pub fn select_slash_menu_index(
         &mut self,
         idx: usize,
@@ -5941,19 +6238,92 @@ impl WorkbenchShell {
             return;
         };
 
-        let snapshot = self.composer_textarea.read(cx);
-        let current_text = snapshot.value().to_string();
-        let cursor = snapshot.cursor();
-        let trigger = detect_slash_trigger(&current_text, cursor);
+        let (current_text, current_tokens, cursor, selected_range, trigger) = {
+            let snapshot = self.composer_textarea.read(cx);
+            let content = snapshot.content();
+            let text = content.text().to_string();
+            let tokens = extract_draft_inline_tokens(&content);
+            let cursor = snapshot.cursor();
+            let selected_range = snapshot.selected_range();
+            let trigger = detect_slash_trigger(&text, cursor).filter(|tr| {
+                !slash_trigger_overlaps_token_ranges(tr, snapshot.tokens().iter().map(|s| s.range()))
+            });
+            (text, tokens, cursor, selected_range, trigger)
+        };
+        let _ = cursor;
+
+        // WO-173: Confirming a Skill inserts an atomic in-place `InlineToken` right inside the
+        // textarea (preserving Undo stack & word order, never pulling into the top tray).
+        if let SlashMenuItem::Skill(skill) = item {
+            let replace_range = trigger
+                .as_ref()
+                .map(|tr| tr.start_byte..tr.end_byte)
+                .unwrap_or(selected_range);
+            let token = InlineToken::new(
+                inline_skill_token_id(skill.source, &skill.name),
+                format!("/{}", skill.name),
+            );
+            let mut replaced = false;
+            self.composer_textarea.update(cx, |ta, cx| {
+                if ta
+                    .replace_range_with_token(replace_range, token, window, cx)
+                    .is_ok()
+                {
+                    replaced = true;
+                    let pos = ta.cursor();
+                    let next_text = ta.value().to_string();
+                    match decide_trailing_space_after_inline_token(&next_text, pos) {
+                        TrailingSpaceAction::AdvanceTo(next_pos) => {
+                            ta.set_selected_range(next_pos..next_pos, cx);
+                        }
+                        TrailingSpaceAction::InsertSpace => {
+                            ta.insert(" ", window, cx);
+                        }
+                    }
+                }
+                ta.focus(window, cx);
+            });
+
+            self.slash_menu_manual_open = false;
+            self.slash_menu_dismissed_text = None;
+            self.slash_menu_selected_index = 0;
+            self.hovered_inline_skill = None;
+
+            if replaced {
+                let next_content = self.composer_textarea.read(cx).content();
+                let next_text = next_content.text().to_string();
+                let next_tokens = extract_draft_inline_tokens(&next_content);
+                let active_key = self.store.active_composer_draft_key();
+                let payload =
+                    self.store
+                        .set_draft_content(active_key.as_deref(), next_text, next_tokens);
+                if self.core_handle.is_some() {
+                    self.schedule_draft_save(payload, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
 
         let new_text = strip_slash_trigger_for_chip(&current_text, trigger.as_ref());
+        let next_tokens = if let Some(ref tr) = trigger {
+            let removed_len = current_text.len().saturating_sub(new_text.len());
+            let edit_start = if tr.start_byte > 0
+                && current_text.as_bytes().get(tr.start_byte - 1) == Some(&b' ')
+                && removed_len > (tr.end_byte - tr.start_byte)
+            {
+                tr.start_byte - 1
+            } else {
+                tr.start_byte
+            };
+            let edit_end = (edit_start + removed_len).min(current_text.len());
+            shift_inline_tokens_for_edit(&current_tokens, edit_start..edit_end, 0, &new_text)
+        } else {
+            current_tokens.clone()
+        };
+
         let confirmed_chip = match item {
-            SlashMenuItem::Skill(skill) => ConfirmedSlashCommand {
-                name: skill.name,
-                kind: ConfirmedSlashKind::Skill {
-                    source: skill.source,
-                },
-            },
+            SlashMenuItem::Skill(_) => unreachable!("handled above as in-place InlineToken"),
             SlashMenuItem::HarnessCommand(cmd) => {
                 if self.store.active_thread_id.is_none()
                     && self.store.active_remote_thread.is_none()
@@ -6029,6 +6399,7 @@ impl WorkbenchShell {
             }
         };
 
+        self.hovered_inline_skill = None;
         self.slash_menu_manual_open = false;
         self.slash_menu_dismissed_text = Some(new_text.clone());
         self.slash_menu_selected_index = 0;
@@ -6036,15 +6407,20 @@ impl WorkbenchShell {
         let active_key = self.store.active_composer_draft_key();
         self.confirmed_slash_commands
             .insert(active_key.clone(), confirmed_chip);
-        let payload = self
-            .store
-            .set_draft_text(active_key.as_deref(), new_text.clone());
+        let payload = self.store.set_draft_content(
+            active_key.as_deref(),
+            new_text.clone(),
+            next_tokens.clone(),
+        );
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
-        if new_text != current_text {
+        if new_text != current_text || next_tokens != current_tokens {
+            let next_content = build_input_content_from_draft(&new_text, &next_tokens);
+            let next_len = new_text.len();
             self.composer_textarea.update(cx, |textarea, cx| {
-                textarea.set_value(new_text, window, cx);
+                textarea.set_value(next_content, window, cx);
+                textarea.set_selected_range(next_len..next_len, cx);
                 textarea.focus(window, cx);
             });
         } else {

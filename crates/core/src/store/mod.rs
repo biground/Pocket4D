@@ -61,9 +61,9 @@ use crate::model::{
     ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
     UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME, UnifiedDiffFile, WorkspaceProject,
     WorktreePolicy, append_prompt_anchor_item, attachments_dir_for_db_path,
-    compact_pinned_message_preview, decode_draft_attachments_with_files_json,
+    compact_pinned_message_preview, decode_draft_attachments_full_json,
     default_uncategorized_workspace_dir, detect_unity_project,
-    encode_draft_attachments_with_files_json, format_fork_thread_title,
+    encode_draft_attachments_full_json, format_fork_thread_title,
     is_draft_attachments_json_empty, is_uncategorized_workspace_id, is_user_or_parent_prompt_item,
     normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
     validate_image_attachments_batch,
@@ -6085,10 +6085,11 @@ impl WorkbenchDb {
         }
         let key = payload.thread_id().unwrap_or("");
         let version = payload.version as i64;
-        let refs_json = encode_draft_attachments_with_files_json(
+        let refs_json = encode_draft_attachments_full_json(
             &payload.references,
             &payload.annotations,
             &payload.files,
+            &payload.inline_tokens,
         )?;
         let refs = if refs_json.trim().is_empty() {
             "[]"
@@ -6098,7 +6099,8 @@ impl WorkbenchDb {
         let is_empty_draft = payload.text.is_empty()
             && is_draft_attachments_json_empty(refs)
             && payload.images.is_empty()
-            && payload.files.is_empty();
+            && payload.files.is_empty()
+            && payload.inline_tokens.is_empty();
 
         let tx = self.conn.transaction()?;
         if is_empty_draft {
@@ -6208,8 +6210,8 @@ impl WorkbenchDb {
         let Some(rec) = self.load_draft_record(thread_id)? else {
             return Ok(None);
         };
-        let (references, annotations, files) =
-            decode_draft_attachments_with_files_json(&rec.references_json);
+        let (references, annotations, files, inline_tokens) =
+            decode_draft_attachments_full_json(&rec.references_json);
         let images = self.list_draft_attachments(&rec.draft_key)?;
         Ok(Some(DraftPayload {
             draft_key: rec.draft_key,
@@ -6218,6 +6220,7 @@ impl WorkbenchDb {
             annotations,
             images,
             files,
+            inline_tokens,
             version: u64::try_from(rec.version).unwrap_or(0),
         }))
     }
@@ -6259,8 +6262,8 @@ impl WorkbenchDb {
         let mut payloads = BTreeMap::new();
         for row in rows {
             let (draft_key, text, version, references_json) = row?;
-            let (references, annotations, files) =
-                decode_draft_attachments_with_files_json(&references_json);
+            let (references, annotations, files, inline_tokens) =
+                decode_draft_attachments_full_json(&references_json);
             let images = self.list_draft_attachments(&draft_key)?;
             let map_key = if draft_key.is_empty() {
                 None
@@ -6276,6 +6279,7 @@ impl WorkbenchDb {
                     annotations,
                     images,
                     files,
+                    inline_tokens,
                     version: u64::try_from(version).unwrap_or(0),
                 },
             );
@@ -9650,6 +9654,7 @@ mod tests {
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
                 t0 + 2300,
@@ -9663,6 +9668,7 @@ mod tests {
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
                 t0 + 2400,
@@ -10176,6 +10182,7 @@ mod tests {
                         annotations: Vec::new(),
                         images: Vec::new(),
                         files: Vec::new(),
+                        inline_tokens: Vec::new(),
                         version: 1,
                     },
                     t0 + 30,
@@ -10255,6 +10262,7 @@ mod tests {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&v2, t0 + 20).unwrap());
@@ -10266,6 +10274,7 @@ mod tests {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -10284,6 +10293,7 @@ mod tests {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version: 3,
         };
         assert!(db.save_draft(&empty_v3, t0 + 30).unwrap());
@@ -11538,6 +11548,7 @@ mod tests {
             annotations: vec![ann1.clone(), ann2.clone()],
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
@@ -11550,6 +11561,7 @@ mod tests {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -11994,6 +12006,7 @@ mod tests {
                 annotations: Vec::new(),
                 images: vec![att.clone()],
                 files: Vec::new(),
+                inline_tokens: Vec::new(),
                 version: 2,
             };
             assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
@@ -12005,6 +12018,7 @@ mod tests {
                 annotations: Vec::new(),
                 images: Vec::new(),
                 files: Vec::new(),
+                inline_tokens: Vec::new(),
                 version: 1,
             };
             assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -13314,6 +13328,7 @@ mod tests {
             annotations: Vec::new(),
             images: Vec::new(),
             files: vec![f1.clone(), f2.clone()],
+            inline_tokens: Vec::new(),
             version: 1,
         };
         assert!(db.save_draft(&v1, t0).unwrap());
@@ -13331,6 +13346,51 @@ mod tests {
         let cleared = DraftPayload::empty_for(Some("thr-files-1"), 2);
         assert!(db.save_draft(&cleared, t0 + 10).unwrap());
         assert!(db.load_draft(Some("thr-files-1")).unwrap().is_none());
+    }
+
+    #[test]
+    fn wo173_sqlite_draft_inline_tokens_persist_and_roundtrip() {
+        use crate::model::{DraftInlineToken, SlashSkillSource, inline_skill_token_id};
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let text = "先用 /systematic-debugging 定位，再用 /workorder 推进".to_string();
+        let s1 = text.find("/systematic-debugging").unwrap();
+        let s2 = text.find("/workorder").unwrap();
+        let tok1 = DraftInlineToken {
+            start: s1,
+            end: s1 + "/systematic-debugging".len(),
+            id: inline_skill_token_id(SlashSkillSource::UserAgents, "systematic-debugging"),
+            text: "/systematic-debugging".into(),
+            label: "/systematic-debugging".into(),
+        };
+        let tok2 = DraftInlineToken {
+            start: s2,
+            end: s2 + "/workorder".len(),
+            id: inline_skill_token_id(SlashSkillSource::Workspace, "workorder"),
+            text: "/workorder".into(),
+            label: "/workorder".into(),
+        };
+        let draft = DraftPayload {
+            draft_key: "thr-wo173".into(),
+            text,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            inline_tokens: vec![tok1, tok2],
+            version: 1,
+        };
+        assert!(db.save_draft(&draft, t0).unwrap());
+
+        let loaded = db
+            .load_draft(Some("thr-wo173"))
+            .unwrap()
+            .expect("draft with inline_tokens must load");
+        assert_eq!(loaded, draft);
+
+        let all = db.load_all_draft_payloads().unwrap();
+        assert_eq!(all.get(&Some("thr-wo173".to_string())), Some(&draft));
     }
 
     fn make_wo014_tool_item(id: &str, label: &str) -> TranscriptItem {

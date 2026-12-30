@@ -1385,6 +1385,8 @@ pub struct WorkbenchShell {
     slash_skills_scan_task: Option<Task<()>>,
     slash_agy_cache_loaded_ws: Option<String>,
     confirmed_slash_commands: BTreeMap<Option<String>, crate::composer::slash::ConfirmedSlashCommand>,
+    /// Currently hovered in-place Skill capsule inside the composer textarea (`WO-173`).
+    hovered_inline_skill: Option<crate::composer::slash::HoveredInlineSkill>,
     slash_template_modal_open: bool,
     slash_template_editing_original_name: Option<String>,
     slash_template_name_input: Entity<InputState>,
@@ -2825,6 +2827,7 @@ impl WorkbenchShell {
             slash_skills_scan_task: None,
             slash_agy_cache_loaded_ws: None,
             confirmed_slash_commands: BTreeMap::new(),
+            hovered_inline_skill: None,
             slash_template_modal_open: false,
             slash_template_editing_original_name: None,
             slash_template_name_input,

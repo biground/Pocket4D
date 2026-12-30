@@ -3653,18 +3653,37 @@ impl Render for WorkbenchShell {
         // Sync per-render unified `/` and `@` autocomplete overlay states for `render_composer_card`.
         let mention_overlay_state = self.compute_mention_overlay_state(cx);
         self.mention_menu_scroll_to_selected = false;
+        let mention_overlay_open = mention_overlay_state.open;
         if mention_overlay_state.open && !self.mention_menu_was_open {
             self.mention_menu_gen = self.mention_menu_gen.saturating_add(1);
         }
         self.mention_menu_was_open = mention_overlay_state.open;
         cx.set_global(mention_overlay_state);
         let slash_overlay_state = self.compute_slash_overlay_state(cx);
+        let slash_overlay_open = slash_overlay_state.open;
         self.slash_menu_scroll_to_selected = false;
         if slash_overlay_state.open && !self.slash_menu_was_open {
             self.slash_menu_gen = self.slash_menu_gen.saturating_add(1);
         }
         self.slash_menu_was_open = slash_overlay_state.open;
         cx.set_global(slash_overlay_state);
+        let inline_skill_hover_card = self
+            .hovered_inline_skill
+            .clone()
+            .filter(|_| {
+                !slash_overlay_open
+                    && !mention_overlay_open
+                    && self.composer_menu.is_none()
+                    && !self.palette.open
+                    && !self.slash_template_modal_open
+                    && self.scheduled_task_modal.is_none()
+                    && !self.peer_manager_open
+                    && self.annotation_popover.is_none()
+                    && !self.runtime_monitor_open
+            });
+        cx.set_global(crate::composer::slash::HoveredInlineSkillState {
+            active: inline_skill_hover_card.clone(),
+        });
         cx.set_global(crate::composer::slash::ConfirmedSlashCommandState {
             active: self.active_confirmed_slash_command().cloned(),
         });
@@ -3771,6 +3790,7 @@ impl Render for WorkbenchShell {
             && self.thread_context_menu.is_none()
             && self.workspace_quick_menu.is_none()
             && !self.header_more_menu_open;
+        let mut need_lazy_skill_scan = false;
         let transcript_selection = if let Some(thread) = active_display_thread {
             let search_highlight = self
                 .store
@@ -3811,11 +3831,30 @@ impl Render for WorkbenchShell {
                     Some((jump.item_id.as_str(), range))
                 });
             self.transcript.text_views.retain_thread_items(thread);
-            self.transcript.text_views.sync_range_highlights(
+            if self.store.active_remote_thread.is_none()
+                && self.slash_skills_scanned_key.is_none()
+                && !self.slash_skills_scan_in_flight
+                && thread.transcript.iter().any(|it| {
+                    matches!(
+                        it,
+                        workbench_core::model::TranscriptItem::UserMessage { content, .. }
+                            if content.contains('/')
+                    )
+                })
+            {
+                need_lazy_skill_scan = true;
+            }
+            let known_skill_names: std::collections::BTreeSet<String> = self
+                .slash_discovered_skills
+                .iter()
+                .map(|s| s.name.to_ascii_lowercase())
+                .collect();
+            self.transcript.text_views.sync_range_highlights_with_skills(
                 thread,
                 draft_anns,
                 self.transcript.focused_annotation_id.as_deref(),
                 search_highlight,
+                &known_skill_names,
                 &theme,
                 cx,
             );
@@ -3832,6 +3871,9 @@ impl Render for WorkbenchShell {
         } else {
             None
         };
+        if need_lazy_skill_scan {
+            self.ensure_slash_sources_loaded(cx);
+        }
         let floating_annotation_selection = transcript_selection.or_else(|| {
             if can_show_floating_annotate
                 && metrics.right_panel_visible
@@ -4750,6 +4792,19 @@ impl Render for WorkbenchShell {
                     vh,
                     window,
                     cx,
+                ))
+            })
+            // Floating inline Skill inspector card (non-focus-stealing, unclipped by composer, `WO-173`)
+            .when_some(inline_skill_hover_card, |root, hovered| {
+                let resolved = self
+                    .slash_discovered_skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
+                let ws_root = store
+                    .active_thread_workspace()
+                    .map(|w| w.path.as_str());
+                root.child(crate::composer::slash::render_inline_skill_hover_card(
+                    &theme, &hovered, resolved, ws_root, vw, vh,
                 ))
             })
             // Floating 3-action Selection Action Pill near active finalized-message selection (`WO-120A`)

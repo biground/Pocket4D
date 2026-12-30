@@ -652,6 +652,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
             })
@@ -668,6 +669,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 2,
                 },
             })
@@ -685,6 +687,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
             })
@@ -786,6 +789,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
             })
@@ -1804,6 +1808,7 @@ fn v3_11_submit_annotated_prompt_packs_escaped_harness_prompt_and_keeps_stored_m
                 annotations: vec![ann.clone()],
                 images: Vec::new(),
                 files: Vec::new(),
+                inline_tokens: Vec::new(),
                 version: 1,
             },
         })

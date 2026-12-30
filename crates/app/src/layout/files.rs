@@ -817,21 +817,30 @@ impl WorkbenchShell {
         if token.trim().is_empty() {
             return;
         }
-        let current_text = self.composer_textarea.read(cx).value().to_string();
+        let snapshot = self.composer_textarea.read(cx);
+        let current_content = snapshot.content();
+        let current_text = current_content.text().to_string();
+        let current_tokens = super::compose::extract_draft_inline_tokens(&current_content);
         let next_text = if current_text.is_empty() || current_text.ends_with(char::is_whitespace) {
             format!("{current_text}{token}")
         } else {
             format!("{current_text} {token}")
         };
         let active_key = self.store.active_composer_draft_key();
-        let payload = self
-            .store
-            .set_draft_text(active_key.as_deref(), next_text.clone());
+        let payload = self.store.set_draft_content(
+            active_key.as_deref(),
+            next_text.clone(),
+            current_tokens.clone(),
+        );
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
+        let next_content =
+            super::compose::build_input_content_from_draft(&next_text, &current_tokens);
+        self.hovered_inline_skill = None;
         self.composer_textarea.update(cx, |textarea, cx| {
-            textarea.set_value(next_text, window, cx);
+            textarea.set_value(next_content, window, cx);
+            textarea.set_selected_range(next_text.len()..next_text.len(), cx);
             textarea.focus(window, cx);
         });
         cx.notify();
