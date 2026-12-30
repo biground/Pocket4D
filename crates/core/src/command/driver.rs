@@ -959,6 +959,237 @@ impl CoreWorker {
             WorkerAsyncResult::RemoteViewStream(signal) => {
                 self.handle_remote_view_stream_signal(signal);
             }
+            WorkerAsyncResult::RemoteIndexWatch(signal) => {
+                self.handle_remote_index_watch_signal(signal);
+            }
+            WorkerAsyncResult::RemoteThreadRenamed {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.remote_views.apply_direct_update(
+                        &resp.host_id,
+                        &resp.thread_id,
+                        &crate::peer::RemoteThreadViewUpdate::ThreadTitleUpdated {
+                            title: resp.title.clone(),
+                        },
+                    );
+                    self.emit(CoreEvent::RemoteThreadRenamed {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        thread_id: resp.thread_id,
+                        title: resp.title,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_RENAME_THREAD.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端重命名会话".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteRenameThread({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadArchived {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    if self.remote_views.active_view().is_some_and(|v| {
+                        v.host_id == resp.host_id
+                            && resp
+                                .archived_thread_ids
+                                .iter()
+                                .any(|tid| tid == &v.thread_id)
+                    }) {
+                        self.close_active_remote_thread_view();
+                    }
+                    self.emit(CoreEvent::RemoteThreadArchived {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        root_thread_id: resp.root_thread_id,
+                        archived_thread_ids: resp.archived_thread_ids,
+                        archived_at_ms: resp.archived_at_ms,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_ARCHIVE_THREAD.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端归档会话".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteArchiveThread({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadUnarchived {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteThreadUnarchived {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        root_thread_id: resp.root_thread_id,
+                        restored_threads: resp.restored_threads,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_UNARCHIVE_THREAD.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端取消归档会话".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteUnarchiveThread({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadPinnedUpdated {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteThreadPinnedUpdated {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        thread_id: resp.thread_id,
+                        is_pinned: resp.is_pinned,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_SET_THREAD_PINNED.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端双向同步置顶态".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteSetThreadPinned({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadForked {
+                host_id,
+                source_thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteThreadForked {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        thread: resp.thread,
+                        fork_info: resp.fork_info,
+                        excerpt_draft_text: resp.excerpt_draft_text,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_FORK_THREAD.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端会话分叉".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteForkThread({host_id}/{source_thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteScheduledTasksLoaded { host_id, result } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteScheduledTasksLoaded {
+                        host_id: resp.host_id,
+                        tasks: resp.tasks,
+                        supported: true,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteScheduledTasksLoaded {
+                        host_id,
+                        tasks: Vec::new(),
+                        supported: false,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteScheduledTasks({host_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteScheduledTaskTriggered {
+                host_id,
+                task_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteScheduledTaskTriggered {
+                        host_id: resp.host_id,
+                        task: resp.task,
+                        run_id: resp.run_id,
+                        thread_id: resp.thread_id,
+                        status: resp.status,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_RUN_SCHEDULED_TASK.to_string(),
+                        message: "远端主机版本较旧，暂不支持触发远端定时任务".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteRunScheduledTask({host_id}/{task_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteScheduledTaskToggled {
+                host_id,
+                task_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteScheduledTaskToggled {
+                        host_id: resp.host_id,
+                        task: resp.task,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_TOGGLE_SCHEDULED_TASK.to_string(),
+                        message: "远端主机版本较旧，暂不支持启停远端定时任务".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("RemoteToggleScheduledTask({host_id}/{task_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
             WorkerAsyncResult::RemoteDelegateStartFinished {
                 local_delegation_id,
                 target_host_id,
@@ -1605,6 +1836,8 @@ pub(super) fn run_worker_loop(
         remote_views: RemoteHostViewManager::new(),
         active_remote_stream: None,
         remote_stream_gen: 0,
+        remote_index_subscriptions: HashMap::new(),
+        remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),
         peer_relay_url: initial_peer_relay_url,
         peer_relay_token: initial_peer_relay_token,
@@ -1860,6 +2093,7 @@ pub(super) fn run_worker_loop(
                 worker.flush_drafts();
                 worker.abort_active_pairing_attempts();
                 worker.stop_mcp_bridge_server();
+                worker.stop_all_remote_thread_index_subscriptions();
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
                 worker.stop_peer_server();

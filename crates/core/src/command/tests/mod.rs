@@ -15,6 +15,7 @@ mod v3_19_fork;
 mod wo162_p4dpair2;
 mod wo164_context_proposals;
 mod wo175_agy_rules_isolation;
+mod wo181_remote_parity;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

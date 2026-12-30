@@ -322,6 +322,23 @@ impl CoreWorker {
         expected_shared_workspace_id: Option<&str>,
         now: i64,
     ) -> Result<(ThreadSummary, crate::peer::AuthorizedSharedWorkspace), Box<PeerRpcControlReply>> {
+        self.authorize_peer_thread_with_archive_option(
+            grant,
+            thread_id,
+            expected_shared_workspace_id,
+            false,
+            now,
+        )
+    }
+
+    fn authorize_peer_thread_with_archive_option(
+        &self,
+        grant: &PeerPermissionGrant,
+        thread_id: &str,
+        expected_shared_workspace_id: Option<&str>,
+        allow_archived: bool,
+        now: i64,
+    ) -> Result<(ThreadSummary, crate::peer::AuthorizedSharedWorkspace), Box<PeerRpcControlReply>> {
         let tid = validate_opaque_remote_id("thread_id", thread_id).map_err(|rej| {
             Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
         })?;
@@ -354,21 +371,23 @@ impl CoreWorker {
                 )));
             }
         };
-        match self.db.get_thread_archived_at_ms(&tid) {
-            Ok(Some(_)) => {
-                return Err(Box::new(PeerRpcControlReply::err(
-                    404,
-                    "not_found",
-                    "resource not found",
-                )));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                return Err(Box::new(PeerRpcControlReply::err(
-                    500,
-                    "store_error",
-                    err.to_string(),
-                )));
+        if !allow_archived {
+            match self.db.get_thread_archived_at_ms(&tid) {
+                Ok(Some(_)) => {
+                    return Err(Box::new(PeerRpcControlReply::err(
+                        404,
+                        "not_found",
+                        "resource not found",
+                    )));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(Box::new(PeerRpcControlReply::err(
+                        500,
+                        "store_error",
+                        err.to_string(),
+                    )));
+                }
             }
         }
         let auth_ws = match self
@@ -434,6 +453,153 @@ impl CoreWorker {
             }
         }
         Ok((meta, auth_ws))
+    }
+
+    fn authorize_peer_manage_or_send(
+        &self,
+        ctx: &PeerContext,
+        now: i64,
+    ) -> Result<PeerPermissionGrant, Box<PeerRpcControlReply>> {
+        let grant = self.authorize_peer_request(ctx, &[], now)?;
+        if !grant.has_capability(PeerCapabilityKind::ChangeConfig)
+            && !grant.has_capability(PeerCapabilityKind::Send)
+        {
+            return Err(Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "caller peer grant lacks required management/send capability ('allow_change_config' or 'allow_send')",
+            )));
+        }
+        Ok(grant)
+    }
+
+    fn authorize_peer_scheduled_task(
+        &self,
+        grant: &PeerPermissionGrant,
+        task_id: &str,
+        expected_shared_workspace_id: Option<&str>,
+    ) -> Result<
+        (
+            crate::schedule::ScheduledTaskRecord,
+            crate::peer::AuthorizedSharedWorkspace,
+        ),
+        Box<PeerRpcControlReply>,
+    > {
+        let valid_tid = validate_opaque_remote_id("task_id", task_id).map_err(|rej| {
+            Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+        })?;
+        let valid_expected = if let Some(expected) = expected_shared_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(
+                validate_opaque_remote_id("shared_workspace_id", expected).map_err(|rej| {
+                    Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+                })?,
+            )
+        } else {
+            None
+        };
+        let task = match self.db.get_scheduled_task(&valid_tid) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "not_found",
+                    "resource not found",
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        let auth_ws = match self
+            .db
+            .resolve_authorized_shared_workspace_for_project(&task.workspace_id)
+        {
+            Ok(Some(ws)) => ws,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "not_found",
+                    "resource not found",
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        if let Some(ref expected) = valid_expected
+            && &auth_ws.shared_workspace_id != expected
+        {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
+        }
+        if !grant.allows_workspace(&auth_ws.shared_workspace_id)
+            || !grant.allowed_harnesses.contains(&task.harness)
+        {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
+        }
+        if let Some(ref model_id) = task
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !grant.allows_harness_and_model(task.harness, Some(model_id))
+        {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
+        }
+        Ok((task, auth_ws))
+    }
+
+    fn build_remote_scheduled_task_summary(
+        &self,
+        host_id: &str,
+        ws: &crate::peer::AuthorizedSharedWorkspace,
+        task: &crate::schedule::ScheduledTaskRecord,
+    ) -> RemoteScheduledTaskSummary {
+        RemoteScheduledTaskSummary {
+            host_id: host_id.to_string(),
+            task_id: task.id.clone(),
+            shared_workspace_id: ws.shared_workspace_id.clone(),
+            workspace_name: ws.project_name.clone(),
+            name: task.name.clone(),
+            prompt: task.prompt.clone(),
+            harness: task.harness,
+            model_id: task.model_id.clone(),
+            thinking_level: task.thinking_level,
+            spec: task.spec.clone(),
+            enabled: task.enabled,
+            next_run_at_ms: task.next_run_at_ms,
+            last_run_id: task.last_run_id.clone(),
+            last_thread_id: task.last_thread_id.clone(),
+            last_run_status: task.last_run_status,
+            last_run_at_ms: task.last_run_at_ms,
+            last_finished_at_ms: task.last_finished_at_ms,
+            last_error: task.last_error.clone(),
+            last_result_summary: task.last_result_summary.clone(),
+            consecutive_failures: task.consecutive_failures,
+            updated_at_ms: task.updated_at_ms,
+        }
     }
 
     fn delegation_visible_to_grant(
@@ -2897,6 +3063,439 @@ impl CoreWorker {
                     .unwrap_or_else(|_| serde_json::json!({})),
                 )
             }
+            METHOD_RENAME_THREAD => {
+                let grant = match self.authorize_peer_manage_or_send(ctx, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteRenameThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.db.rename_thread(&meta.id, &req.title, now) {
+                    Ok(Some(final_title)) => {
+                        if meta.harness == HarnessKind::Codex {
+                            let _ = self.best_effort_codex_rename_thread(
+                                &meta.id,
+                                meta.native_session_id.as_deref(),
+                                &final_title,
+                            );
+                        }
+                        self.emit(CoreEvent::ThreadTitleUpdated {
+                            thread_id: meta.id.clone(),
+                            title: final_title.clone(),
+                        });
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteRenameThreadResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: ws.shared_workspace_id,
+                                thread_id: meta.id,
+                                title: final_title,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Ok(None) => PeerRpcControlReply::err(404, "not_found", "resource not found"),
+                    Err(StoreError::InvalidInput(msg)) => {
+                        PeerRpcControlReply::err(400, "invalid_payload", msg)
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_ARCHIVE_THREAD => {
+                let grant = match self.authorize_peer_manage_or_send(ctx, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteArchiveThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.execute_archive_thread_cascade(&meta.id, now) {
+                    Ok(ev) => {
+                        let archived_ids = match &ev {
+                            CoreEvent::ThreadArchived {
+                                archived_thread_ids,
+                                ..
+                            } => archived_thread_ids.clone(),
+                            _ => vec![meta.id.clone()],
+                        };
+                        self.emit(ev);
+                        let visible_archived_ids: Vec<String> = archived_ids
+                            .into_iter()
+                            .filter(|tid| {
+                                tid == &meta.id
+                                    || self
+                                        .authorize_peer_thread_with_archive_option(
+                                            &grant,
+                                            tid,
+                                            None,
+                                            true,
+                                            now,
+                                        )
+                                        .is_ok()
+                            })
+                            .collect();
+                        let archived_at_ms = self
+                            .db
+                            .get_thread_archived_at_ms(&meta.id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(now);
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteArchiveThreadResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: ws.shared_workspace_id,
+                                root_thread_id: meta.id,
+                                archived_thread_ids: visible_archived_ids,
+                                archived_at_ms,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "archive_failed", err),
+                }
+            }
+            METHOD_UNARCHIVE_THREAD => {
+                let grant = match self.authorize_peer_manage_or_send(ctx, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteUnarchiveThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_peer_thread_with_archive_option(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    true,
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.execute_unarchive_thread(&meta.id, req.include_descendants, now) {
+                    Ok(ev) => {
+                        let restored_local = match &ev {
+                            CoreEvent::ThreadUnarchived {
+                                restored_threads, ..
+                            } => restored_threads.clone(),
+                            _ => Vec::new(),
+                        };
+                        self.emit(ev);
+                        let mut restored_summaries = Vec::with_capacity(restored_local.len());
+                        for restored in &restored_local {
+                            if let Ok((restored_meta, restored_ws)) =
+                                self.authorize_peer_thread(&grant, &restored.id, None, now)
+                                && let Ok(dto) = self.db.build_safe_remote_thread_summary(
+                                    &local_host_id,
+                                    &grant,
+                                    &restored_ws.shared_workspace_id,
+                                    &restored_meta,
+                                )
+                            {
+                                restored_summaries.push(dto);
+                            }
+                        }
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteUnarchiveThreadResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: ws.shared_workspace_id,
+                                root_thread_id: meta.id,
+                                restored_threads: restored_summaries,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "unarchive_failed", err),
+                }
+            }
+            METHOD_SET_THREAD_PINNED => {
+                let grant = match self.authorize_peer_manage_or_send(ctx, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteSetThreadPinnedParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.db.set_thread_pinned(&meta.id, req.pinned, now) {
+                    Ok(is_pinned) => {
+                        self.emit(CoreEvent::ThreadPinnedUpdated {
+                            thread_id: meta.id.clone(),
+                            is_pinned,
+                        });
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteSetThreadPinnedResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: ws.shared_workspace_id,
+                                thread_id: meta.id,
+                                is_pinned,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_FORK_THREAD => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::CreateThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteForkThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.source_thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.handle_fork_thread(
+                    meta.id.clone(),
+                    req.fork_from_item_seq,
+                    req.fork_from_item_id,
+                    None,
+                    now,
+                ) {
+                    Ok(Some(ev)) => {
+                        let (new_thread, fork_info, excerpt_draft_text) = match &ev {
+                            CoreEvent::ThreadForked {
+                                thread,
+                                fork_info,
+                                excerpt_draft_text,
+                                ..
+                            } => (thread.clone(), fork_info.clone(), excerpt_draft_text.clone()),
+                            _ => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "internal_error",
+                                    "unexpected event returned by fork_thread",
+                                );
+                            }
+                        };
+                        self.emit(ev);
+                        let summary = match self.db.build_safe_remote_thread_summary(
+                            &local_host_id,
+                            &grant,
+                            &ws.shared_workspace_id,
+                            &new_thread,
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        };
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteForkThreadResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: ws.shared_workspace_id,
+                                thread: summary,
+                                fork_info,
+                                excerpt_draft_text,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Ok(None) => PeerRpcControlReply::err(
+                        500,
+                        "fork_failed",
+                        "fork_thread produced no forked thread",
+                    ),
+                    Err(err) => PeerRpcControlReply::err(400, "fork_failed", err),
+                }
+            }
+            METHOD_LIST_SCHEDULED_TASKS => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteListScheduledTasksParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let filter_sw = if let Some(ref sw_id) = req.shared_workspace_id
+                    && !sw_id.trim().is_empty()
+                {
+                    match self.authorize_peer_workspace(&grant, sw_id) {
+                        Ok(ws) => Some(ws.shared_workspace_id),
+                        Err(reply) => return *reply,
+                    }
+                } else {
+                    None
+                };
+                match self.db.list_scheduled_tasks() {
+                    Ok(all_tasks) => {
+                        let mut tasks = Vec::new();
+                        for task in &all_tasks {
+                            let Ok(Some(ws)) = self
+                                .db
+                                .resolve_authorized_shared_workspace_for_project(&task.workspace_id)
+                            else {
+                                continue;
+                            };
+                            if !grant.allows_workspace(&ws.shared_workspace_id) {
+                                continue;
+                            }
+                            if let Some(ref only_sw) = filter_sw
+                                && &ws.shared_workspace_id != only_sw
+                            {
+                                continue;
+                            }
+                            if !grant.allowed_harnesses.contains(&task.harness) {
+                                continue;
+                            }
+                            if let Some(ref model_id) = task
+                                .model_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && !grant.allows_harness_and_model(task.harness, Some(model_id))
+                            {
+                                continue;
+                            }
+                            tasks.push(self.build_remote_scheduled_task_summary(
+                                &local_host_id,
+                                &ws,
+                                task,
+                            ));
+                        }
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteListScheduledTasksResponse {
+                                host_id: local_host_id,
+                                tasks,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_RUN_SCHEDULED_TASK => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::CreateThread, PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteRunScheduledTaskParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (task, ws) = match self.authorize_peer_scheduled_task(
+                    &grant,
+                    &req.task_id,
+                    req.shared_workspace_id.as_deref(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.trigger_scheduled_task(&task.id, "peer_manual", None, true, now) {
+                    Ok(run) => {
+                        let latest_task = self
+                            .db
+                            .get_scheduled_task(&task.id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(task);
+                        let summary =
+                            self.build_remote_scheduled_task_summary(&local_host_id, &ws, &latest_task);
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteRunScheduledTaskResponse {
+                                host_id: local_host_id,
+                                task: summary,
+                                run_id: run.run_id,
+                                thread_id: run.thread_id,
+                                status: run.status,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(400, "schedule_run_failed", err),
+                }
+            }
+            METHOD_TOGGLE_SCHEDULED_TASK => {
+                let grant = match self.authorize_peer_manage_or_send(ctx, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteToggleScheduledTaskParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (task, ws) = match self.authorize_peer_scheduled_task(
+                    &grant,
+                    &req.task_id,
+                    req.shared_workspace_id.as_deref(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.handle_set_scheduled_task_enabled(&task.id, req.enabled, now) {
+                    Ok(updated_task) => {
+                        let summary = self.build_remote_scheduled_task_summary(
+                            &local_host_id,
+                            &ws,
+                            &updated_task,
+                        );
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteToggleScheduledTaskResponse {
+                                host_id: local_host_id,
+                                task: summary,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(400, "schedule_toggle_failed", err),
+                }
+            }
             other => PeerRpcControlReply::err(
                 404,
                 "unknown_method",
@@ -3972,10 +4571,11 @@ impl CoreWorker {
                 }
 
                 self.emit(CoreEvent::PeerHostStatusUpdated {
-                    host_id,
+                    host_id: host_id.clone(),
                     status: PeerConnectionStatus::Online,
                     last_error: None,
                 });
+                self.ensure_remote_thread_index_subscription(&host_id);
             }
             Err(err) => {
                 self.emit(CoreEvent::PeerHostStatusUpdated {

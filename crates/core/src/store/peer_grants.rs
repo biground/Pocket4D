@@ -1223,7 +1223,24 @@ impl WorkbenchDb {
         grant: &PeerPermissionGrant,
     ) -> Result<(Vec<String>, String), StoreError> {
         let mut hasher = Sha256Context::new(&SHA256);
-        hasher.update(b"sb-thread-index-digest-v2\0");
+        hasher.update(b"sb-thread-index-digest-v3\0");
+
+        // Hash authorized enabled shared workspaces FIRST so creating/enabling/disabling even an
+        // empty (0-thread) authorized workspace deterministically changes the visible digest and
+        // pushes `ThreadIndexInvalidated`, while keeping unauthorized workspaces 100% invisible (`WO-181`).
+        let mut authorized_workspaces: Vec<(String, String)> = self
+            .list_authorized_shared_workspaces()?
+            .into_iter()
+            .filter(|ws| grant.allows_workspace(&ws.shared_workspace_id))
+            .map(|ws| (ws.shared_workspace_id, ws.project_name))
+            .collect();
+        authorized_workspaces.sort_by(|a, b| a.0.cmp(&b.0));
+        for (sw_id, name) in &authorized_workspaces {
+            let ws_rec = format!("ws\x1f{sw_id}\x1f{name}\x1e");
+            hasher.update(&(ws_rec.len() as u64).to_le_bytes());
+            hasher.update(ws_rec.as_bytes());
+        }
+
         let graph = self.build_authorized_thread_graph(grant, None)?;
         if graph.nodes.is_empty() {
             return Ok((Vec::new(), encode_lower_hex(hasher.finish().as_ref())));
@@ -1253,7 +1270,7 @@ impl WorkbenchDb {
                 ThreadNodeCategory::Unclassified => "unclassified",
             };
             let record = format!(
-                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}:{}:{}:{}:{}\x1f{}\x1e",
+                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}:{}:{}:{}:{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
                 node.id,
                 node.shared_workspace_id,
                 node.harness.code(),
@@ -1275,6 +1292,12 @@ impl WorkbenchDb {
                 rollup.attention_child_count,
                 auto_runs,
                 node.clean_automation_id.as_deref().unwrap_or(""),
+                node.is_pinned,
+                node.scheduled_task_id.as_deref().unwrap_or(""),
+                node.scheduled_task_name.as_deref().unwrap_or(""),
+                node.archived_at_ms
+                    .map(|ts| ts.to_string())
+                    .unwrap_or_default(),
             );
             hasher.update(&(record.len() as u64).to_le_bytes());
             hasher.update(record.as_bytes());
@@ -1380,6 +1403,14 @@ impl WorkbenchDb {
             summary.delegation_request_id = None;
             summary.delegation_phase = None;
         }
+
+        // 3. Populate host parity metadata (`is_pinned`, `scheduled_task_*`, `archived_at_ms`, `WO-181`).
+        summary.is_pinned = self.is_thread_pinned(&meta.id)?;
+        if let Some((task_id, task_name)) = self.resolve_thread_scheduled_task_info(&meta.id)? {
+            summary.scheduled_task_id = Some(task_id);
+            summary.scheduled_task_name = Some(task_name);
+        }
+        summary.archived_at_ms = self.get_thread_archived_at_ms(&meta.id)?;
 
         Ok(summary)
     }
@@ -2262,6 +2293,8 @@ impl WorkbenchDb {
         {
             return Ok(AuthorizedThreadGraph::empty());
         }
+        let pinned_ids = self.list_pinned_thread_ids()?;
+        let scheduled_task_map = self.load_thread_scheduled_task_map()?;
         let mut stmt = self.conn.prepare(
             "SELECT
                 t.id,
@@ -2316,7 +2349,8 @@ impl WorkbenchDb {
                         OR dr.id = t.delegation_request_id
                         OR dr.request_id = t.delegation_request_id)
                  ORDER BY dr.updated_at_ms DESC
-                 LIMIT 1)
+                 LIMIT 1),
+                t.archived_at_ms
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
              INNER JOIN projects p ON p.id = t.project_id
@@ -2357,6 +2391,7 @@ impl WorkbenchDb {
                 row.get::<_, Option<String>>(16)?,
                 row.get::<_, Option<String>>(17)?,
                 row.get::<_, Option<String>>(18)?,
+                row.get::<_, Option<i64>>(19)?,
             ))
         })?;
 
@@ -2382,6 +2417,7 @@ impl WorkbenchDb {
                 local_dr_id,
                 local_dr_phase_code,
                 local_dr_harness_code,
+                archived_at_ms,
             ) = row?;
 
             let Some(harness) = HarnessKind::from_code(&harness_code) else {
@@ -2458,6 +2494,12 @@ impl WorkbenchDb {
                 || !pending_refs.is_empty()
                 || pending_count > 0;
 
+            let is_pinned = pinned_ids.contains(&id);
+            let (scheduled_task_id, scheduled_task_name) = scheduled_task_map
+                .get(&id)
+                .map(|(tid, tname)| (Some(tid.clone()), Some(tname.clone())))
+                .unwrap_or((None, None));
+
             nodes.push(AuthorizedThreadNode {
                 id,
                 shared_workspace_id,
@@ -2478,6 +2520,10 @@ impl WorkbenchDb {
                 is_running,
                 is_attention,
                 pending_refs,
+                is_pinned,
+                scheduled_task_id,
+                scheduled_task_name,
+                archived_at_ms,
             });
         }
 
@@ -2634,6 +2680,10 @@ struct AuthorizedThreadNode {
     is_running: bool,
     is_attention: bool,
     pending_refs: Vec<PendingInteractionRef>,
+    is_pinned: bool,
+    scheduled_task_id: Option<String>,
+    scheduled_task_name: Option<String>,
+    archived_at_ms: Option<i64>,
 }
 
 struct AuthorizedThreadGraph {
@@ -2858,6 +2908,11 @@ fn build_safe_remote_summary(
     // Hide unverified or non-local delegation metadata (`P1-02`).
     summary.delegation_request_id = node.verified_delegation_id.clone();
     summary.delegation_phase = node.verified_delegation_phase;
+    // Host parity metadata (`WO-181`).
+    summary.is_pinned = node.is_pinned;
+    summary.scheduled_task_id = node.scheduled_task_id.clone();
+    summary.scheduled_task_name = node.scheduled_task_name.clone();
+    summary.archived_at_ms = node.archived_at_ms;
     summary
 }
 

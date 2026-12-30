@@ -3393,6 +3393,63 @@ impl WorkbenchShell {
                 }
                 true
             }
+            CoreEvent::ThreadPinnedUpdated { .. } => false,
+            CoreEvent::RemoteThreadRenamed {
+                host_id,
+                thread_id,
+                title,
+                ..
+            } => {
+                self.store
+                    .apply_remote_thread_renamed(&host_id, &thread_id, &title);
+                true
+            }
+            CoreEvent::RemoteThreadArchived {
+                host_id,
+                archived_thread_ids,
+                ..
+            } => {
+                self.store
+                    .apply_remote_thread_archived(&host_id, &archived_thread_ids);
+                true
+            }
+            CoreEvent::RemoteThreadUnarchived {
+                host_id,
+                restored_threads,
+                ..
+            } => {
+                self.store
+                    .apply_remote_thread_unarchived(&host_id, restored_threads);
+                true
+            }
+            CoreEvent::RemoteThreadPinnedUpdated {
+                host_id,
+                thread_id,
+                is_pinned,
+                ..
+            } => {
+                self.store
+                    .apply_remote_thread_pinned_updated(&host_id, &thread_id, is_pinned);
+                true
+            }
+            CoreEvent::RemoteThreadForked {
+                host_id, thread, ..
+            } => {
+                self.store.apply_remote_thread_forked(&host_id, thread);
+                true
+            }
+            CoreEvent::RemoteScheduledTasksLoaded { host_id, tasks, .. } => {
+                self.store
+                    .apply_remote_scheduled_tasks_loaded(&host_id, tasks);
+                true
+            }
+            CoreEvent::RemoteScheduledTaskTriggered { host_id, task, .. }
+            | CoreEvent::RemoteScheduledTaskToggled { host_id, task } => {
+                self.store
+                    .apply_remote_scheduled_task_updated(&host_id, task);
+                true
+            }
+            CoreEvent::RemoteRpcUnsupported { .. } => false,
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
             | CoreEvent::ShutdownComplete => false,

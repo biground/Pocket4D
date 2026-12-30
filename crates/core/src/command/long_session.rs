@@ -1705,6 +1705,8 @@ mod tests {
             remote_views: RemoteHostViewManager::new(),
             active_remote_stream: None,
             remote_stream_gen: 0,
+            remote_index_subscriptions: HashMap::new(),
+            remote_index_sub_gen: 0,
             remote_watch_subscribers: HashMap::new(),
             peer_relay_url: None,
             peer_relay_token: None,

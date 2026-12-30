@@ -27,8 +27,8 @@ use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::peer::{
     HostIdentitySummary, PairedPeerRecord, RemoteCapabilitiesResponse, RemoteChangeSummary,
     RemoteHostThreadsPage, RemotePendingInteraction, RemoteResyncReason,
-    RemoteSharedWorkspaceInfo, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
-    is_tailnet_ip,
+    RemoteScheduledTaskSummary, RemoteSharedWorkspaceInfo, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SharedWorkspaceRecord, is_tailnet_ip,
 };
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
@@ -2391,11 +2391,16 @@ pub struct RemoteHostSidebarState {
     pub shared_workspaces: Vec<RemoteSharedWorkspaceInfo>,
     /// Synced pending approvals/questions on this remote host (`V3-06`).
     pub pending_interactions: Vec<RemotePendingInteraction>,
+    /// Cached authorized scheduled tasks synced from `list_scheduled_tasks` (`WO-181`).
+    pub scheduled_tasks: Vec<RemoteScheduledTaskSummary>,
     pub search: String,
     pub next_cursor: Option<String>,
     pub has_more: bool,
     pub has_appended_pages: bool,
 }
+
+/// Alias for [`RemoteHostSidebarState`] (`WO-181`).
+pub type RemoteHostState = RemoteHostSidebarState;
 
 /// Currently opened remote thread view rendered in the center conversation sheet (`M6-06`).
 ///
@@ -6366,6 +6371,10 @@ impl WorkbenchStore {
             view.summary.parent_thread_id = fresh.parent_thread_id.clone();
             view.summary.delegation_request_id = fresh.delegation_request_id.clone();
             view.summary.delegation_phase = fresh.delegation_phase;
+            view.summary.is_pinned = fresh.is_pinned;
+            view.summary.scheduled_task_id = fresh.scheduled_task_id.clone();
+            view.summary.scheduled_task_name = fresh.scheduled_task_name.clone();
+            view.summary.archived_at_ms = fresh.archived_at_ms;
             view.thread.title = fresh.title.clone();
             view.thread.state = fresh.state.clone();
             view.thread.updated_label = fresh.updated_label.clone();
@@ -6373,6 +6382,143 @@ impl WorkbenchStore {
             view.thread.parent_thread_id = fresh.parent_thread_id.clone();
             view.thread.delegation_request_id = fresh.delegation_request_id.clone();
             view.thread.delegation_phase = fresh.delegation_phase;
+        }
+    }
+
+    /// Updates cached authorized scheduled tasks for `host_id` (`WO-181`).
+    pub fn apply_remote_scheduled_tasks_loaded(
+        &mut self,
+        host_id: &str,
+        tasks: Vec<RemoteScheduledTaskSummary>,
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        entry.scheduled_tasks = tasks;
+    }
+
+    /// Upserts a single refreshed remote scheduled task into `host_id`'s cached list (`WO-181`).
+    pub fn apply_remote_scheduled_task_updated(
+        &mut self,
+        host_id: &str,
+        task: RemoteScheduledTaskSummary,
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        if let Some(existing) = entry
+            .scheduled_tasks
+            .iter_mut()
+            .find(|t| t.task_id == task.task_id)
+        {
+            *existing = task;
+        } else {
+            entry.scheduled_tasks.push(task);
+        }
+    }
+
+    /// Applies a confirmed remote rename onto cached sidebar summaries and active view (`WO-181`).
+    pub fn apply_remote_thread_renamed(&mut self, host_id: &str, thread_id: &str, title: &str) {
+        if let Some(entry) = self.remote_host_states.get_mut(host_id)
+            && let Some(t) = entry.threads.iter_mut().find(|t| t.thread_id == thread_id)
+        {
+            t.title = title.to_string();
+        }
+        if let Some(cached) = self
+            .pinned_remote_thread_cache
+            .get_mut(&(host_id.to_string(), thread_id.to_string()))
+        {
+            cached.title = title.to_string();
+        }
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.host_id == host_id
+            && view.summary.thread_id == thread_id
+        {
+            view.summary.title = title.to_string();
+            view.thread.title = title.to_string();
+        }
+    }
+
+    /// Removes archived remote threads from `host_id`'s active sidebar cache (`WO-181`).
+    pub fn apply_remote_thread_archived(&mut self, host_id: &str, archived_thread_ids: &[String]) {
+        let archived_set: BTreeSet<&str> = archived_thread_ids.iter().map(String::as_str).collect();
+        if let Some(entry) = self.remote_host_states.get_mut(host_id) {
+            entry
+                .threads
+                .retain(|t| !archived_set.contains(t.thread_id.as_str()));
+            entry
+                .pending_interactions
+                .retain(|p| !archived_set.contains(p.thread_id.as_str()));
+        }
+        self.pinned_remote_thread_cache
+            .retain(|(h, tid), _| h != host_id || !archived_set.contains(tid.as_str()));
+    }
+
+    /// Merges restored remote thread summaries into `host_id`'s active sidebar cache (`WO-181`).
+    pub fn apply_remote_thread_unarchived(
+        &mut self,
+        host_id: &str,
+        restored_threads: Vec<RemoteThreadSummary>,
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        for restored in restored_threads {
+            if let Some(existing) = entry
+                .threads
+                .iter_mut()
+                .find(|t| t.thread_id == restored.thread_id)
+            {
+                *existing = restored;
+            } else {
+                entry.threads.insert(0, restored);
+            }
+        }
+    }
+
+    /// Applies confirmed pinned state onto cached remote thread summary & active view (`WO-181`).
+    pub fn apply_remote_thread_pinned_updated(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        is_pinned: bool,
+    ) {
+        if let Some(entry) = self.remote_host_states.get_mut(host_id)
+            && let Some(t) = entry.threads.iter_mut().find(|t| t.thread_id == thread_id)
+        {
+            t.is_pinned = is_pinned;
+        }
+        if let Some(cached) = self
+            .pinned_remote_thread_cache
+            .get_mut(&(host_id.to_string(), thread_id.to_string()))
+        {
+            cached.is_pinned = is_pinned;
+        }
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.host_id == host_id
+            && view.summary.thread_id == thread_id
+        {
+            view.summary.is_pinned = is_pinned;
+        }
+    }
+
+    /// Inserts a newly forked remote thread summary at the top of `host_id`'s sidebar cache (`WO-181`).
+    pub fn apply_remote_thread_forked(&mut self, host_id: &str, thread: RemoteThreadSummary) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        if let Some(existing) = entry
+            .threads
+            .iter_mut()
+            .find(|t| t.thread_id == thread.thread_id)
+        {
+            *existing = thread;
+        } else {
+            entry.threads.insert(0, thread);
         }
     }
 
@@ -11601,6 +11747,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let rt2 = RemoteThreadSummary {
             thread_id: "rthr-2".into(),
@@ -11714,6 +11864,10 @@ mod tests {
             delegation_request_id: Some("dlg-1".into()),
             delegation_phase: Some(DelegationPhase::Accepted),
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         store.apply_remote_thread_opened(
             "wb-lab".into(),
@@ -11845,6 +11999,10 @@ mod tests {
             delegation_request_id: None,
             delegation_phase: None,
             pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
         };
         let r4 = make_remote("r-4", "最新会话 #4", 4_000);
         let r3 = make_remote("r-3", "较新会话 #3", 3_000);

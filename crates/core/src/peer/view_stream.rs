@@ -128,6 +128,7 @@ pub fn matches_remote_thread_index_filter(
         | CoreEvent::ThreadStateUpdated { .. }
         | CoreEvent::ThreadTitleUpdated { .. }
         | CoreEvent::ThreadConfigUpdated { .. }
+        | CoreEvent::ThreadPinnedUpdated { .. }
         | CoreEvent::InteractionRequested { .. }
         | CoreEvent::InteractionResolved { .. }
         | CoreEvent::ThreadForked { .. }
@@ -143,7 +144,9 @@ pub fn matches_remote_thread_index_filter(
             ..
         }
         | CoreEvent::PairedPeerRemoved { host_id, .. } => host_id == caller_host_id,
-        CoreEvent::SharedWorkspaceUpdated { .. } | CoreEvent::WorkspaceRemoved { .. } => true,
+        CoreEvent::WorkspaceOpened { .. }
+        | CoreEvent::SharedWorkspaceUpdated { .. }
+        | CoreEvent::WorkspaceRemoved { .. } => true,
         _ => false,
     }
 }
@@ -183,7 +186,8 @@ pub fn classify_thread_index_event(
         {
             ThreadIndexEventImpact::GrantChanged
         }
-        CoreEvent::SharedWorkspaceUpdated { .. }
+        CoreEvent::WorkspaceOpened { .. }
+        | CoreEvent::SharedWorkspaceUpdated { .. }
         | CoreEvent::WorkspaceRemoved { .. }
         | CoreEvent::LocalSessionsImported(_)
         | CoreEvent::ArchivedThreadsPurged { .. } => ThreadIndexEventImpact::FullRefresh,
@@ -199,7 +203,8 @@ pub fn classify_thread_index_event(
         }
         CoreEvent::ThreadStateUpdated { thread_id, .. }
         | CoreEvent::ThreadTitleUpdated { thread_id, .. }
-        | CoreEvent::ThreadConfigUpdated { thread_id, .. } => {
+        | CoreEvent::ThreadConfigUpdated { thread_id, .. }
+        | CoreEvent::ThreadPinnedUpdated { thread_id, .. } => {
             ThreadIndexEventImpact::Threads(vec![thread_id.clone()])
         }
         CoreEvent::ThreadArchived {
