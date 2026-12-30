@@ -5812,8 +5812,9 @@ mod tests {
         }
 
         // 4. Both bottom popover and workspace settings expose visible「编辑」buttons with zero legacy wording.
-        let usage_prod = include_str!("usage_bar.rs")
-            .split("#[cfg(test)]")
+        let usage_raw = include_str!("usage_bar.rs").replace("\r\n", "\n");
+        let usage_prod = usage_raw
+            .split("#[cfg(test)]\nmod ")
             .next()
             .expect("usage_bar prod");
         assert!(usage_prod.contains("btn-edit-fact-"));
@@ -5821,8 +5822,9 @@ mod tests {
         assert!(usage_prod.contains("固定事实与本轮上下文"));
         assert!(!usage_prod.contains(forbidden_legacy));
 
-        let workspaces_prod = include_str!("../settings/pages/workspaces.rs")
-            .split("#[cfg(test)]")
+        let workspaces_raw = include_str!("../settings/pages/workspaces.rs").replace("\r\n", "\n");
+        let workspaces_prod = workspaces_raw
+            .split("#[cfg(test)]\nmod ")
             .next()
             .expect("workspaces prod");
         assert!(workspaces_prod.contains("settings-ws-fact-btn-edit-"));

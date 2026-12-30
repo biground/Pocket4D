@@ -5786,8 +5786,9 @@ mod tests {
         // 5. Floating selection pill carries「固定事实」(with IconName::Pin) alongside「批注」,
         //    and the old message-bottom pin button is removed from `thread/mod.rs`.
         let forbidden_legacy = concat!("必", "留");
-        let ann_prod = include_str!("annotations.rs")
-            .split("#[cfg(test)]")
+        let ann_raw = include_str!("annotations.rs").replace("\r\n", "\n");
+        let ann_prod = ann_raw
+            .split("#[cfg(test)]\nmod ")
             .next()
             .expect("annotations prod");
         assert!(ann_prod.contains("btn-selection-annotate"));
@@ -5797,16 +5798,18 @@ mod tests {
         assert!(ann_prod.contains("this.pin_selection_as_fact("));
         assert!(!ann_prod.contains(forbidden_legacy));
 
-        let thread_prod = include_str!("mod.rs")
-            .split("#[cfg(test)]")
+        let thread_raw = include_str!("mod.rs").replace("\r\n", "\n");
+        let thread_prod = thread_raw
+            .split("#[cfg(test)]\nmod ")
             .next()
             .expect("thread/mod.rs prod");
         assert!(!thread_prod.contains("render_message_pin_fact_button"));
         assert!(!thread_prod.contains("btn-pin-fact-msg-"));
         assert!(!thread_prod.contains(forbidden_legacy));
 
-        let compose_prod = include_str!("../layout/compose.rs")
-            .split("#[cfg(test)]")
+        let compose_raw = include_str!("../layout/compose.rs").replace("\r\n", "\n");
+        let compose_prod = compose_raw
+            .split("#[cfg(test)]\nmod ")
             .next()
             .expect("layout/compose.rs prod");
         assert!(compose_prod.contains("已添加为本会话固定事实（待下一轮同步）"));
