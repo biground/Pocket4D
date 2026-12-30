@@ -1,6 +1,6 @@
-//! Right-edge Scheme C live "same-height scrub-peek" Prompt Rail (`WO-174`), with invisible right
-//! 1/3 viewport width forgiving exit, click-to-lock + `↩ 原处` return bookmark, `Esc` cancel, and
-//! smart multi-modal prompt fallback summaries (never emitting `（无文本提问）`).
+//! Right-edge Scheme C live "same-height scrub-peek" Prompt Rail (`WO-174` / `WO-178`), with
+//! invisible fixed-200 DIP forgiving exit, click-to-lock + `↩ 原处` return bookmark, `Esc` cancel,
+//! and smart multi-modal prompt fallback summaries (never emitting `（无文本提问）`).
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ListState,
     MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Rgba, ScrollEvent,
@@ -29,8 +29,9 @@ const RAIL_RIGHT_EDGE: f32 = 10.;
 pub const SCRUB_RAIL_WIDTH: f32 = 38.0;
 /// Top/bottom inset (DIP) of the Scheme C scrub rail inside the transcript viewport.
 pub const SCRUB_RAIL_VERTICAL_INSET: f32 = 8.0;
-/// Invisible forgiving keep-alive zone width ratio (rightmost 1/3 of transcript viewport width).
-pub const SCRUB_FORGIVING_WIDTH_RATIO: f32 = 1.0 / 3.0;
+/// Fixed invisible forgiving keep-alive zone width (DIP) along the right edge of the transcript
+/// viewport (`WO-178`). Naturally clamped to the viewport width when narrower than `200.0` DIP.
+pub const SCRUB_FORGIVING_WIDTH_PX: f32 = 200.0;
 /// Tiny vertical hysteresis (DIP) preventing accidental band flicker during horizontal drift.
 pub const SCRUB_BAND_HYSTERESIS_PX: f32 = 2.5;
 /// Gentle dimming opacity applied to non-target turns while scrubbing (`WO-174`).
@@ -179,11 +180,24 @@ pub fn is_in_scrub_rail_entry_zone(
     pointer_x >= entry_left && pointer_x <= vp.right()
 }
 
-/// Returns `true` if `pointer` stays inside the invisible forgiving keep-alive zone (`WO-174`):
-/// horizontally within the rightmost 1/3 width of the transcript viewport (`[right - width/3, right]`)
-/// and vertically within `[top, bottom]`.
+/// Resolves the effective invisible forgiving keep-alive zone width (DIP) for a given transcript
+/// viewport width (`WO-178`): fixed [`SCRUB_FORGIVING_WIDTH_PX`] (`200.0` DIP), naturally clamped
+/// to `viewport_width` when narrower than `200.0` DIP.
 ///
-/// Moving left past the 1/3 threshold, or leaving the top/bottom/right edges of the transcript
+/// Shared by both [`is_in_scrub_forgiving_zone`] and the invisible click/wheel catcher so exit
+/// hit-testing and click capture never diverge.
+pub fn scrub_forgiving_zone_width(viewport_width: f32) -> f32 {
+    if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        return 0.0;
+    }
+    viewport_width.min(SCRUB_FORGIVING_WIDTH_PX)
+}
+
+/// Returns `true` if `pointer` stays inside the invisible forgiving keep-alive zone (`WO-178`):
+/// horizontally within the rightmost [`SCRUB_FORGIVING_WIDTH_PX`] (`200.0` DIP, naturally clamped
+/// to `vp.width` when narrower) of the transcript viewport and vertically within `[top, bottom]`.
+///
+/// Moving left past the 200 DIP threshold, or leaving the top/bottom/right edges of the transcript
 /// viewport, returns `false` so Scrub-Peek exits and restores the pre-scrub scroll position.
 pub fn is_in_scrub_forgiving_zone(vp: ViewportRect, pointer_x: f32, pointer_y: f32) -> bool {
     if !vp.is_valid() || !pointer_x.is_finite() || !pointer_y.is_finite() {
@@ -192,7 +206,12 @@ pub fn is_in_scrub_forgiving_zone(vp: ViewportRect, pointer_x: f32, pointer_y: f
     if pointer_y < vp.top || pointer_y > vp.bottom() {
         return false;
     }
-    let keep_left = vp.right() - vp.width * SCRUB_FORGIVING_WIDTH_RATIO;
+    let forgiving_w = scrub_forgiving_zone_width(vp.width);
+    let keep_left = if vp.width <= SCRUB_FORGIVING_WIDTH_PX {
+        vp.left
+    } else {
+        (vp.right() - forgiving_w).max(vp.left)
+    };
     pointer_x >= keep_left && pointer_x <= vp.right()
 }
 
@@ -387,7 +406,7 @@ pub struct ScrubOriginSnapshot {
     pub origin_anchor_index: Option<usize>,
 }
 
-/// Live Scrub-Peek state while pointer is active on the rail or inside the invisible right 1/3 zone.
+/// Live Scrub-Peek state while pointer is active on the rail or inside the invisible 200 DIP zone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActivePromptScrub {
     pub thread_id: String,
@@ -439,13 +458,14 @@ pub struct ScrubLockOutcome {
     pub loaded: bool,
 }
 
-/// Authoritative state machine for Scheme C live Scrub-Peek and `↩ 原处` bookmark (`WO-174`).
+/// Authoritative state machine for Scheme C live Scrub-Peek and `↩ 原处` bookmark (`WO-174` / `WO-178`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PromptScrubState {
     pub active: Option<ActivePromptScrub>,
     pub bookmark: Option<ReturnOriginBookmark>,
-    /// Prevents immediately re-entering Scrub-Peek on the exact band just clicked to lock.
-    pub suppressed_after_lock_index: Option<usize>,
+    /// Completely suppresses re-entering Scrub-Peek after click-to-lock until the pointer leaves
+    /// the right-edge 200 DIP forgiving zone (or exits the transcript viewport bounds) (`WO-178`).
+    pub suppressed_until_leave: bool,
     /// Guard set during programmatic scrub/restore scrolls so scroll callbacks do not treat them
     /// as manual user scroll-aways.
     pub programmatic_scroll_guard: bool,
@@ -468,16 +488,42 @@ impl PromptScrubState {
     pub fn reset(&mut self) -> bool {
         let changed = self.active.is_some()
             || self.bookmark.is_some()
-            || self.suppressed_after_lock_index.is_some()
+            || self.suppressed_until_leave
             || self.programmatic_scroll_guard;
         self.active = None;
         self.bookmark = None;
-        self.suppressed_after_lock_index = None;
+        self.suppressed_until_leave = false;
         self.programmatic_scroll_guard = false;
         changed
     }
 
-    /// Advances the Scrub-Peek state machine for one window-space pointer coordinate (`WO-174`).
+    /// O(1) resting-state fast-path check called before anchor lookup (`WO-178`).
+    ///
+    /// Returns `true` when pointer handling can safely return early without entering Scrub-Peek:
+    /// - Always returns `false` while actively peeking so forgiving-zone tracking and exit run.
+    /// - While resting, clears `suppressed_until_leave` once the pointer leaves the right-edge
+    ///   200 DIP forgiving zone (and rail hot zone), and returns `true` unless the pointer is
+    ///   unsuppressed and inside the right-edge rail entry hot zone.
+    pub fn should_skip_resting_pointer_move(
+        &mut self,
+        vp: ViewportRect,
+        rail_right_inset: f32,
+        pointer_x: f32,
+        pointer_y: f32,
+    ) -> bool {
+        if self.is_peeking() {
+            return false;
+        }
+        let in_forgiving = is_in_scrub_forgiving_zone(vp, pointer_x, pointer_y);
+        let in_rail_entry = is_in_scrub_rail_entry_zone(vp, rail_right_inset, pointer_x, pointer_y);
+        if !in_forgiving && !in_rail_entry {
+            self.suppressed_until_leave = false;
+            return true;
+        }
+        self.suppressed_until_leave || !in_rail_entry
+    }
+
+    /// Advances the Scrub-Peek state machine for one window-space pointer coordinate (`WO-174` / `WO-178`).
     #[allow(clippy::too_many_arguments)]
     pub fn on_pointer_move(
         &mut self,
@@ -491,8 +537,8 @@ impl PromptScrubState {
         capture_origin_fn: impl FnOnce() -> ScrubOriginSnapshot,
     ) -> ScrubMoveOutcome {
         if anchors.is_empty() || !vp.is_valid() {
+            self.suppressed_until_leave = false;
             if let Some(scrub) = self.active.take() {
-                self.suppressed_after_lock_index = None;
                 return ScrubMoveOutcome::ExitedAndRestore(scrub.origin);
             }
             return ScrubMoveOutcome::Noop;
@@ -505,7 +551,7 @@ impl PromptScrubState {
             .is_some_and(|s| s.thread_id != thread_id)
         {
             self.active = None;
-            self.suppressed_after_lock_index = None;
+            self.suppressed_until_leave = false;
         }
 
         let rail_top = vp.top + SCRUB_RAIL_VERTICAL_INSET;
@@ -516,7 +562,7 @@ impl PromptScrubState {
         if let Some(scrub) = self.active.as_mut() {
             if !is_in_scrub_forgiving_zone(vp, pointer_x, pointer_y) {
                 let origin = self.active.take().expect("checked is_some").origin;
-                self.suppressed_after_lock_index = None;
+                self.suppressed_until_leave = false;
                 return ScrubMoveOutcome::ExitedAndRestore(origin);
             }
             let Some(next_ix) = scrub_anchor_index_for_y(
@@ -552,9 +598,10 @@ impl PromptScrubState {
             return ScrubMoveOutcome::Noop;
         }
 
-        // Currently resting: only enter Scrub-Peek when entering the right-edge rail hot zone.
-        if !is_in_scrub_rail_entry_zone(vp, rail_right_inset, pointer_x, pointer_y) {
-            self.suppressed_after_lock_index = None;
+        // Currently resting: keep post-lock suppression active until the pointer leaves the
+        // right-edge 200 DIP forgiving zone (or exits the transcript viewport), and only enter
+        // Scrub-Peek when unsuppressed inside the right-edge rail hot zone (`WO-178`).
+        if self.should_skip_resting_pointer_move(vp, rail_right_inset, pointer_x, pointer_y) {
             return ScrubMoveOutcome::Noop;
         }
 
@@ -563,11 +610,6 @@ impl PromptScrubState {
         else {
             return ScrubMoveOutcome::Noop;
         };
-
-        if self.suppressed_after_lock_index == Some(target_ix) {
-            return ScrubMoveOutcome::Noop;
-        }
-        self.suppressed_after_lock_index = None;
 
         let anchor = &anchors[target_ix];
         let loaded = is_loaded_fn(anchor);
@@ -617,10 +659,12 @@ impl PromptScrubState {
         Some((next_ix, anchor.item_id.clone(), loaded))
     }
 
-    /// Locks onto the currently peeked target turn and records the `↩ 原处` bookmark (`WO-174`).
+    /// Locks onto the currently peeked target turn, records the `↩ 原处` bookmark (`WO-174`),
+    /// and suppresses re-entering Scrub-Peek until the pointer leaves the right-edge 200 DIP
+    /// forgiving zone (`WO-178`).
     pub fn commit_lock(&mut self) -> Option<ScrubLockOutcome> {
         let scrub = self.active.take()?;
-        self.suppressed_after_lock_index = Some(scrub.target_anchor_index);
+        self.suppressed_until_leave = true;
         self.bookmark = Some(ReturnOriginBookmark {
             thread_id: scrub.thread_id,
             origin: scrub.origin,
@@ -648,7 +692,7 @@ impl PromptScrubState {
     /// Consumes the `↩ 原处` bookmark and returns the pre-scrub origin snapshot to restore.
     pub fn return_to_origin(&mut self) -> Option<ScrubOriginSnapshot> {
         self.active = None;
-        self.suppressed_after_lock_index = None;
+        self.suppressed_until_leave = false;
         self.bookmark.take().map(|bm| bm.origin)
     }
 
@@ -679,13 +723,15 @@ impl PromptScrubState {
 
     /// Immediately cancels active Scrub-Peek on `Esc` and returns the pre-scrub origin to restore.
     pub fn cancel_escape(&mut self) -> Option<ScrubOriginSnapshot> {
-        self.suppressed_after_lock_index = None;
-        self.active.take().map(|s| s.origin)
+        let origin = self.active.take().map(|s| s.origin)?;
+        self.suppressed_until_leave = false;
+        Some(origin)
     }
 
-    /// Cancels active Scrub-Peek when pointer leaves the transcript viewport / window.
+    /// Cancels active Scrub-Peek and clears post-lock suppression when pointer leaves the
+    /// transcript viewport / window.
     pub fn on_viewport_leave(&mut self) -> Option<ScrubOriginSnapshot> {
-        self.suppressed_after_lock_index = None;
+        self.suppressed_until_leave = false;
         self.active.take().map(|s| s.origin)
     }
 }
@@ -1023,7 +1069,7 @@ pub struct PromptAnchorRailProps<'a> {
 pub struct PromptScrubOverlays {
     pub beam_canvas: Option<AnyElement>,
     pub unloaded_preview: Option<AnyElement>,
-    /// Strictly invisible right-1/3 click/wheel catcher active ONLY while scrubbing (zero paint!).
+    /// Strictly invisible fixed-200 DIP click/wheel catcher active ONLY while scrubbing (zero paint!).
     pub forgiving_catcher: Option<AnyElement>,
     pub top_badge: Option<AnyElement>,
     pub return_bookmark: Option<AnyElement>,
@@ -1169,7 +1215,7 @@ fn render_minimap_glyph(
 /// Renders the Scheme C right-edge live scrub rail plus active overlays (`WO-174`):
 /// - Fine dashed cubic-Bezier beam connecting rail cursor Y to target bubble right edge
 /// - Same-height Wish Slip preview card when scrubbing an unloaded early-history turn
-/// - Strictly invisible right-1/3 forgiving click/wheel catcher while peeking (zero paint!)
+/// - Strictly invisible fixed-200 DIP forgiving click/wheel catcher while peeking (zero paint!)
 /// - Minimal top status pill during peeking
 /// - Lightweight `↩ 原处` floating bookmark button after click-to-lock
 pub fn render_prompt_scrub_overlays(
@@ -1619,11 +1665,17 @@ pub fn render_prompt_scrub_overlays(
             .into_any_element()
     });
 
-    // 4. Strictly INVISIBLE right-1/3 forgiving click/wheel catcher while peeking (zero paint!).
+    // 4. Strictly INVISIBLE fixed-200 DIP forgiving click/wheel catcher while peeking (zero paint!).
     let forgiving_catcher = active_scrub.map(|_| {
         let click_shell = props.shell.clone();
         let wheel_shell_inner = props.shell.clone();
-        let forgiving_w = (props.main_width * SCRUB_FORGIVING_WIDTH_RATIO).max(SCRUB_RAIL_WIDTH);
+        let list_vp_w = f32::from(props.list_state.viewport_bounds().size.width);
+        let effective_vp_w = if list_vp_w.is_finite() && list_vp_w > 0.0 {
+            list_vp_w
+        } else {
+            props.main_width
+        };
+        let forgiving_w = scrub_forgiving_zone_width(effective_vp_w);
         div()
             .id("prompt-scrub-forgiving-catcher")
             .absolute()
@@ -1844,8 +1896,8 @@ mod tests {
     }
 
     #[test]
-    fn wo174_invisible_one_third_forgiving_exit_boundaries() {
-        // Transcript viewport: x in [200, 1100] (width = 900 => right 1/3 is [800, 1100]),
+    fn wo174_invisible_forgiving_exit_boundaries() {
+        // Transcript viewport: x in [200, 1100] (width = 900 => fixed right 200 DIP is [900, 1100]),
         // y in [100, 700] (height = 600).
         let vp = ViewportRect {
             left: 200.0,
@@ -1869,12 +1921,12 @@ mod tests {
         let mut scrub = PromptScrubState::default();
         let origin = sample_origin(true, 10, 0.0);
 
-        // Moving inside the middle/right-1/3 before entering rail does NOT start scrubbing.
+        // Moving inside the 200 DIP forgiving zone before entering rail does NOT start scrubbing.
         let noop = scrub.on_pointer_move(
             "thr-1",
             vp,
             rail_inset,
-            900.0,
+            950.0,
             300.0,
             &anchors,
             |_| true,
@@ -1897,14 +1949,14 @@ mod tests {
         assert!(matches!(entered, ScrubMoveOutcome::Entered { .. }));
         assert!(scrub.is_peeking());
 
-        // 3. Moving left off the rail, still strictly inside right 1/3 ([800, 1100]), KEEPS peeking!
+        // 3. Moving left off the rail, still inside right 200 DIP ([900, 1100]), KEEPS peeking!
         assert!(is_in_scrub_forgiving_zone(vp, 920.0, 350.0));
-        assert!(is_in_scrub_forgiving_zone(vp, 800.0, 350.0));
+        assert!(is_in_scrub_forgiving_zone(vp, 900.0, 350.0));
         let kept = scrub.on_pointer_move(
             "thr-1",
             vp,
             rail_inset,
-            805.0,
+            901.0,
             400.0,
             &anchors,
             |_| true,
@@ -1913,19 +1965,21 @@ mod tests {
         assert!(
             matches!(
                 kept,
-                ScrubMoveOutcome::TargetChanged { .. } | ScrubMoveOutcome::CursorMoved | ScrubMoveOutcome::Noop
+                ScrubMoveOutcome::TargetChanged { .. }
+                    | ScrubMoveOutcome::CursorMoved
+                    | ScrubMoveOutcome::Noop
             ),
-            "expected peeking to stay active inside right 1/3, got {kept:?}"
+            "expected peeking to stay active inside right 200 DIP, got {kept:?}"
         );
         assert!(scrub.is_peeking());
 
-        // 4. Crossing left past the 1/3 boundary (< 800) EXITS and restores original scroll!
-        assert!(!is_in_scrub_forgiving_zone(vp, 799.5, 400.0));
+        // 4. Crossing left past the 200 DIP boundary (< 900) EXITS and restores original scroll!
+        assert!(!is_in_scrub_forgiving_zone(vp, 899.5, 400.0));
         let exited_left = scrub.on_pointer_move(
             "thr-1",
             vp,
             rail_inset,
-            799.0,
+            899.0,
             400.0,
             &anchors,
             |_| true,
@@ -2009,7 +2063,7 @@ mod tests {
             }
         );
 
-        // Click to lock -> exits peeking, creates `↩ 原处` bookmark, suppresses immediate re-peek on same band.
+        // Click to lock -> exits peeking, creates `↩ 原处` bookmark, suppresses re-peek until leave.
         let locked = scrub.commit_lock().expect("click in peeking must lock");
         assert_eq!(
             locked,
@@ -2021,11 +2075,13 @@ mod tests {
             }
         );
         assert!(!scrub.is_peeking());
+        assert!(scrub.suppressed_until_leave);
         assert!(scrub.bookmark_for_thread("thr-1").is_some());
         scrub.record_locked_scroll_position(0, 12.0);
 
-        // Tiny pointer wiggle inside the just-locked band does NOT re-enter peeking.
-        let suppressed = scrub.on_pointer_move(
+        // Moving inside the rail (both same band and another band) does NOT re-enter peeking
+        // while suppressed_until_leave is active.
+        let suppressed_same = scrub.on_pointer_move(
             "thr-1",
             vp,
             10.0,
@@ -2035,12 +2091,27 @@ mod tests {
             |_| true,
             || unreachable!(),
         );
-        assert_eq!(suppressed, ScrubMoveOutcome::Noop);
+        assert_eq!(suppressed_same, ScrubMoveOutcome::Noop);
         assert!(!scrub.is_peeking());
+
+        let suppressed_other = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            10.0,
+            975.0,
+            520.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(suppressed_other, ScrubMoveOutcome::Noop);
+        assert!(!scrub.is_peeking());
+        assert!(scrub.suppressed_until_leave);
 
         // Clicking `↩ 原处` returns the exact pre-scrub origin and dismisses the bookmark.
         let returned = scrub.return_to_origin().expect("bookmark must return origin");
         assert_eq!(returned, origin);
+        assert!(!scrub.suppressed_until_leave);
         assert!(scrub.bookmark_for_thread("thr-1").is_none());
 
         // Lock again and test auto-dismiss on manual scroll-away.
@@ -2070,6 +2141,350 @@ mod tests {
         // Genuine manual scroll-away auto-dismisses the `↩ 原处` bookmark.
         assert!(scrub.on_manual_scroll(7, 10.0));
         assert!(scrub.bookmark_for_thread("thr-1").is_none());
+    }
+
+    #[test]
+    fn wo178_fixed_200px_forgiving_boundary_wide_and_narrow_clamp() {
+        assert_eq!(SCRUB_FORGIVING_WIDTH_PX, 200.0);
+
+        // 1. Wide viewport (1200 DIP wide: x in [100, 1300]): forgiving zone is strictly right 200px
+        //    ([1100, 1300]), NOT 1/3 (400px). 199px keeps peeking; 201px exits and restores!
+        let wide_vp = ViewportRect {
+            left: 100.0,
+            top: 50.0,
+            width: 1200.0,
+            height: 700.0,
+        };
+        let anchors = vec![
+            make_anchor(1, "u-1", 1),
+            make_anchor(3, "u-2", 2),
+            make_anchor(5, "u-3", 3),
+        ];
+        let origin = sample_origin(true, 12, 0.0);
+        assert_eq!(scrub_forgiving_zone_width(wide_vp.width), 200.0);
+        assert!(is_in_scrub_forgiving_zone(wide_vp, 1101.0, 300.0)); // 199px from right
+        assert!(is_in_scrub_forgiving_zone(wide_vp, 1100.0, 300.0)); // 200px boundary
+        assert!(!is_in_scrub_forgiving_zone(wide_vp, 1099.0, 300.0)); // 201px from right
+
+        let mut scrub = PromptScrubState::default();
+        let entered = scrub.on_pointer_move(
+            "thr-wide",
+            wide_vp,
+            10.0,
+            1275.0,
+            200.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert!(matches!(entered, ScrubMoveOutcome::Entered { .. }));
+
+        // At 199px from right edge -> stays peeking.
+        let kept_199 = scrub.on_pointer_move(
+            "thr-wide",
+            wide_vp,
+            10.0,
+            1101.0,
+            400.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert!(matches!(
+            kept_199,
+            ScrubMoveOutcome::TargetChanged { .. }
+                | ScrubMoveOutcome::CursorMoved
+                | ScrubMoveOutcome::Noop
+        ));
+        assert!(scrub.is_peeking());
+
+        // At 201px from right edge -> exits and restores origin.
+        let exited_201 = scrub.on_pointer_move(
+            "thr-wide",
+            wide_vp,
+            10.0,
+            1099.0,
+            400.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(exited_201, ScrubMoveOutcome::ExitedAndRestore(origin.clone()));
+        assert!(!scrub.is_peeking());
+
+        // 2. Narrow viewport (160 DIP wide < 200 DIP: x in [80, 240]): clamps cleanly to 160 DIP.
+        let narrow_vp = ViewportRect {
+            left: 80.0,
+            top: 40.0,
+            width: 160.0,
+            height: 500.0,
+        };
+        assert_eq!(scrub_forgiving_zone_width(narrow_vp.width), 160.0);
+        assert!(is_in_scrub_forgiving_zone(narrow_vp, 80.0, 200.0));
+        assert!(is_in_scrub_forgiving_zone(narrow_vp, 150.0, 200.0));
+        assert!(is_in_scrub_forgiving_zone(narrow_vp, 240.0, 200.0));
+        assert!(!is_in_scrub_forgiving_zone(narrow_vp, 79.5, 200.0));
+        assert!(!is_in_scrub_forgiving_zone(narrow_vp, 240.5, 200.0));
+
+        let entered_narrow = scrub.on_pointer_move(
+            "thr-narrow",
+            narrow_vp,
+            4.0,
+            225.0,
+            200.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert!(matches!(entered_narrow, ScrubMoveOutcome::Entered { .. }));
+        let kept_left_edge = scrub.on_pointer_move(
+            "thr-narrow",
+            narrow_vp,
+            4.0,
+            80.0,
+            300.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert!(!matches!(
+            kept_left_edge,
+            ScrubMoveOutcome::ExitedAndRestore(_)
+        ));
+        assert!(scrub.is_peeking());
+        let exited_past_left = scrub.on_pointer_move(
+            "thr-narrow",
+            narrow_vp,
+            4.0,
+            79.0,
+            300.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(exited_past_left, ScrubMoveOutcome::ExitedAndRestore(origin));
+        assert!(!scrub.is_peeking());
+    }
+
+    #[test]
+    fn wo178_click_lock_suppresses_entire_scrub_until_leave_and_reenter() {
+        // Viewport x in [100, 1300] (width 1200 => right 200px forgiving zone is [1100, 1300]),
+        // rail entry zone with inset 10 is [1252, 1300].
+        let vp = ViewportRect {
+            left: 100.0,
+            top: 50.0,
+            width: 1200.0,
+            height: 600.0,
+        };
+        let rail_inset = 10.0;
+        let anchors = vec![
+            make_anchor(1, "u-1", 1),
+            make_anchor(3, "u-2", 2),
+            make_anchor(5, "u-3", 3),
+            make_anchor(7, "u-4", 4),
+            make_anchor(9, "u-5", 5),
+        ];
+        let origin = sample_origin(false, 25, 12.0);
+        let mut scrub = PromptScrubState::default();
+
+        // 1. Enter scrub on anchor #0 and click to lock.
+        let entered = scrub.on_pointer_move(
+            "thr-178",
+            vp,
+            rail_inset,
+            1275.0,
+            90.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert_eq!(
+            entered,
+            ScrubMoveOutcome::Entered {
+                target_index: 0,
+                target_item_id: "u-1".into(),
+                target_loaded: true,
+            }
+        );
+
+        let locked = scrub.commit_lock().expect("click lock succeeds");
+        assert_eq!(locked.item_id, "u-1");
+        assert!(!scrub.is_peeking());
+        assert!(scrub.suppressed_until_leave);
+        assert!(scrub.bookmark_for_thread("thr-178").is_some());
+
+        // 2. Sweep vertically across ALL 5 anchor bands inside the rail hot zone: never re-enters!
+        for y in [95.0, 210.0, 340.0, 460.0, 590.0, 150.0] {
+            let outcome = scrub.on_pointer_move(
+                "thr-178",
+                vp,
+                rail_inset,
+                1275.0,
+                y,
+                &anchors,
+                |_| true,
+                || unreachable!("must stay suppressed across all bands"),
+            );
+            assert_eq!(outcome, ScrubMoveOutcome::Noop);
+            assert!(!scrub.is_peeking());
+            assert!(scrub.suppressed_until_leave);
+        }
+
+        // 3. Drift left into the 200px forgiving zone (199px from right edge, outside rail) and
+        //    slide back onto the rail WITHOUT leaving the 200px zone: MUST stay suppressed!
+        assert!(scrub.should_skip_resting_pointer_move(vp, rail_inset, 1101.0, 320.0));
+        assert!(scrub.suppressed_until_leave);
+        let back_on_rail = scrub.on_pointer_move(
+            "thr-178",
+            vp,
+            rail_inset,
+            1275.0,
+            460.0,
+            &anchors,
+            |_| true,
+            || unreachable!("still suppressed before leaving 200px zone"),
+        );
+        assert_eq!(back_on_rail, ScrubMoveOutcome::Noop);
+        assert!(!scrub.is_peeking());
+        assert!(scrub.suppressed_until_leave);
+        assert!(scrub.bookmark_for_thread("thr-178").is_some());
+
+        // 4. Move left past 200px (201px from right edge -> x = 1099.0): clears suppression!
+        let left_zone = scrub.on_pointer_move(
+            "thr-178",
+            vp,
+            rail_inset,
+            1099.0,
+            460.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(left_zone, ScrubMoveOutcome::Noop);
+        assert!(!scrub.suppressed_until_leave);
+
+        // Moving inside 200px zone outside rail does not start scrub yet.
+        let approach = scrub.on_pointer_move(
+            "thr-178",
+            vp,
+            rail_inset,
+            1180.0,
+            460.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(approach, ScrubMoveOutcome::Noop);
+        assert!(!scrub.is_peeking());
+
+        // 5. Re-entering the right-edge rail hot zone opens a fresh Scrub-Peek session cleanly!
+        let reopened = scrub.on_pointer_move(
+            "thr-178",
+            vp,
+            rail_inset,
+            1275.0,
+            460.0,
+            &anchors,
+            |_| true,
+            || sample_origin(false, 4, 0.0),
+        );
+        assert!(
+            matches!(
+                reopened,
+                ScrubMoveOutcome::Entered {
+                    target_index: 3,
+                    ..
+                }
+            ),
+            "expected fresh scrub on anchor #3 after leaving and re-entering, got {reopened:?}"
+        );
+        assert!(scrub.is_peeking());
+
+        // 6. Leaving via top, bottom, right viewport boundary or on_viewport_leave also clears
+        //    post-lock suppression so the next rail entry opens a fresh scrub.
+        for (label, leave_pos) in [
+            ("top", Some((1275.0, 49.0))),
+            ("bottom", Some((1275.0, 651.0))),
+            ("right", Some((1301.0, 300.0))),
+            ("viewport_leave", None),
+        ] {
+            let _ = scrub.commit_lock().expect("lock before leave boundary test");
+            assert!(scrub.suppressed_until_leave, "{label}: expected suppressed");
+            if let Some((lx, ly)) = leave_pos {
+                let _ = scrub.on_pointer_move(
+                    "thr-178",
+                    vp,
+                    rail_inset,
+                    lx,
+                    ly,
+                    &anchors,
+                    |_| true,
+                    || unreachable!(),
+                );
+            } else {
+                let _ = scrub.on_viewport_leave();
+            }
+            assert!(
+                !scrub.suppressed_until_leave,
+                "{label}: leaving boundary must clear suppression"
+            );
+            let next_round = scrub.on_pointer_move(
+                "thr-178",
+                vp,
+                rail_inset,
+                1275.0,
+                210.0,
+                &anchors,
+                |_| true,
+                || origin.clone(),
+            );
+            assert!(
+                matches!(next_round, ScrubMoveOutcome::Entered { .. }),
+                "{label}: re-entering rail must open fresh scrub, got {next_round:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wo178_catcher_and_forgiving_zone_share_200px_source_of_truth_with_zero_paint() {
+        let src = include_str!("prompt_rail.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src.as_str());
+
+        assert!(
+            !prod.contains("SCRUB_FORGIVING_WIDTH_RATIO"),
+            "legacy 1/3 ratio constant must be removed"
+        );
+        assert!(prod.contains("pub const SCRUB_FORGIVING_WIDTH_PX: f32 = 200.0;"));
+
+        let fn_start = prod
+            .find("pub fn is_in_scrub_forgiving_zone")
+            .expect("is_in_scrub_forgiving_zone exists");
+        let fn_end = prod[fn_start..]
+            .find("\n}\n")
+            .map(|off| fn_start + off)
+            .expect("is_in_scrub_forgiving_zone end");
+        let fn_src = &prod[fn_start..fn_end];
+        assert!(
+            fn_src.contains("scrub_forgiving_zone_width("),
+            "is_in_scrub_forgiving_zone must use shared scrub_forgiving_zone_width helper"
+        );
+
+        let catcher_block_start = prod
+            .find("let forgiving_catcher =")
+            .expect("forgiving_catcher block exists");
+        let catcher_block_end = prod[catcher_block_start..]
+            .find(".into_any_element()")
+            .map(|off| catcher_block_start + off)
+            .expect("forgiving_catcher end");
+        let catcher_block_src = &prod[catcher_block_start..catcher_block_end];
+        assert!(
+            catcher_block_src.contains("scrub_forgiving_zone_width("),
+            "forgiving_catcher must use shared scrub_forgiving_zone_width helper"
+        );
+        assert!(!catcher_block_src.contains(".bg("));
+        assert!(!catcher_block_src.contains(".border_"));
+        assert!(!catcher_block_src.contains(".shadow("));
+        assert!(!catcher_block_src.contains(".cursor_"));
     }
 
     #[test]
