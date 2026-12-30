@@ -129,6 +129,27 @@ impl WorkbenchShell {
         self.sync_expanded_remote_hosts_silent();
     }
 
+    /// Dispatches `UiCommand::LoadRemoteScheduledTasks` for `host_id` when the peer is active,
+    /// controllable, and has not reported `supported == false` (`WO-182`).
+    pub(super) fn load_remote_scheduled_tasks_if_supported(&mut self, host_id: &str) {
+        if self.core_handle.is_none() || self.remote_scheduled_tasks_unsupported.contains(host_id) {
+            return;
+        }
+        let is_eligible = self
+            .store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .is_some_and(|p| !p.revoked && is_controllable_remote_host(p));
+        if !is_eligible {
+            return;
+        }
+        let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteScheduledTasks {
+            host_id: host_id.to_string(),
+            shared_workspace_id: None,
+        });
+    }
+
     fn sync_expanded_remote_hosts_silent(&mut self) {
         let mut target_hosts = self.peer_host_groups.expanded_remote_host_ids();
         match &self.sidebar_host_filter {
@@ -187,6 +208,8 @@ impl WorkbenchShell {
                 .is_err()
             {
                 self.remote_sync.mark_finished(&host_id);
+            } else {
+                self.load_remote_scheduled_tasks_if_supported(&host_id);
             }
         }
     }
@@ -222,6 +245,8 @@ impl WorkbenchShell {
                 .is_err()
             {
                 self.remote_sync.mark_finished(&host_id);
+            } else {
+                self.load_remote_scheduled_tasks_if_supported(&host_id);
             }
         }
     }
@@ -269,6 +294,7 @@ impl WorkbenchShell {
                         self.refresh_remote_host_threads(host_id, cx);
                         return;
                     }
+                    self.load_remote_scheduled_tasks_if_supported(&host_id);
                     if !loading {
                         self.sync_expanded_remote_hosts_silent();
                     }
@@ -277,11 +303,13 @@ impl WorkbenchShell {
             }
             SidebarHostFilter::All => {
                 let mut hosts_to_fetch: Vec<String> = Vec::new();
+                let mut active_remote_hosts: Vec<String> = Vec::new();
                 for peer in &self.store.paired_peers {
                     if peer.revoked || !is_controllable_remote_host(peer) {
                         continue;
                     }
                     self.peer_host_groups.mark_remote_expanded(&peer.host_id);
+                    active_remote_hosts.push(peer.host_id.clone());
                     let status = self.store.peer_connection_status(peer);
                     let host_state = self.store.remote_host_states.get(&peer.host_id);
                     let loading = host_state.is_some_and(|s| s.loading);
@@ -292,8 +320,13 @@ impl WorkbenchShell {
                         hosts_to_fetch.push(peer.host_id.clone());
                     }
                 }
-                for host_id in hosts_to_fetch {
-                    self.refresh_remote_host_threads(host_id, cx);
+                for host_id in &hosts_to_fetch {
+                    self.refresh_remote_host_threads(host_id.clone(), cx);
+                }
+                for host_id in active_remote_hosts {
+                    if !hosts_to_fetch.iter().any(|h| h == &host_id) {
+                        self.load_remote_scheduled_tasks_if_supported(&host_id);
+                    }
                 }
                 self.sync_expanded_remote_hosts_silent();
                 cx.notify();
@@ -348,6 +381,7 @@ impl WorkbenchShell {
             {
                 self.remote_sync.mark_finished(&host_id);
             }
+            self.load_remote_scheduled_tasks_if_supported(&host_id);
         }
         cx.notify();
     }
@@ -747,6 +781,12 @@ impl WorkbenchShell {
                 .as_ref()
                 .is_some_and(|d| d.host_id == peer_id);
         self.remote_sync.mark_finished(peer_id);
+        self.remote_pin_sync_supported.remove(peer_id);
+        self.remote_pin_sync_unsupported.remove(peer_id);
+        self.remote_scheduled_tasks_unsupported.remove(peer_id);
+        let pin_prefix = format!("remote:{peer_id}:");
+        self.remote_synced_pinned_keys
+            .retain(|k| !k.starts_with(&pin_prefix));
         self.right_files.clear_remote_for_host(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
         let collapse_prefix =

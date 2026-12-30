@@ -5,8 +5,8 @@ use gpui::{AppContext as _, Context, PathPromptOptions, Pixels, Point, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
-    REMOTE_FORK_UNSUPPORTED_MESSAGE, SearchJumpTarget, SidebarNavTab, ThreadReference,
-    ThreadSummary, TranscriptSearchHit, WorkbenchStore,
+    SearchJumpTarget, SidebarNavTab, ThreadReference, ThreadSummary, TranscriptSearchHit,
+    WorkbenchStore,
 };
 use workbench_core::store::WorkbenchDb;
 
@@ -1009,30 +1009,33 @@ impl WorkbenchShell {
         self.new_thread_menu_open = false;
         self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
+        let remote_summary_opt = reference
+            .host_id
+            .as_deref()
+            .filter(|_| reference.is_remote())
+            .and_then(|hid| {
+                self.store
+                    .remote_host_states
+                    .get(hid)
+                    .and_then(|st| {
+                        st.threads
+                            .iter()
+                            .find(|t| t.thread_id == reference.thread_id)
+                    })
+                    .or_else(|| {
+                        self.store
+                            .active_remote_thread
+                            .as_ref()
+                            .filter(|ar| {
+                                ar.host_id == hid
+                                    && ar.summary.thread_id == reference.thread_id
+                            })
+                            .map(|ar| &ar.summary)
+                    })
+            });
+        let is_remote_pinned = remote_summary_opt.is_some_and(|rt| rt.is_pinned);
         let has_parent_thread = if reference.is_remote() {
-            reference
-                .host_id
-                .as_deref()
-                .and_then(|hid| {
-                    self.store
-                        .remote_host_states
-                        .get(hid)
-                        .and_then(|st| {
-                            st.threads
-                                .iter()
-                                .find(|t| t.thread_id == reference.thread_id)
-                        })
-                        .or_else(|| {
-                            self.store
-                                .active_remote_thread
-                                .as_ref()
-                                .filter(|ar| {
-                                    ar.host_id == hid
-                                        && ar.summary.thread_id == reference.thread_id
-                                })
-                                .map(|ar| &ar.summary)
-                        })
-                })
+            remote_summary_opt
                 .and_then(|rt| rt.parent_thread_id.as_deref())
                 .map(str::trim)
                 .is_some_and(|pid| !pid.is_empty() && pid != reference.thread_id.as_str())
@@ -1064,6 +1067,7 @@ impl WorkbenchShell {
         };
         self.thread_context_menu = Some(ThreadContextMenuState {
             reference,
+            is_remote_pinned,
             has_parent_thread,
             unread_descendant_keys,
             handoff_segments,
@@ -1116,9 +1120,26 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.last_turn_outcomes.insert(pref_key.clone(), outcome);
-        let is_scheduled = pref_key
-            .strip_prefix("local:")
-            .is_some_and(|tid| self.store.is_scheduled_task_thread(tid));
+        let is_scheduled = if let Some(tid) = pref_key.strip_prefix("local:") {
+            self.store.is_scheduled_task_thread(tid)
+        } else if let Some(rest) = pref_key.strip_prefix("remote:")
+            && let Some((host_id, tid)) = rest.split_once(':')
+        {
+            self.store
+                .remote_host_states
+                .get(host_id)
+                .is_some_and(|hs| {
+                    hs.threads.iter().any(|rt| {
+                        rt.thread_id == tid
+                            && crate::sidebar::is_remote_thread_linked_to_scheduled_task(
+                                rt,
+                                &hs.scheduled_tasks,
+                            )
+                    })
+                })
+        } else {
+            false
+        };
         if crate::sidebar::should_mark_thread_unread_on_turn_finish(
             is_scheduled,
             outcome,
@@ -1262,9 +1283,91 @@ impl WorkbenchShell {
         self.store.set_session_tab_local_thread_ids(tab_local_ids);
     }
 
-    /// Toggles sidebar pinned state for a local or remote thread key and persists immediately (`WO-018`).
+    pub(super) fn resolve_remote_shared_workspace_id(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<String> {
+        self.store
+            .remote_host_states
+            .get(host_id)
+            .and_then(|hs| {
+                hs.threads
+                    .iter()
+                    .find(|t| t.thread_id == thread_id)
+                    .map(|t| t.shared_workspace_id.clone())
+                    .or_else(|| {
+                        hs.pending_interactions
+                            .iter()
+                            .find(|p| p.thread_id == thread_id)
+                            .map(|p| p.shared_workspace_id.clone())
+                    })
+            })
+            .or_else(|| {
+                self.store
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|ar| ar.host_id == host_id && ar.summary.thread_id == thread_id)
+                    .map(|ar| ar.shared_workspace_id.clone())
+            })
+            .filter(|sw| !sw.trim().is_empty())
+    }
+
+    fn is_remote_thread_marked_pinned(&self, host_id: &str, thread_id: &str) -> bool {
+        self.store
+            .remote_host_states
+            .get(host_id)
+            .and_then(|hs| hs.threads.iter().find(|t| t.thread_id == thread_id))
+            .is_some_and(|t| t.is_pinned)
+            || self
+                .store
+                .active_remote_thread
+                .as_ref()
+                .is_some_and(|ar| {
+                    ar.host_id == host_id
+                        && ar.summary.thread_id == thread_id
+                        && ar.summary.is_pinned
+                })
+    }
+
+    /// Toggles sidebar pinned state for a local or remote thread key, persists locally, and for
+    /// remote threads optimistically syncs `UiCommand::RemoteSetThreadPinned` back to the host
+    /// (`WO-018`, `WO-182`). Legacy hosts returning `RemoteRpcUnsupported` keep local pin silently.
     pub fn toggle_thread_pinned(&mut self, pref_key: String, cx: &mut Context<Self>) {
         self.thread_context_menu = None;
+        if let Some(rest) = pref_key.strip_prefix("remote:")
+            && let Some((host_id, thread_id)) = rest.split_once(':')
+        {
+            let host_id = host_id.to_string();
+            let thread_id = thread_id.to_string();
+            let was_pinned = self.is_remote_thread_marked_pinned(&host_id, &thread_id)
+                || crate::theme::current_ui_preferences(cx).is_thread_pinned(&pref_key);
+            let target_pinned = !was_pinned;
+            crate::theme::set_pinned_thread_preference(pref_key.clone(), target_pinned, cx);
+            self.store
+                .apply_remote_thread_pinned_updated(&host_id, &thread_id, target_pinned);
+            self.sync_pinned_threads_to_store(cx);
+            if self.core_handle.is_some() && !self.remote_pin_sync_unsupported.contains(&host_id) {
+                let shared_workspace_id =
+                    self.resolve_remote_shared_workspace_id(&host_id, &thread_id);
+                self.dispatch_core_command(UiCommand::RemoteSetThreadPinned {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id,
+                    pinned: target_pinned,
+                });
+            }
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                if target_pinned {
+                    "已置顶会话"
+                } else {
+                    "已取消置顶"
+                },
+                cx,
+            );
+            return;
+        }
         let now_pinned = crate::theme::toggle_pinned_thread_preference(pref_key.clone(), cx);
         self.sync_pinned_threads_to_store(cx);
         if now_pinned
@@ -1809,11 +1912,13 @@ impl WorkbenchShell {
         self.collapsed_workspaces.remove(workspace_id);
     }
 
-    /// Opens the centered rename modal pre-filled with the target local thread's current title (`WO-007`).
+    /// Opens the centered rename modal pre-filled with the target local or remote thread's
+    /// current title (`WO-007`, `WO-182`).
     pub fn open_rename_thread_modal(
         &mut self,
         thread_id: String,
         current_title: String,
+        host_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1821,14 +1926,30 @@ impl WorkbenchShell {
         self.workspace_context_menu = None;
         self.pending_archive_confirm = None;
         self.archive_thread_confirm = None;
-        let resolved_title = self
-            .store
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| t.title.clone())
-            .unwrap_or(current_title);
+        let resolved_title = if let Some(ref hid) = host_id {
+            self.store
+                .remote_host_states
+                .get(hid)
+                .and_then(|hs| hs.threads.iter().find(|t| t.thread_id == thread_id))
+                .map(|t| t.title.clone())
+                .or_else(|| {
+                    self.store
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|ar| ar.host_id == *hid && ar.summary.thread_id == thread_id)
+                        .map(|ar| ar.summary.title.clone())
+                })
+                .unwrap_or(current_title)
+        } else {
+            self.store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| t.title.clone())
+                .unwrap_or(current_title)
+        };
         self.rename_thread_modal = Some(RenameThreadModalState {
+            host_id,
             thread_id,
             original_title: resolved_title.clone(),
         });
@@ -1845,7 +1966,7 @@ impl WorkbenchShell {
         }
     }
 
-    /// Confirms and persists the user's new thread title (`WO-007`).
+    /// Confirms and persists the user's new thread title for local or remote threads (`WO-007`, `WO-182`).
     pub fn confirm_rename_thread(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.rename_thread_modal.clone() else {
             return;
@@ -1864,6 +1985,28 @@ impl WorkbenchShell {
         self.rename_thread_modal = None;
         if final_title == modal.original_title {
             cx.notify();
+            return;
+        }
+        if let Some(host_id) = modal.host_id {
+            let shared_workspace_id =
+                self.resolve_remote_shared_workspace_id(&host_id, &modal.thread_id);
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::RemoteRenameThread {
+                    host_id,
+                    thread_id: modal.thread_id,
+                    shared_workspace_id,
+                    title: final_title,
+                });
+                cx.notify();
+            } else {
+                self.store
+                    .apply_remote_thread_renamed(&host_id, &modal.thread_id, &final_title);
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    format!("已重命名为「{final_title}」"),
+                    cx,
+                );
+            }
             return;
         }
         self.store
@@ -1888,20 +2031,50 @@ impl WorkbenchShell {
         );
     }
 
-    /// Opens the mandatory secondary confirmation dialog before cascadingly archiving a thread (`WO-007`).
+    /// Opens the mandatory secondary confirmation dialog before cascadingly archiving a local or
+    /// remote thread (`WO-007`, `WO-182`).
     ///
-    /// In persistence-backed mode, queries SQLite via `UiCommand::CountThreadDescendants` first so
-    /// the confirmation prompt always displays the authoritative active (`archived_at_ms IS NULL`)
-    /// descendant count regardless of active sidebar filters or pagination (`B-1`).
+    /// In persistence-backed local mode, queries SQLite via `UiCommand::CountThreadDescendants`
+    /// first so the confirmation prompt always displays the authoritative active
+    /// (`archived_at_ms IS NULL`) descendant count regardless of active sidebar filters or
+    /// pagination (`B-1`).
     pub fn open_archive_thread_confirm(
         &mut self,
         thread_id: String,
         title: String,
+        host_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
         self.rename_thread_modal = None;
+        if let Some(hid) = host_id {
+            let resolved_title = self
+                .store
+                .remote_host_states
+                .get(&hid)
+                .and_then(|hs| hs.threads.iter().find(|t| t.thread_id == thread_id))
+                .map(|t| t.title.clone())
+                .or_else(|| {
+                    self.store
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|ar| ar.host_id == hid && ar.summary.thread_id == thread_id)
+                        .map(|ar| ar.summary.title.clone())
+                })
+                .unwrap_or(title);
+            let descendant_count =
+                crate::sidebar::count_remote_descendant_threads(&self.store, &hid, &thread_id);
+            self.pending_archive_confirm = None;
+            self.archive_thread_confirm = Some(ArchiveThreadConfirmState {
+                host_id: Some(hid),
+                thread_id,
+                title: resolved_title,
+                descendant_count,
+            });
+            cx.notify();
+            return;
+        }
         let resolved_title = self
             .store
             .threads
@@ -1919,6 +2092,7 @@ impl WorkbenchShell {
         let descendant_count = self.store.count_descendant_threads(&thread_id);
         self.pending_archive_confirm = None;
         self.archive_thread_confirm = Some(ArchiveThreadConfirmState {
+            host_id: None,
             thread_id,
             title: resolved_title,
             descendant_count,
@@ -1980,11 +2154,142 @@ impl WorkbenchShell {
         keys
     }
 
-    /// Executes cascade archive after explicit user confirmation (`WO-007`).
+    /// Cleans up cached sidebar/tab/unread/pin state after remote threads are archived,
+    /// gracefully switches away if the user is currently viewing an archived remote thread, and
+    /// displays a confirmation toast (`WO-182`).
+    pub(super) fn handle_remote_threads_archived_cleanup(
+        &mut self,
+        host_id: &str,
+        root_thread_id: &str,
+        archived_thread_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root_title = self
+            .store
+            .remote_host_states
+            .get(host_id)
+            .and_then(|hs| hs.threads.iter().find(|t| t.thread_id == root_thread_id))
+            .map(|t| t.title.clone())
+            .or_else(|| {
+                self.store
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|ar| ar.host_id == host_id && ar.summary.thread_id == root_thread_id)
+                    .map(|ar| ar.summary.title.clone())
+            })
+            .unwrap_or_else(|| "远端会话".to_string());
+        let was_viewing_archived = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| {
+                v.host_id == host_id
+                    && archived_thread_ids
+                        .iter()
+                        .any(|tid| tid == &v.summary.thread_id)
+            });
+
+        self.store
+            .apply_remote_thread_archived(host_id, archived_thread_ids);
+
+        let mut archived_keys = Vec::with_capacity(archived_thread_ids.len());
+        for tid in archived_thread_ids {
+            let key = crate::theme::remote_thread_pref_key(host_id, tid);
+            if self.manual_unread_hold.as_ref() == Some(&key) {
+                self.manual_unread_hold = None;
+            }
+            self.last_turn_outcomes.remove(&key);
+            self.remote_synced_pinned_keys.remove(&key);
+            self.collapsed_parent_threads
+                .remove(&crate::sidebar::remote_parent_collapse_key(host_id, tid));
+            crate::theme::set_pinned_thread_preference(key.clone(), false, cx);
+            archived_keys.push(key);
+        }
+        crate::theme::clear_threads_unread_preference(&archived_keys, cx);
+        crate::theme::retain_session_tabs_preference(
+            |k| !archived_keys.iter().any(|ak| ak == k),
+            cx,
+        );
+        self.sync_pinned_threads_to_store(cx);
+        self.sync_session_tabs_to_store(cx);
+
+        if was_viewing_archived {
+            self.clear_remote_stream_batch();
+            let _ = self.store.close_active_remote_thread();
+            self.pending_history_anchor = None;
+            self.pending_newer_history_thread = None;
+            self.pending_remote_focus_interaction = None;
+            self.question_inputs.clear();
+            self.question_textareas.clear();
+            self.reset_transcript_for_thread_switch(None, window, cx);
+            if let Some(next_id) = self.store.active_thread_id.clone() {
+                let needs_load = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == next_id)
+                    .is_some_and(|t| !t.transcript_loaded);
+                if needs_load
+                    && self.core_handle.is_some()
+                    && !WorkbenchStore::is_optimistic_thread_id(&next_id)
+                {
+                    self.dispatch_core_command(UiCommand::SelectThread {
+                        thread_id: next_id,
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    });
+                } else {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+            } else if self.is_new_session_draft() {
+                let active_ws = self.store.active_workspace_id.clone();
+                let harness = self.resolved_default_harness_for(&active_ws, cx);
+                self.enter_new_session_harness(harness, true, cx);
+            }
+            self.sync_composer_from_store_draft(window, cx);
+            self.sync_right_files_workspace_state(cx);
+        }
+
+        let child_count = archived_thread_ids.len().saturating_sub(1);
+        let msg = if child_count > 0 {
+            format!("已归档远端会话「{root_title}」（含 {child_count} 个子会话）")
+        } else {
+            format!("已归档远端会话「{root_title}」")
+        };
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+    }
+
+    /// Executes cascade archive after explicit user confirmation (`WO-007`, `WO-182`).
     pub fn confirm_archive_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.archive_thread_confirm.take() else {
             return;
         };
+        if let Some(host_id) = confirm.host_id {
+            let shared_workspace_id =
+                self.resolve_remote_shared_workspace_id(&host_id, &confirm.thread_id);
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::RemoteArchiveThread {
+                    host_id,
+                    thread_id: confirm.thread_id,
+                    shared_workspace_id,
+                });
+                cx.notify();
+            } else {
+                let archived_ids = crate::sidebar::collect_remote_descendant_thread_ids(
+                    &self.store,
+                    &host_id,
+                    &confirm.thread_id,
+                );
+                self.handle_remote_threads_archived_cleanup(
+                    &host_id,
+                    &confirm.thread_id,
+                    &archived_ids,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::ArchiveThread {
                 thread_id: confirm.thread_id,
@@ -3670,8 +3975,8 @@ impl WorkbenchShell {
         self.open_workspace_path(raw, window, cx);
     }
 
-    /// Triggers native/fallback thread forking for `source_thread_id` (optionally anchored to
-    /// `fork_from_item_id`) (`V3-19`). Rejects remote peer threads explicitly without local spoofing.
+    /// Triggers native/fallback thread forking for local or remote `source_thread_id`
+    /// (optionally anchored to `fork_from_item_id`) (`V3-19`, `WO-182`).
     pub fn fork_thread(
         &mut self,
         source_thread_id: String,
@@ -3687,19 +3992,57 @@ impl WorkbenchShell {
         self.rate_limit_backup_dropdown_open = false;
         self.flush_pending_draft_save();
 
-        if remote_host_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
+        if let Some(host_id) = remote_host_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
         {
-            self.last_core_error = Some(REMOTE_FORK_UNSUPPORTED_MESSAGE.to_string());
-            if self.core_handle.is_some() && !self.forking_in_progress {
-                self.dispatch_core_command(UiCommand::ForkThread {
-                    source_thread_id,
-                    fork_from_item_seq: None,
-                    fork_from_item_id,
-                    remote_host_id,
-                });
+            let shared_workspace_id =
+                self.resolve_remote_shared_workspace_id(&host_id, &source_thread_id);
+            let fork_from_item_seq = fork_from_item_id.as_deref().and_then(|item_id| {
+                self.store
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|ar| ar.host_id == host_id && ar.summary.thread_id == source_thread_id)
+                    .and_then(|ar| {
+                        ar.items_by_seq
+                            .iter()
+                            .find_map(|(seq, item)| (item.item.id() == item_id).then_some(*seq))
+                    })
+                    .or_else(|| self.store.active_thread_item_seqs.get(item_id).copied())
+            });
+            if self.core_handle.is_some() {
+                match super::try_begin_async_fork(&mut self.forking_in_progress) {
+                    Ok(toast_msg) => {
+                        self.last_core_error = None;
+                        if let Err(err) =
+                            self.try_dispatch_core_command(UiCommand::RemoteForkThread {
+                                host_id,
+                                source_thread_id,
+                                shared_workspace_id,
+                                fork_from_item_seq,
+                                fork_from_item_id,
+                            })
+                        {
+                            self.forking_in_progress = false;
+                            self.show_toast(
+                                crate::theme::ToastTone::Error,
+                                format!("分叉失败：{err}"),
+                                cx,
+                            );
+                        } else {
+                            self.show_toast(crate::theme::ToastTone::Info, toast_msg, cx);
+                        }
+                    }
+                    Err(busy_msg) => {
+                        self.show_toast(crate::theme::ToastTone::Info, busy_msg, cx);
+                    }
+                }
+            } else {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    "回放模式未连接核心运行时，无法执行远端分叉",
+                    cx,
+                );
             }
             cx.notify();
             return;

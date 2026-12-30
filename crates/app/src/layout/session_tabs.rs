@@ -336,7 +336,7 @@ pub fn seed_initial_session_tabs(store: &WorkbenchStore, prefs: &UiPreferences) 
                 let is_active_work = rt.state.is_running()
                     || rt.pending_interaction_count > 0
                     || rt.state == ThreadRunState::NeedsAttention;
-                let is_pinned = prefs.pinned_threads.contains(&key);
+                let is_pinned = rt.is_pinned || prefs.pinned_threads.contains(&key);
                 if is_active_work || is_pinned {
                     let root_key = resolve_tab_root_key(store, &key, &prefs.detached_threads);
                     let entry = candidates.entry(root_key).or_insert(i64::MIN);
@@ -2079,7 +2079,6 @@ pub fn render_session_tab_overlay(
             let other_keys = keys_other_than(&displayed_keys, tab_key);
             let right_keys = keys_to_right_of(&displayed_keys, tab_key);
             let is_draft = tab.is_draft;
-            let is_local = !tab.is_remote && !is_draft;
             let is_pinned = pinned_threads.contains(tab_key);
             let is_unread = unread_threads.contains_key(tab_key);
             let unread_child_keys: Vec<String> = tab
@@ -2089,10 +2088,7 @@ pub fn render_session_tab_overlay(
                 .map(|c| c.key.clone())
                 .collect();
             let has_unread_children = !unread_child_keys.is_empty();
-            let mut menu_h = if is_draft { 130.0 } else { 290.0 };
-            if is_local {
-                menu_h += 70.0;
-            }
+            let mut menu_h = if is_draft { 130.0 } else { 360.0 };
             if has_unread_children {
                 menu_h += 34.0;
             }
@@ -2105,8 +2101,10 @@ pub fn render_session_tab_overlay(
             let attach_ref = tab.to_thread_reference();
             let fork_tid = tab.root_thread_id.clone();
             let fork_host = tab.is_remote.then(|| tab.host_id.clone()).flatten();
+            let rename_host = fork_host.clone();
             let rename_tid = tab.root_thread_id.clone();
             let rename_title = tab.title.clone();
+            let archive_host = fork_host.clone();
             let archive_tid = tab.root_thread_id.clone();
             let archive_title = tab.title.clone();
             let key_close_self = tab.key.clone();
@@ -2360,79 +2358,79 @@ pub fn render_session_tab_overlay(
                                             .child("从此会话分叉"),
                                     ),
                             )
-                            .when(is_local, |c| {
-                                c.child(
-                                    div()
-                                        .id("btn-tab-ctx-rename")
-                                        .h(px(30.))
-                                        .px(px(8.))
-                                        .rounded(theme.r_control)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .active(|s| s.bg(theme.active))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.dismiss_session_tab_menu(cx);
-                                            this.open_rename_thread_modal(
-                                                rename_tid.clone(),
-                                                rename_title.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::Pencil.path())
-                                                .size(px(13.))
-                                                .text_color(theme.text_muted),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child("重命名"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-tab-ctx-archive")
-                                        .h(px(30.))
-                                        .px(px(8.))
-                                        .rounded(theme.r_control)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(danger_sig.bg))
-                                        .active(|s| s.bg(theme.active))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismiss_session_tab_menu(cx);
-                                            this.open_archive_thread_confirm(
-                                                archive_tid.clone(),
-                                                archive_title.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::Inbox.path())
-                                                .size(px(13.))
-                                                .text_color(danger_sig.ink),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(danger_sig.ink)
-                                                .child("归档…"),
-                                        ),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .id("btn-tab-ctx-rename")
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.dismiss_session_tab_menu(cx);
+                                        this.open_rename_thread_modal(
+                                            rename_tid.clone(),
+                                            rename_title.clone(),
+                                            rename_host.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Pencil.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child("重命名"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-tab-ctx-archive")
+                                    .h(px(30.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(danger_sig.bg))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismiss_session_tab_menu(cx);
+                                        this.open_archive_thread_confirm(
+                                            archive_tid.clone(),
+                                            archive_title.clone(),
+                                            archive_host.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Inbox.path())
+                                            .size(px(13.))
+                                            .text_color(danger_sig.ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(danger_sig.ink)
+                                            .child("归档…"),
+                                    ),
+                            )
                         })
                         .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
                         // Tab closing group: 关闭此会话 / 关闭其他 / 关闭右侧

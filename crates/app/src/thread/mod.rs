@@ -6715,7 +6715,7 @@ fn render_transcript_item(
             anchor_annotations,
             referenced_anchor_indices,
             is_search_target,
-            remote_host_label.is_none(),
+            true,
             copied_key,
             content_width,
             shell,
@@ -8910,6 +8910,7 @@ fn render_assistant_message(
                                         theme,
                                         thread_id,
                                         item_id,
+                                        remote_host_label.is_some(),
                                         actions_shell,
                                     ))
                                 }),
@@ -9121,6 +9122,7 @@ fn render_message_fork_button(
     theme: &GpuiTheme,
     thread_id: &str,
     item_id: &str,
+    is_remote: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let tid = thread_id.to_string();
@@ -9142,7 +9144,21 @@ fn render_message_fork_button(
         .active(|s| s.bg(theme.active))
         .on_click(move |_, window, cx| {
             let _ = shell.update(cx, |this, cx| {
-                this.fork_thread(tid.clone(), Some(mid.clone()), None, window, cx);
+                let remote_host_id = if is_remote {
+                    let Some(host_id) = this
+                        .store()
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|ar| ar.summary.thread_id == tid)
+                        .map(|ar| ar.host_id.clone())
+                    else {
+                        return;
+                    };
+                    Some(host_id)
+                } else {
+                    None
+                };
+                this.fork_thread(tid.clone(), Some(mid.clone()), remote_host_id, window, cx);
             });
         })
         .child(
