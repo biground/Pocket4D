@@ -2559,8 +2559,9 @@ impl WorkbenchShell {
         }
     }
 
-    /// Hot-path pointer tracking for Scheme C right-edge live Scrub-Peek + invisible right 1/3
-    /// forgiving exit (`WO-174`). Strictly O(1) with zero disk IO and zero transcript rescans.
+    /// Hot-path pointer tracking for Scheme C right-edge live Scrub-Peek + invisible fixed-200 DIP
+    /// forgiving exit (`WO-174` / `WO-178`). Strictly O(1) with zero disk IO and zero transcript
+    /// rescans.
     pub(super) fn handle_prompt_scrub_mouse_move(
         &mut self,
         position: Point<Pixels>,
@@ -2589,11 +2590,12 @@ impl WorkbenchShell {
         let px_x = f32::from(position.x);
         let px_y = f32::from(position.y);
 
-        // Ultra-fast O(1) rejection for the 99% case outside the right-edge rail while resting.
-        if !self.prompt_scrub.is_peeking()
-            && !crate::thread::prompt_rail::is_in_scrub_rail_entry_zone(vp, rail_inset, px_x, px_y)
+        // Ultra-fast O(1) rejection for the 99% case outside the right-edge rail while resting
+        // (while preserving post-lock suppression until the pointer leaves the 200 DIP zone).
+        if self
+            .prompt_scrub
+            .should_skip_resting_pointer_move(vp, rail_inset, px_x, px_y)
         {
-            self.prompt_scrub.suppressed_after_lock_index = None;
             return;
         }
 
