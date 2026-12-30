@@ -1743,7 +1743,45 @@ impl WorkbenchShell {
                         )
                     })
                     .collect();
+                let incoming_pin_states: Vec<(String, bool)> = page
+                    .threads
+                    .iter()
+                    .map(|t| {
+                        (
+                            crate::theme::remote_thread_pref_key(&page.host_id, &t.thread_id),
+                            t.is_pinned,
+                        )
+                    })
+                    .collect();
                 self.store.apply_remote_host_threads_loaded(page);
+                if incoming_pin_states.iter().any(|(_, pinned)| *pinned) {
+                    self.remote_pin_sync_unsupported.remove(&page_host_id);
+                    self.remote_pin_sync_supported.insert(page_host_id.clone());
+                }
+                let host_supports_pin_sync = self.remote_pin_sync_supported.contains(&page_host_id)
+                    && !self.remote_pin_sync_unsupported.contains(&page_host_id);
+                let mut pin_prefs_changed = false;
+                for (key, remote_is_pinned) in incoming_pin_states {
+                    if remote_is_pinned {
+                        self.remote_synced_pinned_keys.insert(key.clone());
+                        if !crate::theme::current_ui_preferences(cx).is_thread_pinned(&key) {
+                            crate::theme::set_pinned_thread_preference(key, true, cx);
+                            pin_prefs_changed = true;
+                        }
+                    } else if !self.remote_pin_sync_unsupported.contains(&page_host_id)
+                        && (host_supports_pin_sync
+                            || self.remote_synced_pinned_keys.contains(&key))
+                    {
+                        self.remote_synced_pinned_keys.remove(&key);
+                        if crate::theme::current_ui_preferences(cx).is_thread_pinned(&key) {
+                            crate::theme::set_pinned_thread_preference(key, false, cx);
+                            pin_prefs_changed = true;
+                        }
+                    }
+                }
+                if pin_prefs_changed {
+                    self.sync_pinned_threads_to_store(cx);
+                }
                 let remote_host_label = self.store.peer_display_name(&page_host_id);
                 for (tid, sw_id, title) in failed_remote_threads {
                     self.maybe_dispatch_native_notification(
@@ -2516,6 +2554,7 @@ impl WorkbenchShell {
                     if let Some((tid, title)) = self.pending_archive_confirm.take() {
                         self.archive_thread_confirm =
                             Some(crate::sidebar::ArchiveThreadConfirmState {
+                                host_id: None,
                                 thread_id: tid,
                                 title,
                                 descendant_count: active_descendant_count,
@@ -2727,6 +2766,42 @@ impl WorkbenchShell {
                     super::finish_fork_error(&mut self.forking_in_progress, &operation, &message)
                 {
                     self.show_toast(crate::theme::ToastTone::Error, fork_err_toast, cx);
+                } else if operation.starts_with("RemoteRenameThread(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端重命名失败：{message}"),
+                        cx,
+                    );
+                } else if operation.starts_with("RemoteArchiveThread(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端归档失败：{message}"),
+                        cx,
+                    );
+                } else if operation.starts_with("RemoteUnarchiveThread(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端恢复归档失败：{message}"),
+                        cx,
+                    );
+                } else if operation.starts_with("RemoteSetThreadPinned(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端置顶同步失败：{message}"),
+                        cx,
+                    );
+                } else if operation.starts_with("RemoteRunScheduledTask(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("触发远端定时任务失败：{message}"),
+                        cx,
+                    );
+                } else if operation.starts_with("RemoteToggleScheduledTask(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("切换远端定时任务状态失败：{message}"),
+                        cx,
+                    );
                 }
                 let state = &mut self.right_files.panel;
                 if operation == "LoadOlderTranscriptPage" {
@@ -3402,15 +3477,26 @@ impl WorkbenchShell {
             } => {
                 self.store
                     .apply_remote_thread_renamed(&host_id, &thread_id, &title);
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    format!("已重命名为「{title}」"),
+                    cx,
+                );
                 true
             }
             CoreEvent::RemoteThreadArchived {
                 host_id,
+                root_thread_id,
                 archived_thread_ids,
                 ..
             } => {
-                self.store
-                    .apply_remote_thread_archived(&host_id, &archived_thread_ids);
+                self.handle_remote_threads_archived_cleanup(
+                    &host_id,
+                    &root_thread_id,
+                    &archived_thread_ids,
+                    window,
+                    cx,
+                );
                 true
             }
             CoreEvent::RemoteThreadUnarchived {
@@ -3428,28 +3514,138 @@ impl WorkbenchShell {
                 is_pinned,
                 ..
             } => {
+                self.remote_pin_sync_unsupported.remove(&host_id);
+                self.remote_pin_sync_supported.insert(host_id.clone());
+                let key = crate::theme::remote_thread_pref_key(&host_id, &thread_id);
+                if is_pinned {
+                    self.remote_synced_pinned_keys.insert(key.clone());
+                } else {
+                    self.remote_synced_pinned_keys.remove(&key);
+                }
+                crate::theme::set_pinned_thread_preference(key, is_pinned, cx);
                 self.store
                     .apply_remote_thread_pinned_updated(&host_id, &thread_id, is_pinned);
+                self.sync_pinned_threads_to_store(cx);
                 true
             }
             CoreEvent::RemoteThreadForked {
-                host_id, thread, ..
+                host_id,
+                shared_workspace_id,
+                thread,
+                fork_info: _,
+                excerpt_draft_text,
             } => {
+                let fork_toast = super::finish_fork_success(&mut self.forking_in_progress);
+                self.last_core_error = None;
+                let new_tid = thread.thread_id.clone();
+                let new_sw_id = if !thread.shared_workspace_id.trim().is_empty() {
+                    thread.shared_workspace_id.clone()
+                } else {
+                    shared_workspace_id
+                };
                 self.store.apply_remote_thread_forked(&host_id, thread);
+                if let Some(excerpt) = excerpt_draft_text
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let draft_key = WorkbenchStore::remote_draft_key(&host_id, &new_tid);
+                    let _ = self.store.set_draft(Some(&draft_key), excerpt);
+                }
+                self.open_remote_thread(
+                    host_id,
+                    new_tid,
+                    (!new_sw_id.is_empty()).then_some(new_sw_id),
+                    window,
+                    cx,
+                );
+                self.show_toast(crate::theme::ToastTone::Success, fork_toast, cx);
                 true
             }
-            CoreEvent::RemoteScheduledTasksLoaded { host_id, tasks, .. } => {
-                self.store
-                    .apply_remote_scheduled_tasks_loaded(&host_id, tasks);
+            CoreEvent::RemoteScheduledTasksLoaded {
+                host_id,
+                tasks,
+                supported,
+            } => {
+                if supported {
+                    self.remote_scheduled_tasks_unsupported.remove(&host_id);
+                    self.store
+                        .apply_remote_scheduled_tasks_loaded(&host_id, tasks);
+                } else {
+                    self.remote_scheduled_tasks_unsupported
+                        .insert(host_id.clone());
+                    self.store
+                        .apply_remote_scheduled_tasks_loaded(&host_id, Vec::new());
+                }
                 true
             }
-            CoreEvent::RemoteScheduledTaskTriggered { host_id, task, .. }
-            | CoreEvent::RemoteScheduledTaskToggled { host_id, task } => {
+            CoreEvent::RemoteScheduledTaskTriggered {
+                host_id,
+                task,
+                thread_id,
+                ..
+            } => {
+                let task_name = task.name.clone();
                 self.store
                     .apply_remote_scheduled_task_updated(&host_id, task);
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    format!("已触发远端定时任务「{task_name}」"),
+                    cx,
+                );
+                if thread_id.is_some() && self.core_handle.is_some() {
+                    let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                        host_id,
+                        shared_workspace_id: None,
+                        search: None,
+                        cursor: None,
+                        limit: 20,
+                    });
+                }
                 true
             }
-            CoreEvent::RemoteRpcUnsupported { .. } => false,
+            CoreEvent::RemoteScheduledTaskToggled { host_id, task } => {
+                let task_name = task.name.clone();
+                let enabled = task.enabled;
+                self.store
+                    .apply_remote_scheduled_task_updated(&host_id, task);
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    if enabled {
+                        format!("已启用远端定时任务「{task_name}」")
+                    } else {
+                        format!("已暂停远端定时任务「{task_name}」")
+                    },
+                    cx,
+                );
+                true
+            }
+            CoreEvent::RemoteRpcUnsupported {
+                host_id,
+                method,
+                message,
+            } => {
+                if method == workbench_core::peer::METHOD_SET_THREAD_PINNED {
+                    // Legacy peer host: silently keep local pin fallback without showing errors.
+                    self.remote_pin_sync_unsupported.insert(host_id);
+                    false
+                } else if method == workbench_core::peer::METHOD_FORK_THREAD {
+                    self.forking_in_progress = false;
+                    self.show_toast(crate::theme::ToastTone::Info, message, cx);
+                    true
+                } else if matches!(
+                    method.as_str(),
+                    workbench_core::peer::METHOD_RENAME_THREAD
+                        | workbench_core::peer::METHOD_ARCHIVE_THREAD
+                        | workbench_core::peer::METHOD_UNARCHIVE_THREAD
+                        | workbench_core::peer::METHOD_RUN_SCHEDULED_TASK
+                        | workbench_core::peer::METHOD_TOGGLE_SCHEDULED_TASK
+                ) {
+                    self.show_toast(crate::theme::ToastTone::Info, message, cx);
+                    true
+                } else {
+                    false
+                }
+            }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
             | CoreEvent::ShutdownComplete => false,

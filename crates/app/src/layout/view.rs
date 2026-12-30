@@ -1751,8 +1751,7 @@ impl WorkbenchShell {
             .unwrap_or("选择工作区");
         let title = active.map_or("新建会话", |t| t.title.as_str());
         let compact = plan.compact;
-        let can_rename =
-            active.is_some() && remote.is_none() && !store.is_viewing_archived_thread();
+        let can_rename = active.is_some() && !store.is_viewing_archived_thread();
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
         let changes = active.map_or(0, confirmed_count);
@@ -1936,13 +1935,20 @@ impl WorkbenchShell {
                     el.cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.store.active_remote_thread().is_none()
-                                && !this.store.is_viewing_archived_thread()
-                                && let Some(t) = this.store.active_thread()
-                            {
-                                let (id, title) = (t.id.clone(), t.title.clone());
-                                this.inline_rename = true;
-                                this.open_rename_thread_modal(id, title, window, cx);
+                            if !this.store.is_viewing_archived_thread() {
+                                if let Some(remote) = this.store.active_remote_thread() {
+                                    let (id, title, host_id) = (
+                                        remote.summary.thread_id.clone(),
+                                        remote.summary.title.clone(),
+                                        Some(remote.host_id.clone()),
+                                    );
+                                    this.inline_rename = true;
+                                    this.open_rename_thread_modal(id, title, host_id, window, cx);
+                                } else if let Some(t) = this.store.active_thread() {
+                                    let (id, title) = (t.id.clone(), t.title.clone());
+                                    this.inline_rename = true;
+                                    this.open_rename_thread_modal(id, title, None, window, cx);
+                                }
                             }
                         }))
                 });
@@ -4252,6 +4258,7 @@ impl Render for WorkbenchShell {
             search_input: &self.search_input,
             inline_workspace_path_open,
             scheduled_tasks_collapsed: scheduled_tasks_section_collapsed,
+            remote_scheduled_tasks_unsupported: &self.remote_scheduled_tasks_unsupported,
             collapsed_workspaces,
             expanded_workspace_threads,
             loading_workspace_threads,

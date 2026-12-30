@@ -9039,3 +9039,197 @@ fn wo173_skill_confirm_uses_zap_icon_and_never_extracts_to_top_tray() {
         "WO-173 user revision requires replacing all IconName::Sparkles with IconName::Zap"
     );
 }
+
+#[test]
+fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
+    use workbench_core::model::{
+        PeerConnectionStatus, RemoteHostSidebarState, ThreadRunState, TranscriptPage,
+    };
+    use workbench_core::peer::{RemoteScheduledTaskSummary, RemoteThreadSummary};
+    use workbench_core::schedule::{ScheduleSpec, ScheduledRunStatus};
+
+    // 1. Fork error guard resets on both local `ForkThread` and remote `RemoteForkThread(...)`.
+    let mut forking = true;
+    assert_eq!(
+        finish_fork_error(
+            &mut forking,
+            "RemoteForkThread(ubuntu-lab/rthr-1)",
+            "permission denied",
+        ),
+        Some("分叉失败：permission denied".to_string())
+    );
+    assert!(!forking);
+
+    // 2. Store applies WO-181/182 remote mutations cleanly (rename, pin, fork, archive, scheduled tasks).
+    let mut store = WorkbenchStore::empty_state();
+    let rt = RemoteThreadSummary {
+        host_id: "ubuntu-lab".into(),
+        shared_workspace_id: "sws-1".into(),
+        thread_id: "rthr-1".into(),
+        title: "原标题".into(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Completed,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 1_000,
+        total_transcript_items: 2,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
+    };
+    store.remote_host_states.insert(
+        "ubuntu-lab".into(),
+        RemoteHostSidebarState {
+            status: PeerConnectionStatus::Online,
+            threads: vec![rt.clone()],
+            ..Default::default()
+        },
+    );
+    store.apply_remote_thread_opened(
+        "ubuntu-lab".into(),
+        rt.clone(),
+        TranscriptPage {
+            thread_id: "rthr-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    );
+    store.apply_remote_thread_renamed("ubuntu-lab", "rthr-1", "远端新标题");
+    assert_eq!(
+        store.remote_host_states["ubuntu-lab"].threads[0].title,
+        "远端新标题"
+    );
+    assert_eq!(
+        store.active_remote_thread().unwrap().summary.title,
+        "远端新标题"
+    );
+
+    store.apply_remote_thread_pinned_updated("ubuntu-lab", "rthr-1", true);
+    assert!(store.remote_host_states["ubuntu-lab"].threads[0].is_pinned);
+    assert!(store.active_remote_thread().unwrap().summary.is_pinned);
+
+    let mut forked = rt.clone();
+    forked.thread_id = "rthr-fork-2".into();
+    forked.title = "分叉远端会话".into();
+    store.apply_remote_thread_forked("ubuntu-lab", forked.clone());
+    assert_eq!(
+        store.remote_host_states["ubuntu-lab"].threads[0].thread_id,
+        "rthr-fork-2"
+    );
+    let fork_draft_key = WorkbenchStore::remote_draft_key("ubuntu-lab", "rthr-fork-2");
+    assert_eq!(fork_draft_key, "remote::ubuntu-lab::rthr-fork-2");
+    let _ = store.set_draft(Some(&fork_draft_key), "远端分叉摘录上下文".to_string());
+    store.apply_remote_thread_opened(
+        "ubuntu-lab".into(),
+        forked,
+        TranscriptPage {
+            thread_id: "rthr-fork-2".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        2,
+    );
+    assert_eq!(
+        store.active_composer_draft_key().as_deref(),
+        Some(fork_draft_key.as_str())
+    );
+    assert_eq!(
+        store.draft_for(store.active_composer_draft_key().as_deref()),
+        "远端分叉摘录上下文"
+    );
+
+    store.apply_remote_scheduled_tasks_loaded(
+        "ubuntu-lab",
+        vec![RemoteScheduledTaskSummary {
+            host_id: "ubuntu-lab".into(),
+            task_id: "rtask-1".into(),
+            shared_workspace_id: "sws-1".into(),
+            workspace_name: "Repo".into(),
+            name: "每日巡检".into(),
+            prompt: "巡检".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            spec: ScheduleSpec::Daily { hour: 9, minute: 0 },
+            enabled: true,
+            next_run_at_ms: Some(1_800_000_000_000),
+            last_run_id: None,
+            last_thread_id: None,
+            last_run_status: Some(ScheduledRunStatus::Succeeded),
+            last_run_at_ms: None,
+            last_finished_at_ms: None,
+            last_error: None,
+            last_result_summary: None,
+            consecutive_failures: 0,
+            updated_at_ms: 2_000,
+        }],
+    );
+    assert_eq!(store.remote_host_states["ubuntu-lab"].scheduled_tasks.len(), 1);
+
+    store.apply_remote_thread_archived("ubuntu-lab", &["rthr-1".to_string()]);
+    assert!(
+        !store.remote_host_states["ubuntu-lab"]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == "rthr-1")
+    );
+
+    // 3. Verify full UI wiring across navigation.rs, events.rs, peers.rs, view.rs, and thread/mod.rs.
+    let nav_src = include_str!("navigation.rs");
+    assert!(nav_src.contains("UiCommand::RemoteRenameThread"));
+    assert!(nav_src.contains("UiCommand::RemoteArchiveThread"));
+    assert!(nav_src.contains("UiCommand::RemoteSetThreadPinned"));
+    assert!(nav_src.contains("UiCommand::RemoteForkThread"));
+    assert!(nav_src.contains("handle_remote_threads_archived_cleanup"));
+
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("CoreEvent::RemoteThreadRenamed"));
+    assert!(events_src.contains("CoreEvent::RemoteThreadArchived"));
+    assert!(events_src.contains("CoreEvent::RemoteThreadForked"));
+    assert!(events_src.contains("WorkbenchStore::remote_draft_key(&host_id, &new_tid)"));
+    assert!(events_src.contains("RemoteSetThreadPinned("));
+    assert!(events_src.contains("self.open_remote_thread("));
+    assert!(events_src.contains("METHOD_SET_THREAD_PINNED"));
+    assert!(events_src.contains("remote_scheduled_tasks_unsupported"));
+
+    let peers_src = include_str!("peers.rs");
+    assert!(peers_src.contains("UiCommand::LoadRemoteScheduledTasks"));
+    assert!(peers_src.contains("load_remote_scheduled_tasks_if_supported"));
+
+    let layout_mod_src = include_str!("mod.rs");
+    assert!(layout_mod_src.contains("UiCommand::RemoteRunScheduledTask"));
+    assert!(layout_mod_src.contains("UiCommand::RemoteToggleScheduledTask"));
+
+    let thread_src = include_str!("../thread/mod.rs")
+        .split("\n#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("thread prod source");
+    let fork_btn_start = thread_src
+        .find("fn render_message_fork_button(")
+        .expect("render_message_fork_button exists");
+    let fork_btn_end = thread_src[fork_btn_start..]
+        .find("pub(crate) fn format_running_footer_elapsed(")
+        .map(|off| fork_btn_start + off)
+        .expect("format_running_footer_elapsed follows");
+    let fork_btn_src = &thread_src[fork_btn_start..fork_btn_end];
+    assert!(fork_btn_src.contains("is_remote: bool"));
+    assert!(fork_btn_src.contains("active_remote_thread"));
+    assert!(fork_btn_src.contains("this.fork_thread(tid.clone(), Some(mid.clone()), remote_host_id, window, cx)"));
+}

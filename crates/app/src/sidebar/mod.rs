@@ -23,7 +23,7 @@ use workbench_core::model::{
     SearchHighlightSpan, SidebarFilter, ThreadReference, ThreadRunState, ThreadSummary,
     TurnMetrics, WorkbenchStore, WorkspaceProject, compact_single_line,
 };
-use workbench_core::peer::RemoteThreadSummary;
+use workbench_core::peer::{RemoteScheduledTaskSummary, RemoteThreadSummary};
 use workbench_core::store::WorkspaceThreadCounts;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
@@ -36,10 +36,10 @@ pub use peer_panel::{
 pub use scheduled_tasks::{
     ScheduledIntervalUnit, ScheduledTaskConfirmKind, ScheduledTaskModalMode,
     ScheduledTaskModalPicker, ScheduledTaskModalProps, ScheduledTaskModalState,
-    ScheduledTaskUpsertOutcome, default_cli_shell_kind, extract_auto_task_name,
-    format_upsert_success_toast, parse_and_normalize_hh_mm, render_scheduled_task_modal,
-    render_scheduled_task_session_banner, render_scheduled_tasks_section,
-    should_mark_thread_unread_on_turn_finish,
+    ScheduledTaskUpsertOutcome, build_remote_scheduled_task_rows, default_cli_shell_kind,
+    extract_auto_task_name, format_upsert_success_toast, parse_and_normalize_hh_mm,
+    render_scheduled_task_modal, render_scheduled_task_session_banner,
+    render_scheduled_tasks_section, should_mark_thread_unread_on_turn_finish,
 };
 #[cfg(test)]
 pub use peer_panel::{
@@ -299,10 +299,12 @@ pub fn resolve_pinned_drag_target(
     })
 }
 
-/// Active right-click context menu state anchored to a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
+/// Active right-click context menu state anchored to a sidebar thread row (`M4-07`, `WO-018`, `WO-029`, `WO-182`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadContextMenuState {
     pub reference: ThreadReference,
+    /// Whether the remote host reports this thread as pinned (`RemoteThreadSummary.is_pinned`, `WO-182`).
+    pub is_remote_pinned: bool,
     /// Whether the underlying thread record has a non-empty `parent_thread_id` (enables Detach / Reattach).
     pub has_parent_thread: bool,
     /// Unread descendant pref keys beneath this thread, enabling「子会话全部标为已读」(`WO-029`).
@@ -367,19 +369,109 @@ pub fn resolve_local_handoff_display_parent<'a>(
     present_ids.contains(raw_pid).then_some(raw_pid)
 }
 
-/// Active centered modal state for renaming a local thread (`WO-007`).
+/// Active centered modal state for renaming a local or remote thread (`WO-007`, `WO-182`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameThreadModalState {
+    /// `None` for local threads; `Some(host_id)` when renaming a remote peer thread (`WO-182`).
+    pub host_id: Option<String>,
     pub thread_id: String,
     pub original_title: String,
 }
 
-/// Active secondary confirmation dialog state for archiving a local thread and its descendants (`WO-007`).
+/// Active secondary confirmation dialog state for archiving a local or remote thread and its descendants (`WO-007`, `WO-182`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveThreadConfirmState {
+    /// `None` for local threads; `Some(host_id)` when archiving a remote peer thread (`WO-182`).
+    pub host_id: Option<String>,
     pub thread_id: String,
     pub title: String,
     pub descendant_count: usize,
+}
+
+/// Returns `true` when `remote` is effectively pinned — authoritative host `remote.is_pinned`
+/// merged with local `pinned_threads` fallback for legacy hosts (`WO-182`).
+pub fn is_remote_thread_effectively_pinned(
+    remote: &RemoteThreadSummary,
+    pinned_threads: &BTreeSet<String>,
+) -> bool {
+    remote.is_pinned
+        || pinned_threads.contains(&remote_thread_pref_key(&remote.host_id, &remote.thread_id))
+}
+
+/// Returns `true` when a remote thread carries a host `scheduled_task_id` (`WO-182`).
+pub fn is_remote_scheduled_task_thread(remote: &RemoteThreadSummary) -> bool {
+    remote
+        .scheduled_task_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Returns `true` when a remote thread belongs to a remote scheduled task (either via
+/// `remote.scheduled_task_id` or via `task.last_thread_id`) and must be projected into the
+///「定时任务」section instead of regular workspaces (`WO-182`).
+pub fn is_remote_thread_linked_to_scheduled_task(
+    remote: &RemoteThreadSummary,
+    scheduled_tasks: &[RemoteScheduledTaskSummary],
+) -> bool {
+    is_remote_scheduled_task_thread(remote)
+        || scheduled_tasks
+            .iter()
+            .any(|task| task.last_thread_id.as_deref() == Some(remote.thread_id.as_str()))
+}
+
+/// Collects `root_thread_id` together with all cached recursive remote descendants on `host_id`
+/// (cycle-safe, `WO-182`).
+pub fn collect_remote_descendant_thread_ids(
+    store: &WorkbenchStore,
+    host_id: &str,
+    root_thread_id: &str,
+) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut ordered = Vec::new();
+    visited.insert(root_thread_id.to_string());
+    ordered.push(root_thread_id.to_string());
+    let Some(host_state) = store.remote_host_states.get(host_id) else {
+        return ordered;
+    };
+    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for rt in &host_state.threads {
+        if let Some(pid) = rt
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty() && *pid != rt.thread_id.as_str())
+        {
+            children_by_parent
+                .entry(pid)
+                .or_default()
+                .push(rt.thread_id.as_str());
+        }
+    }
+    let mut idx = 0;
+    while idx < ordered.len() {
+        let cur = ordered[idx].clone();
+        idx += 1;
+        if let Some(kids) = children_by_parent.get(cur.as_str()) {
+            for &kid in kids {
+                if visited.insert(kid.to_string()) {
+                    ordered.push(kid.to_string());
+                }
+            }
+        }
+    }
+    ordered
+}
+
+/// Counts cached active recursive remote descendants strictly beneath `root_thread_id` (`WO-182`).
+pub fn count_remote_descendant_threads(
+    store: &WorkbenchStore,
+    host_id: &str,
+    root_thread_id: &str,
+) -> usize {
+    collect_remote_descendant_thread_ids(store, host_id, root_thread_id)
+        .len()
+        .saturating_sub(1)
 }
 
 /// Active right-click context menu state anchored to a sidebar workspace row (`V4-17`).
@@ -3710,17 +3802,23 @@ fn partition_local_pinned_threads<'a>(
 }
 
 /// Partitions a slice of remote threads into disjoint `(pinned_threads, normal_threads)` subsets
-/// respecting `detached_threads` so pinned subtrees move into「置顶」without duplication.
+/// respecting `detached_threads` and merging authoritative host `remote.is_pinned` with local
+/// `pinned_threads` fallback so pinned subtrees move into「置顶」without duplication (`WO-018`, `WO-182`).
 fn partition_remote_pinned_threads<'a>(
     threads: &[&'a RemoteThreadSummary],
     host_id: &str,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
 ) -> (Vec<&'a RemoteThreadSummary>, Vec<&'a RemoteThreadSummary>) {
-    if pinned_threads.is_empty() || threads.is_empty() {
+    if threads.is_empty() || (pinned_threads.is_empty() && !threads.iter().any(|t| t.is_pinned)) {
         return (Vec::new(), threads.to_vec());
     }
     let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
+    let remote_pinned_ids: BTreeSet<&str> = threads
+        .iter()
+        .filter(|t| t.is_pinned)
+        .map(|t| t.thread_id.as_str())
+        .collect();
     let mut effective_parent: BTreeMap<&str, &str> = BTreeMap::new();
     for &rt in threads {
         if detached_threads.contains(&remote_thread_pref_key(host_id, &rt.thread_id)) {
@@ -3748,7 +3846,9 @@ fn partition_remote_pinned_threads<'a>(
             if !seen.insert(id) {
                 break;
             }
-            if pinned_threads.contains(&remote_thread_pref_key(host_id, id)) {
+            if remote_pinned_ids.contains(id)
+                || pinned_threads.contains(&remote_thread_pref_key(host_id, id))
+            {
                 in_pinned = true;
                 break;
             }
@@ -4067,11 +4167,25 @@ pub fn build_sidebar_projection_with_unread<'a>(
         // Collect all candidate remote threads on this peer (loaded threads + currently active
         // remote thread if not already in `hs.threads`) before filtering so active-session
         // ancestor retention matches local workspaces identically (`WO-106`).
+        // Remote threads linked to a scheduled task (`scheduled_task_id` / `last_thread_id`)
+        // belong exclusively to the「定时任务」section (`WO-182`).
+        let host_scheduled_tasks = host_state
+            .map(|hs| hs.scheduled_tasks.as_slice())
+            .unwrap_or(&[]);
         let mut all_host_threads: Vec<&'a RemoteThreadSummary> = host_state
-            .map(|hs| hs.threads.iter().collect())
+            .map(|hs| {
+                hs.threads
+                    .iter()
+                    .filter(|rt| !is_remote_thread_linked_to_scheduled_task(rt, host_scheduled_tasks))
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(active_remote) = store.active_remote_thread.as_ref()
             && active_remote.host_id == peer.host_id
+            && !is_remote_thread_linked_to_scheduled_task(
+                &active_remote.summary,
+                host_scheduled_tasks,
+            )
             && !all_host_threads
                 .iter()
                 .any(|t| t.thread_id == active_remote.summary.thread_id)
@@ -4407,6 +4521,7 @@ pub struct SidebarRenderProps<'a> {
     pub search_input: &'a Entity<InputState>,
     pub inline_workspace_path_open: bool,
     pub scheduled_tasks_collapsed: bool,
+    pub remote_scheduled_tasks_unsupported: &'a BTreeSet<String>,
     pub collapsed_workspaces: &'a BTreeSet<String>,
     pub expanded_workspace_threads: &'a HashSet<String>,
     pub loading_workspace_threads: &'a HashSet<String>,
@@ -6049,8 +6164,19 @@ fn render_threads_body(
         let has_error = host_state.is_some_and(|s| s.last_error.is_some());
         loading || has_error || status != PeerConnectionStatus::Online
     });
-    let show_empty_notice =
-        !has_pinned && !has_workspaces && !selected_remote_suppresses_empty_notice;
+    let has_remote_scheduled_tasks = !build_remote_scheduled_task_rows(
+        store,
+        &effective_filter,
+        props.remote_scheduled_tasks_unsupported,
+        workbench_core::store::unix_epoch_ms(),
+        0,
+        theme.typo.ui_size,
+    )
+    .is_empty();
+    let show_empty_notice = !has_pinned
+        && !has_workspaces
+        && !has_remote_scheduled_tasks
+        && !selected_remote_suppresses_empty_notice;
 
     let remote_load_more_hosts: Vec<(String, String, Option<String>, bool)> = store
         .paired_peers
@@ -6090,7 +6216,7 @@ fn render_threads_body(
     let show_scheduled_tasks_section = matches!(
         effective_filter,
         SidebarHostFilter::Local | SidebarHostFilter::All
-    );
+    ) || has_remote_scheduled_tasks;
 
     div()
         .flex()
@@ -6438,12 +6564,14 @@ fn render_threads_body(
         .when(has_pinned && (show_scheduled_tasks_section || has_workspaces), |col| {
             col.child(div().h(px(1.)).mx(px(6.)).my(px(6.)).bg(theme.line))
         })
-        // WO-159: Dedicated「定时任务」section separated from regular workspace sessions
+        // WO-159 / WO-182: Dedicated「定时任务」section separated from regular workspace sessions
         .when(show_scheduled_tasks_section, |col| {
             col.child(render_scheduled_tasks_section(
                 theme,
                 store,
                 props.scheduled_tasks_collapsed,
+                &effective_filter,
+                props.remote_scheduled_tasks_unsupported,
                 cx,
             ))
         })
@@ -7933,7 +8061,7 @@ fn render_remote_host_root_row(
     let active_thread = active_remote_row_thread(store, remote);
     let is_selected = active_thread.is_some();
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
-    let is_pinned = pinned_threads.contains(&pref_key);
+    let is_pinned = is_remote_thread_effectively_pinned(remote, pinned_threads);
     let has_parent = remote
         .parent_thread_id
         .as_deref()
@@ -9929,7 +10057,7 @@ fn render_remote_child_row(
     let active_thread = active_remote_row_thread(store, remote);
     let is_selected = active_thread.is_some();
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
-    let is_pinned = pinned_threads.contains(&pref_key);
+    let is_pinned = is_remote_thread_effectively_pinned(remote, pinned_threads);
     let own_unread = unread_threads.get(&pref_key).copied();
     let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
     let is_offline = matches!(
@@ -10473,22 +10601,18 @@ pub fn render_thread_context_menu(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     const MENU_W: f32 = 224.0;
-    let is_local = !menu.reference.is_remote();
     let pref_key = thread_reference_pref_key(&menu.reference);
-    let is_pinned = pinned_threads.contains(&pref_key);
+    let is_pinned = menu.is_remote_pinned || pinned_threads.contains(&pref_key);
     let is_detached = detached_threads.contains(&pref_key);
     let is_unread = unread_threads.contains_key(&pref_key);
     let show_detach_action = menu.has_parent_thread;
     let has_unread_descendants = !menu.unread_descendant_keys.is_empty();
-    let mut menu_h: f32 = 192.0;
+    let mut menu_h: f32 = 266.0;
     if has_unread_descendants {
         menu_h += 34.0;
     }
     if show_detach_action {
         menu_h += 34.0;
-    }
-    if is_local {
-        menu_h += 74.0;
     }
     if !menu.handoff_segments.is_empty() {
         menu_h += 32.0 + (menu.handoff_segments.len() as f32) * 32.0;
@@ -10504,8 +10628,10 @@ pub fn render_thread_context_menu(
     let attach_ref = menu.reference.clone();
     let fork_tid = menu.reference.thread_id.clone();
     let fork_remote_host = menu.reference.is_remote().then(|| menu.reference.host_id.clone()).flatten();
+    let rename_host_id = fork_remote_host.clone();
     let rename_tid = menu.reference.thread_id.clone();
     let rename_title = menu.reference.title.clone();
+    let archive_host_id = fork_remote_host.clone();
     let archive_tid = menu.reference.thread_id.clone();
     let archive_title = menu.reference.title.clone();
     let danger_sig = theme.signal(SignalPriority::Error);
@@ -10909,78 +11035,78 @@ pub fn render_thread_context_menu(
                     }
                     c
                 })
-                .when(is_local, |card| {
-                    card.child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
+                .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
+                .child(
+                    div()
+                        .id("btn-ctx-rename-thread")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_rename_thread_modal(
+                                rename_tid.clone(),
+                                rename_title.clone(),
+                                rename_host_id.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
                         .child(
-                            div()
-                                .id("btn-ctx-rename-thread")
-                                .h(px(30.))
-                                .px(px(8.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_rename_thread_modal(
-                                        rename_tid.clone(),
-                                        rename_title.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    svg()
-                                        .path(IconName::Pencil.path())
-                                        .size(px(13.))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("重命名"),
-                                ),
+                            svg()
+                                .path(IconName::Pencil.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
-                                .id("btn-ctx-archive-thread")
-                                .h(px(30.))
-                                .px(px(8.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(danger_sig.bg))
-                                .active(|s| s.bg(theme.active))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_archive_thread_confirm(
-                                        archive_tid.clone(),
-                                        archive_title.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    svg()
-                                        .path(IconName::Inbox.path())
-                                        .size(px(13.))
-                                        .text_color(danger_sig.ink),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(danger_sig.ink)
-                                        .child("归档…"),
-                                ),
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("重命名"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-ctx-archive-thread")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(danger_sig.bg))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_archive_thread_confirm(
+                                archive_tid.clone(),
+                                archive_title.clone(),
+                                archive_host_id.clone(),
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Inbox.path())
+                                .size(px(13.))
+                                .text_color(danger_sig.ink),
                         )
-                }),
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(danger_sig.ink)
+                                .child("归档…"),
+                        ),
+                ),
         )
 }
 
@@ -11346,7 +11472,11 @@ pub fn render_archive_thread_confirm_modal(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("归档后该会话将从主侧栏活跃列表和顶部标签中隐藏，历史记录仍完整保留，可随时在「设置 → 已归档」中查看或恢复。"),
+                        .child(if confirm.host_id.is_some() {
+                            "归档后该远端会话将从主侧栏活跃列表和顶部标签中隐藏，历史记录仍完整保留在远端主机上。"
+                        } else {
+                            "归档后该会话将从主侧栏活跃列表和顶部标签中隐藏，历史记录仍完整保留，可随时在「设置 → 已归档」中查看或恢复。"
+                        }),
                 )
                 .child(
                     div()
@@ -18655,5 +18785,655 @@ mod tests {
             collect_unread_descendant_keys(&store, &rem_ws_root.to_reference(), &detached, &unread),
             vec![remote_thread_pref_key("ubuntu-lab", "rem-ws-gc1")]
         );
+    }
+
+    #[test]
+    fn wo182_remote_is_pinned_projects_directly_into_pinned_section_and_legacy_fallback_coexists() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemoteSharedWorkspaceInfo};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.paired_peers = vec![
+            PairedPeerRecord {
+                host_id: "ubuntu-lab".into(),
+                display_name: "UbuntuLab".into(),
+                cert_sha256: "a".repeat(64),
+                endpoints: vec!["100.64.0.10:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: false,
+                updated_at_ms: 1_000,
+            },
+            PairedPeerRecord {
+                host_id: "legacy-box".into(),
+                display_name: "LegacyBox".into(),
+                cert_sha256: "b".repeat(64),
+                endpoints: vec!["100.64.0.11:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: false,
+                updated_at_ms: 1_000,
+            },
+        ];
+
+        let make_remote = |host: &str, id: &str, parent: Option<&str>, is_pinned: bool| {
+            RemoteThreadSummary {
+                host_id: host.into(),
+                shared_workspace_id: "sws-main".into(),
+                thread_id: id.into(),
+                title: format!("Title {id}"),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Completed,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 5_000,
+                total_transcript_items: 2,
+                parent_thread_id: parent.map(str::to_string),
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+                is_pinned,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
+            }
+        };
+
+        let host_pinned = make_remote("ubuntu-lab", "r-host-pin", None, true);
+        let host_pinned_child =
+            make_remote("ubuntu-lab", "r-host-pin-child", Some("r-host-pin"), false);
+        let host_normal = make_remote("ubuntu-lab", "r-normal", None, false);
+        let legacy_pinned = make_remote("legacy-box", "r-legacy-pin", None, false);
+
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Direct),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-main".into(),
+                    name: "MainRepo".into(),
+                }],
+                threads: vec![
+                    host_pinned.clone(),
+                    host_pinned_child.clone(),
+                    host_normal.clone(),
+                ],
+                ..Default::default()
+            },
+        );
+        store.remote_host_states.insert(
+            "legacy-box".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Direct),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-main".into(),
+                    name: "LegacyRepo".into(),
+                }],
+                threads: vec![legacy_pinned.clone()],
+                ..Default::default()
+            },
+        );
+
+        let empty = BTreeSet::new();
+        // 1. Even with completely empty local `pinned_threads`, `RemoteThreadSummary.is_pinned == true`
+        //    projects directly into「置顶」with its child subtree and zero duplication in workspaces.
+        assert!(is_remote_thread_effectively_pinned(&host_pinned, &empty));
+        assert!(!is_remote_thread_effectively_pinned(&host_normal, &empty));
+
+        let remote_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(remote_proj.pinned_entries.len(), 1);
+        match &remote_proj.pinned_entries[0] {
+            SidebarPinnedEntry::Remote(entry) => {
+                assert_eq!(entry.family.root.remote.thread_id, "r-host-pin");
+                assert_eq!(entry.family.descendants.len(), 1);
+                assert_eq!(
+                    entry.family.descendants[0].remote.thread_id,
+                    "r-host-pin-child"
+                );
+            }
+            other => panic!("expected remote pinned family, got {other:?}"),
+        }
+        assert_eq!(remote_proj.workspaces.len(), 1);
+        match &remote_proj.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.families.len(), 1);
+                assert_eq!(ws.families[0].family.root.remote.thread_id, "r-normal");
+                assert_eq!(ws.pinned_thread_count, 2);
+            }
+            other => panic!("expected remote workspace, got {other:?}"),
+        }
+
+        // 2. Legacy host local pin_key fallback merges cleanly alongside authoritative `remote.is_pinned`.
+        let local_fallback_pins = BTreeSet::from([remote_thread_pref_key(
+            "legacy-box",
+            "r-legacy-pin",
+        )]);
+        assert!(is_remote_thread_effectively_pinned(
+            &legacy_pinned,
+            &local_fallback_pins
+        ));
+        let all_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &local_fallback_pins,
+            &empty,
+            &empty,
+        );
+        let pinned_ids: BTreeSet<&str> = all_proj
+            .pinned_entries
+            .iter()
+            .filter_map(|e| match e {
+                SidebarPinnedEntry::Remote(r) => Some(r.family.root.remote.thread_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pinned_ids,
+            BTreeSet::from(["r-host-pin", "r-legacy-pin"])
+        );
+
+        // 3. Unpinning on host removes it from「置顶」and returns it to its regular workspace.
+        store.apply_remote_thread_pinned_updated("ubuntu-lab", "r-host-pin", false);
+        let after_unpin = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert!(after_unpin.pinned_entries.is_empty());
+        match &after_unpin.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.families.len(), 2);
+            }
+            other => panic!("expected remote workspace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wo182_remote_scheduled_task_threads_route_to_scheduled_section_and_support_controls() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{
+            PairedPeerRecord, RemoteScheduledTaskSummary, RemoteSharedWorkspaceInfo,
+        };
+        use workbench_core::schedule::{ScheduleSpec, ScheduledRunStatus};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.paired_peers = vec![PairedPeerRecord {
+            host_id: "ubuntu-lab".into(),
+            display_name: "UbuntuLab".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.0.20:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        }];
+
+        let regular = RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-api".into(),
+            thread_id: "r-regular".into(),
+            title: "普通远端会话".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 4_000,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
+        };
+        let sched_thread = RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-api".into(),
+            thread_id: "r-sched-1".into(),
+            title: "每日巡检 #12".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "09:00".into(),
+            updated_at_ms: 6_000,
+            total_transcript_items: 4,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: Some("rtask-daily".into()),
+            scheduled_task_name: Some("每日代码巡检".into()),
+            archived_at_ms: None,
+        };
+        let orphan_sched_thread = RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-api".into(),
+            thread_id: "r-sched-orphan".into(),
+            title: "夜构建日志".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "运行测试".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 7_000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: Some("rtask-night".into()),
+            scheduled_task_name: Some("夜间构建".into()),
+            archived_at_ms: None,
+        };
+
+        let task_daily = RemoteScheduledTaskSummary {
+            host_id: "ubuntu-lab".into(),
+            task_id: "rtask-daily".into(),
+            shared_workspace_id: "sws-api".into(),
+            workspace_name: "ApiRepo".into(),
+            name: "每日代码巡检".into(),
+            prompt: "检查依赖安全与测试".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            spec: ScheduleSpec::Daily {
+                hour: 9,
+                minute: 0,
+            },
+            enabled: true,
+            next_run_at_ms: Some(1_800_000_000_000),
+            last_run_id: Some("run-12".into()),
+            last_thread_id: Some("r-sched-1".into()),
+            last_run_status: Some(ScheduledRunStatus::Succeeded),
+            last_run_at_ms: Some(1_799_990_000_000),
+            last_finished_at_ms: Some(1_799_990_060_000),
+            last_error: None,
+            last_result_summary: Some("全部通过".into()),
+            consecutive_failures: 0,
+            updated_at_ms: 6_000,
+        };
+        let task_failed = RemoteScheduledTaskSummary {
+            host_id: "ubuntu-lab".into(),
+            task_id: "rtask-fail".into(),
+            shared_workspace_id: "sws-api".into(),
+            workspace_name: "ApiRepo".into(),
+            name: "慢查询巡检".into(),
+            prompt: "分析慢查询".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            spec: ScheduleSpec::Interval { every_minutes: 60 },
+            enabled: false,
+            next_run_at_ms: None,
+            last_run_id: Some("run-err".into()),
+            last_thread_id: None,
+            last_run_status: Some(ScheduledRunStatus::Failed),
+            last_run_at_ms: Some(1_799_991_000_000),
+            last_finished_at_ms: Some(1_799_991_010_000),
+            last_error: Some("数据库连接超时".into()),
+            last_result_summary: None,
+            consecutive_failures: 2,
+            updated_at_ms: 5_000,
+        };
+
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Direct),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-api".into(),
+                    name: "ApiRepo".into(),
+                }],
+                threads: vec![regular, sched_thread, orphan_sched_thread],
+                scheduled_tasks: vec![task_daily, task_failed],
+                ..Default::default()
+            },
+        );
+
+        let empty = BTreeSet::new();
+        // 1. Regular workspace projection strictly excludes remote scheduled-task threads.
+        let proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(proj.workspaces.len(), 1);
+        match &proj.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.families.len(), 1);
+                assert_eq!(ws.families[0].family.root.remote.thread_id, "r-regular");
+            }
+            other => panic!("expected remote workspace, got {other:?}"),
+        }
+
+        // 2. Remote scheduled section projects tasks + linked remote scheduled threads in Remote & All tabs.
+        let rows_remote = build_remote_scheduled_task_rows(
+            &store,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &empty,
+            1_799_995_000_000,
+            480,
+            15.0,
+        );
+        assert_eq!(rows_remote.len(), 3);
+        let daily_row = rows_remote
+            .iter()
+            .find(|r| r.task_id == "rtask-daily")
+            .expect("rtask-daily row");
+        assert!(daily_row.can_control);
+        assert!(daily_row.enabled);
+        assert!(!daily_row.show_failure_alert);
+        assert_eq!(daily_row.primary_thread_id.as_deref(), Some("r-sched-1"));
+        assert_eq!(daily_row.linked_threads.len(), 1);
+        assert_eq!(daily_row.linked_threads[0].thread_id, "r-sched-1");
+        assert!(daily_row.font_size_px >= 15.0);
+
+        let fail_row = rows_remote
+            .iter()
+            .find(|r| r.task_id == "rtask-fail")
+            .expect("rtask-fail row");
+        assert!(fail_row.can_control);
+        assert!(!fail_row.enabled);
+        assert!(fail_row.show_failure_alert);
+        assert_eq!(fail_row.failure_badge_label.as_deref(), Some("失败 ×2"));
+        assert_eq!(
+            fail_row.failure_reason_summary.as_deref(),
+            Some("数据库连接超时")
+        );
+
+        let orphan_row = rows_remote
+            .iter()
+            .find(|r| r.task_id == "rtask-night")
+            .expect("orphan scheduled_task_id thread routed to scheduled section");
+        assert_eq!(orphan_row.name, "夜间构建");
+        assert!(orphan_row.is_running);
+        assert_eq!(orphan_row.linked_threads.len(), 1);
+        assert_eq!(orphan_row.linked_threads[0].thread_id, "r-sched-orphan");
+
+        // All view includes remote scheduled tasks; Local view keeps them isolated.
+        let rows_all = build_remote_scheduled_task_rows(
+            &store,
+            &SidebarHostFilter::All,
+            &empty,
+            1_799_995_000_000,
+            480,
+            15.0,
+        );
+        assert_eq!(rows_all.len(), 3);
+        let rows_local = build_remote_scheduled_task_rows(
+            &store,
+            &SidebarHostFilter::Local,
+            &empty,
+            1_799_995_000_000,
+            480,
+            15.0,
+        );
+        assert!(rows_local.is_empty());
+
+        // 3. Legacy host returning `supported == false` silently hides remote scheduled section.
+        let unsupported = BTreeSet::from(["ubuntu-lab".to_string()]);
+        let rows_hidden = build_remote_scheduled_task_rows(
+            &store,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &unsupported,
+            1_799_995_000_000,
+            480,
+            15.0,
+        );
+        assert!(rows_hidden.is_empty());
+
+        // 4. Verify Run & Toggle controls are wired in scheduled_tasks.rs production source.
+        let sched_src = include_str!("scheduled_tasks.rs")
+            .split("mod tests {")
+            .next()
+            .expect("prod source");
+        assert!(sched_src.contains("btn-remote-sched-run-"));
+        assert!(sched_src.contains("btn-remote-sched-toggle-"));
+        assert!(sched_src.contains("this.run_remote_scheduled_task("));
+        assert!(sched_src.contains("this.toggle_remote_scheduled_task("));
+    }
+
+    #[test]
+    fn wo182_empty_newly_created_remote_shared_workspace_visible_immediately_on_push() {
+        use workbench_core::peer::{
+            PairedPeerRecord, RemoteHostThreadsPage, RemoteSharedWorkspaceInfo,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.paired_peers = vec![PairedPeerRecord {
+            host_id: "ubuntu-lab".into(),
+            display_name: "UbuntuLab".into(),
+            cert_sha256: "e".repeat(64),
+            endpoints: vec!["100.64.0.30:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        }];
+
+        // Initial load: only 1 existing shared workspace with 1 thread.
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![RemoteThreadSummary {
+                host_id: "ubuntu-lab".into(),
+                shared_workspace_id: "sws-existing".into(),
+                thread_id: "r-old-1".into(),
+                title: "已有会话".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 2_000,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
+            }],
+            next_cursor: None,
+            has_more: false,
+            is_append: false,
+            shared_workspaces: Some(vec![RemoteSharedWorkspaceInfo {
+                shared_workspace_id: "sws-existing".into(),
+                name: "ExistingRepo".into(),
+            }]),
+        });
+
+        // Live push arrives with a newly created empty shared workspace `sws-brand-new` (0 threads).
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![RemoteThreadSummary {
+                host_id: "ubuntu-lab".into(),
+                shared_workspace_id: "sws-existing".into(),
+                thread_id: "r-old-1".into(),
+                title: "已有会话".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 2_000,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
+            }],
+            next_cursor: None,
+            has_more: false,
+            is_append: false,
+            shared_workspaces: Some(vec![
+                RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-existing".into(),
+                    name: "ExistingRepo".into(),
+                },
+                RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-brand-new".into(),
+                    name: "BrandNewEmptyRepo".into(),
+                },
+            ]),
+        });
+
+        let empty = BTreeSet::new();
+        for filter in [
+            SidebarHostFilter::Remote("ubuntu-lab".into()),
+            SidebarHostFilter::All,
+        ] {
+            let proj = build_sidebar_projection(&store, &empty, &filter, &empty, &empty, &empty);
+            let new_ws = proj.workspaces.iter().find_map(|ws| match ws {
+                SidebarWorkspaceSection::Remote(r) if r.shared_workspace_id == "sws-brand-new" => {
+                    Some(r)
+                }
+                _ => None,
+            });
+            let new_ws = new_ws.expect("newly pushed empty remote shared workspace must be visible");
+            assert_eq!(new_ws.workspace_name, "BrandNewEmptyRepo");
+            assert!(new_ws.families.is_empty());
+            assert_eq!(new_ws.total_thread_count, 0);
+        }
+
+        // Verify remote workspace renderer supports creating new remote sessions directly under empty cards.
+        let prod_src = include_str!("mod.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("sidebar prod source");
+        let ws_start = prod_src
+            .find("\nfn render_remote_workspace_section(")
+            .expect("render_remote_workspace_section exists");
+        let ws_end = prod_src[ws_start..]
+            .find("\nfn render_thread_hover_actions(")
+            .map(|off| ws_start + off)
+            .expect("render_thread_hover_actions follows");
+        let ws_src = &prod_src[ws_start..ws_end];
+        assert!(ws_src.contains("btn-remote-ws-new-"));
+        assert!(ws_src.contains("btn-remote-ws-empty-new-"));
+        assert!(ws_src.contains("this.start_remote_new_thread("));
+    }
+
+    #[test]
+    fn wo182_remote_context_menu_and_modals_unlock_rename_archive_fork_and_pin_sync() {
+        use workbench_core::model::RemoteHostSidebarState;
+
+        // 1. Modals carry optional host_id for remote operations and remote descendant counter works.
+        let rename_modal = RenameThreadModalState {
+            host_id: Some("ubuntu-lab".into()),
+            thread_id: "r-root".into(),
+            original_title: "旧标题".into(),
+        };
+        assert_eq!(rename_modal.host_id.as_deref(), Some("ubuntu-lab"));
+
+        let mut store = WorkbenchStore::empty_state();
+        let make_remote = |id: &str, parent: Option<&str>| RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: id.into(),
+            title: id.into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_000,
+            total_transcript_items: 1,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
+        };
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                threads: vec![
+                    make_remote("r-root", None),
+                    make_remote("r-c1", Some("r-root")),
+                    make_remote("r-gc1", Some("r-c1")),
+                    make_remote("r-other", None),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(count_remote_descendant_threads(&store, "ubuntu-lab", "r-root"), 2);
+        assert_eq!(
+            collect_remote_descendant_thread_ids(&store, "ubuntu-lab", "r-root"),
+            vec!["r-root", "r-c1", "r-gc1"]
+        );
+
+        let archive_modal = ArchiveThreadConfirmState {
+            host_id: Some("ubuntu-lab".into()),
+            thread_id: "r-root".into(),
+            title: "远端根会话".into(),
+            descendant_count: 2,
+        };
+        assert_eq!(archive_modal.host_id.as_deref(), Some("ubuntu-lab"));
+        assert_eq!(archive_modal.descendant_count, 2);
+
+        // 2. Context menu exposes rename, archive, fork, and remote pin sync without local-only gate.
+        let prod_src = include_str!("mod.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("sidebar prod source");
+        let ctx_start = prod_src
+            .find("\npub fn render_thread_context_menu(")
+            .expect("render_thread_context_menu exists");
+        let ctx_end = prod_src[ctx_start..]
+            .find("\npub fn render_rename_thread_modal(")
+            .map(|off| ctx_start + off)
+            .expect("render_rename_thread_modal follows");
+        let ctx_src = &prod_src[ctx_start..ctx_end];
+        assert!(
+            !ctx_src.contains(".when(is_local,"),
+            "remote context menu must not gate rename/archive behind local-only guard"
+        );
+        assert!(ctx_src.contains("menu.is_remote_pinned || pinned_threads.contains(&pref_key)"));
+        assert!(ctx_src.contains("\"btn-ctx-rename-thread\""));
+        assert!(ctx_src.contains("\"btn-ctx-archive-thread\""));
+        assert!(ctx_src.contains("\"btn-ctx-fork-thread\""));
+        assert!(ctx_src.contains("\"btn-ctx-pin-thread\""));
+        assert!(ctx_src.contains("rename_host_id.clone()"));
+        assert!(ctx_src.contains("archive_host_id.clone()"));
     }
 }

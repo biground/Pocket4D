@@ -9,21 +9,22 @@
 //!   explicit recent failure reason summary) in both the sidebar item and the session top banner.
 //! - Every text element in this module strictly enforces the global `>= 15px` floor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, rgb,
-    svg,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px, rgb, svg,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    HarnessKind, ModelOption, ThinkingLevel, WorkbenchStore, WorkspaceProject, compact_single_line,
-    display_harness_name,
+    HarnessKind, ModelOption, PeerConnectionStatus, ThreadRunState, ThinkingLevel, WorkbenchStore,
+    WorkspaceProject, compact_single_line, display_harness_name,
 };
+use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::schedule::{
     CliShellKind, MAX_INTERVAL_MINUTES, MAX_SCHEDULE_FALLBACK_TARGETS, MIN_INTERVAL_MINUTES,
     OsSyncState, ScheduleSpec, ScheduleWeekday, ScheduledRunStatus, ScheduledTaskDraft,
@@ -39,7 +40,11 @@ use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::MIN_FONT_SIZE_DIP;
 
 use crate::layout::WorkbenchShell;
-use crate::sidebar::{SidebarHarnessIcon, render_doing_glint, render_harness_icon};
+use crate::sidebar::{
+    SidebarHarnessIcon, SidebarHostFilter, format_short_host_tag, is_controllable_remote_host,
+    is_remote_scheduled_task_thread, render_doing_glint, render_harness_icon,
+    resolve_sidebar_host_filter,
+};
 use crate::theme::{DefaultApprovalMode, GpuiTheme, TurnOutcome};
 
 /// Quick-pick common local times shown inside the inline time picker (`WO-224`).
@@ -1778,55 +1783,388 @@ pub fn build_scheduled_task_banner_view_model(
     }
 }
 
-/// Renders the dedicated sidebar「定时任务」section separated from regular workspace threads (`WO-159`).
+/// Linked remote scheduled-task thread rendered inside the sidebar「定时任务」section (`WO-182`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteScheduledLinkedThread {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub harness: HarnessKind,
+    pub state: ThreadRunState,
+    pub is_selected: bool,
+    pub updated_label: String,
+}
+
+/// Pure, unit-testable view model for one remote scheduled task row in the sidebar「定时任务」
+/// section (`WO-182`), matching [`ScheduledTaskRowViewModel`]'s restrained visual contract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteScheduledTaskRowViewModel {
+    pub host_id: String,
+    pub host_display_name: String,
+    pub peer_status: PeerConnectionStatus,
+    pub task_id: String,
+    pub shared_workspace_id: String,
+    pub workspace_name: String,
+    pub name: String,
+    pub harness: HarnessKind,
+    pub enabled: bool,
+    pub is_running: bool,
+    pub is_selected: bool,
+    pub show_failure_alert: bool,
+    pub failure_badge_label: Option<String>,
+    pub failure_reason_summary: Option<String>,
+    pub title_bold: bool,
+    pub trailing_next_run_label: String,
+    pub schedule_summary: String,
+    pub primary_thread_id: Option<String>,
+    pub linked_threads: Vec<RemoteScheduledLinkedThread>,
+    /// `true` when backed by a synced `RemoteScheduledTaskSummary` supporting Run & Toggle RPCs.
+    pub can_control: bool,
+    pub font_size_px: f32,
+}
+
+/// Builds the pure sidebar view model rows for remote scheduled tasks and remote scheduled-task
+/// sessions under `host_filter` (`WO-182`).
+///
+/// - `Local` filter returns empty;
+/// - Hosts listed in `unsupported_hosts` (legacy hosts that returned `supported == false`) are
+///   silently skipped without errors;
+/// - Remote threads carrying `scheduled_task_id` (or matching `task.last_thread_id`) are grouped
+///   under their remote scheduled task entry so they appear in「定时任务」instead of polluting
+///   regular workspaces.
+pub fn build_remote_scheduled_task_rows(
+    store: &WorkbenchStore,
+    host_filter: &SidebarHostFilter,
+    unsupported_hosts: &BTreeSet<String>,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    ui_font_size_px: f32,
+) -> Vec<RemoteScheduledTaskRowViewModel> {
+    let effective_filter = resolve_sidebar_host_filter(host_filter, &store.paired_peers);
+    if matches!(effective_filter, SidebarHostFilter::Local) {
+        return Vec::new();
+    }
+    let query = store.filter.search_query.trim().to_lowercase();
+    let font_size_px = ui_font_size_px.max(MIN_FONT_SIZE_DIP);
+    let mut rows = Vec::new();
+
+    for peer in &store.paired_peers {
+        if peer.revoked || !is_controllable_remote_host(peer) {
+            continue;
+        }
+        if let SidebarHostFilter::Remote(ref target) = effective_filter
+            && target != &peer.host_id
+        {
+            continue;
+        }
+        if unsupported_hosts.contains(&peer.host_id) {
+            continue;
+        }
+        let Some(host_state) = store.remote_host_states.get(&peer.host_id) else {
+            continue;
+        };
+        let peer_status = store.peer_connection_status(peer);
+        let host_display_name = store.peer_display_name(&peer.host_id);
+        let active_remote_tid = store
+            .active_remote_thread
+            .as_ref()
+            .filter(|v| v.host_id == peer.host_id)
+            .map(|v| v.summary.thread_id.as_str());
+
+        let mut all_threads: Vec<&RemoteThreadSummary> = host_state.threads.iter().collect();
+        if let Some(active) = store.active_remote_thread.as_ref()
+            && active.host_id == peer.host_id
+            && !all_threads
+                .iter()
+                .any(|t| t.thread_id == active.summary.thread_id)
+        {
+            all_threads.push(&active.summary);
+        }
+
+        let mut threads_by_task: BTreeMap<String, Vec<&RemoteThreadSummary>> = BTreeMap::new();
+        for &rt in &all_threads {
+            if let Some(task_id) = rt
+                .scheduled_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                threads_by_task
+                    .entry(task_id.to_string())
+                    .or_default()
+                    .push(rt);
+            } else if let Some(task) = host_state
+                .scheduled_tasks
+                .iter()
+                .find(|task| task.last_thread_id.as_deref() == Some(rt.thread_id.as_str()))
+            {
+                threads_by_task
+                    .entry(task.task_id.clone())
+                    .or_default()
+                    .push(rt);
+            }
+        }
+        for list in threads_by_task.values_mut() {
+            list.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.thread_id.cmp(&b.thread_id))
+            });
+            list.dedup_by(|a, b| a.thread_id == b.thread_id);
+        }
+
+        let mut seen_task_ids: BTreeSet<String> = BTreeSet::new();
+        for task in &host_state.scheduled_tasks {
+            seen_task_ids.insert(task.task_id.clone());
+            let linked_raw = threads_by_task
+                .remove(&task.task_id)
+                .unwrap_or_default();
+            let linked_threads: Vec<RemoteScheduledLinkedThread> = linked_raw
+                .iter()
+                .map(|rt| RemoteScheduledLinkedThread {
+                    host_id: peer.host_id.clone(),
+                    shared_workspace_id: rt.shared_workspace_id.clone(),
+                    thread_id: rt.thread_id.clone(),
+                    title: rt.title.clone(),
+                    harness: rt.harness,
+                    state: rt.state.clone(),
+                    is_selected: active_remote_tid == Some(rt.thread_id.as_str()),
+                    updated_label: rt.updated_label.clone(),
+                })
+                .collect();
+
+            if !query.is_empty() {
+                let matched = task.name.to_lowercase().contains(&query)
+                    || task.prompt.to_lowercase().contains(&query)
+                    || task.workspace_name.to_lowercase().contains(&query)
+                    || task.shared_workspace_id.to_lowercase().contains(&query)
+                    || host_display_name.to_lowercase().contains(&query)
+                    || linked_threads
+                        .iter()
+                        .any(|t| t.title.to_lowercase().contains(&query));
+                if !matched {
+                    continue;
+                }
+            }
+
+            let primary_thread_id = task
+                .last_thread_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| linked_threads.first().map(|t| t.thread_id.clone()));
+            let is_running = task.last_run_status == Some(ScheduledRunStatus::Running)
+                || linked_threads.iter().any(|t| t.state.is_running());
+            let is_selected = active_remote_tid.is_some_and(|aid| {
+                primary_thread_id.as_deref() == Some(aid)
+                    || linked_threads.iter().any(|t| t.thread_id == aid)
+            });
+            let show_failure_alert = task.last_run_status == Some(ScheduledRunStatus::Failed);
+            let failure_badge_label = show_failure_alert.then(|| {
+                if task.consecutive_failures > 1 {
+                    format!("失败 ×{}", task.consecutive_failures)
+                } else {
+                    "失败".to_string()
+                }
+            });
+            let failure_reason_summary = show_failure_alert
+                .then(|| {
+                    task.last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| compact_single_line(s, 72))
+                })
+                .flatten();
+            let trailing_next_run_label = format_next_run_compact(
+                task.next_run_at_ms,
+                task.enabled,
+                now_ms,
+                tz_offset_minutes,
+            );
+            let schedule_summary = format_schedule_spec_summary(&task.spec, tz_offset_minutes);
+
+            rows.push(RemoteScheduledTaskRowViewModel {
+                host_id: peer.host_id.clone(),
+                host_display_name: host_display_name.clone(),
+                peer_status,
+                task_id: task.task_id.clone(),
+                shared_workspace_id: task.shared_workspace_id.clone(),
+                workspace_name: task.workspace_name.clone(),
+                name: task.name.clone(),
+                harness: task.harness,
+                enabled: task.enabled,
+                is_running,
+                is_selected,
+                show_failure_alert,
+                failure_badge_label,
+                failure_reason_summary,
+                title_bold: is_selected || show_failure_alert,
+                trailing_next_run_label,
+                schedule_summary,
+                primary_thread_id,
+                linked_threads,
+                can_control: true,
+                font_size_px,
+            });
+        }
+
+        // Preserve remote threads tagged with `scheduled_task_id` even before `list_scheduled_tasks`
+        // settles (or when a host has orphaned historical scheduled threads) so they stay inside
+        //「定时任务」rather than leaking into regular workspaces.
+        for (task_id, linked_raw) in threads_by_task {
+            if seen_task_ids.contains(&task_id) || linked_raw.is_empty() {
+                continue;
+            }
+            let first = linked_raw[0];
+            let task_name = linked_raw
+                .iter()
+                .find_map(|rt| {
+                    rt.scheduled_task_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| first.title.clone());
+            let ws_name = host_state
+                .shared_workspaces
+                .iter()
+                .find(|sw| sw.shared_workspace_id == first.shared_workspace_id)
+                .map(|sw| sw.name.clone())
+                .unwrap_or_else(|| first.shared_workspace_id.clone());
+            let linked_threads: Vec<RemoteScheduledLinkedThread> = linked_raw
+                .iter()
+                .filter(|rt| is_remote_scheduled_task_thread(rt))
+                .map(|rt| RemoteScheduledLinkedThread {
+                    host_id: peer.host_id.clone(),
+                    shared_workspace_id: rt.shared_workspace_id.clone(),
+                    thread_id: rt.thread_id.clone(),
+                    title: rt.title.clone(),
+                    harness: rt.harness,
+                    state: rt.state.clone(),
+                    is_selected: active_remote_tid == Some(rt.thread_id.as_str()),
+                    updated_label: rt.updated_label.clone(),
+                })
+                .collect();
+            if linked_threads.is_empty() {
+                continue;
+            }
+            if !query.is_empty() {
+                let matched = task_name.to_lowercase().contains(&query)
+                    || ws_name.to_lowercase().contains(&query)
+                    || host_display_name.to_lowercase().contains(&query)
+                    || linked_threads
+                        .iter()
+                        .any(|t| t.title.to_lowercase().contains(&query));
+                if !matched {
+                    continue;
+                }
+            }
+            let is_running = linked_threads.iter().any(|t| t.state.is_running());
+            let is_selected = linked_threads.iter().any(|t| t.is_selected);
+            let primary_thread_id = linked_threads.first().map(|t| t.thread_id.clone());
+            rows.push(RemoteScheduledTaskRowViewModel {
+                host_id: peer.host_id.clone(),
+                host_display_name: host_display_name.clone(),
+                peer_status,
+                task_id,
+                shared_workspace_id: first.shared_workspace_id.clone(),
+                workspace_name: ws_name,
+                name: task_name,
+                harness: first.harness,
+                enabled: true,
+                is_running,
+                is_selected,
+                show_failure_alert: false,
+                failure_badge_label: None,
+                failure_reason_summary: None,
+                title_bold: is_selected,
+                trailing_next_run_label: first.updated_label.clone(),
+                schedule_summary: "远端定时任务".to_string(),
+                primary_thread_id,
+                linked_threads,
+                can_control: false,
+                font_size_px,
+            });
+        }
+    }
+
+    rows
+}
+
+/// Renders the sidebar「定时任务」section scoped by `effective_filter` (`Local` / `Remote(host_id)` / `All`),
+/// rendering remote scheduled tasks & linked remote scheduled threads with the exact same restrained
+/// visual design as local scheduled tasks (`WO-159`, `WO-182`).
 pub fn render_scheduled_tasks_section(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     collapsed: bool,
+    effective_filter: &SidebarHostFilter,
+    remote_unsupported_hosts: &BTreeSet<String>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let now_ms = unix_epoch_ms();
     let tz = local_tz_offset_minutes_at(now_ms);
     let font_px = px(theme.typo.ui_size.max(MIN_FONT_SIZE_DIP));
+    let show_local = matches!(
+        effective_filter,
+        SidebarHostFilter::Local | SidebarHostFilter::All
+    );
     let active_tid = store
         .active_thread_id
         .as_deref()
         .filter(|_| store.active_remote_thread.is_none());
     let query = store.filter.search_query.trim().to_lowercase();
-    let rows: Vec<ScheduledTaskRowViewModel> = store
-        .scheduled_tasks
-        .iter()
-        .filter(|task| {
-            if query.is_empty() {
-                true
-            } else {
-                task.name.to_lowercase().contains(&query)
-                    || task.prompt.to_lowercase().contains(&query)
-            }
-        })
-        .map(|task| {
-            let mut vm = build_scheduled_task_row_view_model(
-                task,
-                active_tid,
-                now_ms,
-                tz,
-                theme.typo.ui_size,
-            );
-            // Also highlight row when viewing any historical run thread belonging to this task.
-            if !vm.is_selected
-                && let Some(aid) = active_tid
-                && store.scheduled_thread_links.get(aid).map(String::as_str)
-                    == Some(task.id.as_str())
-            {
-                vm.is_selected = true;
-                vm.title_bold = true;
-            }
-            vm
-        })
-        .collect();
+    let local_rows: Vec<ScheduledTaskRowViewModel> = if show_local {
+        store
+            .scheduled_tasks
+            .iter()
+            .filter(|task| {
+                if query.is_empty() {
+                    true
+                } else {
+                    task.name.to_lowercase().contains(&query)
+                        || task.prompt.to_lowercase().contains(&query)
+                }
+            })
+            .map(|task| {
+                let mut vm = build_scheduled_task_row_view_model(
+                    task,
+                    active_tid,
+                    now_ms,
+                    tz,
+                    theme.typo.ui_size,
+                );
+                // Also highlight row when viewing any historical run thread belonging to this task.
+                if !vm.is_selected
+                    && let Some(aid) = active_tid
+                    && store.scheduled_thread_links.get(aid).map(String::as_str)
+                        == Some(task.id.as_str())
+                {
+                    vm.is_selected = true;
+                    vm.title_bold = true;
+                }
+                vm
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let remote_rows = build_remote_scheduled_task_rows(
+        store,
+        effective_filter,
+        remote_unsupported_hosts,
+        now_ms,
+        tz,
+        theme.typo.ui_size,
+    );
+    let show_remote_host_tag = matches!(effective_filter, SidebarHostFilter::All);
+    let selected_remote_host_id = effective_filter.remote_host_id().map(str::to_string);
 
-    let total_count = rows.len();
-    let failed_count = rows.iter().filter(|r| r.show_failure_alert).count();
+    let total_count = local_rows.len() + remote_rows.len();
+    let failed_count = local_rows.iter().filter(|r| r.show_failure_alert).count()
+        + remote_rows.iter().filter(|r| r.show_failure_alert).count();
     let chevron = if collapsed {
         IconName::ChevronRight
     } else {
@@ -1909,89 +2247,577 @@ pub fn render_scheduled_tasks_section(
                     )
                 })
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .id("btn-scheduled-tasks-sync")
-                        .size(px(24.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.active))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("立即与系统计划任务双向核对同步").build(window, cx)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync_scheduled_tasks_with_os(cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::RefreshCw.path())
-                                .size(px(13.))
-                                .text_color(theme.text_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-scheduled-tasks-add")
-                        .size(px(24.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.active))
-                        .tooltip(|window, cx| Tooltip::new("新建系统级定时任务").build(window, cx))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_create_scheduled_task_modal(window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::Plus.path())
-                                .size(px(14.))
-                                .text_color(theme.text_muted),
-                        ),
-                ),
+                .when(show_local, |hdr| {
+                    hdr.child(
+                        div()
+                            .id("btn-scheduled-tasks-sync")
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme.active))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("立即与系统计划任务双向核对同步").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_scheduled_tasks_with_os(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::RefreshCw.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-scheduled-tasks-add")
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme.active))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("新建系统级定时任务").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_create_scheduled_task_modal(window, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::Plus.path())
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                })
+                .when_some(selected_remote_host_id, |hdr, host_refresh| {
+                    hdr.child(
+                        div()
+                            .id("btn-remote-scheduled-tasks-refresh")
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme.active))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("刷新远端定时任务列表").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_remote_scheduled_tasks(host_refresh.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::RefreshCw.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                }),
         )
         .when(!collapsed, |sec| {
-            if rows.is_empty() {
-                sec.child(
-                    div()
-                        .id("btn-scheduled-tasks-empty-new")
-                        .ml(px(10.))
-                        .px(px(8.))
-                        .min_h(px(32.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(font_px)
-                        .text_color(theme.text_faint)
-                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_create_scheduled_task_modal(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::Plus.path())
-                                .size(px(13.))
-                                .text_color(theme.text_faint)
-                                .flex_shrink_0(),
-                        )
-                        .child("暂无定时任务 · 点击新建"),
-                )
+            if local_rows.is_empty() && remote_rows.is_empty() {
+                if show_local {
+                    sec.child(
+                        div()
+                            .id("btn-scheduled-tasks-empty-new")
+                            .ml(px(10.))
+                            .px(px(8.))
+                            .min_h(px(32.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(font_px)
+                            .text_color(theme.text_faint)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_create_scheduled_task_modal(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::Plus.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0(),
+                            )
+                            .child("暂无定时任务 · 点击新建"),
+                    )
+                } else {
+                    sec
+                }
             } else {
-                sec.children(rows.into_iter().map(|vm| {
+                sec.children(local_rows.into_iter().map(|vm| {
                     render_scheduled_task_row(theme, vm, on_bad_fg, cx)
                 }))
+                .children(remote_rows.into_iter().enumerate().map(|(idx, vm)| {
+                    render_remote_scheduled_task_row(
+                        theme,
+                        vm,
+                        idx,
+                        show_remote_host_tag,
+                        on_bad_fg,
+                        cx,
+                    )
+                }))
             }
+        })
+        .into_any_element()
+}
+
+fn render_remote_scheduled_task_row(
+    theme: &GpuiTheme,
+    vm: RemoteScheduledTaskRowViewModel,
+    row_idx: usize,
+    show_host_tag: bool,
+    on_bad_fg: gpui::Hsla,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let font_px = px(vm.font_size_px.max(MIN_FONT_SIZE_DIP));
+    let host_open = vm.host_id.clone();
+    let task_open = vm.task_id.clone();
+    let sw_open = vm.shared_workspace_id.clone();
+    let primary_tid_open = vm.primary_thread_id.clone();
+    let host_run = vm.host_id.clone();
+    let task_run = vm.task_id.clone();
+    let sw_run = vm.shared_workspace_id.clone();
+    let host_toggle = vm.host_id.clone();
+    let task_toggle = vm.task_id.clone();
+    let sw_toggle = vm.shared_workspace_id.clone();
+    let next_enabled = !vm.enabled;
+    let show_failure_alert = vm.show_failure_alert;
+    let is_offline = matches!(
+        vm.peer_status,
+        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked
+    );
+    let group_name = SharedString::from(format!(
+        "remote-sched-row-grp-{}-{}-{}",
+        row_idx, vm.host_id, vm.task_id
+    ));
+    let harness_icon = SidebarHarnessIcon::from_harness_and_model(vm.harness, None);
+    let hover_bg = if vm.show_failure_alert {
+        theme.bad.opacity(0.22)
+    } else if vm.is_selected {
+        theme.raised
+    } else {
+        theme.hover
+    };
+
+    let mut tooltip = format!(
+        "{} · {}\n远端主机：{} ({}) · 工作区：{}\n周期：{} · {}",
+        vm.name,
+        harness_icon.label(),
+        vm.host_display_name,
+        vm.peer_status.label(),
+        vm.workspace_name,
+        vm.schedule_summary,
+        vm.trailing_next_run_label,
+    );
+    if let Some(ref err) = vm.failure_reason_summary {
+        tooltip.push_str(&format!("\n最近失败原因：{err}"));
+    }
+
+    let hover_actions = vm.can_control.then(|| {
+        div()
+            .absolute()
+            .right(px(4.))
+            .top(px(4.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .px(px(3.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.line_strong)
+            .shadow(theme.sh_xs.clone())
+            .opacity(0.)
+            .group_hover(group_name.clone(), |s| s.opacity(1.))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-remote-sched-run-{row_idx}-{}",
+                        vm.task_id
+                    )))
+                    .size(px(22.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if show_failure_alert {
+                            "立即重试远端定时任务"
+                        } else {
+                            "立即运行远端定时任务"
+                        })
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_remote_scheduled_task(
+                            host_run.clone(),
+                            task_run.clone(),
+                            Some(sw_run.clone()),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(if vm.show_failure_alert {
+                                IconName::RotateCcw.path()
+                            } else {
+                                IconName::Zap.path()
+                            })
+                            .size(px(13.))
+                            .text_color(if vm.show_failure_alert {
+                                theme.bad
+                            } else {
+                                theme.text_muted
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-remote-sched-toggle-{row_idx}-{}",
+                        vm.task_id
+                    )))
+                    .size(px(22.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if next_enabled {
+                            "启用远端定时任务"
+                        } else {
+                            "暂停远端定时任务"
+                        })
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_remote_scheduled_task(
+                            host_toggle.clone(),
+                            task_toggle.clone(),
+                            Some(sw_toggle.clone()),
+                            next_enabled,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(if vm.enabled {
+                                IconName::TimerOff.path()
+                            } else {
+                                IconName::Clock.path()
+                            })
+                            .size(px(12.))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+    });
+
+    let linked_threads = vm.linked_threads;
+    let host_chip_label = format!("@{}", format_short_host_tag(&vm.host_display_name));
+
+    div()
+        .id(SharedString::from(format!(
+            "remote-scheduled-task-card-{row_idx}-{}",
+            vm.task_id
+        )))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "remote-scheduled-task-row-{row_idx}-{}",
+                    vm.task_id
+                )))
+                .group(group_name)
+                .relative()
+                .w_full()
+                .rounded(px(7.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if vm.show_failure_alert {
+                    theme.bad.opacity(0.70)
+                } else if vm.is_selected {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .bg(if vm.show_failure_alert {
+                    theme.bad.opacity(0.14)
+                } else if vm.is_selected {
+                    theme.active
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_remote_scheduled_task_entry(
+                        host_open.clone(),
+                        task_open.clone(),
+                        Some(sw_open.clone()),
+                        primary_tid_open.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .when(vm.show_failure_alert, |row| {
+                    row.child(div().w(px(4.)).flex_shrink_0().bg(theme.bad))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .pl(px(8.))
+                        .pr(px(8.))
+                        .py(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(if vm.show_failure_alert {
+                                    svg()
+                                        .path(IconName::CircleAlert.path())
+                                        .size(px(16.))
+                                        .text_color(theme.bad)
+                                        .flex_shrink_0()
+                                        .into_any_element()
+                                } else {
+                                    render_harness_icon(theme, harness_icon, 15.0)
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(font_px)
+                                        .font_weight(if vm.title_bold {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_offline {
+                                            theme.text_ghost
+                                        } else if vm.show_failure_alert {
+                                            theme.text
+                                        } else if !vm.enabled {
+                                            theme.text_faint
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(vm.name),
+                                )
+                                .when(show_host_tag, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.inset)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_size(font_px)
+                                            .text_color(theme.text_faint)
+                                            .whitespace_nowrap()
+                                            .child(host_chip_label.clone()),
+                                    )
+                                })
+                                .child(if let Some(fail_badge) = vm.failure_badge_label {
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.bad)
+                                        .text_size(font_px)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(on_bad_fg)
+                                        .whitespace_nowrap()
+                                        .child(fail_badge)
+                                        .into_any_element()
+                                } else if vm.is_running {
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(render_doing_glint(theme, false))
+                                        .child(
+                                            div()
+                                                .text_size(font_px)
+                                                .text_color(theme.good_ink)
+                                                .whitespace_nowrap()
+                                                .child("运行中"),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(font_px)
+                                        .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(vm.trailing_next_run_label)
+                                        .into_any_element()
+                                }),
+                        )
+                        .when_some(vm.failure_reason_summary, |col, reason| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .pl(px(22.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .text_color(theme.bad_ink)
+                                    .child(reason),
+                            )
+                        }),
+                )
+                .when_some(hover_actions, |row, actions| row.child(actions)),
+        )
+        .when(!linked_threads.is_empty(), |card| {
+            card.child(
+                div()
+                    .ml(px(16.))
+                    .pl(px(8.))
+                    .border_l_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(linked_threads.into_iter().enumerate().map(|(tidx, lt)| {
+                        let open_host = lt.host_id.clone();
+                        let open_tid = lt.thread_id.clone();
+                        let open_sw = lt.shared_workspace_id.clone();
+                        let ctx_ref = workbench_core::model::ThreadReference::remote(
+                            lt.host_id.clone(),
+                            lt.thread_id.clone(),
+                            lt.title.clone(),
+                            lt.harness,
+                        );
+                        let is_sel = lt.is_selected;
+                        let is_run = lt.state.is_running();
+                        div()
+                            .id(SharedString::from(format!(
+                                "remote-sched-thread-{row_idx}-{tidx}-{}",
+                                lt.thread_id
+                            )))
+                            .w_full()
+                            .min_h(px(28.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .bg(if is_sel {
+                                theme.active
+                            } else {
+                                theme.panel.opacity(0.0)
+                            })
+                            .hover(|s| s.bg(theme.hover))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.open_thread_context_menu(
+                                        ctx_ref.clone(),
+                                        event.position,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_remote_thread(
+                                    open_host.clone(),
+                                    open_tid.clone(),
+                                    Some(open_sw.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(render_harness_icon(
+                                theme,
+                                SidebarHarnessIcon::from_harness_and_model(lt.harness, None),
+                                13.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(font_px)
+                                    .font_weight(if is_sel {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel {
+                                        theme.text
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(lt.title),
+                            )
+                            .child(if is_run {
+                                render_doing_glint(theme, false)
+                            } else {
+                                div()
+                                    .flex_shrink_0()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(font_px)
+                                    .text_color(theme.text_faint)
+                                    .whitespace_nowrap()
+                                    .child(lt.updated_label)
+                                    .into_any_element()
+                            })
+                    })),
+            )
         })
         .into_any_element()
 }

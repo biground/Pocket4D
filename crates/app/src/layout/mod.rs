@@ -154,13 +154,13 @@ pub(super) fn finish_fork_success(forking_in_progress: &mut bool) -> &'static st
 }
 
 /// Clears the in-flight fork guard and formats the error toast when `CoreEvent::Error`
-/// reports a `ForkThread` failure (`WO-057`).
+/// reports a `ForkThread` or `RemoteForkThread(...)` failure (`WO-057`, `WO-182`).
 pub(super) fn finish_fork_error(
     forking_in_progress: &mut bool,
     operation: &str,
     message: &str,
 ) -> Option<String> {
-    if operation == "ForkThread" {
+    if operation == "ForkThread" || operation.starts_with("RemoteForkThread(") {
         *forking_in_progress = false;
         Some(format!("分叉失败：{message}"))
     } else {
@@ -1442,6 +1442,10 @@ pub struct WorkbenchShell {
     peer_host_groups: PeerHostGroupState,
     sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
+    remote_pin_sync_supported: BTreeSet<String>,
+    remote_pin_sync_unsupported: BTreeSet<String>,
+    remote_synced_pinned_keys: BTreeSet<String>,
+    remote_scheduled_tasks_unsupported: BTreeSet<String>,
     window_is_active: bool,
     notification_gate: crate::window::NotificationGate,
     last_synced_todo_badge: Option<usize>,
@@ -2884,6 +2888,10 @@ impl WorkbenchShell {
             peer_host_groups: PeerHostGroupState::new(),
             sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
+            remote_pin_sync_supported: BTreeSet::new(),
+            remote_pin_sync_unsupported: BTreeSet::new(),
+            remote_synced_pinned_keys: BTreeSet::new(),
+            remote_scheduled_tasks_unsupported: BTreeSet::new(),
             window_is_active: initial_window_active,
             notification_gate: crate::window::NotificationGate::new(),
             last_synced_todo_badge: None,
@@ -4079,6 +4087,111 @@ impl WorkbenchShell {
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SyncScheduledTasksWithOs);
         }
+        cx.notify();
+    }
+
+    /// Opens the latest linked remote thread for a remote scheduled task (`WO-182`).
+    pub fn open_remote_scheduled_task_entry(
+        &mut self,
+        host_id: String,
+        task_id: String,
+        shared_workspace_id: Option<String>,
+        primary_thread_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_thread = primary_thread_id
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                self.store.remote_host_states.get(&host_id).and_then(|hs| {
+                    hs.scheduled_tasks
+                        .iter()
+                        .find(|t| t.task_id == task_id)
+                        .and_then(|t| t.last_thread_id.clone())
+                        .or_else(|| {
+                            hs.threads
+                                .iter()
+                                .find(|rt| rt.scheduled_task_id.as_deref() == Some(task_id.as_str()))
+                                .map(|rt| rt.thread_id.clone())
+                        })
+                })
+            });
+        if let Some(tid) = target_thread {
+            self.open_remote_thread(host_id, tid, shared_workspace_id, window, cx);
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "该远端定时任务暂无运行会话，可点击右侧按钮立即运行",
+                cx,
+            );
+        }
+    }
+
+    /// Dispatches an immediate run for an authorized remote scheduled task (`WO-182`).
+    pub fn run_remote_scheduled_task(
+        &mut self,
+        host_id: String,
+        task_id: String,
+        shared_workspace_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RemoteRunScheduledTask {
+                host_id,
+                task_id,
+                shared_workspace_id,
+            });
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "已触发远端定时任务（回放模式）",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Enables or pauses an authorized remote scheduled task (`WO-182`).
+    pub fn toggle_remote_scheduled_task(
+        &mut self,
+        host_id: String,
+        task_id: String,
+        shared_workspace_id: Option<String>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RemoteToggleScheduledTask {
+                host_id,
+                task_id,
+                shared_workspace_id,
+                enabled,
+            });
+        } else if let Some(task) = self
+            .store
+            .remote_host_states
+            .get_mut(&host_id)
+            .and_then(|hs| hs.scheduled_tasks.iter_mut().find(|t| t.task_id == task_id))
+        {
+            task.enabled = enabled;
+            let name = task.name.clone();
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                if enabled {
+                    format!("已启用远端定时任务「{name}」")
+                } else {
+                    format!("已暂停远端定时任务「{name}」")
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Manually refreshes remote scheduled tasks for `host_id` (`WO-182`).
+    pub fn refresh_remote_scheduled_tasks(&mut self, host_id: String, cx: &mut Context<Self>) {
+        self.remote_scheduled_tasks_unsupported.remove(&host_id);
+        self.load_remote_scheduled_tasks_if_supported(&host_id);
         cx.notify();
     }
 
