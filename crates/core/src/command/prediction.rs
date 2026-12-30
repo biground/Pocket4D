@@ -378,9 +378,13 @@ pub(crate) fn resolve_prediction_cli_spec(
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
-            if let Some(m) = model {
+            if let Some(m) = model.as_deref() {
                 args.push("--model".to_string());
-                args.push(m);
+                args.push(m.to_string());
+            }
+            for dir in crate::harness::agy::resolve_agy_additional_dirs_for_model(model.as_deref()) {
+                args.push("--add-dir".to_string());
+                args.push(dir);
             }
             let (bounded_prompt, _) = truncate_utf8_bytes(prompt, MAX_AGY_PREDICTION_PROMPT_BYTES);
             args.push("--print".to_string());
