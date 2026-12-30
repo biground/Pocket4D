@@ -978,15 +978,23 @@ impl WorkbenchShell {
         }
     }
 
-    /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`).
+    /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`, `WO-180`).
+    ///
+    /// Collapsing recursively inserts every descendant node that itself has children into
+    /// `collapsed_parent_threads` so re-expanding the parent later does not flood the sidebar
+    /// with deep uncollapsed subtrees; expanding removes only `parent_thread_id` itself.
     pub fn toggle_parent_thread_collapsed(
         &mut self,
         parent_thread_id: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.collapsed_parent_threads.remove(&parent_thread_id) {
-            self.collapsed_parent_threads.insert(parent_thread_id);
-        }
+        let detached_threads = crate::theme::current_ui_preferences(cx).detached_threads;
+        crate::sidebar::toggle_parent_thread_collapse_state(
+            &mut self.collapsed_parent_threads,
+            &self.store,
+            parent_thread_id,
+            &detached_threads,
+        );
         cx.notify();
     }
 
@@ -1168,65 +1176,19 @@ impl WorkbenchShell {
         crate::theme::TurnOutcome::Done
     }
 
-    /// Collects all unread descendant pref keys beneath `reference` honoring `detached_threads` (`WO-029`).
+    /// Collects all unread descendant pref keys beneath `reference` honoring `detached_threads` (`WO-029`, `WO-180`).
     pub(super) fn collect_unread_descendant_keys(
         &self,
         reference: &ThreadReference,
         cx: &gpui::App,
     ) -> Vec<String> {
         let prefs = crate::theme::current_ui_preferences(cx);
-        if prefs.unread_threads.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        if reference.is_remote() {
-            let Some(host_id) = reference.host_id.as_deref() else {
-                return out;
-            };
-            let Some(host_state) = self.store.remote_host_states.get(host_id) else {
-                return out;
-            };
-            let mut stack = vec![reference.thread_id.as_str()];
-            let mut visited = BTreeSet::new();
-            visited.insert(reference.thread_id.as_str());
-            while let Some(pid) = stack.pop() {
-                for t in &host_state.threads {
-                    if t.parent_thread_id.as_deref().map(str::trim) == Some(pid)
-                        && !prefs
-                            .detached_threads
-                            .contains(&crate::theme::remote_thread_pref_key(host_id, &t.thread_id))
-                        && visited.insert(t.thread_id.as_str())
-                    {
-                        let key = crate::theme::remote_thread_pref_key(host_id, &t.thread_id);
-                        if prefs.unread_threads.contains_key(&key) {
-                            out.push(key);
-                        }
-                        stack.push(t.thread_id.as_str());
-                    }
-                }
-            }
-        } else {
-            let mut stack = vec![reference.thread_id.as_str()];
-            let mut visited = BTreeSet::new();
-            visited.insert(reference.thread_id.as_str());
-            while let Some(pid) = stack.pop() {
-                for t in &self.store.threads {
-                    if t.parent_thread_id.as_deref().map(str::trim) == Some(pid)
-                        && !prefs
-                            .detached_threads
-                            .contains(&crate::theme::local_thread_pref_key(&t.id))
-                        && visited.insert(t.id.as_str())
-                    {
-                        let key = crate::theme::local_thread_pref_key(&t.id);
-                        if prefs.unread_threads.contains_key(&key) {
-                            out.push(key);
-                        }
-                        stack.push(t.id.as_str());
-                    }
-                }
-            }
-        }
-        out
+        crate::sidebar::collect_unread_descendant_keys(
+            &self.store,
+            reference,
+            &prefs.detached_threads,
+            &prefs.unread_threads,
+        )
     }
 
     /// Manually toggles read / unread for a session from context menus without showing a toast (`WO-029` T7/T8).

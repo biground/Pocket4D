@@ -1919,6 +1919,237 @@ pub fn remote_parent_collapse_key(host_id: &str, thread_id: &str) -> String {
     format!("{REMOTE_COLLAPSE_KEY_PREFIX}{host_id}:{thread_id}")
 }
 
+/// Parses a namespaced remote parent collapse key (`remote:<host_id>:<thread_id>`) into
+/// `(host_id, thread_id)`, returning `None` for local thread IDs (`WO-180`).
+pub fn parse_remote_parent_collapse_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(REMOTE_COLLAPSE_KEY_PREFIX)?;
+    let (host_id, thread_id) = rest.split_once(':')?;
+    if host_id.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    Some((host_id, thread_id))
+}
+
+fn effective_local_parent_id<'a>(
+    store: &'a WorkbenchStore,
+    thread: &'a ThreadSummary,
+    detached_threads: &BTreeSet<String>,
+) -> Option<&'a str> {
+    if detached_threads.contains(&local_thread_pref_key(&thread.id)) {
+        return None;
+    }
+    let raw_pid = thread
+        .parent_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str())?;
+    let resolved = store
+        .handoff_chain_for_thread(raw_pid)
+        .map(|chain| chain.head_thread_id.as_str())
+        .filter(|head| !head.is_empty() && *head != thread.id.as_str())
+        .unwrap_or(raw_pid);
+    Some(resolved)
+}
+
+/// Collects all unread descendant pref keys beneath `reference`, honoring `detached_threads`
+/// and local handoff chain display-parent remapping (`WO-029`, `WO-180`).
+///
+/// Shared identically by the right-click context menu (`open_thread_context_menu`) and the
+/// sidebar hover「一键已读全部子会话」button across local/remote, pinned/workspace, and
+/// expanded/collapsed rows.
+pub fn collect_unread_descendant_keys(
+    store: &WorkbenchStore,
+    reference: &ThreadReference,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+) -> Vec<String> {
+    if unread_threads.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if reference.is_remote() {
+        let Some(host_id) = reference.host_id.as_deref() else {
+            return out;
+        };
+        let mut host_threads: Vec<&RemoteThreadSummary> = store
+            .remote_host_states
+            .get(host_id)
+            .map(|st| st.threads.iter().collect())
+            .unwrap_or_default();
+        if let Some(active_remote) = store.active_remote_thread.as_ref()
+            && active_remote.host_id == host_id
+            && !host_threads
+                .iter()
+                .any(|t| t.thread_id == active_remote.summary.thread_id)
+        {
+            host_threads.push(&active_remote.summary);
+        }
+        if host_threads.is_empty() {
+            return out;
+        }
+        let mut stack = vec![reference.thread_id.as_str()];
+        let mut visited = BTreeSet::new();
+        visited.insert(reference.thread_id.as_str());
+        while let Some(pid) = stack.pop() {
+            for &t in &host_threads {
+                if t.parent_thread_id.as_deref().map(str::trim) == Some(pid) {
+                    let key = remote_thread_pref_key(host_id, &t.thread_id);
+                    if !detached_threads.contains(&key) && visited.insert(t.thread_id.as_str()) {
+                        if unread_threads.contains_key(&key) {
+                            out.push(key);
+                        }
+                        stack.push(t.thread_id.as_str());
+                    }
+                }
+            }
+        }
+    } else {
+        let mut stack = vec![reference.thread_id.as_str()];
+        let mut visited = BTreeSet::new();
+        visited.insert(reference.thread_id.as_str());
+        while let Some(pid) = stack.pop() {
+            for t in &store.threads {
+                if effective_local_parent_id(store, t, detached_threads) == Some(pid)
+                    && visited.insert(t.id.as_str())
+                {
+                    let key = local_thread_pref_key(&t.id);
+                    if unread_threads.contains_key(&key) {
+                        out.push(key);
+                    }
+                    stack.push(t.id.as_str());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects collapse keys for every descendant beneath `parent_collapse_key` that itself owns
+/// at least one effective child thread, honoring `detached_threads` and local handoff chain
+/// remapping (`WO-180`).
+///
+/// Supports both local raw thread IDs and namespaced remote keys (`remote:<host_id>:<thread_id>`).
+pub fn collect_collapsible_descendant_keys(
+    store: &WorkbenchStore,
+    parent_collapse_key: &str,
+    detached_threads: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((host_id, root_id)) = parse_remote_parent_collapse_key(parent_collapse_key) {
+        let mut host_threads: Vec<&RemoteThreadSummary> = store
+            .remote_host_states
+            .get(host_id)
+            .map(|st| st.threads.iter().collect())
+            .unwrap_or_default();
+        if let Some(active_remote) = store.active_remote_thread.as_ref()
+            && active_remote.host_id == host_id
+            && !host_threads
+                .iter()
+                .any(|t| t.thread_id == active_remote.summary.thread_id)
+        {
+            host_threads.push(&active_remote.summary);
+        }
+        if host_threads.is_empty() {
+            return out;
+        }
+        let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for &rt in &host_threads {
+            if detached_threads.contains(&remote_thread_pref_key(host_id, &rt.thread_id)) {
+                continue;
+            }
+            if let Some(pid) = rt
+                .parent_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty() && *pid != rt.thread_id.as_str())
+            {
+                children_by_parent
+                    .entry(pid)
+                    .or_default()
+                    .push(rt.thread_id.as_str());
+            }
+        }
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        visited.insert(root_id);
+        let mut stack: Vec<&str> = vec![root_id];
+        while let Some(pid) = stack.pop() {
+            if let Some(children) = children_by_parent.get(pid) {
+                for &cid in children {
+                    if !visited.insert(cid) {
+                        continue;
+                    }
+                    let has_children = children_by_parent
+                        .get(cid)
+                        .is_some_and(|kids| kids.iter().any(|&k| !visited.contains(k)));
+                    if has_children {
+                        out.push(remote_parent_collapse_key(host_id, cid));
+                    }
+                    stack.push(cid);
+                }
+            }
+        }
+    } else {
+        let root_id = parent_collapse_key.trim();
+        if root_id.is_empty() {
+            return out;
+        }
+        let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for t in &store.threads {
+            if is_hidden_non_head_handoff_member(store, &t.id) {
+                continue;
+            }
+            if let Some(pid) = effective_local_parent_id(store, t, detached_threads) {
+                children_by_parent
+                    .entry(pid)
+                    .or_default()
+                    .push(t.id.as_str());
+            }
+        }
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        visited.insert(root_id);
+        let mut stack: Vec<&str> = vec![root_id];
+        while let Some(pid) = stack.pop() {
+            if let Some(children) = children_by_parent.get(pid) {
+                for &cid in children {
+                    if !visited.insert(cid) {
+                        continue;
+                    }
+                    let has_children = children_by_parent
+                        .get(cid)
+                        .is_some_and(|kids| kids.iter().any(|&k| !visited.contains(k)));
+                    if has_children {
+                        out.push(cid.to_string());
+                    }
+                    stack.push(cid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Toggles collapse state for `parent_collapse_key` inside `collapsed_parent_threads` (`WO-180`).
+///
+/// - Collapsing (`true`) inserts `parent_collapse_key` and recursively inserts every descendant
+///   parent key returned by [`collect_collapsible_descendant_keys`] so the whole subtree folds.
+/// - Expanding (`false`) removes only `parent_collapse_key` so nested descendant parents remain
+///   folded until explicitly expanded.
+pub fn toggle_parent_thread_collapse_state(
+    collapsed_parent_threads: &mut BTreeSet<String>,
+    store: &WorkbenchStore,
+    parent_collapse_key: String,
+    detached_threads: &BTreeSet<String>,
+) -> bool {
+    if collapsed_parent_threads.remove(&parent_collapse_key) {
+        return false;
+    }
+    let descendant_keys =
+        collect_collapsible_descendant_keys(store, &parent_collapse_key, detached_threads);
+    collapsed_parent_threads.insert(parent_collapse_key);
+    collapsed_parent_threads.extend(descendant_keys);
+    true
+}
+
 const HARNESS_SVG_CODEX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M11.217 19.384a3.501 3.501 0 0 0 6.783 -1.217v-5.167l-6 -3.35"/><path d="M5.214 15.014a3.501 3.501 0 0 0 4.446 5.266l4.34 -2.534v-6.946"/><path d="M6 7.63c-1.391 -.236 -2.787 .395 -3.534 1.689a3.474 3.474 0 0 0 1.271 4.745l4.263 2.514l6 -3.348"/><path d="M12.783 4.616a3.501 3.501 0 0 0 -6.783 1.217v5.067l6 3.45"/><path d="M18.786 8.986a3.501 3.501 0 0 0 -4.446 -5.266l-4.34 2.534v6.946"/><path d="M18 16.302c1.391 .236 2.787 -.395 3.534 -1.689a3.474 3.474 0 0 0 -1.271 -4.745l-4.308 -2.514l-5.955 3.42"/></svg>"#;
 
 const HARNESS_SVG_AGY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 0C13.2 7.6 16.4 10.8 24 12 16.4 13.2 13.2 16.4 12 24 10.8 16.4 7.6 13.2 0 12 7.6 10.8 10.8 7.6 12 0Z"/></svg>"#;
@@ -6177,7 +6408,17 @@ fn render_threads_body(
                                 )
                             }
                             SidebarPinnedEntry::RemotePending(pending) => {
-                                render_remote_pending_row(theme, store, pending, idx, true, true, cx)
+                                render_remote_pending_row(
+                                    theme,
+                                    store,
+                                    pending,
+                                    idx,
+                                    true,
+                                    true,
+                                    detached_threads,
+                                    unread_threads,
+                                    cx,
+                                )
                             }
                         };
                         render_pinned_sortable_slot(
@@ -7225,6 +7466,8 @@ fn render_remote_workspace_section(
                                     ws_idx * 100 + pidx,
                                     false,
                                     false,
+                                    detached_threads,
+                                    unread_threads,
                                     cx,
                                 )
                             },
@@ -7305,13 +7548,15 @@ fn render_remote_workspace_section(
         .into_any_element()
 }
 
-/// Compact Scheme A hover action overlay (`WO-133`) anchored inside the metadata zone
+/// Compact Scheme A hover action overlay (`WO-133`, `WO-180`) anchored inside the metadata zone
 /// (`.absolute().right_0()`, flush against the left edge of the dedicated status column so
 /// status glyphs are never occluded).
 ///
-/// Renders at most 2 compact actions with a soft left `linear_gradient` fade over the title tail:
+/// Renders compact actions with a soft left `linear_gradient` fade over the title tail:
 /// - More actions (`IconName::Ellipsis`) opening the full thread context menu (pin/unpin,
 ///   detach/reattach, reference, fork, rename, archive, unread toggles).
+/// - Conditional Mark Descendants Read (`IconName::CheckCheck`), shown immediately left of Pin
+///   only when `!unread_descendant_keys.is_empty()` (`WO-180`).
 /// - Pin / Unpin (`IconName::Pin` / `IconName::PinOff`) aligned in-place with the resting pin mark.
 #[allow(clippy::too_many_arguments)]
 fn render_thread_hover_actions(
@@ -7321,6 +7566,7 @@ fn render_thread_hover_actions(
     pref_key: String,
     context_ref: ThreadReference,
     is_pinned: bool,
+    unread_descendant_keys: Vec<String>,
     row_hover_bg: gpui::Hsla,
     btn_hover_bg: gpui::Hsla,
     cx: &mut Context<WorkbenchShell>,
@@ -7332,6 +7578,8 @@ fn render_thread_hover_actions(
         IconName::Pin
     };
     let pin_tip = if is_pinned { "取消置顶" } else { "置顶会话" };
+    let unread_descendant_count = unread_descendant_keys.len();
+    let has_unread_descendants = unread_descendant_count > 0;
 
     div()
         .absolute()
@@ -7390,6 +7638,35 @@ fn render_thread_hover_actions(
                                 .text_color(theme.text_muted),
                         ),
                 )
+                .when(has_unread_descendants, |actions| {
+                    let tip = format!("一键已读全部子会话（{unread_descendant_count}）");
+                    actions.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "btn-row-mark-children-read-{id_suffix}"
+                            )))
+                            .size(px(20.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(btn_hover_bg))
+                            .active(|s| s.bg(theme.active))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mark_threads_read(unread_descendant_keys.clone(), true, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::CheckCheck.path())
+                                    .size(px(13.))
+                                    .text_color(v7_blue_tint(theme.mode)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id(SharedString::from(format!("btn-row-pin-{id_suffix}")))
@@ -7422,7 +7699,7 @@ fn render_thread_hover_actions(
         .into_any_element()
 }
 
-/// Scheme A metadata + in-place hover swap slot (`WO-133`).
+/// Scheme A metadata + in-place hover swap slot (`WO-133`, `WO-180`).
 ///
 /// Resting metadata (family chip, resting pin mark) stays in normal flow and fades to `opacity(0.)`
 /// on `group_hover` so title truncation never shifts, while `render_thread_hover_actions` fades in
@@ -7435,6 +7712,7 @@ fn render_thread_meta_and_hover_zone(
     pref_key: String,
     context_ref: ThreadReference,
     is_pinned: bool,
+    unread_descendant_keys: Vec<String>,
     row_hover_bg: gpui::Hsla,
     btn_hover_bg: gpui::Hsla,
     rest_children: Vec<AnyElement>,
@@ -7466,6 +7744,7 @@ fn render_thread_meta_and_hover_zone(
             pref_key,
             context_ref,
             is_pinned,
+            unread_descendant_keys,
             row_hover_bg,
             btn_hover_bg,
             cx,
@@ -7888,6 +8167,8 @@ fn render_remote_host_root_row(
                 .into_any_element(),
         );
     }
+    let unread_descendant_keys =
+        collect_unread_descendant_keys(store, &thread_ref, detached_threads, unread_threads);
     let meta_zone = render_thread_meta_and_hover_zone(
         theme,
         &id_suffix,
@@ -7895,6 +8176,7 @@ fn render_remote_host_root_row(
         pref_key,
         more_ctx_ref,
         is_pinned,
+        unread_descendant_keys,
         row_hover_bg,
         btn_hover_bg,
         meta_rest_children,
@@ -9074,6 +9356,8 @@ fn render_local_root_row(
                 .into_any_element(),
         );
     }
+    let unread_descendant_keys =
+        collect_unread_descendant_keys(store, &thread_ref, detached_threads, unread_threads);
     let meta_zone = render_thread_meta_and_hover_zone(
         theme,
         &id_suffix,
@@ -9081,6 +9365,7 @@ fn render_local_root_row(
         pref_key,
         more_ctx_ref,
         is_pinned,
+        unread_descendant_keys,
         row_hover_bg,
         btn_hover_bg,
         meta_rest_children,
@@ -9254,7 +9539,7 @@ fn render_local_child_row(
     store: &WorkbenchStore,
     node: &SidebarTreeNode<'_>,
     pinned_threads: &BTreeSet<String>,
-    _detached_threads: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
@@ -9424,6 +9709,8 @@ fn render_local_child_row(
                 .into_any_element(),
         );
     }
+    let unread_descendant_keys =
+        collect_unread_descendant_keys(store, &thread_ref, detached_threads, unread_threads);
     let meta_zone = render_thread_meta_and_hover_zone(
         theme,
         &id_suffix,
@@ -9431,6 +9718,7 @@ fn render_local_child_row(
         pref_key,
         more_ctx_ref,
         is_pinned,
+        unread_descendant_keys,
         row_hover_bg,
         btn_hover_bg,
         meta_rest_children,
@@ -9623,7 +9911,7 @@ fn render_remote_child_row(
     node: &SidebarRemoteTreeNode<'_>,
     child_idx: usize,
     pinned_threads: &BTreeSet<String>,
-    _detached_threads: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
@@ -9790,6 +10078,8 @@ fn render_remote_child_row(
                 .into_any_element(),
         );
     }
+    let unread_descendant_keys =
+        collect_unread_descendant_keys(store, &thread_ref, detached_threads, unread_threads);
     let meta_zone = render_thread_meta_and_hover_zone(
         theme,
         &id_suffix,
@@ -9797,6 +10087,7 @@ fn render_remote_child_row(
         pref_key,
         more_ctx_ref,
         is_pinned,
+        unread_descendant_keys,
         row_hover_bg,
         btn_hover_bg,
         meta_rest_children,
@@ -9933,6 +10224,8 @@ fn render_remote_pending_row(
     row_idx: usize,
     show_host_chip: bool,
     is_pinned: bool,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let host_id = entry.host_id.clone();
@@ -9989,6 +10282,8 @@ fn render_remote_pending_row(
                 .into_any_element(),
         );
     }
+    let unread_descendant_keys =
+        collect_unread_descendant_keys(store, &ctx_ref, detached_threads, unread_threads);
     let meta_zone = render_thread_meta_and_hover_zone(
         theme,
         &id_suffix,
@@ -9996,6 +10291,7 @@ fn render_remote_pending_row(
         pref_key,
         more_ctx_ref,
         is_pinned,
+        unread_descendant_keys,
         row_hover_bg,
         btn_hover_bg,
         meta_rest_children,
@@ -17538,6 +17834,766 @@ mod tests {
         assert!(
             !render_card_body.contains("is_controllable_remote_host"),
             "Settings Paired Devices card must keep mobile/inbound clients visible for grant & revoke management"
+        );
+    }
+
+    #[test]
+    fn wo180_collect_unread_descendant_keys_local_and_remote_honors_detached_and_cycles() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let make_remote = |id: &str, parent: Option<&str>| RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-demo".into(),
+            thread_id: id.into(),
+            title: format!("Remote {id}"),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_000,
+            total_transcript_items: 2,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+            delegation_phase: parent.map(|_| DelegationPhase::Succeeded),
+            pending_interaction_count: 0,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/app")];
+        let loc_root = make_thread("loc-root", None, None);
+        let loc_c1 = make_thread("loc-c1", Some("loc-root"), Some(DelegationPhase::Succeeded));
+        let loc_gc1 = make_thread("loc-gc1", Some("loc-c1"), Some(DelegationPhase::Failed));
+        let loc_c2 = make_thread("loc-c2", Some("loc-root"), Some(DelegationPhase::Succeeded));
+        let loc_gc2 = make_thread("loc-gc2", Some("loc-c2"), Some(DelegationPhase::Succeeded));
+        let loc_det = make_thread("loc-det", Some("loc-root"), Some(DelegationPhase::Succeeded));
+        let loc_gc_det = make_thread(
+            "loc-gc-det",
+            Some("loc-det"),
+            Some(DelegationPhase::Succeeded),
+        );
+        let loc_leaf = make_thread("loc-leaf", None, None);
+        let loc_cyc_a = make_thread("loc-cyc-a", Some("loc-cyc-b"), None);
+        let loc_cyc_b = make_thread("loc-cyc-b", Some("loc-cyc-a"), None);
+        store.threads = vec![
+            loc_root.clone(),
+            loc_c1.clone(),
+            loc_gc1.clone(),
+            loc_c2.clone(),
+            loc_gc2.clone(),
+            loc_det.clone(),
+            loc_gc_det.clone(),
+            loc_leaf.clone(),
+            loc_cyc_a.clone(),
+            loc_cyc_b.clone(),
+        ];
+
+        let r_root = make_remote("r-root", None);
+        let r_c1 = make_remote("r-c1", Some("r-root"));
+        let r_gc1 = make_remote("r-gc1", Some("r-c1"));
+        let r_c2 = make_remote("r-c2", Some("r-root"));
+        let r_gc2 = make_remote("r-gc2", Some("r-c2"));
+        let r_det = make_remote("r-det", Some("r-root"));
+        let r_gc_det = make_remote("r-gc-det", Some("r-det"));
+        let r_leaf = make_remote("r-leaf", None);
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                threads: vec![
+                    r_root.clone(),
+                    r_c1.clone(),
+                    r_gc1.clone(),
+                    r_c2.clone(),
+                    r_gc2.clone(),
+                    r_det.clone(),
+                    r_gc_det.clone(),
+                    r_leaf.clone(),
+                ],
+                ..Default::default()
+            },
+        );
+
+        let detached = BTreeSet::from([
+            local_thread_pref_key("loc-det"),
+            remote_thread_pref_key("ubuntu-lab", "r-det"),
+        ]);
+        let mut unread = BTreeMap::new();
+        // Self unread on roots must NEVER appear in their own descendant unread keys.
+        unread.insert(local_thread_pref_key("loc-root"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-c1"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-gc1"), TurnOutcome::Failed);
+        unread.insert(local_thread_pref_key("loc-gc2"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-det"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-gc-det"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-cyc-a"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-cyc-b"), TurnOutcome::Done);
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-root"),
+            TurnOutcome::Done,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-c1"),
+            TurnOutcome::Done,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-gc1"),
+            TurnOutcome::Failed,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-gc2"),
+            TurnOutcome::Done,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-det"),
+            TurnOutcome::Done,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "r-gc-det"),
+            TurnOutcome::Done,
+        );
+
+        // Local: collects direct + deep unread descendants, skips self and detached subtrees.
+        let mut loc_keys =
+            collect_unread_descendant_keys(&store, &loc_root.to_reference(), &detached, &unread);
+        loc_keys.sort();
+        assert_eq!(
+            loc_keys,
+            vec![
+                local_thread_pref_key("loc-c1"),
+                local_thread_pref_key("loc-gc1"),
+                local_thread_pref_key("loc-gc2"),
+            ]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &loc_c2.to_reference(), &detached, &unread),
+            vec![local_thread_pref_key("loc-gc2")]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &loc_det.to_reference(), &detached, &unread),
+            vec![local_thread_pref_key("loc-gc-det")]
+        );
+        assert!(
+            collect_unread_descendant_keys(&store, &loc_leaf.to_reference(), &detached, &unread)
+                .is_empty()
+        );
+        assert!(
+            collect_unread_descendant_keys(
+                &store,
+                &loc_root.to_reference(),
+                &detached,
+                &BTreeMap::new()
+            )
+            .is_empty()
+        );
+        // Cycle-safe termination.
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &loc_cyc_a.to_reference(), &detached, &unread),
+            vec![local_thread_pref_key("loc-cyc-b")]
+        );
+
+        // Remote: collects direct + deep unread descendants, skips self and detached subtrees.
+        let mut rem_keys =
+            collect_unread_descendant_keys(&store, &r_root.to_reference(), &detached, &unread);
+        rem_keys.sort();
+        assert_eq!(
+            rem_keys,
+            vec![
+                remote_thread_pref_key("ubuntu-lab", "r-c1"),
+                remote_thread_pref_key("ubuntu-lab", "r-gc1"),
+                remote_thread_pref_key("ubuntu-lab", "r-gc2"),
+            ]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &r_c2.to_reference(), &detached, &unread),
+            vec![remote_thread_pref_key("ubuntu-lab", "r-gc2")]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &r_det.to_reference(), &detached, &unread),
+            vec![remote_thread_pref_key("ubuntu-lab", "r-gc-det")]
+        );
+        assert!(
+            collect_unread_descendant_keys(&store, &r_leaf.to_reference(), &detached, &unread)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wo180_hover_mark_children_read_button_wiring_order_and_all_call_sites() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+
+        // 1. `render_thread_hover_actions` accepts `unread_descendant_keys`, renders the compact
+        //    20x20 `IconName::CheckCheck` (13px) button ONLY when `!unread_descendant_keys.is_empty()`
+        //    (`has_unread_descendants`), strictly to the left of Pin (`[... ] [ ✓✓ ] [ Pin ]`),
+        //    and stops propagation on both `on_mouse_down` and `on_click`.
+        let hover_start = prod_src
+            .find("\nfn render_thread_hover_actions(")
+            .expect("render_thread_hover_actions must exist");
+        let hover_end = prod_src[hover_start..]
+            .find("\nfn render_thread_meta_and_hover_zone(")
+            .map(|off| hover_start + off)
+            .expect("render_thread_meta_and_hover_zone follows render_thread_hover_actions");
+        let hover_src = &prod_src[hover_start..hover_end];
+
+        assert!(hover_src.contains("unread_descendant_keys: Vec<String>"));
+        assert!(hover_src.contains(".when(has_unread_descendants, |actions| {"));
+
+        let more_pos = hover_src
+            .find("btn-row-more-")
+            .expect("more button must exist");
+        let read_pos = hover_src
+            .find("btn-row-mark-children-read-")
+            .expect("mark-children-read button must exist");
+        let pin_pos = hover_src
+            .find("btn-row-pin-")
+            .expect("pin button must exist");
+        assert!(
+            more_pos < read_pos && read_pos < pin_pos,
+            "hover buttons must render in order [More] [MarkChildrenRead] [Pin]"
+        );
+
+        let read_btn_src = &hover_src[read_pos..pin_pos];
+        assert!(read_btn_src.contains(".size(px(20.))"));
+        assert!(read_btn_src.contains("IconName::CheckCheck.path()"));
+        assert!(read_btn_src.contains(".size(px(13.))"));
+        assert!(hover_src.contains("一键已读全部子会话（{unread_descendant_count}）"));
+        assert!(read_btn_src.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())"));
+        assert!(
+            read_btn_src.contains("this.mark_threads_read(unread_descendant_keys.clone(), true, cx);")
+        );
+        assert!(read_btn_src.contains("cx.stop_propagation();"));
+
+        // 2. `render_thread_meta_and_hover_zone` forwards `unread_descendant_keys`.
+        let meta_start = prod_src
+            .find("\nfn render_thread_meta_and_hover_zone(")
+            .expect("render_thread_meta_and_hover_zone must exist");
+        let meta_end = prod_src[meta_start..]
+            .find("\nfn render_dedicated_status_column(")
+            .map(|off| meta_start + off)
+            .expect("render_dedicated_status_column follows render_thread_meta_and_hover_zone");
+        let meta_src = &prod_src[meta_start..meta_end];
+        assert!(meta_src.contains("unread_descendant_keys: Vec<String>"));
+        assert!(meta_src.contains("unread_descendant_keys,"));
+
+        // 3. All 5 sidebar row renderers (local/remote, root/child, pinned/workspace, expanded/collapsed)
+        //    compute `unread_descendant_keys` via the shared collector and pass it through.
+        assert_eq!(
+            prod_src.matches("collect_unread_descendant_keys(").count(),
+            6,
+            "definition + all 5 sidebar thread row renderers"
+        );
+        for (start_anchor, end_anchor, label) in [
+            (
+                "\nfn render_remote_host_root_row(",
+                "\nfn render_needs_you_section(",
+                "render_remote_host_root_row",
+            ),
+            (
+                "\nfn render_local_root_row(",
+                "\nfn render_local_child_row(",
+                "render_local_root_row",
+            ),
+            (
+                "\nfn render_local_child_row(",
+                "\nfn render_descendant_depth_badge(",
+                "render_local_child_row",
+            ),
+            (
+                "\nfn render_remote_child_row(",
+                "\nfn render_remote_pending_row(",
+                "render_remote_child_row",
+            ),
+            (
+                "\nfn render_remote_pending_row(",
+                "\npub fn render_thread_context_menu(",
+                "render_remote_pending_row",
+            ),
+        ] {
+            let start = prod_src
+                .find(start_anchor)
+                .unwrap_or_else(|| panic!("{label} must exist"));
+            let end = prod_src[start..]
+                .find(end_anchor)
+                .map(|off| start + off)
+                .unwrap_or_else(|| panic!("{end_anchor} follows {label}"));
+            let fn_src = &prod_src[start..end];
+            assert!(
+                fn_src.contains("collect_unread_descendant_keys("),
+                "{label} must collect unread descendant keys via shared helper"
+            );
+            assert!(
+                fn_src.contains("unread_descendant_keys,"),
+                "{label} must forward unread_descendant_keys into render_thread_meta_and_hover_zone"
+            );
+        }
+
+        // 4. `navigation.rs` shares the exact same collector for the right-click menu and delegates
+        //    recursive parent collapse to `toggle_parent_thread_collapse_state`.
+        let nav_src = include_str!("../layout/navigation.rs");
+        assert!(nav_src.contains("crate::sidebar::collect_unread_descendant_keys("));
+        assert!(nav_src.contains("crate::sidebar::toggle_parent_thread_collapse_state("));
+    }
+
+    #[test]
+    fn wo180_toggle_parent_collapse_recursively_folds_descendant_parents_and_expands_only_self() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::RemoteThreadSummary;
+
+        // 1. Key parser handles remote keys cleanly and rejects local/malformed keys.
+        assert_eq!(
+            parse_remote_parent_collapse_key(&remote_parent_collapse_key("ubuntu-lab", "r-root")),
+            Some(("ubuntu-lab", "r-root"))
+        );
+        assert_eq!(parse_remote_parent_collapse_key("loc-root"), None);
+        assert_eq!(parse_remote_parent_collapse_key("remote::r-root"), None);
+        assert_eq!(parse_remote_parent_collapse_key("remote:ubuntu-lab:"), None);
+
+        // 2. Local multi-level tree:
+        //    root -> c1 -> gc1 -> ggc1
+        //               -> gc2 (leaf)
+        //         -> c2 (leaf)
+        //         -> c_det (detached) -> gc_det -> ggc_det
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/app")];
+        let root = make_thread("root", None, None);
+        let c1 = make_thread("c1", Some("root"), Some(DelegationPhase::Succeeded));
+        let gc1 = make_thread("gc1", Some("c1"), Some(DelegationPhase::Succeeded));
+        let ggc1 = make_thread("ggc1", Some("gc1"), Some(DelegationPhase::Succeeded));
+        let gc2 = make_thread("gc2", Some("c1"), Some(DelegationPhase::Succeeded));
+        let c2 = make_thread("c2", Some("root"), Some(DelegationPhase::Succeeded));
+        let c_det = make_thread("c_det", Some("root"), Some(DelegationPhase::Succeeded));
+        let gc_det = make_thread("gc_det", Some("c_det"), Some(DelegationPhase::Succeeded));
+        let ggc_det = make_thread("ggc_det", Some("gc_det"), Some(DelegationPhase::Succeeded));
+        store.threads = vec![
+            root.clone(),
+            c1.clone(),
+            gc1.clone(),
+            ggc1.clone(),
+            gc2.clone(),
+            c2.clone(),
+            c_det.clone(),
+            gc_det.clone(),
+            ggc_det.clone(),
+        ];
+        let detached = BTreeSet::from([local_thread_pref_key("c_det")]);
+
+        let mut collapsed = BTreeSet::new();
+        assert!(toggle_parent_thread_collapse_state(
+            &mut collapsed,
+            &store,
+            "root".into(),
+            &detached,
+        ));
+        assert_eq!(
+            collapsed,
+            BTreeSet::from(["root".to_string(), "c1".to_string(), "gc1".to_string()])
+        );
+
+        // Re-expanding `root` removes ONLY `root`; `c1` and `gc1` stay collapsed so grandchildren
+        // do not flood the sidebar.
+        assert!(!toggle_parent_thread_collapse_state(
+            &mut collapsed,
+            &store,
+            "root".into(),
+            &detached,
+        ));
+        assert_eq!(
+            collapsed,
+            BTreeSet::from(["c1".to_string(), "gc1".to_string()])
+        );
+
+        let refs: Vec<&ThreadSummary> = store.threads.iter().collect();
+        let after_expand_root =
+            build_sidebar_thread_tree_with_unread(&refs, &collapsed, &detached, &BTreeMap::new());
+        let visible_ids: Vec<&str> = after_expand_root
+            .iter()
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        assert!(visible_ids.contains(&"root"));
+        assert!(visible_ids.contains(&"c1"));
+        assert!(visible_ids.contains(&"c2"));
+        assert!(!visible_ids.contains(&"gc1"));
+        assert!(!visible_ids.contains(&"gc2"));
+        assert!(!visible_ids.contains(&"ggc1"));
+        // Detached branch was untouched by collapsing `root`.
+        assert!(visible_ids.contains(&"c_det"));
+        assert!(visible_ids.contains(&"gc_det"));
+        assert!(visible_ids.contains(&"ggc_det"));
+
+        // Expanding `c1` removes only `c1`, leaving `gc1` collapsed (`ggc1` still hidden).
+        assert!(!toggle_parent_thread_collapse_state(
+            &mut collapsed,
+            &store,
+            "c1".into(),
+            &detached,
+        ));
+        assert_eq!(collapsed, BTreeSet::from(["gc1".to_string()]));
+        let after_expand_c1 =
+            build_sidebar_thread_tree_with_unread(&refs, &collapsed, &detached, &BTreeMap::new());
+        let visible_after_c1: Vec<&str> = after_expand_c1
+            .iter()
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        assert!(visible_after_c1.contains(&"gc1"));
+        assert!(visible_after_c1.contains(&"gc2"));
+        assert!(!visible_after_c1.contains(&"ggc1"));
+
+        // 3. Remote multi-level tree behaves identically with namespaced keys.
+        let make_remote = |id: &str, parent: Option<&str>| RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-demo".into(),
+            thread_id: id.into(),
+            title: format!("Remote {id}"),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_000,
+            total_transcript_items: 2,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+            delegation_phase: parent.map(|_| DelegationPhase::Succeeded),
+            pending_interaction_count: 0,
+        };
+        let remote_threads = vec![
+            make_remote("r-root", None),
+            make_remote("r-c1", Some("r-root")),
+            make_remote("r-gc1", Some("r-c1")),
+            make_remote("r-ggc1", Some("r-gc1")),
+            make_remote("r-c2", Some("r-root")),
+            make_remote("r-det", Some("r-root")),
+            make_remote("r-gc-det", Some("r-det")),
+            make_remote("r-ggc-det", Some("r-gc-det")),
+        ];
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                threads: remote_threads.clone(),
+                ..Default::default()
+            },
+        );
+        let remote_detached = BTreeSet::from([remote_thread_pref_key("ubuntu-lab", "r-det")]);
+        let r_root_key = remote_parent_collapse_key("ubuntu-lab", "r-root");
+        let r_c1_key = remote_parent_collapse_key("ubuntu-lab", "r-c1");
+        let r_gc1_key = remote_parent_collapse_key("ubuntu-lab", "r-gc1");
+
+        let mut remote_collapsed = BTreeSet::new();
+        assert!(toggle_parent_thread_collapse_state(
+            &mut remote_collapsed,
+            &store,
+            r_root_key.clone(),
+            &remote_detached,
+        ));
+        assert_eq!(
+            remote_collapsed,
+            BTreeSet::from([r_root_key.clone(), r_c1_key.clone(), r_gc1_key.clone()])
+        );
+
+        assert!(!toggle_parent_thread_collapse_state(
+            &mut remote_collapsed,
+            &store,
+            r_root_key,
+            &remote_detached,
+        ));
+        assert_eq!(
+            remote_collapsed,
+            BTreeSet::from([r_c1_key, r_gc1_key])
+        );
+        let remote_refs: Vec<&RemoteThreadSummary> = remote_threads.iter().collect();
+        let remote_families = build_sidebar_remote_host_families_with_unread(
+            &remote_refs,
+            "ubuntu-lab",
+            &remote_collapsed,
+            &remote_detached,
+            &BTreeMap::new(),
+        );
+        let root_family = remote_families
+            .iter()
+            .find(|f| f.root.remote.thread_id == "r-root")
+            .expect("r-root family must exist");
+        let desc_ids: Vec<&str> = root_family
+            .descendants
+            .iter()
+            .map(|n| n.remote.thread_id.as_str())
+            .collect();
+        assert_eq!(desc_ids, vec!["r-c1", "r-c2"]);
+        assert!(root_family.descendants[0].collapsed);
+    }
+
+    #[test]
+    fn wo180_collapsed_workspace_and_pinned_parents_hide_running_unread_grandchildren_and_keep_chip_and_unread_keys()
+    {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{
+            PairedPeerRecord, RemoteSharedWorkspaceInfo, RemoteThreadSummary,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", r"/workspace/app")];
+        store.active_workspace_id = "ws-1".into();
+
+        // Local pinned family with running child + unread grandchild + unread failed child.
+        let loc_pin_root = make_thread("loc-pin-root", None, None);
+        let mut loc_pin_c1 = make_thread(
+            "loc-pin-c1",
+            Some("loc-pin-root"),
+            Some(DelegationPhase::Accepted),
+        );
+        loc_pin_c1.state = ThreadRunState::Running {
+            action_summary: "运行中子会话".into(),
+        };
+        let loc_pin_gc1 = make_thread(
+            "loc-pin-gc1",
+            Some("loc-pin-c1"),
+            Some(DelegationPhase::Succeeded),
+        );
+        let loc_pin_c2 = make_thread(
+            "loc-pin-c2",
+            Some("loc-pin-root"),
+            Some(DelegationPhase::Failed),
+        );
+
+        // Local workspace family with running child + running unread grandchild.
+        let loc_ws_root = make_thread("loc-ws-root", None, None);
+        let mut loc_ws_c1 = make_thread(
+            "loc-ws-c1",
+            Some("loc-ws-root"),
+            Some(DelegationPhase::Accepted),
+        );
+        loc_ws_c1.state = ThreadRunState::Running {
+            action_summary: "工作区运行中子会话".into(),
+        };
+        let mut loc_ws_gc1 = make_thread(
+            "loc-ws-gc1",
+            Some("loc-ws-c1"),
+            Some(DelegationPhase::Accepted),
+        );
+        loc_ws_gc1.state = ThreadRunState::Running {
+            action_summary: "工作区运行中孙会话".into(),
+        };
+        store.threads = vec![
+            loc_pin_root.clone(),
+            loc_pin_c1,
+            loc_pin_gc1,
+            loc_pin_c2,
+            loc_ws_root.clone(),
+            loc_ws_c1,
+            loc_ws_gc1,
+        ];
+
+        // Remote host with both a pinned family and a workspace family containing running/unread descendants.
+        let peer = PairedPeerRecord {
+            host_id: "ubuntu-lab".into(),
+            display_name: "Ubuntu-Lab".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        };
+        store.paired_peers = vec![peer];
+
+        let make_remote = |id: &str, parent: Option<&str>, state: ThreadRunState| {
+            RemoteThreadSummary {
+                host_id: "ubuntu-lab".into(),
+                shared_workspace_id: "sws-demo".into(),
+                thread_id: id.into(),
+                title: format!("Remote {id}"),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                state,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 2_000,
+                total_transcript_items: 2,
+                parent_thread_id: parent.map(str::to_string),
+                delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+                delegation_phase: parent.map(|_| DelegationPhase::Accepted),
+                pending_interaction_count: 0,
+            }
+        };
+        let rem_pin_root = make_remote("rem-pin-root", None, ThreadRunState::Completed);
+        let rem_pin_c1 = make_remote(
+            "rem-pin-c1",
+            Some("rem-pin-root"),
+            ThreadRunState::Running {
+                action_summary: "远端运行中子会话".into(),
+            },
+        );
+        let rem_pin_gc1 = make_remote("rem-pin-gc1", Some("rem-pin-c1"), ThreadRunState::Completed);
+        let rem_ws_root = make_remote("rem-ws-root", None, ThreadRunState::Completed);
+        let rem_ws_c1 = make_remote(
+            "rem-ws-c1",
+            Some("rem-ws-root"),
+            ThreadRunState::Running {
+                action_summary: "远端工作区子会话".into(),
+            },
+        );
+        let rem_ws_gc1 = make_remote("rem-ws-gc1", Some("rem-ws-c1"), ThreadRunState::Completed);
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::TailscaleDirect),
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-demo".into(),
+                    name: "DemoRepo".into(),
+                }],
+                threads: vec![
+                    rem_pin_root.clone(),
+                    rem_pin_c1,
+                    rem_pin_gc1,
+                    rem_ws_root.clone(),
+                    rem_ws_c1,
+                    rem_ws_gc1,
+                ],
+                ..Default::default()
+            },
+        );
+
+        let pinned = BTreeSet::from([
+            local_thread_pref_key("loc-pin-root"),
+            remote_thread_pref_key("ubuntu-lab", "rem-pin-root"),
+        ]);
+        let detached = BTreeSet::new();
+        let hidden = BTreeSet::new();
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("loc-pin-gc1"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("loc-pin-c2"), TurnOutcome::Failed);
+        unread.insert(local_thread_pref_key("loc-ws-gc1"), TurnOutcome::Done);
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "rem-pin-gc1"),
+            TurnOutcome::Done,
+        );
+        unread.insert(
+            remote_thread_pref_key("ubuntu-lab", "rem-ws-gc1"),
+            TurnOutcome::Failed,
+        );
+
+        let mut collapsed = BTreeSet::new();
+        for key in [
+            "loc-pin-root".to_string(),
+            "loc-ws-root".to_string(),
+            remote_parent_collapse_key("ubuntu-lab", "rem-pin-root"),
+            remote_parent_collapse_key("ubuntu-lab", "rem-ws-root"),
+        ] {
+            assert!(toggle_parent_thread_collapse_state(
+                &mut collapsed,
+                &store,
+                key,
+                &detached,
+            ));
+        }
+        // Recursive descendant parents were folded too.
+        assert!(collapsed.contains("loc-pin-c1"));
+        assert!(collapsed.contains("loc-ws-c1"));
+        assert!(collapsed.contains(&remote_parent_collapse_key("ubuntu-lab", "rem-pin-c1")));
+        assert!(collapsed.contains(&remote_parent_collapse_key("ubuntu-lab", "rem-ws-c1")));
+
+        let proj = build_sidebar_projection_with_unread(
+            &store,
+            &collapsed,
+            &SidebarHostFilter::All,
+            &pinned,
+            &[],
+            &detached,
+            &hidden,
+            &unread,
+        );
+
+        // Pinned local + remote parents cleanly fold all running/unread children & grandchildren
+        // while preserving accurate `{unread}/{read}` chip models.
+        assert_eq!(proj.pinned_entries.len(), 2);
+        for entry in &proj.pinned_entries {
+            match entry {
+                SidebarPinnedEntry::Local(loc) => {
+                    assert_eq!(loc.family.root.thread.id, "loc-pin-root");
+                    assert!(loc.family.root.collapsed);
+                    assert!(loc.family.descendants.is_empty());
+                    let chip = ParentChipModel::from_local_node(&loc.family.root, 260.0)
+                        .expect("collapsed pinned local parent must show chip");
+                    assert_eq!(chip.format_unread_read_counts(), (2, 1));
+                    assert_eq!(chip.failed_unread, 1);
+                }
+                SidebarPinnedEntry::Remote(rem) => {
+                    assert_eq!(rem.family.root.remote.thread_id, "rem-pin-root");
+                    assert!(rem.family.root.collapsed);
+                    assert!(rem.family.descendants.is_empty());
+                    let chip = ParentChipModel::from_remote_node(&rem.family.root, 260.0)
+                        .expect("collapsed pinned remote parent must show chip");
+                    assert_eq!(chip.format_unread_read_counts(), (1, 1));
+                }
+                SidebarPinnedEntry::RemotePending(_) => panic!("unexpected remote pending entry"),
+            }
+        }
+
+        // Workspace local + remote parents cleanly fold all running/unread children & grandchildren
+        // while preserving accurate `{unread}/{read}` chip models.
+        assert_eq!(proj.workspaces.len(), 2);
+        for ws in &proj.workspaces {
+            match ws {
+                SidebarWorkspaceSection::Local(lws) => {
+                    assert_eq!(lws.families.len(), 1);
+                    let fam = &lws.families[0].family;
+                    assert_eq!(fam.root.thread.id, "loc-ws-root");
+                    assert!(fam.root.collapsed);
+                    assert!(fam.descendants.is_empty());
+                    let chip = ParentChipModel::from_local_node(&fam.root, 260.0)
+                        .expect("collapsed workspace local parent must show chip");
+                    assert_eq!(chip.format_unread_read_counts(), (1, 1));
+                }
+                SidebarWorkspaceSection::Remote(rws) => {
+                    assert_eq!(rws.families.len(), 1);
+                    let fam = &rws.families[0].family;
+                    assert_eq!(fam.root.remote.thread_id, "rem-ws-root");
+                    assert!(fam.root.collapsed);
+                    assert!(fam.descendants.is_empty());
+                    let chip = ParentChipModel::from_remote_node(&fam.root, 260.0)
+                        .expect("collapsed workspace remote parent must show chip");
+                    assert_eq!(chip.format_unread_read_counts(), (1, 1));
+                    assert_eq!(chip.failed_unread, 1);
+                }
+            }
+        }
+
+        // Hover mark-children-read keys stay complete regardless of expanded/collapsed state.
+        let mut loc_pin_keys = collect_unread_descendant_keys(
+            &store,
+            &loc_pin_root.to_reference(),
+            &detached,
+            &unread,
+        );
+        loc_pin_keys.sort();
+        assert_eq!(
+            loc_pin_keys,
+            vec![
+                local_thread_pref_key("loc-pin-c2"),
+                local_thread_pref_key("loc-pin-gc1"),
+            ]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &loc_ws_root.to_reference(), &detached, &unread),
+            vec![local_thread_pref_key("loc-ws-gc1")]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(
+                &store,
+                &rem_pin_root.to_reference(),
+                &detached,
+                &unread,
+            ),
+            vec![remote_thread_pref_key("ubuntu-lab", "rem-pin-gc1")]
+        );
+        assert_eq!(
+            collect_unread_descendant_keys(&store, &rem_ws_root.to_reference(), &detached, &unread),
+            vec![remote_thread_pref_key("ubuntu-lab", "rem-ws-gc1")]
         );
     }
 }
