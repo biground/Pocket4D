@@ -9123,10 +9123,36 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
     let mut forked = rt.clone();
     forked.thread_id = "rthr-fork-2".into();
     forked.title = "分叉远端会话".into();
-    store.apply_remote_thread_forked("ubuntu-lab", forked);
+    store.apply_remote_thread_forked("ubuntu-lab", forked.clone());
     assert_eq!(
         store.remote_host_states["ubuntu-lab"].threads[0].thread_id,
         "rthr-fork-2"
+    );
+    let fork_draft_key = WorkbenchStore::remote_draft_key("ubuntu-lab", "rthr-fork-2");
+    assert_eq!(fork_draft_key, "remote::ubuntu-lab::rthr-fork-2");
+    let _ = store.set_draft(Some(&fork_draft_key), "远端分叉摘录上下文".to_string());
+    store.apply_remote_thread_opened(
+        "ubuntu-lab".into(),
+        forked,
+        TranscriptPage {
+            thread_id: "rthr-fork-2".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        2,
+    );
+    assert_eq!(
+        store.active_composer_draft_key().as_deref(),
+        Some(fork_draft_key.as_str())
+    );
+    assert_eq!(
+        store.draft_for(store.active_composer_draft_key().as_deref()),
+        "远端分叉摘录上下文"
     );
 
     store.apply_remote_scheduled_tasks_loaded(
@@ -9177,6 +9203,8 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
     assert!(events_src.contains("CoreEvent::RemoteThreadRenamed"));
     assert!(events_src.contains("CoreEvent::RemoteThreadArchived"));
     assert!(events_src.contains("CoreEvent::RemoteThreadForked"));
+    assert!(events_src.contains("WorkbenchStore::remote_draft_key(&host_id, &new_tid)"));
+    assert!(events_src.contains("RemoteSetThreadPinned("));
     assert!(events_src.contains("self.open_remote_thread("));
     assert!(events_src.contains("METHOD_SET_THREAD_PINNED"));
     assert!(events_src.contains("remote_scheduled_tasks_unsupported"));

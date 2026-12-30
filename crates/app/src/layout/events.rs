@@ -2784,6 +2784,12 @@ impl WorkbenchShell {
                         format!("远端恢复归档失败：{message}"),
                         cx,
                     );
+                } else if operation.starts_with("RemoteSetThreadPinned(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端置顶同步失败：{message}"),
+                        cx,
+                    );
                 } else if operation.starts_with("RemoteRunScheduledTask(") {
                     self.show_toast(
                         crate::theme::ToastTone::Error,
@@ -3542,7 +3548,7 @@ impl WorkbenchShell {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                 {
-                    let draft_key = crate::theme::remote_thread_pref_key(&host_id, &new_tid);
+                    let draft_key = WorkbenchStore::remote_draft_key(&host_id, &new_tid);
                     let _ = self.store.set_draft(Some(&draft_key), excerpt);
                 }
                 self.open_remote_thread(
