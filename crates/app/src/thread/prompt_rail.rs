@@ -1,58 +1,75 @@
-//! Right-edge compact clustered Prompt Anchor Rail with Dock-style fisheye wave hover (`WO-060`).
-//! Only an explicit click/keyboard jump updates the workbench.
+//! Right-edge Scheme C live "same-height scrub-peek" Prompt Rail (`WO-174`), with invisible right
+//! 1/3 viewport width forgiving exit, click-to-lock + `↩ 原处` return bookmark, `Esc` cancel, and
+//! smart multi-modal prompt fallback summaries (never emitting `（无文本提问）`).
 use gpui::{
-    AnyElement, AppContext as _, Context, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, Rgba, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ListState,
+    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Rgba, ScrollEvent,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, size,
 };
-use gpui_base::motion::Spring;
-use std::{ops::Range, time::Duration};
-use workbench_core::model::{ThreadPromptAnchor, ThreadSummary, TranscriptItem};
+use std::ops::Range;
+use workbench_core::model::{
+    DEFAULT_PROMPT_PREVIEW_MAX_CHARS, ThreadPromptAnchor, ThreadSummary, TranscriptItem,
+    is_user_or_parent_prompt_item, split_trailing_file_paths, summarize_user_prompt_for_anchor,
+};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
 const PROMPT_RAIL_MIN_VIEWPORT_WIDTH: f32 = 820.;
 const PROMPT_RAIL_MIN_MAIN_WIDTH: f32 = 480.;
-/// Resting interactive lane width (DIP), kept clear of the right content resizer (`wo_009`).
+/// Legacy baseline lane width (DIP) used by `rail_right` & resizer clearance invariants (`WO-009`/`WO-060`).
 const HIT: f32 = 24.;
 /// Right-edge inset bounds (DIP): 10 DIP breathing room on wide panes, tightening to 4 DIP
 /// beside the scrollbar when the reading column is expanded to maximum width.
 const RAIL_RIGHT_MIN: f32 = 4.;
 const RAIL_RIGHT_EDGE: f32 = 10.;
-/// Expanded hit lane width (DIP) while hovered so the full stretched wave bar remains clickable.
-const WAVE_HIT_WIDTH: f32 = 34.;
-/// Transparent right padding (DIP) on the preview card wrapper bridging the gap with zero dead zone.
-const PREVIEW_BRIDGE_GAP: f32 = 8.;
+
+/// Wide, easy-to-reach Scheme C right-edge minimap/rail hot zone width (DIP, `32..=44px`, `WO-174`).
+pub const SCRUB_RAIL_WIDTH: f32 = 38.0;
+/// Top/bottom inset (DIP) of the Scheme C scrub rail inside the transcript viewport.
+pub const SCRUB_RAIL_VERTICAL_INSET: f32 = 8.0;
+/// Invisible forgiving keep-alive zone width ratio (rightmost 1/3 of transcript viewport width).
+pub const SCRUB_FORGIVING_WIDTH_RATIO: f32 = 1.0 / 3.0;
+/// Tiny vertical hysteresis (DIP) preventing accidental band flicker during horizontal drift.
+pub const SCRUB_BAND_HYSTERESIS_PX: f32 = 2.5;
+/// Gentle dimming opacity applied to non-target turns while scrubbing (`WO-174`).
+pub const SCRUB_DIM_OPACITY: f32 = 0.28;
+/// Top safety clearance (DIP) for same-height target bubble alignment (clears top status pill).
+pub const SCRUB_TARGET_TOP_MARGIN: f32 = 44.0;
+/// Bottom safety clearance (DIP) for same-height target bubble alignment.
+pub const SCRUB_TARGET_BOTTOM_MARGIN: f32 = 14.0;
+/// Manual scroll delta (DIP) after click-to-lock that auto-dismisses the `↩ 原处` bookmark.
+pub const SCRUB_MANUAL_SCROLL_DISMISS_PX: f32 = 24.0;
+/// Cap on rendered minimap tick DOM nodes so huge (500+ turn) threads stay locked at 60fps.
+const MAX_RENDERED_MINIMAP_MARKS: usize = 64;
+const UNLOADED_CARD_WIDTH: f32 = 420.0;
+const UNLOADED_CARD_ESTIMATED_HEIGHT: f32 = 112.0;
 const PROMPT_RAIL_PREVIEW_MARGIN: f32 = 12.;
-const PROMPT_RAIL_PREVIEW_WIDTH: f32 = 288.;
-const PROMPT_RAIL_PREVIEW_ESTIMATED_HEIGHT: f32 = 88.;
 
-/// Fixed center-to-center vertical pitch (DIP) between adjacent ticks in the compact cluster.
+/// Fixed center-to-center vertical pitch (DIP) retained for `WO-060` layout geometry tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_PITCH_DEFAULT: f32 = 11.;
-/// Maximum visible ticks in one compact cluster before centered window slicing activates.
+/// Maximum visible ticks in one compact cluster retained for `WO-060` tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_VISIBLE_TICKS: usize = 36;
-/// Vertical safety margin (DIP) reserved above and below the cluster for overflow cues.
+#[cfg_attr(not(test), allow(dead_code))]
 const CLUSTER_VERTICAL_MARGIN: f32 = 24.;
-/// Window shift step when scrolling the wheel or clicking overflow cues on >36-turn threads.
-const OVERFLOW_WHEEL_STEP: isize = 6;
-const OVERFLOW_CLICK_STEP: isize = 12;
 
-/// Compact bar geometry constants (DIP) for resting & Dock-style fisheye wave states.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_WIDTH_REST: f32 = 10.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_WIDTH_ACTIVE_REST: f32 = 14.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_WIDTH_WAVE_0: f32 = 29.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_WIDTH_WAVE_1: f32 = 21.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_WIDTH_WAVE_2: f32 = 15.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_THICKNESS_REST: f32 = 2.;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TICK_THICKNESS_EMPHASIS: f32 = 2.5;
-
-/// Critically-damped spring (`response = 140ms`, `damping = 1.0`, zero overshoot) driving bar
-/// width transitions on hover; settles immediately to zero idle animation frames and snaps in
-/// 0ms when `reduce_motion` is enabled via `with_travel(!theme.reduce_motion)`.
-const WAVE_SPRING: Spring = Spring::new(Duration::from_millis(140))
-    .with_damping(1.0)
-    .with_epsilon(0.15);
 
 /// Visual & behavioral state of one tick on the Prompt Anchor Rail (`WO-028`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +86,55 @@ impl PromptAnchorTickState {
             Self::LoadingTarget => "正在加载…",
             Self::Active => "当前位置",
             Self::Loaded => "已加载",
-            Self::Unloaded => "未加载 · 点击加载",
+            Self::Unloaded => "历史回合 · 单击加载",
         }
+    }
+}
+
+/// Visual glyph category for one prompt turn on the right-edge minimap (`WO-174`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAnchorGlyphKind {
+    Image,
+    Annotation,
+    File,
+    Skill,
+    Text,
+}
+
+/// Transcript viewport rectangle in window DIP coordinates (`WO-174`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportRect {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ViewportRect {
+    pub fn from_bounds(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            left: f32::from(bounds.origin.x),
+            top: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        }
+    }
+
+    pub fn right(self) -> f32 {
+        self.left + self.width
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.top + self.height
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.left.is_finite()
+            && self.top.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
     }
 }
 
@@ -94,6 +158,536 @@ pub fn should_show_prompt_anchor_rail(
 pub(crate) fn rail_right(main_width: f32, content_width: f32) -> f32 {
     let gutter = ((main_width - content_width) / 2.).max(32.);
     (gutter - (HIT + 4.)).clamp(RAIL_RIGHT_MIN, RAIL_RIGHT_EDGE)
+}
+
+/// Returns `true` if `pointer` lies inside the right-edge rail hot zone that immediately enters
+/// Scheme C live Scrub-Peek mode (zero delay, `WO-174`).
+pub fn is_in_scrub_rail_entry_zone(
+    vp: ViewportRect,
+    rail_right_inset: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> bool {
+    if !vp.is_valid() || !pointer_x.is_finite() || !pointer_y.is_finite() {
+        return false;
+    }
+    if pointer_y < vp.top || pointer_y > vp.bottom() {
+        return false;
+    }
+    let inset = rail_right_inset.max(0.0);
+    let entry_left = (vp.right() - inset - SCRUB_RAIL_WIDTH).max(vp.left);
+    pointer_x >= entry_left && pointer_x <= vp.right()
+}
+
+/// Returns `true` if `pointer` stays inside the invisible forgiving keep-alive zone (`WO-174`):
+/// horizontally within the rightmost 1/3 width of the transcript viewport (`[right - width/3, right]`)
+/// and vertically within `[top, bottom]`.
+///
+/// Moving left past the 1/3 threshold, or leaving the top/bottom/right edges of the transcript
+/// viewport, returns `false` so Scrub-Peek exits and restores the pre-scrub scroll position.
+pub fn is_in_scrub_forgiving_zone(vp: ViewportRect, pointer_x: f32, pointer_y: f32) -> bool {
+    if !vp.is_valid() || !pointer_x.is_finite() || !pointer_y.is_finite() {
+        return false;
+    }
+    if pointer_y < vp.top || pointer_y > vp.bottom() {
+        return false;
+    }
+    let keep_left = vp.right() - vp.width * SCRUB_FORGIVING_WIDTH_RATIO;
+    pointer_x >= keep_left && pointer_x <= vp.right()
+}
+
+/// Maps pointer Y (relative to the rail's top edge) to a 0-based prompt anchor index in O(1) time
+/// with small vertical hysteresis so horizontal drift inside the forgiving zone never jitters.
+pub fn scrub_anchor_index_for_y(
+    anchor_count: usize,
+    rail_height: f32,
+    local_y: f32,
+    current_index: Option<usize>,
+) -> Option<usize> {
+    if anchor_count == 0 || !rail_height.is_finite() || rail_height <= 0.0 {
+        return None;
+    }
+    let clamped_y = if local_y.is_finite() {
+        local_y.clamp(0.0, (rail_height - 0.001).max(0.0))
+    } else {
+        0.0
+    };
+    let band_h = rail_height / anchor_count as f32;
+    if let Some(cur) = current_index
+        && cur < anchor_count
+    {
+        let c0 = cur as f32 * band_h;
+        let c1 = c0 + band_h;
+        let hyst = SCRUB_BAND_HYSTERESIS_PX.min(band_h * 0.25);
+        if clamped_y >= c0 - hyst && clamped_y <= c1 + hyst {
+            return Some(cur);
+        }
+    }
+    let idx = ((clamped_y / band_h).floor() as usize).min(anchor_count - 1);
+    Some(idx)
+}
+
+/// Computes the desired viewport-local `top` (DIP) for the target user bubble so its vertical center
+/// aligns with `cursor_vp_y`, while smoothly clamping near the top and bottom edges (`WO-174`).
+pub fn compute_same_height_target_top(
+    cursor_vp_y: f32,
+    item_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 0.0;
+    }
+    let h = if item_height.is_finite() {
+        item_height.max(0.0)
+    } else {
+        0.0
+    };
+    let top_margin = SCRUB_TARGET_TOP_MARGIN.min(viewport_height * 0.25);
+    let bottom_margin = SCRUB_TARGET_BOTTOM_MARGIN.min(viewport_height * 0.25);
+    let usable = viewport_height - top_margin - bottom_margin;
+    if h < usable {
+        let min_top = top_margin;
+        let max_top = (viewport_height - h - bottom_margin).max(min_top);
+        let desired = cursor_vp_y - h * 0.5;
+        desired.clamp(min_top, max_top)
+    } else {
+        top_margin
+    }
+}
+
+/// Resolves the raw transcript index range `[user_ix..next_user_ix)` belonging to the turn owned
+/// by `target_item_id`, so that turn stays at full opacity while all other turns softly dim.
+pub fn resolve_scrub_target_turn_raw_range(
+    transcript: &[TranscriptItem],
+    target_item_id: &str,
+) -> Option<Range<usize>> {
+    let start = transcript
+        .iter()
+        .position(|item| item.id() == target_item_id)?;
+    let end = transcript[start + 1..]
+        .iter()
+        .position(is_user_or_parent_prompt_item)
+        .map_or(transcript.len(), |offset| start + 1 + offset);
+    Some(start..end)
+}
+
+/// Returns a guaranteed non-empty human-readable summary for `anchor` following the priority order
+/// `正文 → Skill → 批注引文 → 截图/附件文件名 → 第 #N 轮提问` (`WO-174`).
+/// Never returns `（无文本提问）`.
+pub fn resolve_prompt_anchor_summary(
+    anchor: &ThreadPromptAnchor,
+    loaded_item: Option<&TranscriptItem>,
+) -> String {
+    if let Some(TranscriptItem::UserMessage {
+        content,
+        references,
+        annotations,
+        images,
+        ..
+    }) = loaded_item
+    {
+        return summarize_user_prompt_for_anchor(
+            content,
+            references,
+            annotations,
+            images,
+            anchor.turn_index,
+            DEFAULT_PROMPT_PREVIEW_MAX_CHARS,
+        );
+    }
+    let trimmed = anchor.prompt_preview.trim();
+    if !trimmed.is_empty() && trimmed != "（无文本提问）" {
+        return trimmed.to_string();
+    }
+    let turn = anchor.turn_index.max(1);
+    format!("第 #{turn} 轮提问")
+}
+
+/// Classifies the primary minimap glyph for one prompt turn with zero disk IO (`WO-174`).
+pub fn classify_prompt_anchor_glyph(
+    anchor: &ThreadPromptAnchor,
+    loaded_item: Option<&TranscriptItem>,
+) -> PromptAnchorGlyphKind {
+    if let Some(TranscriptItem::UserMessage {
+        content,
+        references,
+        annotations,
+        images,
+        ..
+    }) = loaded_item
+    {
+        if !images.is_empty() {
+            return PromptAnchorGlyphKind::Image;
+        }
+        if !annotations.is_empty()
+            || !references.is_empty()
+            || content.contains("<user_annotations>")
+            || content.contains("<referenced_excerpts>")
+        {
+            return PromptAnchorGlyphKind::Annotation;
+        }
+        let (body, files) = split_trailing_file_paths(content);
+        let trimmed = content.trim();
+        let is_pure_skill = trimmed.starts_with("/skill:")
+            || trimmed.starts_with('$')
+            || (trimmed.starts_with('/')
+                && !trimmed[1..].contains('/')
+                && !trimmed[1..].contains('.')
+                && !trimmed[1..].contains(char::is_whitespace));
+        if !files.is_empty() && !is_pure_skill {
+            return PromptAnchorGlyphKind::File;
+        }
+        let body_trim = body.trim();
+        if body_trim.starts_with("/skill:")
+            || body_trim.starts_with('$')
+            || (body_trim.starts_with('/')
+                && body_trim
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|tok| !tok[1..].contains('/') && !tok[1..].contains('.')))
+        {
+            return PromptAnchorGlyphKind::Skill;
+        }
+        return PromptAnchorGlyphKind::Text;
+    }
+
+    let preview = anchor.prompt_preview.trim();
+    if preview.starts_with("截图") || preview.starts_with("[图片") {
+        PromptAnchorGlyphKind::Image
+    } else if preview.starts_with('「')
+        || preview.starts_with('❝')
+        || preview.starts_with("批注：")
+        || preview.starts_with("引用：")
+    {
+        PromptAnchorGlyphKind::Annotation
+    } else if preview.starts_with("附件") {
+        PromptAnchorGlyphKind::File
+    } else if preview.starts_with("/skill:")
+        || preview.starts_with('$')
+        || (preview.starts_with('/')
+            && preview
+                .split_whitespace()
+                .next()
+                .is_some_and(|tok| tok.len() >= 3 && !tok[1..].contains('/') && !tok[1..].contains('.')))
+    {
+        PromptAnchorGlyphKind::Skill
+    } else {
+        PromptAnchorGlyphKind::Text
+    }
+}
+
+/// Snapshot of the transcript scroll state captured right before entering Scrub-Peek (`WO-174`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrubOriginSnapshot {
+    pub was_at_bottom: bool,
+    pub logical_item_ix: usize,
+    pub logical_offset_px: f32,
+    pub top_item_id: Option<String>,
+    pub top_item_offset_px: f32,
+    pub origin_anchor_index: Option<usize>,
+}
+
+/// Live Scrub-Peek state while pointer is active on the rail or inside the invisible right 1/3 zone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivePromptScrub {
+    pub thread_id: String,
+    pub origin: ScrubOriginSnapshot,
+    pub target_anchor_index: usize,
+    pub target_item_id: String,
+    pub target_item_seq: i64,
+    pub target_loaded: bool,
+    /// Cursor Y in transcript viewport coordinates (`0..viewport_height`).
+    pub cursor_vp_y: f32,
+    pub alignment_settled: bool,
+    pub alignment_attempts: u8,
+}
+
+/// Post-click bookmark enabling one-click `↩ 原处` return to the pre-scrub scroll position (`WO-174`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnOriginBookmark {
+    pub thread_id: String,
+    pub origin: ScrubOriginSnapshot,
+    pub locked_item_id: String,
+    pub locked_scroll_item_ix: Option<usize>,
+    pub locked_scroll_offset_px: f32,
+}
+
+/// Outcome of processing one pointer-move event through [`PromptScrubState::on_pointer_move`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScrubMoveOutcome {
+    Noop,
+    Entered {
+        target_index: usize,
+        target_item_id: String,
+        target_loaded: bool,
+    },
+    TargetChanged {
+        target_index: usize,
+        target_item_id: String,
+        target_loaded: bool,
+    },
+    CursorMoved,
+    ExitedAndRestore(ScrubOriginSnapshot),
+}
+
+/// Outcome of clicking to lock the current scrub target (`WO-174`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrubLockOutcome {
+    pub anchor_index: usize,
+    pub item_id: String,
+    pub item_seq: i64,
+    pub loaded: bool,
+}
+
+/// Authoritative state machine for Scheme C live Scrub-Peek and `↩ 原处` bookmark (`WO-174`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptScrubState {
+    pub active: Option<ActivePromptScrub>,
+    pub bookmark: Option<ReturnOriginBookmark>,
+    /// Prevents immediately re-entering Scrub-Peek on the exact band just clicked to lock.
+    pub suppressed_after_lock_index: Option<usize>,
+    /// Guard set during programmatic scrub/restore scrolls so scroll callbacks do not treat them
+    /// as manual user scroll-aways.
+    pub programmatic_scroll_guard: bool,
+}
+
+impl PromptScrubState {
+    pub fn is_peeking(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn active_for_thread(&self, thread_id: &str) -> Option<&ActivePromptScrub> {
+        self.active.as_ref().filter(|s| s.thread_id == thread_id)
+    }
+
+    pub fn bookmark_for_thread(&self, thread_id: &str) -> Option<&ReturnOriginBookmark> {
+        self.bookmark.as_ref().filter(|b| b.thread_id == thread_id)
+    }
+
+    /// Resets all scrub and bookmark state cleanly (called on thread switch / thread clear).
+    pub fn reset(&mut self) -> bool {
+        let changed = self.active.is_some()
+            || self.bookmark.is_some()
+            || self.suppressed_after_lock_index.is_some()
+            || self.programmatic_scroll_guard;
+        self.active = None;
+        self.bookmark = None;
+        self.suppressed_after_lock_index = None;
+        self.programmatic_scroll_guard = false;
+        changed
+    }
+
+    /// Advances the Scrub-Peek state machine for one window-space pointer coordinate (`WO-174`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pointer_move(
+        &mut self,
+        thread_id: &str,
+        vp: ViewportRect,
+        rail_right_inset: f32,
+        pointer_x: f32,
+        pointer_y: f32,
+        anchors: &[ThreadPromptAnchor],
+        is_loaded_fn: impl Fn(&ThreadPromptAnchor) -> bool,
+        capture_origin_fn: impl FnOnce() -> ScrubOriginSnapshot,
+    ) -> ScrubMoveOutcome {
+        if anchors.is_empty() || !vp.is_valid() {
+            if let Some(scrub) = self.active.take() {
+                self.suppressed_after_lock_index = None;
+                return ScrubMoveOutcome::ExitedAndRestore(scrub.origin);
+            }
+            return ScrubMoveOutcome::Noop;
+        }
+
+        // Clean stale cross-thread scrub if thread changed underneath.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.thread_id != thread_id)
+        {
+            self.active = None;
+            self.suppressed_after_lock_index = None;
+        }
+
+        let rail_top = vp.top + SCRUB_RAIL_VERTICAL_INSET;
+        let rail_height = (vp.height - 2.0 * SCRUB_RAIL_VERTICAL_INSET).max(1.0);
+        let local_rail_y = (pointer_y - rail_top).clamp(0.0, rail_height);
+        let cursor_vp_y = (pointer_y - vp.top).clamp(0.0, vp.height);
+
+        if let Some(scrub) = self.active.as_mut() {
+            if !is_in_scrub_forgiving_zone(vp, pointer_x, pointer_y) {
+                let origin = self.active.take().expect("checked is_some").origin;
+                self.suppressed_after_lock_index = None;
+                return ScrubMoveOutcome::ExitedAndRestore(origin);
+            }
+            let Some(next_ix) = scrub_anchor_index_for_y(
+                anchors.len(),
+                rail_height,
+                local_rail_y,
+                Some(scrub.target_anchor_index),
+            ) else {
+                return ScrubMoveOutcome::Noop;
+            };
+            let prev_y = scrub.cursor_vp_y;
+            scrub.cursor_vp_y = cursor_vp_y;
+            if next_ix != scrub.target_anchor_index {
+                let anchor = &anchors[next_ix];
+                let loaded = is_loaded_fn(anchor);
+                scrub.target_anchor_index = next_ix;
+                scrub.target_item_id = anchor.item_id.clone();
+                scrub.target_item_seq = anchor.item_seq;
+                scrub.target_loaded = loaded;
+                scrub.alignment_settled = false;
+                scrub.alignment_attempts = 0;
+                return ScrubMoveOutcome::TargetChanged {
+                    target_index: next_ix,
+                    target_item_id: anchor.item_id.clone(),
+                    target_loaded: loaded,
+                };
+            }
+            if (cursor_vp_y - prev_y).abs() >= 1.5 {
+                scrub.alignment_settled = false;
+                scrub.alignment_attempts = 0;
+                return ScrubMoveOutcome::CursorMoved;
+            }
+            return ScrubMoveOutcome::Noop;
+        }
+
+        // Currently resting: only enter Scrub-Peek when entering the right-edge rail hot zone.
+        if !is_in_scrub_rail_entry_zone(vp, rail_right_inset, pointer_x, pointer_y) {
+            self.suppressed_after_lock_index = None;
+            return ScrubMoveOutcome::Noop;
+        }
+
+        let Some(target_ix) =
+            scrub_anchor_index_for_y(anchors.len(), rail_height, local_rail_y, None)
+        else {
+            return ScrubMoveOutcome::Noop;
+        };
+
+        if self.suppressed_after_lock_index == Some(target_ix) {
+            return ScrubMoveOutcome::Noop;
+        }
+        self.suppressed_after_lock_index = None;
+
+        let anchor = &anchors[target_ix];
+        let loaded = is_loaded_fn(anchor);
+        let origin = capture_origin_fn();
+        self.active = Some(ActivePromptScrub {
+            thread_id: thread_id.to_string(),
+            origin,
+            target_anchor_index: target_ix,
+            target_item_id: anchor.item_id.clone(),
+            target_item_seq: anchor.item_seq,
+            target_loaded: loaded,
+            cursor_vp_y,
+            alignment_settled: false,
+            alignment_attempts: 0,
+        });
+        ScrubMoveOutcome::Entered {
+            target_index: target_ix,
+            target_item_id: anchor.item_id.clone(),
+            target_loaded: loaded,
+        }
+    }
+
+    /// Steps the active scrub target up/down by `delta_steps` prompts (e.g. mouse wheel on rail).
+    pub fn on_wheel_step(
+        &mut self,
+        delta_steps: isize,
+        anchors: &[ThreadPromptAnchor],
+        is_loaded_fn: impl Fn(&ThreadPromptAnchor) -> bool,
+    ) -> Option<(usize, String, bool)> {
+        if delta_steps == 0 || anchors.is_empty() {
+            return None;
+        }
+        let scrub = self.active.as_mut()?;
+        let next_ix = (scrub.target_anchor_index as isize + delta_steps)
+            .clamp(0, (anchors.len() - 1) as isize) as usize;
+        if next_ix == scrub.target_anchor_index {
+            return None;
+        }
+        let anchor = &anchors[next_ix];
+        let loaded = is_loaded_fn(anchor);
+        scrub.target_anchor_index = next_ix;
+        scrub.target_item_id = anchor.item_id.clone();
+        scrub.target_item_seq = anchor.item_seq;
+        scrub.target_loaded = loaded;
+        scrub.alignment_settled = false;
+        scrub.alignment_attempts = 0;
+        Some((next_ix, anchor.item_id.clone(), loaded))
+    }
+
+    /// Locks onto the currently peeked target turn and records the `↩ 原处` bookmark (`WO-174`).
+    pub fn commit_lock(&mut self) -> Option<ScrubLockOutcome> {
+        let scrub = self.active.take()?;
+        self.suppressed_after_lock_index = Some(scrub.target_anchor_index);
+        self.bookmark = Some(ReturnOriginBookmark {
+            thread_id: scrub.thread_id,
+            origin: scrub.origin,
+            locked_item_id: scrub.target_item_id.clone(),
+            locked_scroll_item_ix: None,
+            locked_scroll_offset_px: 0.0,
+        });
+        Some(ScrubLockOutcome {
+            anchor_index: scrub.target_anchor_index,
+            item_id: scrub.target_item_id,
+            item_seq: scrub.target_item_seq,
+            loaded: scrub.target_loaded,
+        })
+    }
+
+    /// Captures the settled scroll offset immediately after locking so subsequent manual scrolling
+    /// can detect scroll-away and auto-dismiss the `↩ 原处` pill.
+    pub fn record_locked_scroll_position(&mut self, item_ix: usize, offset_px: f32) {
+        if let Some(bm) = self.bookmark.as_mut() {
+            bm.locked_scroll_item_ix = Some(item_ix);
+            bm.locked_scroll_offset_px = offset_px;
+        }
+    }
+
+    /// Consumes the `↩ 原处` bookmark and returns the pre-scrub origin snapshot to restore.
+    pub fn return_to_origin(&mut self) -> Option<ScrubOriginSnapshot> {
+        self.active = None;
+        self.suppressed_after_lock_index = None;
+        self.bookmark.take().map(|bm| bm.origin)
+    }
+
+    /// Auto-dismisses the `↩ 原处` bookmark when the user manually scrolls away from the locked
+    /// position (`WO-174`). Returns `true` if a visible bookmark was dismissed.
+    pub fn on_manual_scroll(&mut self, current_item_ix: usize, current_offset_px: f32) -> bool {
+        if self.active.is_some() || self.programmatic_scroll_guard {
+            return false;
+        }
+        let Some(bm) = self.bookmark.as_ref() else {
+            return false;
+        };
+        let scrolled_away = match bm.locked_scroll_item_ix {
+            Some(locked_ix) => {
+                locked_ix != current_item_ix
+                    || (current_offset_px - bm.locked_scroll_offset_px).abs()
+                        >= SCRUB_MANUAL_SCROLL_DISMISS_PX
+            }
+            None => true,
+        };
+        if scrolled_away {
+            self.bookmark = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately cancels active Scrub-Peek on `Esc` and returns the pre-scrub origin to restore.
+    pub fn cancel_escape(&mut self) -> Option<ScrubOriginSnapshot> {
+        self.suppressed_after_lock_index = None;
+        self.active.take().map(|s| s.origin)
+    }
+
+    /// Cancels active Scrub-Peek when pointer leaves the transcript viewport / window.
+    pub fn on_viewport_leave(&mut self) -> Option<ScrubOriginSnapshot> {
+        self.suppressed_after_lock_index = None;
+        self.active.take().map(|s| s.origin)
+    }
 }
 
 /// Returns `true` if `anchor` is currently loaded in `thread`'s resident transcript window.
@@ -147,10 +741,6 @@ pub fn resolve_prompt_anchor_tick_state(
 }
 
 /// Computes which prompt anchor corresponds to the current virtual-list scroll position (`WO-028`).
-///
-/// - When `is_at_bottom` is `true`, highlights the latest loaded user prompt.
-/// - Otherwise picks the latest loaded user prompt whose raw transcript index is `<= top_transcript_index`
-///   (falling back to the first loaded user prompt when scrolled above it).
 pub fn compute_active_prompt_anchor_id(
     anchors: &[ThreadPromptAnchor],
     transcript: &[TranscriptItem],
@@ -191,6 +781,7 @@ pub fn compute_active_prompt_anchor_id(
 }
 
 /// Geometry of a single tick row inside the vertically centered compact cluster (`WO-060`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompactTickSlot {
     pub anchor_index: usize,
@@ -200,6 +791,7 @@ pub(crate) struct CompactTickSlot {
 }
 
 /// Complete compact cluster layout plan for one render pass (`WO-060`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompactRailLayout {
     pub visible_range: Range<usize>,
@@ -210,10 +802,8 @@ pub(crate) struct CompactRailLayout {
     pub slots: Vec<CompactTickSlot>,
 }
 
-/// Clusters prompt ticks tightly around the vertical center of `available_height` with a fixed
-/// `11 DIP` center-to-center pitch. When `total_anchors` exceeds either `MAX_VISIBLE_TICKS` (36)
-/// or the viewport's safe vertical budget, slices a centered window around `focus_index` so ticks
-/// never overflow or become too cramped to hit.
+/// Retained `WO-060` clustered rail layout calculation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_compact_rail_layout(
     total_anchors: usize,
     available_height: f32,
@@ -288,19 +878,17 @@ pub(crate) fn compute_compact_rail_layout(
     }
 }
 
-/// Pure declarative target geometry and color emphasis for one tick under the Dock-style fisheye
-/// wave curve (`WO-060`).
+/// Pure declarative target geometry and color emphasis for one tick (`WO-060`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct WaveTickMetrics {
     pub width: f32,
     pub thickness: f32,
-    /// Accent blend ratio (`0.0` = neutral muted gray, `1.0` = full brand/semantic accent).
     pub accent_mix: f32,
     pub opacity: f32,
 }
 
-/// Computes target bar width, thickness, accent blend ratio, and opacity purely from
-/// `(index, hovered_index, state)` with zero timers or mutable state.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_wave_tick_metrics(
     index: usize,
     hovered_index: Option<usize>,
@@ -401,20 +989,7 @@ pub(crate) fn mix_hsla(base: Hsla, accent: Hsla, accent_ratio: f32, target_alpha
     })
 }
 
-fn wave_tick_color(
-    metrics: WaveTickMetrics,
-    state: PromptAnchorTickState,
-    theme: &GpuiTheme,
-) -> Hsla {
-    let accent = if state == PromptAnchorTickState::LoadingTarget {
-        theme.signal_running
-    } else {
-        theme.brand
-    };
-    mix_hsla(theme.text_faint, accent, metrics.accent_mix, metrics.opacity)
-}
-
-/// Clamps the hover preview card's `top` coordinate (DIP) so neither its top nor bottom edge ever
+/// Clamps the floating preview card's `top` coordinate (DIP) so neither its top nor bottom edge
 /// overflows the conversation stream viewport (`[margin, viewport_height - card_height - margin]`).
 pub fn clamp_preview_card_top(
     tick_center_y: f32,
@@ -434,501 +1009,769 @@ pub struct PromptAnchorRailProps<'a> {
     pub anchors: &'a [ThreadPromptAnchor],
     pub active_anchor_id: Option<&'a str>,
     pub pending_jump_item_id: Option<&'a str>,
+    pub scrub_state: &'a PromptScrubState,
+    pub list_state: ListState,
+    pub target_display_row_ix: Option<usize>,
     pub viewport_width: f32,
     pub main_width: f32,
     pub content_width: f32,
     pub transcript_viewport_height: f32,
+    pub shell: WeakEntity<WorkbenchShell>,
 }
 
-struct PromptRailView {
-    shell: WeakEntity<WorkbenchShell>,
-    anchors: Vec<ThreadPromptAnchor>,
-    active: Option<usize>,
-    loading: Option<usize>,
-    pending: Option<usize>,
-    first_loaded: usize,
-    height: f32,
-    focus: Vec<FocusHandle>,
-    hovered: Option<usize>,
-    hovered_tick: Option<usize>,
-    hovered_preview: bool,
-    /// Optional window center override pinned while hovering or scrolling an overflow (>36) rail.
-    window_focus: Option<usize>,
+/// Scheme C overlay bundle mounted on `workbench-thread-transcript-shell` (`WO-174`).
+pub struct PromptScrubOverlays {
+    pub beam_canvas: Option<AnyElement>,
+    pub unloaded_preview: Option<AnyElement>,
+    /// Strictly invisible right-1/3 click/wheel catcher active ONLY while scrubbing (zero paint!).
+    pub forgiving_catcher: Option<AnyElement>,
+    pub top_badge: Option<AnyElement>,
+    pub return_bookmark: Option<AnyElement>,
+    pub rail: AnyElement,
 }
 
-pub fn render_prompt_anchor_rail(
+fn select_rendered_minimap_indices(
+    total: usize,
+    active_ix: Option<usize>,
+    target_ix: Option<usize>,
+    loading_ix: Option<usize>,
+) -> Vec<usize> {
+    if total <= MAX_RENDERED_MINIMAP_MARKS {
+        return (0..total).collect();
+    }
+    let mut indices = Vec::with_capacity(MAX_RENDERED_MINIMAP_MARKS + 3);
+    let denom = (MAX_RENDERED_MINIMAP_MARKS - 1).max(1) as f32;
+    let last = (total - 1) as f32;
+    for slot in 0..MAX_RENDERED_MINIMAP_MARKS {
+        let idx = ((slot as f32 / denom) * last).round() as usize;
+        if indices.last().copied() != Some(idx) {
+            indices.push(idx);
+        }
+    }
+    for pinned in [active_ix, target_ix, loading_ix].into_iter().flatten() {
+        if pinned < total && !indices.contains(&pinned) {
+            indices.push(pinned);
+        }
+    }
+    indices.sort_unstable();
+    indices
+}
+
+fn render_minimap_glyph(
+    kind: PromptAnchorGlyphKind,
+    summary_len: usize,
+    is_target: bool,
+    tick_state: PromptAnchorTickState,
+    theme: &GpuiTheme,
+) -> AnyElement {
+    let is_active = tick_state == PromptAnchorTickState::Active;
+    let is_loading = tick_state == PromptAnchorTickState::LoadingTarget;
+    let is_loaded = tick_state != PromptAnchorTickState::Unloaded;
+    let base_alpha = if is_target {
+        0.98
+    } else if is_loading || is_active {
+        0.92
+    } else if is_loaded {
+        0.62
+    } else {
+        0.34
+    };
+
+    match kind {
+        PromptAnchorGlyphKind::Image => {
+            let color = if is_target {
+                theme.brand
+            } else {
+                theme.signal_running
+            };
+            div()
+                .flex_shrink_0()
+                .w(px(if is_target { 16. } else { 13. }))
+                .h(px(if is_target { 8. } else { 6. }))
+                .rounded(px(2.))
+                .bg(color.opacity(if is_target { 0.32 } else { 0.18 }))
+                .border_1()
+                .border_color(color.opacity(base_alpha))
+                .into_any_element()
+        }
+        PromptAnchorGlyphKind::Annotation => {
+            let color = if is_target {
+                theme.brand
+            } else {
+                theme.caution
+            };
+            let sz = if is_target { 7. } else { 5.5 };
+            div()
+                .flex_shrink_0()
+                .size(px(sz))
+                .rounded_full()
+                .bg(color.opacity(base_alpha))
+                .into_any_element()
+        }
+        PromptAnchorGlyphKind::File => {
+            let color = theme.brand;
+            div()
+                .flex_shrink_0()
+                .w(px(if is_target { 9. } else { 7. }))
+                .h(px(if is_target { 10. } else { 8. }))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(color.opacity(base_alpha))
+                .bg(color.opacity(if is_target { 0.20 } else { 0.08 }))
+                .into_any_element()
+        }
+        PromptAnchorGlyphKind::Skill => {
+            let skill = theme.inline_skill_token_colors();
+            div()
+                .flex_shrink_0()
+                .w(px(if is_target { 16. } else { 13. }))
+                .h(px(if is_target { 7. } else { 5.5 }))
+                .rounded_full()
+                .bg(skill.bg)
+                .border_1()
+                .border_color(skill.fg.opacity(base_alpha))
+                .into_any_element()
+        }
+        PromptAnchorGlyphKind::Text => {
+            let bar_w = if is_target {
+                22.0
+            } else if is_active || is_loading {
+                16.0
+            } else {
+                (8.0 + (summary_len as f32 * 0.12)).clamp(8.0, 16.0)
+            };
+            let accent = if is_loading {
+                theme.signal_running
+            } else {
+                theme.brand
+            };
+            let mix = if is_target || is_active || is_loading {
+                1.0
+            } else {
+                0.0
+            };
+            let color = mix_hsla(theme.text_faint, accent, mix, base_alpha);
+            div()
+                .flex_shrink_0()
+                .w(px(bar_w))
+                .h(px(if is_target || is_active || is_loading {
+                    2.5
+                } else {
+                    2.0
+                }))
+                .rounded_full()
+                .bg(color)
+                .into_any_element()
+        }
+    }
+}
+
+/// Renders the Scheme C right-edge live scrub rail plus active overlays (`WO-174`):
+/// - Fine dashed cubic-Bezier beam connecting rail cursor Y to target bubble right edge
+/// - Same-height Wish Slip preview card when scrubbing an unloaded early-history turn
+/// - Strictly invisible right-1/3 forgiving click/wheel catcher while peeking (zero paint!)
+/// - Minimal top status pill during peeking
+/// - Lightweight `↩ 原处` floating bookmark button after click-to-lock
+pub fn render_prompt_scrub_overlays(
     props: PromptAnchorRailProps<'_>,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
-) -> Option<AnyElement> {
+) -> Option<PromptScrubOverlays> {
     if !should_show_prompt_anchor_rail(props.anchors.len(), props.viewport_width, props.main_width)
     {
         return None;
     }
-    let shell = cx.weak_entity();
-    // use_keyed_state observes its value on behalf of the owner. Keep a stable
-    // handle in that slot, never the actual hover state.
-    let slot = window.use_keyed_state(
-        SharedString::from(format!("rail:{}", props.thread.id)),
-        cx,
-        |_, cx| {
-            cx.new(|_| PromptRailView {
-                shell,
-                anchors: Vec::new(),
-                active: None,
-                loading: None,
-                pending: None,
-                first_loaded: 0,
-                height: 0.,
-                focus: Vec::new(),
-                hovered: None,
-                hovered_tick: None,
-                hovered_preview: false,
-                window_focus: None,
-            })
-        },
-    );
-    let view = slot.read(cx).clone();
-    let height = (props.transcript_viewport_height - 24.).max(HIT);
-    view.update(cx, |rail, _| {
-        if rail.anchors != props.anchors {
-            rail.anchors = props.anchors.to_vec();
-            rail.hovered = None;
-            rail.hovered_tick = None;
-            rail.hovered_preview = false;
-            rail.window_focus = None;
+
+    let theme = cx.global::<GpuiTheme>().clone();
+    let total = props.anchors.len();
+    let right_inset = rail_right(props.main_width, props.content_width);
+    let vp_h = props.transcript_viewport_height.max(120.0);
+    let rail_h = (vp_h - 2.0 * SCRUB_RAIL_VERTICAL_INSET).max(SCRUB_RAIL_WIDTH);
+    let band_h = rail_h / total as f32;
+
+    let active_scrub = props.scrub_state.active_for_thread(&props.thread.id);
+    let active_bookmark = props.scrub_state.bookmark_for_thread(&props.thread.id);
+    let is_peeking = active_scrub.is_some();
+
+    let first_loaded = first_loaded_anchor_index(props.anchors, props.thread).unwrap_or_else(|| {
+        if is_prompt_anchor_loaded(&props.anchors[0], props.thread) {
+            0
+        } else {
+            total
         }
-        let index =
-            |id: Option<&str>| id.and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
-        let next_active = index(props.active_anchor_id);
-        if rail.active != next_active {
-            rail.active = next_active;
-            if rail.hovered.is_none() {
-                rail.window_focus = None;
-            }
-        }
-        rail.loading = index(props.pending_jump_item_id);
-        rail.pending = props
-            .thread
-            .transcript
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                TranscriptItem::Interaction { card, .. } if card.is_pending() => Some(item.id()),
-                _ => None,
-            })
-            .and_then(|id| props.thread.find_transcript_item_index(id))
-            .and_then(|ix| {
-                props.thread.transcript[..ix]
-                    .iter()
-                    .rev()
-                    .find_map(|item| match item {
-                        TranscriptItem::UserMessage { id, .. } => index(Some(id)),
-                        _ => None,
-                    })
-            });
-        rail.first_loaded =
-            first_loaded_anchor_index(props.anchors, props.thread).unwrap_or_else(|| {
-                if is_prompt_anchor_loaded(&props.anchors[0], props.thread) {
-                    0
-                } else {
-                    props.anchors.len()
-                }
-            });
-        rail.height = height;
     });
-    Some(
-        div()
-            .absolute()
-            .right(px(rail_right(props.main_width, props.content_width)))
-            .top(px(12.))
-            .w(px(HIT))
-            .h(px(height))
-            .child(view)
-            .into_any_element(),
-    )
-}
 
-impl PromptRailView {
-    fn clear_hover(&mut self, cx: &mut Context<Self>) {
-        let changed = self.hovered.is_some()
-            || self.hovered_tick.is_some()
-            || self.hovered_preview
-            || self.window_focus.is_some();
-        self.hovered = None;
-        self.hovered_tick = None;
-        self.hovered_preview = false;
-        self.window_focus = None;
-        if changed {
-            cx.notify();
-        }
-    }
+    let active_ix = props
+        .active_anchor_id
+        .and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
+    let loading_ix = props
+        .pending_jump_item_id
+        .and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
+    let target_ix = active_scrub.map(|s| s.target_anchor_index.min(total - 1));
 
-    fn hover_tick(&mut self, anchor_index: usize, over: bool, cx: &mut Context<Self>) {
-        if over {
-            if self.hovered.is_none() && self.window_focus.is_none() {
-                self.window_focus = self
-                    .active
-                    .or_else(|| Some(self.anchors.len().saturating_sub(1)));
-            }
-            let changed =
-                self.hovered_tick != Some(anchor_index) || self.hovered != Some(anchor_index);
-            self.hovered_tick = Some(anchor_index);
-            self.hovered = Some(anchor_index);
-            if changed {
-                cx.notify();
-            }
-        } else if self.hovered_tick == Some(anchor_index) {
-            self.hovered_tick = None;
-            if !self.hovered_preview {
-                self.hovered = None;
-                self.window_focus = None;
-            }
-            cx.notify();
-        }
-    }
+    // Pending interaction marker on its owning user turn.
+    let pending_ix = props
+        .thread
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TranscriptItem::Interaction { card, .. } if card.is_pending() => Some(item.id()),
+            _ => None,
+        })
+        .and_then(|id| props.thread.find_transcript_item_index(id))
+        .and_then(|ix| {
+            props.thread.transcript[..ix]
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    TranscriptItem::UserMessage { id, .. } => {
+                        props.anchors.iter().position(|a| a.item_id == *id)
+                    }
+                    _ => None,
+                })
+        });
 
-    fn hover_preview(&mut self, anchor_index: usize, over: bool, cx: &mut Context<Self>) {
-        if over {
-            let changed = !self.hovered_preview || self.hovered != Some(anchor_index);
-            self.hovered_preview = true;
-            self.hovered = Some(anchor_index);
-            if changed {
-                cx.notify();
-            }
-        } else if self.hovered_preview {
-            self.hovered_preview = false;
-            if self.hovered_tick.is_none() {
-                self.hovered = None;
-                self.window_focus = None;
-            }
-            cx.notify();
-        }
-    }
+    let rendered_indices = select_rendered_minimap_indices(total, active_ix, target_ix, loading_ix);
 
-    fn shift_window(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let total = self.anchors.len();
-        if total == 0 {
-            return;
-        }
-        let current = self
-            .window_focus
-            .or(self.active)
-            .unwrap_or_else(|| total.saturating_sub(1));
-        let next = (current as isize + delta).clamp(0, (total - 1) as isize) as usize;
-        if self.window_focus != Some(next) {
-            self.window_focus = Some(next);
-            cx.notify();
-        }
-    }
-
-    fn jump(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(anchor) = self.anchors.get(index).cloned() else {
-            return;
-        };
-        self.clear_hover(cx);
-        let _ = self
-            .shell
-            .update(cx, |shell, cx| shell.jump_to_prompt_anchor(anchor, cx));
-    }
-}
-
-impl Render for PromptRailView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<GpuiTheme>().clone();
-        let focus_index = self.window_focus.or(self.active);
-        let layout = compute_compact_rail_layout(self.anchors.len(), self.height, focus_index);
-        self.focus
-            .resize_with(layout.slots.len(), || cx.focus_handle().tab_stop(true));
-
-        let focused_anchor = if self.hovered.is_none() && window.last_input_was_keyboard() {
-            layout.slots.iter().enumerate().find_map(|(slot_ix, slot)| {
-                self.focus
-                    .get(slot_ix)
-                    .is_some_and(|fh| fh.is_focused(window))
-                    .then_some(slot.anchor_index)
-            })
-        } else {
-            None
-        };
-        let effective_hovered = self.hovered.or(focused_anchor);
-        let active_id = self.active.and_then(|i| self.anchors.get(i)).map(|a| a.item_id.as_str());
-        let loading_id = self.loading.and_then(|i| self.anchors.get(i)).map(|a| a.item_id.as_str());
-        let is_overflowing = layout.visible_range.len() < self.anchors.len();
-        let row_hit_width = if effective_hovered.is_some() {
-            WAVE_HIT_WIDTH
-        } else {
-            HIT
-        };
-        let spring_policy = WAVE_SPRING.with_travel(!theme.reduce_motion);
-
-        let mut rail = div()
-            .id("prompt-anchor-rail")
-            .relative()
-            .size_full()
-            .on_key_down(cx.listener(|rail, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    rail.clear_hover(cx);
-                    window.blur(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_scroll(cx.listener(move |rail, event: &ScrollEvent, _, cx| {
-                if !is_overflowing {
-                    return;
-                }
-                let delta_y: f32 = event.delta.pixel_delta(px(20.)).y.into();
-                if delta_y.abs() > 0.5 {
-                    let step = if delta_y > 0.0 {
-                        -OVERFLOW_WHEEL_STEP
-                    } else {
-                        OVERFLOW_WHEEL_STEP
-                    };
-                    rail.shift_window(step, cx);
-                    cx.stop_propagation();
-                }
-            }));
-
-        if layout.has_more_above {
-            let cue_top = (layout.cluster_top - 12.).max(0.);
-            rail = rail.child(
-                div()
-                    .id("prompt-anchor-more-above")
-                    .absolute()
-                    .right_0()
-                    .top(px(cue_top))
-                    .w(px(HIT))
-                    .h(px(10.))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(2.))
-                    .on_click(cx.listener(|rail, _, _, cx| {
-                        cx.stop_propagation();
-                        rail.shift_window(-OVERFLOW_CLICK_STEP, cx);
-                    }))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55)))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55)))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55))),
-            );
-        }
-
-        let mut preview_slot: Option<&CompactTickSlot> = None;
-        for (slot_ix, slot) in layout.slots.iter().enumerate() {
-            let anchor_ix = slot.anchor_index;
-            let anchor = &self.anchors[anchor_ix];
-            let state = resolve_prompt_anchor_tick_state(
-                anchor,
-                anchor_ix >= self.first_loaded,
-                active_id,
-                loading_id,
-            );
-            let metrics = compute_wave_tick_metrics(anchor_ix, effective_hovered, state);
-            let bar_width = gpui_base::motion::spring(
-                (anchor_ix, "prompt-rail-w"),
-                metrics.width,
-                spring_policy,
-                window,
-                cx,
-            );
-            let bar_color = wave_tick_color(metrics, state, &theme);
-            let has_pending = self.pending == Some(anchor_ix);
-
-            if effective_hovered == Some(anchor_ix) {
-                preview_slot = Some(slot);
-            }
-
-            rail = rail.child(
-                div()
-                    .id(("prompt-anchor-tick", anchor_ix))
-                    .track_focus(&self.focus[slot_ix])
-                    .absolute()
-                    .right_0()
-                    .top(px(slot.row_top))
-                    .w(px(row_hit_width))
-                    .h(px(slot.row_height))
-                    .cursor_pointer()
-                    .focus_visible(|s| s.bg(theme.active.opacity(0.35)).rounded(px(4.)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(4.))
-                    .on_hover(cx.listener(move |rail, over: &bool, _, cx| {
-                        rail.hover_tick(anchor_ix, *over, cx);
-                    }))
-                    .on_click(cx.listener(move |rail, _, _, cx| {
-                        cx.stop_propagation();
-                        rail.jump(anchor_ix, cx);
-                    }))
-                    .on_key_down(cx.listener(move |rail, event: &gpui::KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            rail.jump(anchor_ix, cx);
-                        }
-                    }))
-                    .when(has_pending, |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(4.))
-                                .rounded_full()
-                                .bg(theme.caution),
-                        )
+    // 1. Right-edge equalized minimap rail (38 DIP wide hot zone).
+    let rail_shell = props.shell.clone();
+    let wheel_shell = props.shell.clone();
+    let mut rail = div()
+        .id("prompt-scrub-rail")
+        .absolute()
+        .right(px(right_inset))
+        .top(px(SCRUB_RAIL_VERTICAL_INSET))
+        .bottom(px(SCRUB_RAIL_VERTICAL_INSET))
+        .w(px(SCRUB_RAIL_WIDTH))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .when(is_peeking, |el| el.bg(theme.line_subtle))
+        .hover(|s| s.bg(theme.line_subtle))
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                gpui_base::GlobalState::suppress_text_selection(cx);
+                let pos = event.position;
+                let _ = rail_shell.update(cx, |shell, cx| {
+                    shell.on_prompt_scrub_click(pos, window, cx);
+                });
+            },
+        )
+        .on_scroll(move |event: &ScrollEvent, window, cx| {
+            let delta_y: f32 = event.delta.pixel_delta(px(20.)).y.into();
+            if delta_y.abs() > 0.5 {
+                let step = if delta_y > 0.0 { -1 } else { 1 };
+                let consumed = wheel_shell
+                    .update(cx, |shell, cx| {
+                        shell.on_prompt_scrub_wheel(step, window, cx)
                     })
-                    .child(
+                    .unwrap_or(false);
+                if consumed {
+                    cx.stop_propagation();
+                }
+            }
+        });
+
+    // Subtle viewport frame indicator around the current active anchor band.
+    if let Some(vp_ix) = active_ix {
+        let vp_top = (vp_ix as f32 * band_h).clamp(0.0, (rail_h - 10.0).max(0.0));
+        let vp_frame_h = band_h.clamp(10.0, 28.0).min((rail_h - vp_top).max(6.0));
+        rail = rail.child(
+            div()
+                .absolute()
+                .left(px(2.))
+                .right(px(2.))
+                .top(px(vp_top))
+                .h(px(vp_frame_h))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(theme.line_strong)
+                .bg(theme.line_subtle),
+        );
+    }
+
+    // Origin notch on the rail while scrubbing so user can see where they started.
+    if let Some(scrub) = active_scrub
+        && let Some(orig_ix) = scrub.origin.origin_anchor_index
+        && orig_ix < total
+    {
+        let orig_y = ((orig_ix as f32 + 0.5) * band_h).clamp(3.0, (rail_h - 3.0).max(3.0));
+        rail = rail.child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(orig_y - 3.))
+                .w(px(3.))
+                .h(px(6.))
+                .rounded_r(px(2.))
+                .bg(theme.brand.opacity(0.65)),
+        );
+    }
+
+    // Minimap turn marks.
+    for anchor_ix in rendered_indices {
+        let anchor = &props.anchors[anchor_ix];
+        let is_loaded = anchor_ix >= first_loaded;
+        let loaded_item = is_loaded
+            .then(|| {
+                props
+                    .thread
+                    .transcript
+                    .iter()
+                    .find(|item| item.id() == anchor.item_id)
+            })
+            .flatten();
+        let glyph_kind = classify_prompt_anchor_glyph(anchor, loaded_item);
+        let tick_state = resolve_prompt_anchor_tick_state(
+            anchor,
+            is_loaded,
+            props.active_anchor_id,
+            props.pending_jump_item_id,
+        );
+        let is_target = target_ix == Some(anchor_ix);
+        let has_pending = pending_ix == Some(anchor_ix);
+
+        let row_top = anchor_ix as f32 * band_h;
+        let row_h = band_h.max(6.0).min((rail_h - row_top).max(4.0));
+        let glyph = render_minimap_glyph(
+            glyph_kind,
+            anchor.prompt_preview.chars().count(),
+            is_target,
+            tick_state,
+            &theme,
+        );
+
+        rail = rail.child(
+            div()
+                .absolute()
+                .left(px(2.))
+                .right(px(2.))
+                .top(px(row_top))
+                .h(px(row_h))
+                .px(px(5.))
+                .rounded(px(4.))
+                .when(is_target, |el| el.bg(theme.accent_soft))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(3.))
+                .when(has_pending, |el| {
+                    el.child(
                         div()
                             .flex_shrink_0()
-                            .w(px(bar_width))
-                            .h(px(metrics.thickness))
+                            .size(px(4.))
                             .rounded_full()
-                            .bg(bar_color),
-                    ),
-            );
-        }
+                            .bg(theme.caution),
+                    )
+                })
+                .child(glyph),
+        );
+    }
 
-        if layout.has_more_below {
-            let cue_top = (layout.cluster_top + layout.cluster_height + 2.)
-                .min((self.height - 10.).max(0.));
-            rail = rail.child(
-                div()
-                    .id("prompt-anchor-more-below")
-                    .absolute()
-                    .right_0()
-                    .top(px(cue_top))
-                    .w(px(HIT))
-                    .h(px(10.))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(2.))
-                    .on_click(cx.listener(|rail, _, _, cx| {
-                        cx.stop_propagation();
-                        rail.shift_window(OVERFLOW_CLICK_STEP, cx);
-                    }))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55)))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55)))
-                    .child(div().size(px(2.)).rounded_full().bg(theme.text_faint.alpha(0.55))),
-            );
-        }
-
-        if let Some(slot) = preview_slot {
-            let anchor_ix = slot.anchor_index;
-            let anchor = &self.anchors[anchor_ix];
-            let state = resolve_prompt_anchor_tick_state(
-                anchor,
-                anchor_ix >= self.first_loaded,
-                active_id,
-                loading_id,
-            );
-            let card_h = PROMPT_RAIL_PREVIEW_ESTIMATED_HEIGHT.min(self.height);
-            let top = clamp_preview_card_top(
-                slot.center_y + 12.,
-                card_h,
-                self.height + 24.,
-                PROMPT_RAIL_PREVIEW_MARGIN,
-            ) - 12.;
-            let badge_color = match state {
-                PromptAnchorTickState::LoadingTarget => theme.signal_running_ink,
-                PromptAnchorTickState::Active => theme.brand,
-                PromptAnchorTickState::Unloaded => theme.caution,
-                PromptAnchorTickState::Loaded => theme.text_faint,
-            };
-            let preview_text = if anchor.prompt_preview.trim().is_empty() {
-                "（无文本提问）".to_string()
-            } else {
-                anchor.prompt_preview.clone()
-            };
-
-            let card = div()
-                .id(("prompt-anchor-preview", anchor_ix))
+    // Crisp horizontal brand cursor hairline inside the rail while scrubbing.
+    if let Some(scrub) = active_scrub {
+        let local_y = (scrub.cursor_vp_y - SCRUB_RAIL_VERTICAL_INSET).clamp(1.0, (rail_h - 2.0).max(1.0));
+        rail = rail.child(
+            div()
                 .absolute()
-                .right(px(WAVE_HIT_WIDTH))
-                .top(px(top))
-                .pr(px(PREVIEW_BRIDGE_GAP))
-                .on_hover(cx.listener(move |rail, over: &bool, _, cx| {
-                    rail.hover_preview(anchor_ix, *over, cx);
-                }))
+                .left(px(1.))
+                .right(px(1.))
+                .top(px(local_y))
+                .h(px(1.5))
+                .rounded_full()
+                .bg(theme.brand.opacity(0.92)),
+        );
+    }
+
+    // 2. Unloaded early-history same-height preview Wish Slip card (when scrubbing unloaded turn).
+    let mut unloaded_card_center_vp_y: Option<f32> = None;
+    let unloaded_preview = active_scrub.and_then(|scrub| {
+        if scrub.target_loaded {
+            return None;
+        }
+        let anchor = props.anchors.get(scrub.target_anchor_index)?;
+        let summary = resolve_prompt_anchor_summary(anchor, None);
+        let glyph_kind = classify_prompt_anchor_glyph(anchor, None);
+        let card_h = UNLOADED_CARD_ESTIMATED_HEIGHT.min((vp_h - 24.0).max(72.0));
+        let card_top = clamp_preview_card_top(
+            scrub.cursor_vp_y,
+            card_h,
+            vp_h,
+            SCRUB_TARGET_TOP_MARGIN.max(PROMPT_RAIL_PREVIEW_MARGIN),
+        );
+        unloaded_card_center_vp_y = Some(card_top + card_h * 0.5);
+
+        let slip = theme.wish_slip_colors();
+        let lane_w = (props.main_width - 64.0).clamp(240.0, props.content_width);
+        let card_w = UNLOADED_CARD_WIDTH.min((lane_w - 16.0).max(220.0));
+        let lane_right_offset = ((props.main_width - lane_w) * 0.5)
+            .max(right_inset + SCRUB_RAIL_WIDTH + 16.0);
+        let kind_badge = match glyph_kind {
+            PromptAnchorGlyphKind::Image => Some(("截图", theme.signal_running, theme.signal_running.opacity(0.14))),
+            PromptAnchorGlyphKind::Annotation => Some(("批注", theme.caution, theme.caution.opacity(0.14))),
+            PromptAnchorGlyphKind::File => Some(("附件", theme.brand, theme.accent_soft)),
+            PromptAnchorGlyphKind::Skill => {
+                let sk = theme.inline_skill_token_colors();
+                Some(("Skill", sk.fg, sk.bg))
+            }
+            PromptAnchorGlyphKind::Text => None,
+        };
+        let click_shell = props.shell.clone();
+
+        Some(
+            div()
+                .id(("prompt-scrub-unloaded-preview", scrub.target_anchor_index))
+                .absolute()
+                .top(px(card_top))
+                .right(px(lane_right_offset))
+                .w(px(card_w))
+                .px(px(16.))
+                .py(px(12.))
+                .rounded_tl(px(12.))
+                .rounded_tr(px(12.))
+                .rounded_br(px(4.))
+                .rounded_bl(px(12.))
+                .bg(slip.bg)
+                .border_1()
+                .border_color(slip.border_focus)
+                .shadow(theme.sh_floating.clone())
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                    let pos = event.position;
+                    let _ = click_shell.update(cx, |shell, cx| {
+                        shell.on_prompt_scrub_click(pos, window, cx);
+                    });
+                })
                 .child(
                     div()
-                        .id(("prompt-choose", anchor_ix))
-                        .w(px(PROMPT_RAIL_PREVIEW_WIDTH))
-                        .max_h(px(self.height.min(116.)))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(theme.floating)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .shadow(theme.sh_floating.clone())
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(theme.brand.opacity(0.45)))
                         .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .on_click(cx.listener(move |rail, _, _, cx| {
-                            cx.stop_propagation();
-                            rail.jump(anchor_ix, cx);
-                        }))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(8.))
+                                .gap(px(6.))
+                                .font_features(theme.tabular_nums())
                                 .text_size(px(theme.typo.caption_size))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .font_features(theme.tabular_nums())
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.brand)
-                                                .child(format!("#{}", anchor.turn_index)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme.text_muted)
-                                                .child(anchor.timestamp.clone()),
-                                        ),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.brand)
+                                        .child(format!("#{}", anchor.turn_index)),
                                 )
                                 .child(
                                     div()
-                                        .text_color(badge_color)
-                                        .child(state.badge_label()),
-                                ),
+                                        .text_color(theme.text_muted)
+                                        .child(anchor.timestamp.clone()),
+                                )
+                                .when_some(kind_badge, |row, (label, fg, bg)| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(bg)
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(fg)
+                                            .child(label),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .text_color(theme.text)
-                                .line_height(px(20.))
-                                .max_h(px(40.))
-                                .overflow_hidden()
-                                .child(preview_text),
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.caution)
+                                .child(PromptAnchorTickState::Unloaded.badge_label()),
                         ),
-                );
-            rail = rail.child(card);
-        }
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .text_color(theme.text)
+                        .line_height(px(21.))
+                        .max_h(px(44.))
+                        .overflow_hidden()
+                        .child(summary),
+                )
+                .when_some(
+                    anchor
+                        .reply_preview
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    |col, reply| {
+                        col.child(
+                            div()
+                                .pt(px(4.))
+                                .border_t_1()
+                                .border_color(slip.divider)
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .max_h(px(22.))
+                                .overflow_hidden()
+                                .child(reply.to_string()),
+                        )
+                    },
+                )
+                .into_any_element(),
+        )
+    });
 
-        rail
-    }
+    // 3. Restrained fine dashed connecting beam from rail cursor to target bubble right edge.
+    let beam_canvas = active_scrub.map(|scrub| {
+        let cursor_vp_y = scrub.cursor_vp_y;
+        let target_loaded = scrub.target_loaded;
+        let target_row_ix = props.target_display_row_ix;
+        let list_state = props.list_state.clone();
+        let content_w = props.content_width;
+        let line_color = theme.brand.opacity(0.72);
+        let dot_color = theme.brand.opacity(0.90);
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                        let vp_w = f32::from(bounds.size.width);
+                        let vp_h = f32::from(bounds.size.height);
+                        if vp_w <= 64.0 || vp_h <= 24.0 {
+                            return;
+                        }
+                        let sx = f32::from(bounds.right()) - right_inset - SCRUB_RAIL_WIDTH - 2.0;
+                        let sy = f32::from(bounds.top()) + cursor_vp_y.clamp(8.0, vp_h - 8.0);
+
+                        let lane_w = (vp_w - 64.0).clamp(0.0, content_w);
+                        let lane_right_x = if target_loaded {
+                            f32::from(bounds.left()) + (vp_w + lane_w) * 0.5 + 5.0
+                        } else {
+                            let right_off = ((vp_w - lane_w) * 0.5)
+                                .max(right_inset + SCRUB_RAIL_WIDTH + 16.0);
+                            f32::from(bounds.right()) - right_off + 5.0
+                        };
+
+                        let target_center_y = if target_loaded {
+                            target_row_ix
+                                .and_then(|row_ix| list_state.bounds_for_item(row_ix))
+                                .map(|b| {
+                                    // Offset gently upward to center on the Wish Slip bubble body
+                                    // (above the 24 DIP timestamp footer row).
+                                    let top = f32::from(b.top());
+                                    let h = f32::from(b.size.height);
+                                    let bubble_mid = top + ((h - 24.0).max(24.0)) * 0.5;
+                                    bubble_mid.clamp(
+                                        f32::from(bounds.top()) + 12.0,
+                                        f32::from(bounds.bottom()) - 12.0,
+                                    )
+                                })
+                                .unwrap_or(sy)
+                        } else {
+                            f32::from(bounds.top())
+                                + unloaded_card_center_vp_y.unwrap_or(cursor_vp_y)
+                        };
+
+                        let ex = lane_right_x.min(sx - 6.0);
+                        if sx - ex < 8.0 {
+                            return;
+                        }
+                        let ey = target_center_y;
+                        let mx = (sx + ex) * 0.5;
+
+                        let mut builder =
+                            PathBuilder::stroke(px(1.4)).dash_array(&[px(3.0), px(4.0)]);
+                        builder.move_to(point(px(sx), px(sy)));
+                        builder.cubic_bezier_to(
+                            point(px(ex), px(ey)),
+                            point(px(mx), px(sy)),
+                            point(px(mx), px(ey)),
+                        );
+                        if let Ok(path) = builder.build() {
+                            window.paint_path(path, line_color);
+                        }
+
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(ex - 3.0), px(ey - 3.0)),
+                                    size(px(6.0), px(6.0)),
+                                ),
+                                dot_color,
+                            )
+                            .corner_radii(px(3.0)),
+                        );
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    });
+
+    // 4. Strictly INVISIBLE right-1/3 forgiving click/wheel catcher while peeking (zero paint!).
+    let forgiving_catcher = active_scrub.map(|_| {
+        let click_shell = props.shell.clone();
+        let wheel_shell_inner = props.shell.clone();
+        let forgiving_w = (props.main_width * SCRUB_FORGIVING_WIDTH_RATIO).max(SCRUB_RAIL_WIDTH);
+        div()
+            .id("prompt-scrub-forgiving-catcher")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(forgiving_w))
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                    let pos = event.position;
+                    let _ = click_shell.update(cx, |shell, cx| {
+                        shell.on_prompt_scrub_click(pos, window, cx);
+                    });
+                },
+            )
+            .on_scroll(move |event: &ScrollEvent, window, cx| {
+                let delta_y: f32 = event.delta.pixel_delta(px(20.)).y.into();
+                if delta_y.abs() > 0.5 {
+                    let step = if delta_y > 0.0 { -1 } else { 1 };
+                    let consumed = wheel_shell_inner
+                        .update(cx, |shell, cx| {
+                            shell.on_prompt_scrub_wheel(step, window, cx)
+                        })
+                        .unwrap_or(false);
+                    if consumed {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .into_any_element()
+    });
+
+    // 5. Minimal top status pill while scrubbing.
+    let top_badge = active_scrub.and_then(|scrub| {
+        let anchor = props.anchors.get(scrub.target_anchor_index)?;
+        let suffix = if scrub.target_loaded {
+            "单击锁定 · Esc 取消"
+        } else {
+            "历史未加载 · 单击拉取 · Esc 取消"
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(8.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(theme.floating)
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.38))
+                        .shadow(theme.sh_floating.clone())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(theme.typo.caption_size))
+                        .font_features(theme.tabular_nums())
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.brand)
+                                .child("回溯预览"),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.text)
+                                .child(format!("第 #{} / {} 问", anchor.turn_index, total)),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.text_muted)
+                                .child(anchor.timestamp.clone()),
+                        )
+                        .child(div().text_color(theme.text_faint).child(suffix)),
+                )
+                .into_any_element(),
+        )
+    });
+
+    // 6. Lightweight corner `↩ 原处` floating bookmark button after click-to-lock.
+    let return_bookmark = (!is_peeking && active_bookmark.is_some()).then(|| {
+        let return_shell = props.shell.clone();
+        div()
+            .id("btn-prompt-scrub-return-origin")
+            .absolute()
+            .bottom(px(12.))
+            .right(px(right_inset + SCRUB_RAIL_WIDTH + 10.))
+            .h(px(30.))
+            .px(px(12.))
+            .rounded_full()
+            .bg(theme.floating)
+            .border_1()
+            .border_color(theme.brand.opacity(0.42))
+            .shadow(theme.sh_floating.clone())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.accent_soft).border_color(theme.brand.opacity(0.72)))
+            .active(|s| s.bg(theme.active))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_base::GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = return_shell.update(cx, |shell, cx| {
+                    shell.return_to_prompt_scrub_origin(cx);
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.brand)
+                    .child("↩ 原处"),
+            )
+            .into_any_element()
+    });
+
+    Some(PromptScrubOverlays {
+        beam_canvas,
+        unloaded_preview,
+        forgiving_catcher,
+        top_badge,
+        return_bookmark,
+        rail: rail.into_any_element(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::rgb;
-    use workbench_core::model::{HarnessKind, ThreadRunState, TurnMetrics};
+    use workbench_core::model::{
+        DraftAnnotation, HarnessKind, ImageAttachment, ThreadReference, ThreadRunState,
+        TurnMetrics, build_prompt_anchors_from_items,
+    };
 
     fn make_anchor(seq: i64, id: &str, turn_index: usize) -> ThreadPromptAnchor {
         ThreadPromptAnchor {
@@ -976,13 +1819,539 @@ mod tests {
         }
     }
 
+    fn sample_origin(was_at_bottom: bool, item_ix: usize, offset_px: f32) -> ScrubOriginSnapshot {
+        ScrubOriginSnapshot {
+            was_at_bottom,
+            logical_item_ix: item_ix,
+            logical_offset_px: offset_px,
+            top_item_id: Some(format!("item-{item_ix}")),
+            top_item_offset_px: offset_px,
+            origin_anchor_index: Some(2),
+        }
+    }
+
+    fn sample_image(file_name: Option<&str>, rel_path: &str) -> ImageAttachment {
+        ImageAttachment {
+            id: "img-1".into(),
+            rel_path: rel_path.into(),
+            mime_type: "image/png".into(),
+            byte_len: 12_345,
+            width: 800,
+            height: 600,
+            sha256: "abcdef0123456789abcdef0123456789".into(),
+            file_name: file_name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn wo174_invisible_one_third_forgiving_exit_boundaries() {
+        // Transcript viewport: x in [200, 1100] (width = 900 => right 1/3 is [800, 1100]),
+        // y in [100, 700] (height = 600).
+        let vp = ViewportRect {
+            left: 200.0,
+            top: 100.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        let rail_inset = 10.0;
+        let anchors = vec![
+            make_anchor(1, "u-1", 1),
+            make_anchor(3, "u-2", 2),
+            make_anchor(5, "u-3", 3),
+            make_anchor(7, "u-4", 4),
+        ];
+
+        // 1. Entry zone only matches the right-edge wide hot zone (~38px + inset).
+        assert!(SCRUB_RAIL_WIDTH >= 32.0 && SCRUB_RAIL_WIDTH <= 44.0);
+        assert!(is_in_scrub_rail_entry_zone(vp, rail_inset, 1075.0, 300.0));
+        assert!(!is_in_scrub_rail_entry_zone(vp, rail_inset, 950.0, 300.0));
+
+        let mut scrub = PromptScrubState::default();
+        let origin = sample_origin(true, 10, 0.0);
+
+        // Moving inside the middle/right-1/3 before entering rail does NOT start scrubbing.
+        let noop = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            rail_inset,
+            900.0,
+            300.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert_eq!(noop, ScrubMoveOutcome::Noop);
+        assert!(!scrub.is_peeking());
+
+        // 2. Entering the right-edge rail immediately activates Scrub-Peek (zero delay).
+        let entered = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            rail_inset,
+            1072.0,
+            250.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert!(matches!(entered, ScrubMoveOutcome::Entered { .. }));
+        assert!(scrub.is_peeking());
+
+        // 3. Moving left off the rail, still strictly inside right 1/3 ([800, 1100]), KEEPS peeking!
+        assert!(is_in_scrub_forgiving_zone(vp, 920.0, 350.0));
+        assert!(is_in_scrub_forgiving_zone(vp, 800.0, 350.0));
+        let kept = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            rail_inset,
+            805.0,
+            400.0,
+            &anchors,
+            |_| true,
+            || unreachable!("origin already captured"),
+        );
+        assert!(
+            matches!(
+                kept,
+                ScrubMoveOutcome::TargetChanged { .. } | ScrubMoveOutcome::CursorMoved | ScrubMoveOutcome::Noop
+            ),
+            "expected peeking to stay active inside right 1/3, got {kept:?}"
+        );
+        assert!(scrub.is_peeking());
+
+        // 4. Crossing left past the 1/3 boundary (< 800) EXITS and restores original scroll!
+        assert!(!is_in_scrub_forgiving_zone(vp, 799.5, 400.0));
+        let exited_left = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            rail_inset,
+            799.0,
+            400.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(exited_left, ScrubMoveOutcome::ExitedAndRestore(origin.clone()));
+        assert!(!scrub.is_peeking());
+
+        // 5. Exiting past right, top, or bottom edges also exits and restores original scroll!
+        for (label, exit_x, exit_y) in [
+            ("right", 1101.0, 300.0),
+            ("top", 1072.0, 99.0),
+            ("bottom", 1072.0, 701.0),
+        ] {
+            let reenter = scrub.on_pointer_move(
+                "thr-1",
+                vp,
+                rail_inset,
+                1072.0,
+                300.0,
+                &anchors,
+                |_| true,
+                || origin.clone(),
+            );
+            assert!(
+                matches!(reenter, ScrubMoveOutcome::Entered { .. }),
+                "re-entry failed before {label} exit test"
+            );
+            let exited = scrub.on_pointer_move(
+                "thr-1",
+                vp,
+                rail_inset,
+                exit_x,
+                exit_y,
+                &anchors,
+                |_| true,
+                || unreachable!(),
+            );
+            assert_eq!(
+                exited,
+                ScrubMoveOutcome::ExitedAndRestore(origin.clone()),
+                "moving out of {label} edge must exit and restore origin"
+            );
+            assert!(!scrub.is_peeking());
+        }
+    }
+
+    #[test]
+    fn wo174_click_lock_and_return_origin_bookmark_state_machine() {
+        let vp = ViewportRect {
+            left: 100.0,
+            top: 50.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        let anchors = vec![
+            make_anchor(1, "u-1", 1),
+            make_anchor(3, "u-2", 2),
+            make_anchor(5, "u-3", 3),
+        ];
+        let origin = sample_origin(false, 42, 18.5);
+        let mut scrub = PromptScrubState::default();
+
+        // Enter Scrub-Peek near top -> target u-1.
+        let entered = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            10.0,
+            975.0,
+            90.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert_eq!(
+            entered,
+            ScrubMoveOutcome::Entered {
+                target_index: 0,
+                target_item_id: "u-1".into(),
+                target_loaded: true,
+            }
+        );
+
+        // Click to lock -> exits peeking, creates `↩ 原处` bookmark, suppresses immediate re-peek on same band.
+        let locked = scrub.commit_lock().expect("click in peeking must lock");
+        assert_eq!(
+            locked,
+            ScrubLockOutcome {
+                anchor_index: 0,
+                item_id: "u-1".into(),
+                item_seq: 1,
+                loaded: true,
+            }
+        );
+        assert!(!scrub.is_peeking());
+        assert!(scrub.bookmark_for_thread("thr-1").is_some());
+        scrub.record_locked_scroll_position(0, 12.0);
+
+        // Tiny pointer wiggle inside the just-locked band does NOT re-enter peeking.
+        let suppressed = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            10.0,
+            975.0,
+            94.0,
+            &anchors,
+            |_| true,
+            || unreachable!(),
+        );
+        assert_eq!(suppressed, ScrubMoveOutcome::Noop);
+        assert!(!scrub.is_peeking());
+
+        // Clicking `↩ 原处` returns the exact pre-scrub origin and dismisses the bookmark.
+        let returned = scrub.return_to_origin().expect("bookmark must return origin");
+        assert_eq!(returned, origin);
+        assert!(scrub.bookmark_for_thread("thr-1").is_none());
+
+        // Lock again and test auto-dismiss on manual scroll-away.
+        let _ = scrub.on_pointer_move(
+            "thr-1",
+            vp,
+            10.0,
+            975.0,
+            340.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        let _ = scrub.commit_lock().unwrap();
+        scrub.record_locked_scroll_position(6, 10.0);
+
+        // Tiny sub-threshold jitter does not dismiss bookmark.
+        assert!(!scrub.on_manual_scroll(6, 20.0));
+        assert!(scrub.bookmark_for_thread("thr-1").is_some());
+
+        // Programmatic scroll guard protects bookmark from internal alignment callbacks.
+        scrub.programmatic_scroll_guard = true;
+        assert!(!scrub.on_manual_scroll(2, 0.0));
+        assert!(scrub.bookmark_for_thread("thr-1").is_some());
+        scrub.programmatic_scroll_guard = false;
+
+        // Genuine manual scroll-away auto-dismisses the `↩ 原处` bookmark.
+        assert!(scrub.on_manual_scroll(7, 10.0));
+        assert!(scrub.bookmark_for_thread("thr-1").is_none());
+    }
+
+    #[test]
+    fn wo174_escape_cancels_scrub_and_restores_original_scroll_and_reset_cleans_all() {
+        let vp = ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            width: 960.0,
+            height: 600.0,
+        };
+        let anchors = vec![make_anchor(1, "u-1", 1), make_anchor(3, "u-2", 2)];
+        let origin = sample_origin(false, 19, 64.0);
+        let mut scrub = PromptScrubState::default();
+
+        // Enter peek.
+        let _ = scrub.on_pointer_move(
+            "thr-esc",
+            vp,
+            10.0,
+            940.0,
+            80.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        assert!(scrub.is_peeking());
+
+        // Esc immediately cancels and returns exact origin snapshot.
+        let restored = scrub.cancel_escape().expect("Esc must restore origin");
+        assert_eq!(restored, origin);
+        assert!(!scrub.is_peeking());
+        assert!(scrub.cancel_escape().is_none());
+
+        // Re-enter, lock, then verify thread switch `reset()` wipes all state cleanly.
+        let _ = scrub.on_pointer_move(
+            "thr-esc",
+            vp,
+            10.0,
+            940.0,
+            80.0,
+            &anchors,
+            |_| true,
+            || origin.clone(),
+        );
+        let _ = scrub.commit_lock().unwrap();
+        assert!(scrub.bookmark_for_thread("thr-esc").is_some());
+        assert!(scrub.reset());
+        assert!(!scrub.is_peeking());
+        assert!(scrub.bookmark_for_thread("thr-esc").is_none());
+        assert!(!scrub.reset());
+    }
+
+    #[test]
+    fn wo174_fallback_summaries_eliminate_empty_placeholder_for_image_annotation_skill_and_file() {
+        // 1. Pure image message -> falls back to screenshot filename (never `（无文本提问）`).
+        let pure_img = TranscriptItem::user_with_media(
+            "u-img",
+            "",
+            "10:01",
+            Vec::new(),
+            Vec::new(),
+            vec![sample_image(Some("cargo-build-e0502.png"), "img-1.png")],
+        );
+        // 2. Pure annotation message -> falls back to quote/note summary.
+        let pure_ann = TranscriptItem::user_with_attachments(
+            "u-ann",
+            "",
+            "10:02",
+            Vec::new(),
+            vec![DraftAnnotation::new(
+                "ann-1",
+                "a-1",
+                0..12,
+                "把 shell_tint 的不透明度从 0.45 降到 0.42",
+                "这个改动在 Linux 上会不会透底？",
+            )],
+        );
+        // 3. Pure quote-only annotation message -> falls back to quoted excerpt.
+        let pure_quote = TranscriptItem::user_with_attachments(
+            "u-quote",
+            "",
+            "10:03",
+            Vec::new(),
+            vec![DraftAnnotation::new(
+                "ann-2",
+                "a-2",
+                0..10,
+                "uniform_list 要求每行等高",
+                "",
+            )],
+        );
+        // 4. Pure Skill messages across Agy (`/grill-me`), Pi (`/skill:workorder`), Codex (`$systematic-debugging`).
+        let pure_skill_agy = TranscriptItem::user("u-sk-agy", "/grill-me", "10:04");
+        let pure_skill_pi = TranscriptItem::user("u-sk-pi", "/skill:workorder", "10:05");
+        let pure_skill_codex = TranscriptItem::user("u-sk-codex", "$systematic-debugging", "10:06");
+        // 5. Pure file attachment message (Windows absolute paths).
+        let pure_files = TranscriptItem::user(
+            "u-files",
+            "C:\\repo\\transcript_virtual.rs\nC:\\repo\\scroll-anchor-trace.json",
+            "10:07",
+        );
+        // 6. Pure thread reference message.
+        let pure_ref = TranscriptItem::user_with_references(
+            "u-ref",
+            "",
+            "10:08",
+            vec![ThreadReference {
+                uri: "p4d://local/threads/thr-99".into(),
+                thread_id: "thr-99".into(),
+                host_id: None,
+                title: "WO-173 Skill 玉青胶囊".into(),
+                harness: HarnessKind::Codex,
+                pinned_item_seq: None,
+            }],
+        );
+        // 7. Priority test: Skill beats annotation & image; annotation beats image; prose beats all.
+        let skill_over_img = TranscriptItem::user_with_media(
+            "u-prio-skill",
+            "/skill:cocos-offline-prefab",
+            "10:09",
+            Vec::new(),
+            Vec::new(),
+            vec![sample_image(Some("panel.png"), "img-2.png")],
+        );
+        let ann_over_img = TranscriptItem::user_with_media(
+            "u-prio-ann",
+            "",
+            "10:10",
+            Vec::new(),
+            vec![DraftAnnotation::new(
+                "ann-3",
+                "a-3",
+                0..6,
+                "侧栏选中态",
+                "对比度不够",
+            )],
+            vec![sample_image(Some("light.png"), "img-3.png")],
+        );
+        let completely_empty = TranscriptItem::user("u-empty", "   \n  ", "10:11");
+
+        let all_items = vec![
+            (1, pure_img),
+            (2, pure_ann),
+            (3, pure_quote),
+            (4, pure_skill_agy),
+            (5, pure_skill_pi),
+            (6, pure_skill_codex),
+            (7, pure_files),
+            (8, pure_ref),
+            (9, skill_over_img),
+            (10, ann_over_img),
+            (11, completely_empty),
+        ];
+
+        let anchors = build_prompt_anchors_from_items(all_items.iter().map(|(s, it)| (*s, it)));
+        assert_eq!(anchors.len(), all_items.len());
+
+        for (anchor, (_, item)) in anchors.iter().zip(all_items.iter()) {
+            assert!(
+                !anchor.prompt_preview.trim().is_empty(),
+                "anchor {} must not be empty",
+                anchor.item_id
+            );
+            assert!(
+                !anchor.prompt_preview.contains("无文本提问"),
+                "anchor {} must never emit legacy placeholder: {}",
+                anchor.item_id,
+                anchor.prompt_preview
+            );
+            let resolved_loaded = resolve_prompt_anchor_summary(anchor, Some(item));
+            let resolved_unloaded = resolve_prompt_anchor_summary(anchor, None);
+            assert!(!resolved_loaded.contains("无文本提问"));
+            assert!(!resolved_unloaded.contains("无文本提问"));
+        }
+
+        assert!(anchors[0].prompt_preview.contains("cargo-build-e0502.png"));
+        assert!(anchors[1].prompt_preview.contains("shell_tint"));
+        assert!(anchors[1].prompt_preview.contains("Linux"));
+        assert!(anchors[2].prompt_preview.contains("uniform_list"));
+        assert_eq!(anchors[3].prompt_preview, "/grill-me");
+        assert_eq!(anchors[4].prompt_preview, "/workorder");
+        assert_eq!(anchors[5].prompt_preview, "/systematic-debugging");
+        assert!(anchors[6].prompt_preview.contains("transcript_virtual.rs"));
+        assert!(anchors[6].prompt_preview.contains("scroll-anchor-trace.json"));
+        assert!(anchors[7].prompt_preview.contains("WO-173 Skill 玉青胶囊"));
+        assert_eq!(anchors[8].prompt_preview, "/cocos-offline-prefab");
+        assert!(anchors[9].prompt_preview.contains("侧栏选中态"));
+        assert_eq!(anchors[10].prompt_preview, "第 #11 轮提问");
+
+        // Even if a legacy/stale unloaded anchor arrives with empty text or old placeholder,
+        // `resolve_prompt_anchor_summary` sanitizes it cleanly.
+        let legacy_placeholder = ThreadPromptAnchor {
+            item_seq: 99,
+            item_id: "u-stale".into(),
+            turn_index: 7,
+            prompt_preview: "（无文本提问）".into(),
+            reply_preview: None,
+            timestamp: "11:00".into(),
+        };
+        let sanitized = resolve_prompt_anchor_summary(&legacy_placeholder, None);
+        assert_eq!(sanitized, "第 #7 轮提问");
+        assert!(!sanitized.contains("无文本提问"));
+    }
+
+    #[test]
+    fn wo174_same_height_alignment_clamps_smoothly_near_top_and_bottom() {
+        let vh = 700.0;
+        let item_h = 80.0;
+
+        // Middle of viewport -> target bubble vertical center matches cursor height exactly.
+        let mid_top = compute_same_height_target_top(350.0, item_h, vh);
+        assert!((mid_top + item_h * 0.5 - 350.0).abs() < 1e-4);
+
+        // Near top edge -> clamps cleanly below top status pill margin.
+        let near_top = compute_same_height_target_top(10.0, item_h, vh);
+        assert_eq!(near_top, SCRUB_TARGET_TOP_MARGIN);
+
+        // Near bottom edge -> clamps cleanly above bottom margin.
+        let near_bottom = compute_same_height_target_top(695.0, item_h, vh);
+        assert_eq!(near_bottom, vh - item_h - SCRUB_TARGET_BOTTOM_MARGIN);
+
+        // Oversized bubble taller than viewport -> pins cleanly at top margin.
+        let tall = compute_same_height_target_top(400.0, 900.0, vh);
+        assert_eq!(tall, SCRUB_TARGET_TOP_MARGIN);
+    }
+
+    #[test]
+    fn wo174_target_turn_raw_range_isolates_only_target_turn() {
+        let transcript = vec![
+            TranscriptItem::user("u-1", "一问", "10:00"),
+            TranscriptItem::assistant("a-1", "一答", "10:00", false),
+            TranscriptItem::user("u-2", "二问", "10:01"),
+            TranscriptItem::user("wake-2", "[workbench thread watch] done", "10:01"),
+            TranscriptItem::assistant("a-2", "二答", "10:02", false),
+            TranscriptItem::user("u-3", "三问", "10:03"),
+        ];
+        assert_eq!(resolve_scrub_target_turn_raw_range(&transcript, "u-1"), Some(0..2));
+        // Watch wake notice inside turn 2 stays grouped in turn 2 rather than splitting it.
+        assert_eq!(resolve_scrub_target_turn_raw_range(&transcript, "u-2"), Some(2..5));
+        assert_eq!(resolve_scrub_target_turn_raw_range(&transcript, "u-3"), Some(5..6));
+        assert_eq!(resolve_scrub_target_turn_raw_range(&transcript, "u-missing"), None);
+    }
+
+    #[test]
+    fn wo174_prod_source_has_no_empty_placeholder_and_no_visible_corridor_markers() {
+        let src = include_str!("prompt_rail.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod_code_only: String = prod
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Zero legacy placeholder text in rendering paths (only allowed in the defensive `!=` sanitizer check).
+        let placeholder_occurrences = prod_code_only.matches("无文本提问").count();
+        assert_eq!(
+            placeholder_occurrences, 1,
+            "production code may only reference the legacy placeholder inside the defensive sanitizer filter"
+        );
+        assert!(
+            prod_code_only.contains("trimmed != \"（无文本提问）\""),
+            "only defensive rejection of stale legacy placeholder is permitted"
+        );
+        // Forgiving click catcher must stay strictly transparent (no background/border/shadow/cursor).
+        let catcher_start = prod
+            .find("prompt-scrub-forgiving-catcher")
+            .expect("forgiving catcher exists");
+        let catcher_end = prod[catcher_start..]
+            .find(".into_any_element()")
+            .map(|off| catcher_start + off)
+            .expect("catcher end");
+        let catcher_src = &prod[catcher_start..catcher_end];
+        assert!(!catcher_src.contains(".bg("));
+        assert!(!catcher_src.contains(".border_"));
+        assert!(!catcher_src.contains(".shadow("));
+        assert!(!catcher_src.contains(".cursor_"));
+    }
+
     #[test]
     fn wo060_right_edge_geometry_clears_resizer_and_scrollbar() {
-        // Wide panes dock at the 10 DIP right-edge inset rather than floating in mid-canvas.
         assert_eq!(rail_right(1600., 720.), RAIL_RIGHT_EDGE);
         assert_eq!(rail_right(1192., 960.), RAIL_RIGHT_EDGE);
         assert_eq!(rail_right(912., 720.), RAIL_RIGHT_EDGE);
-        // Tight gutters compress smoothly down to 4 DIP to clear both scrollbar and resizer.
         assert_eq!(rail_right(784., 720.), RAIL_RIGHT_MIN);
         assert_eq!(rail_right(1192., 1128.), RAIL_RIGHT_MIN);
         assert_eq!(rail_right(540., 720.), RAIL_RIGHT_MIN);
@@ -1006,18 +2375,15 @@ mod tests {
         assert_eq!(layout.cluster_height, 10.0 * TICK_PITCH_DEFAULT);
         assert!((layout.cluster_top - (600.0 - 110.0) * 0.5).abs() < 1e-4);
         assert_eq!(layout.slots.len(), 10);
-        // Adjacent ticks maintain exact fixed compact center-to-center spacing (11px).
         assert!(
             layout
                 .slots
                 .windows(2)
                 .all(|w| (w[1].center_y - w[0].center_y - TICK_PITCH_DEFAULT).abs() < 1e-4)
         );
-        // Cluster stays compactly centered rather than stretched to full viewport edges.
         assert!(layout.slots.first().unwrap().row_top > 150.0);
         assert!(layout.slots.last().unwrap().row_top + TICK_PITCH_DEFAULT < 450.0);
 
-        // Single anchor is centered cleanly in the viewport.
         let single = compute_compact_rail_layout(1, 500.0, Some(0));
         assert_eq!(single.slots.len(), 1);
         assert!((single.slots[0].center_y - 250.0).abs() < 1e-4);
@@ -1025,7 +2391,6 @@ mod tests {
 
     #[test]
     fn wo060_fisheye_wave_width_and_accent_curve_strictly_monotonic() {
-        // Resting state: normal ticks stay compact 10px, active tick extends to 14px with brand.
         let rest_loaded = compute_wave_tick_metrics(2, None, PromptAnchorTickState::Loaded);
         let rest_active = compute_wave_tick_metrics(3, None, PromptAnchorTickState::Active);
         let rest_unloaded = compute_wave_tick_metrics(0, None, PromptAnchorTickState::Unloaded);
@@ -1035,7 +2400,6 @@ mod tests {
         assert_eq!(rest_active.accent_mix, 1.0);
         assert!(rest_unloaded.opacity < rest_loaded.opacity);
 
-        // Hover wave centered at index 5: d=0 > d=1 > d=2 > d>=3 on both sides.
         let d0 = compute_wave_tick_metrics(5, Some(5), PromptAnchorTickState::Loaded);
         let d1_up = compute_wave_tick_metrics(4, Some(5), PromptAnchorTickState::Loaded);
         let d1_down = compute_wave_tick_metrics(6, Some(5), PromptAnchorTickState::Loaded);
@@ -1057,7 +2421,6 @@ mod tests {
         assert!(d2_up.accent_mix > d3.accent_mix);
         assert_eq!(d3.accent_mix, 0.0);
 
-        // Active tick outside the wave radius (d >= 3) still preserves its 14px location cue.
         let far_active = compute_wave_tick_metrics(0, Some(5), PromptAnchorTickState::Active);
         assert_eq!(far_active.width, TICK_WIDTH_ACTIVE_REST);
         assert_eq!(far_active.accent_mix, 1.0);
@@ -1065,7 +2428,6 @@ mod tests {
 
     #[test]
     fn wo060_overflow_window_slices_safely_for_large_anchor_counts_and_short_viewports() {
-        // 100 anchors on a 600 DIP viewport cap at MAX_VISIBLE_TICKS (36) centered on focus.
         let mid = compute_compact_rail_layout(100, 600.0, Some(50));
         assert_eq!(mid.visible_range.len(), MAX_VISIBLE_TICKS);
         assert!(mid.visible_range.contains(&50));
@@ -1074,7 +2436,6 @@ mod tests {
         assert!(mid.cluster_top >= 0.0);
         assert!(mid.cluster_top + mid.cluster_height <= 600.0 + 1e-4);
 
-        // Focus at head clamps start to 0; focus at tail clamps end to total.
         let head = compute_compact_rail_layout(100, 600.0, Some(0));
         assert_eq!(head.visible_range, 0..MAX_VISIBLE_TICKS);
         assert!(!head.has_more_above);
@@ -1085,14 +2446,12 @@ mod tests {
         assert!(tail.has_more_above);
         assert!(!tail.has_more_below);
 
-        // Short viewport further bounds visible count so ticks never overflow top or bottom.
         let short = compute_compact_rail_layout(100, 180.0, Some(40));
         assert!(short.visible_range.len() < MAX_VISIBLE_TICKS);
         assert!(short.visible_range.contains(&40));
         assert!(short.cluster_top >= 0.0);
         assert!(short.cluster_top + short.cluster_height <= 180.0 + 1e-4);
 
-        // Degenerate zero/tiny heights never panic or overflow.
         let tiny = compute_compact_rail_layout(10, 6.0, Some(3));
         assert_eq!(tiny.slots.len(), 1);
         assert!(tiny.cluster_top + tiny.cluster_height <= 6.0 + 1e-4);
@@ -1111,7 +2470,6 @@ mod tests {
         assert!((c0.a - 0.48).abs() < 1e-4);
         assert!((c55.a - 0.82).abs() < 1e-4);
         assert!((c100.a - 0.98).abs() < 1e-4);
-        // Red channel increases monotonically from gray (0x80) toward warm amber (0xf2).
         assert!(c0.r < c55.r && c55.r < c100.r);
     }
 
@@ -1146,7 +2504,6 @@ mod tests {
         assert!(is_prompt_anchor_loaded(&anchors[3], &thread));
         assert_eq!(first_loaded_anchor_index(&anchors, &thread), Some(2));
 
-        // When all anchors are loaded, no boundary divider should be shown.
         let full_thread = make_thread(
             vec![
                 TranscriptItem::user("u-1", "第 1 轮提问", "10:00"),
@@ -1176,28 +2533,23 @@ mod tests {
             TranscriptItem::assistant("a-4", "第 4 轮回复", "10:03", false),
         ];
 
-        // At bottom -> always highlights the last loaded prompt anchor.
         assert_eq!(
             compute_active_prompt_anchor_id(&anchors, &transcript, Some(1), true).as_deref(),
             Some("u-4")
         );
-        // Scrolled to system notice above first loaded prompt -> falls back to first loaded prompt.
         assert_eq!(
             compute_active_prompt_anchor_id(&anchors, &transcript, Some(0), false).as_deref(),
             Some("u-3")
         );
-        // Scrolled to assistant reply of turn 3 (raw index 2) -> active remains u-3.
         assert_eq!(
             compute_active_prompt_anchor_id(&anchors, &transcript, Some(2), false).as_deref(),
             Some("u-3")
         );
-        // Scrolled to turn 4 user message (raw index 3) -> active advances to u-4.
         assert_eq!(
             compute_active_prompt_anchor_id(&anchors, &transcript, Some(3), false).as_deref(),
             Some("u-4")
         );
 
-        // LoadingTarget takes precedence over Unloaded / Active.
         assert_eq!(
             resolve_prompt_anchor_tick_state(&anchors[0], false, Some("u-4"), Some("u-1")),
             PromptAnchorTickState::LoadingTarget
@@ -1222,20 +2574,16 @@ mod tests {
         let card_h = 184.0;
         let margin = PROMPT_RAIL_PREVIEW_MARGIN;
 
-        // Tick near very top -> clamped to top margin.
         assert_eq!(clamp_preview_card_top(20.0, card_h, vh, margin), margin);
 
-        // Tick near very bottom -> clamped so bottom stays inside viewport - margin.
         let max_top = vh - card_h - margin;
         assert_eq!(clamp_preview_card_top(540.0, card_h, vh, margin), max_top);
 
-        // Tick in the middle -> centered directly on tick.
         assert_eq!(
             clamp_preview_card_top(280.0, card_h, vh, margin),
             280.0 - card_h * 0.5
         );
 
-        // Tiny viewport shorter than card -> never panics, pins cleanly to margin.
         assert_eq!(clamp_preview_card_top(60.0, card_h, 120.0, margin), margin);
     }
 }

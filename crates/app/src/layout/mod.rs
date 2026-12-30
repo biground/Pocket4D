@@ -1290,6 +1290,10 @@ pub struct WorkbenchShell {
     prompt_rail_scroll: ScrollHandle,
     hovered_prompt_anchor_index: Option<usize>,
     pending_prompt_anchor_jump: Option<(String, String, i64)>,
+    prompt_scrub: crate::thread::prompt_rail::PromptScrubState,
+    prompt_scrub_align_gen: u64,
+    prompt_scrub_restore_task: Option<Task<()>>,
+    cached_prompt_anchors: (Option<String>, Vec<workbench_core::model::ThreadPromptAnchor>),
     pending_library_asset_jump: Option<PendingLibraryAssetJump>,
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
@@ -2737,6 +2741,10 @@ impl WorkbenchShell {
             prompt_rail_scroll: ScrollHandle::new(),
             hovered_prompt_anchor_index: None,
             pending_prompt_anchor_jump: None,
+            prompt_scrub: crate::thread::prompt_rail::PromptScrubState::default(),
+            prompt_scrub_align_gen: 0,
+            prompt_scrub_restore_task: None,
+            cached_prompt_anchors: (None, Vec::new()),
             pending_library_asset_jump: None,
             anchor_jump_highlight: None,
             anchor_jump_highlight_task: None,
@@ -3123,6 +3131,11 @@ impl WorkbenchShell {
         self.anchor_jump_highlight
             .as_ref()
             .is_some_and(|(tid, iid)| tid == thread_id && iid == item_id)
+    }
+
+    /// Read-only view of the active Scheme C live Scrub-Peek & `↩ 原处` bookmark state (`WO-174`).
+    pub fn prompt_scrub_state(&self) -> &crate::thread::prompt_rail::PromptScrubState {
+        &self.prompt_scrub
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {

@@ -5675,6 +5675,10 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        if self.cancel_prompt_scrub_on_escape(cx) {
+            cx.stop_propagation();
+            return;
+        }
         let pred_key = self.editor_key();
         if self.visible_prediction(window, cx).is_some() || self.predictions.is_pending(&pred_key) {
             let draft = self.composer_textarea.read(cx).value();

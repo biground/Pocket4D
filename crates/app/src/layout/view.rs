@@ -1406,6 +1406,10 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if self.cancel_prompt_scrub_on_escape(cx) {
+                cx.stop_propagation();
+                return;
+            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -1596,6 +1600,7 @@ impl WorkbenchShell {
             return;
         }
         if !self.resizing_right {
+            self.handle_prompt_scrub_mouse_move(event.position, window, cx);
             return;
         }
         let vw = f32::from(window.viewport_size().width);
@@ -4047,6 +4052,9 @@ impl Render for WorkbenchShell {
             None
         };
 
+        // Refresh O(1) prompt anchor cache before taking shared store borrows (`WO-174`).
+        self.refresh_cached_prompt_anchors();
+
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
         let default_new_thread_harness =
             self.resolved_default_harness_for(&self.store.active_workspace_id, cx);
@@ -4105,16 +4113,12 @@ impl Render for WorkbenchShell {
         let core_error = self.last_core_error.as_deref();
         let list_state = self.transcript.list_state.clone();
         let transcript_focus = self.transcript.focus_handle.clone();
-        let prompt_anchors = self
-            .store
-            .active_display_thread()
-            .map(|thread| self.store.prompt_anchors_for_thread(thread))
-            .unwrap_or_default();
+        let prompt_anchors = self.cached_prompt_anchors.1.as_slice();
         let active_prompt_anchor_id = self.store.active_display_thread().and_then(|thread| {
             let top_ix = self.transcript.top_visible_transcript_index(thread);
             let is_at_bottom = self.transcript.scroll_anchor.is_at_bottom();
             crate::thread::prompt_rail::compute_active_prompt_anchor_id(
-                &prompt_anchors,
+                prompt_anchors,
                 &thread.transcript,
                 top_ix,
                 is_at_bottom,
@@ -4126,6 +4130,17 @@ impl Render for WorkbenchShell {
             .as_ref()
             .filter(|(tid, _, _)| self.store.active_thread_id.as_deref() == Some(tid.as_str()))
             .map(|(_, item_id, _)| item_id.as_str());
+        let prompt_scrub = &self.prompt_scrub;
+        let prompt_scrub_target_display_row_ix =
+            self.store.active_display_thread().and_then(|thread| {
+                let scrub = prompt_scrub.active_for_thread(&thread.id)?;
+                if !scrub.target_loaded {
+                    return None;
+                }
+                let raw_ix = thread.find_transcript_item_index(&scrub.target_item_id)?;
+                self.transcript
+                    .display_row_for_transcript_index(thread, raw_ix)
+            });
         let prompt_rail_scroll = &self.prompt_rail_scroll;
 
         let ui_prefs = crate::theme::current_ui_preferences(cx);
@@ -4402,10 +4417,12 @@ impl Render for WorkbenchShell {
                     agy_plan_expanded: active_agy_plan_expanded,
                     core_error,
                     focus_rings,
-                    prompt_anchors: &prompt_anchors,
+                    prompt_anchors,
                     active_prompt_anchor_id: active_prompt_anchor_id.as_deref(),
                     hovered_prompt_anchor_index,
                     pending_prompt_anchor_jump_item_id,
+                    prompt_scrub,
+                    prompt_scrub_target_display_row_ix,
                     prompt_rail_scroll,
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
