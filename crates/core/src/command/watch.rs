@@ -1623,6 +1623,45 @@ fn run_watchdog_judge(
         .unwrap_or(WatchdogJudgeVerdict::Indeterminate)
 }
 
+/// Builds CLI arguments for a read-only `agy --print` watchdog judge invocation (`WO-175`).
+///
+/// Only appends `--add-dir <dir>` when `model_id` belongs to the Gemini model family and the
+/// resolved rules directory exists on disk.
+pub(crate) fn build_watchdog_judge_agy_args(
+    model_id: Option<&str>,
+    prompt: &str,
+) -> Option<Vec<String>> {
+    let mut args = vec![
+        "--mode".to_string(),
+        "plan".to_string(),
+        "--sandbox".to_string(),
+        "--no-server".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--print-timeout".to_string(),
+        "20s".to_string(),
+    ];
+    let validated_model = match model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(model) => {
+            if model.starts_with('-')
+                || model.contains(['\0', '\r', '\n', '&', '|', '<', '>', '%', '^', '!', '"'])
+            {
+                return None;
+            }
+            args.push("--model".to_string());
+            args.push(model.to_string());
+            Some(model)
+        }
+        None => None,
+    };
+    for dir in crate::harness::agy::resolve_agy_additional_dirs_for_model(validated_model) {
+        args.push("--add-dir".to_string());
+        args.push(dir);
+    }
+    args.push("--print".to_string());
+    args.push(prompt.to_string());
+    Some(args)
+}
+
 fn run_watchdog_judge_inner(
     config: WatchdogJudgeConfig,
     prompt: String,
@@ -1636,65 +1675,60 @@ fn run_watchdog_judge_inner(
     use std::process::{Command, Stdio};
 
     let mut command = match config.harness {
-        HarnessKind::Pi => {
-            let mut cmd = Command::new(discover_pi_binary(None)?);
-            cmd.args([
-                "--print",
-                "--no-session",
-                "--no-tools",
-                "--no-mcp",
-                "--no-extensions",
-                "--no-skills",
-                "--no-context-files",
-                "--no-prompt-templates",
-            ]);
-            cmd
-        }
         HarnessKind::Agy => {
+            let args = build_watchdog_judge_agy_args(config.model_id.as_deref(), &prompt)?;
             let mut cmd = Command::new(discover_agy_binary(None)?);
-            cmd.args([
-                "--mode",
-                "plan",
-                "--sandbox",
-                "--no-server",
-                "--disable-slash-commands",
-                "--print-timeout",
-                "20s",
-            ]);
+            cmd.args(&args).stdin(Stdio::null());
             cmd
         }
-        HarnessKind::Codex => {
-            let mut cmd = Command::new(discover_codex_binary(None)?);
-            cmd.args([
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "-c",
-                "mcp_servers={}",
-            ]);
+        HarnessKind::Pi | HarnessKind::Codex => {
+            let mut cmd = match config.harness {
+                HarnessKind::Pi => {
+                    let mut c = Command::new(discover_pi_binary(None)?);
+                    c.args([
+                        "--print",
+                        "--no-session",
+                        "--no-tools",
+                        "--no-mcp",
+                        "--no-extensions",
+                        "--no-skills",
+                        "--no-context-files",
+                        "--no-prompt-templates",
+                    ]);
+                    c
+                }
+                HarnessKind::Codex => {
+                    let mut c = Command::new(discover_codex_binary(None)?);
+                    c.args([
+                        "exec",
+                        "--ephemeral",
+                        "--skip-git-repo-check",
+                        "--sandbox",
+                        "read-only",
+                        "-c",
+                        "mcp_servers={}",
+                    ]);
+                    c
+                }
+                HarnessKind::Agy => unreachable!(),
+            };
+            if let Some(model) = config
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if model.starts_with('-')
+                    || model.contains(['\0', '\r', '\n', '&', '|', '<', '>', '%', '^', '!', '"'])
+                {
+                    return None;
+                }
+                cmd.args(["--model", model]);
+            }
+            cmd.stdin(Stdio::piped());
             cmd
         }
     };
-    if let Some(model) = config
-        .model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if model.starts_with('-')
-            || model.contains(['\r', '\n', '&', '|', '<', '>', '%', '^', '!', '"'])
-        {
-            return None;
-        }
-        command.args(["--model", model]);
-    }
-    if config.harness == HarnessKind::Agy {
-        command.arg("--print").arg(&prompt).stdin(Stdio::null());
-    } else {
-        command.stdin(Stdio::piped());
-    }
     crate::harness::apply_sanitized_harness_env(&mut command, &[]);
     command
         .current_dir(std::env::temp_dir())

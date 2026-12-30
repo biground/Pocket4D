@@ -136,12 +136,12 @@ pub(super) struct ActiveBtwTask {
     pub(super) handle: JoinHandle<()>,
 }
 
-struct BtwCliSpec {
-    program: PathBuf,
-    args: Vec<String>,
-    extra_env: Vec<(String, String)>,
-    prompt_via_stdin: bool,
-    parse_agy_stream_json: bool,
+pub(crate) struct BtwCliSpec {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) prompt_via_stdin: bool,
+    pub(crate) parse_agy_stream_json: bool,
 }
 
 fn is_windows_batch_shim(program: &Path) -> bool {
@@ -266,7 +266,7 @@ fn validate_btw_model_id(raw: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(model.to_string()))
 }
 
-fn resolve_btw_cli_spec(
+pub(crate) fn resolve_btw_cli_spec(
     harness: HarnessKind,
     model_id: Option<&str>,
     prompt: &str,
@@ -395,9 +395,13 @@ fn resolve_btw_cli_spec(
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
-            if let Some(m) = model {
+            if let Some(m) = model.as_deref() {
                 args.push("--model".to_string());
-                args.push(m);
+                args.push(m.to_string());
+            }
+            for dir in crate::harness::agy::resolve_agy_additional_dirs_for_model(model.as_deref()) {
+                args.push("--add-dir".to_string());
+                args.push(dir);
             }
             let bounded_prompt =
                 bound_btw_prompt_preserving_question(prompt, MAX_AGY_CLI_PROMPT_BYTES);

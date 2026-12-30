@@ -45,10 +45,11 @@ use crate::delegation::{
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
-    AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
+    AgyLaunchConfig, AgyModelFamily, AgyModesState, AgyPermissionRequest, AgySessionUpdate,
+    AgyToolCallUpdate, agy_model_family_for_model, agy_model_switch_crosses_family,
     build_agy_tool_call_record, extract_tool_output_text, is_agy_fork_unsupported_error,
-    project_agy_config_options, resolve_agy_model_config_target,
-    resolve_agy_thought_level_target,
+    project_agy_config_options, resolve_agy_additional_dirs_for_model,
+    resolve_agy_model_config_target, resolve_agy_thought_level_target,
 };
 use crate::harness::agy_background::{
     AgyBackgroundTracker, AgyNativeStateReader, AgyNativeStatus, AgyWakeObserver,
@@ -1446,6 +1447,7 @@ struct AgyEnsureOutcome {
     session_id: String,
     cold_resumed: bool,
     resume_latency_ms: Option<u64>,
+    reset_for_model_family: bool,
 }
 
 struct CodexPreparedThread {
