@@ -2,7 +2,7 @@
 //! cross-block / cross-message selection inspection, persistent `RangeHighlight` syncing,
 //! floating "添加批注" button & input popover, and cache eviction on thread switch (`V3-11`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use gpui::{
@@ -18,7 +18,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, ThreadSummary, TranscriptItem,
-    linkify_annotation_anchors_markdown,
+    find_user_message_skill_highlight_ranges, linkify_annotation_anchors_markdown,
 };
 
 use crate::layout::WorkbenchShell;
@@ -2011,6 +2011,7 @@ impl TranscriptTextViewCache {
     /// Synchronizes persistent `RangeHighlight` overlays across all cached `TextViewState` entries
     /// for unsent draft annotations, submitted thread annotations, and an optional active search
     /// jump match highlight (`V3-11` / `V3-16`).
+    #[allow(dead_code)]
     pub fn sync_range_highlights(
         &mut self,
         thread: &ThreadSummary,
@@ -2020,14 +2021,63 @@ impl TranscriptTextViewCache {
         theme: &GpuiTheme,
         cx: &mut App,
     ) {
+        let empty_skills = BTreeSet::new();
+        self.sync_range_highlights_with_skills(
+            thread,
+            draft_annotations,
+            focused_annotation_id,
+            search_highlight,
+            &empty_skills,
+            theme,
+            cx,
+        );
+    }
+
+    /// Synchronizes persistent `RangeHighlight` overlays including low-priority in-place jade-cyan
+    /// Skill highlights inside sent `UserMessage` Wish Slip bubbles (`WO-173`), layered beneath
+    /// user annotations and search match highlights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_range_highlights_with_skills(
+        &mut self,
+        thread: &ThreadSummary,
+        draft_annotations: &[DraftAnnotation],
+        focused_annotation_id: Option<&str>,
+        search_highlight: Option<(&str, Range<usize>)>,
+        known_skill_names: &BTreeSet<String>,
+        theme: &GpuiTheme,
+        cx: &mut App,
+    ) {
         if self.active_thread_id.as_deref() != Some(thread.id.as_str()) {
             return;
         }
 
         // Collect desired source highlights keyed by target_item_id: (source_start, source_end, kind).
-        // kind: 0 = submitted, 1 = draft, 2 = focused annotation jump, 3 = full-text search jump.
+        // Painted in insertion order so later entries override earlier ones:
+        // kind: 4/5 = low-priority UserMessage inline Skill highlight (Dark/Light, WO-173),
+        //       0 = submitted annotation, 1 = draft annotation, 2 = focused annotation jump,
+        //       3 = full-text search jump.
         type PendingHighlight = (Range<usize>, u8, Hsla);
         let mut by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
+        let skill_bg = theme.inline_skill_token_colors().bg;
+        let skill_kind: u8 = if theme.mode == workbench_core::theme::ThemeMode::Dark {
+            4
+        } else {
+            5
+        };
+
+        // Pass 1 (lowest visual priority): subtle jade-cyan highlights on sent UserMessage skill tokens.
+        for item in &thread.transcript {
+            if let TranscriptItem::UserMessage { id, content, .. } = item {
+                for range in find_user_message_skill_highlight_ranges(content, known_skill_names) {
+                    if range.start < range.end {
+                        by_item
+                            .entry(id.as_str())
+                            .or_default()
+                            .push((range, skill_kind, skill_bg));
+                    }
+                }
+            }
+        }
 
         // Reconcile offscreen streams that finished without being rendered again.
         self.protected_items.clear();
@@ -2081,8 +2131,8 @@ impl TranscriptTextViewCache {
         }
 
         for (id, highlights) in &by_item {
-            // Historical submitted annotations are reconstructed on demand.
-            if highlights.iter().any(|(_, kind, _)| *kind != 0) {
+            // Historical submitted annotations and Wish Slip skill highlights are reconstructed on demand.
+            if highlights.iter().any(|(_, kind, _)| !matches!(*kind, 0 | 4 | 5)) {
                 self.protected_items.insert((*id).to_owned());
             }
         }
@@ -5717,6 +5767,100 @@ mod tests {
         assert!(
             *verified.lock().unwrap(),
             "headless WO-170 GPUI verification must execute"
+        );
+    }
+
+    #[test]
+    fn wo173_user_message_bubble_skill_range_highlights_and_priority() {
+        use std::sync::{Arc, Mutex};
+
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let dark_theme = GpuiTheme::new(ThemeMode::Dark, FontConfig::detect(cx));
+            let light_theme = GpuiTheme::new(ThemeMode::Light, FontConfig::detect(cx));
+            let mut cache = TranscriptTextViewCache::default();
+
+            let user_raw = concat!(
+                "先用 $workorder 与 /skill:systematic-debugging，最后跑 /workorder\n",
+                "忽略行内 `$workorder` 与 $PATH，以及代码块：\n",
+                "```\n/workorder $workorder\n```"
+            );
+            let _ = cache.ensure_user_message("thr-wo173", "user-1", user_raw, cx);
+
+            let mut known = BTreeSet::new();
+            known.insert("workorder".to_string());
+
+            let ann_start = user_raw.find("$workorder").unwrap();
+            let ann_end = ann_start + "$workorder".len();
+            let draft_ann = DraftAnnotation::new(
+                "ann-wo173",
+                "user-1",
+                ann_start..ann_end,
+                "$workorder",
+                "核对技能名",
+            );
+
+            let thread = sample_thread(
+                "thr-wo173",
+                vec![TranscriptItem::user("user-1", user_raw, "15:00")],
+            );
+
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                std::slice::from_ref(&draft_ann),
+                None,
+                None,
+                &known,
+                &dark_theme,
+                cx,
+            );
+            let sig_dark = cache
+                .get("user-1")
+                .expect("cached user bubble")
+                .applied_highlight_sig
+                .clone();
+            // 3 skill highlights (`$workorder`, `/skill:systematic-debugging`, `/workorder`)
+            // inserted FIRST (kind=4, lowest priority), followed by 1 draft annotation (kind=1).
+            assert_eq!(sig_dark.len(), 4);
+            assert_eq!(sig_dark[0].2, 4);
+            assert_eq!(sig_dark[1].2, 4);
+            assert_eq!(sig_dark[2].2, 4);
+            assert_eq!(sig_dark[3].2, 1);
+            assert_eq!(&user_raw[sig_dark[0].0..sig_dark[0].1], "$workorder");
+            assert_eq!(
+                &user_raw[sig_dark[1].0..sig_dark[1].1],
+                "/skill:systematic-debugging"
+            );
+            assert_eq!(&user_raw[sig_dark[2].0..sig_dark[2].1], "/workorder");
+
+            // Switching Dark -> Light updates the skill highlight signature (kind=5) to refresh bg tint.
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                &[],
+                None,
+                None,
+                &known,
+                &light_theme,
+                cx,
+            );
+            let sig_light = cache
+                .get("user-1")
+                .expect("cached user bubble")
+                .applied_highlight_sig
+                .clone();
+            assert_eq!(sig_light.len(), 3);
+            assert!(sig_light.iter().all(|(_, _, k)| *k == 5));
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-173 Wish Slip skill highlight test must execute"
         );
     }
 

@@ -683,6 +683,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     temp_thread_id: temp_id.clone(),
                     saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: draft_before.text.clone(),
+                    saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: draft_before.references.clone(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
@@ -881,6 +882,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     temp_thread_id: temp_fail_id.clone(),
                     saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: draft_fail.text.clone(),
+                    saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: draft_fail.references.clone(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
@@ -1640,6 +1642,7 @@ fn v3_14_image_only_composer_bypass_and_optimistic_rollback_restores_images() {
                     temp_thread_id: temp_id.clone(),
                     saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: vec![sample_img.clone()],
@@ -4622,6 +4625,7 @@ fn wo_014_edit_delete_single_steer_and_ctrl_enter_steer_all() {
     batch.push(QueuedMessage {
         id: 0,
         text: "输入框补充内容".into(),
+        inline_tokens: vec![],
         references: vec![ref_a.clone(), ref_b.clone()],
         annotations: vec![],
         images: vec![],
@@ -5823,6 +5827,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
             temp_thread_id: temp1.clone(),
             saved_workspace_id: ws1.clone(),
             saved_draft_text: "hello ws1".into(),
+            saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
@@ -5860,6 +5865,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
             temp_thread_id: temp2.clone(),
             saved_workspace_id: ws1.clone(),
             saved_draft_text: "from ws1".into(),
+            saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
@@ -6251,6 +6257,7 @@ fn wo_005_r005_round2_cross_workspace_optimistic_rollback_preserves_draft_on_ret
             temp_thread_id: temp_id.clone(),
             saved_workspace_id: ws_a.clone(),
             saved_draft_text: "draft from A".into(),
+            saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
@@ -6347,6 +6354,7 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
                     temp_thread_id: "temp-1".into(),
                     saved_workspace_id: "ws-alpha".into(),
                     saved_draft_text: "hello".into(),
+                    saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
@@ -7956,6 +7964,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
     let queued_with_file = QueuedMessage {
         id: 1,
         text: "排队检查本机文件".into(),
+        inline_tokens: Vec::new(),
         references: Vec::new(),
         annotations: Vec::new(),
         images: Vec::new(),
@@ -8595,4 +8604,397 @@ fn wo168_remote_sync_tracker_and_summary_skip_mobile_and_keep_relay_desktop() {
     assert!(peers_src.contains("is_controllable_remote_host(peer)"));
     assert!(nav_src.contains("is_controllable_remote_host(p)"));
     assert!(events_src.contains("self.reconcile_sidebar_host_filter();"));
+}
+
+#[test]
+fn wo173_inplace_skill_replace_trailing_space_and_overlap_guard() {
+    use std::sync::{Arc, Mutex};
+
+    use gpui::AppContext as _;
+    use gpui_component::input::{InlineToken, TextareaState};
+    use workbench_core::model::{
+        SlashSkillSource, TrailingSpaceAction, decide_trailing_space_after_inline_token,
+        detect_slash_trigger, inline_skill_token_id, slash_trigger_overlaps_token_ranges,
+    };
+
+    use super::compose::{build_input_content_from_draft, extract_draft_inline_tokens};
+
+    let verified = Arc::new(Mutex::new(false));
+    let verified_flag = Arc::clone(&verified);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            let ta_entity = cx.new(|cx| TextareaState::new(window, cx));
+            ta_entity.update(cx, |textarea, cx| {
+                // 1. Replace `/wo` at end of input -> inserts `/workorder` token + single trailing space.
+                textarea.set_value("/wo", window, cx);
+                textarea.set_selected_range("/wo".len().."/wo".len(), cx);
+                let tr = detect_slash_trigger(textarea.value().as_ref(), textarea.cursor())
+                    .expect("detect /wo trigger");
+                let token1 = InlineToken::new(
+                    inline_skill_token_id(SlashSkillSource::Workspace, "workorder"),
+                    "/workorder",
+                );
+                textarea
+                    .replace_range_with_token(tr.start_byte..tr.end_byte, token1, window, cx)
+                    .expect("replace /wo with inline token");
+                let pos1 = textarea.cursor();
+                assert_eq!(
+                    decide_trailing_space_after_inline_token(textarea.value().as_ref(), pos1),
+                    TrailingSpaceAction::InsertSpace
+                );
+                textarea.insert(" ", window, cx);
+                assert_eq!(textarea.value().as_ref(), "/workorder ");
+                assert_eq!(textarea.tokens().len(), 1);
+                assert_eq!(textarea.tokens()[0].range(), 0.."/workorder".len());
+
+                // 2. Moving cursor back to right edge of `/workorder` overlaps token -> must NOT reopen `/` menu.
+                let right_edge = "/workorder".len();
+                let tr_overlap = detect_slash_trigger(textarea.value().as_ref(), right_edge)
+                    .expect("raw detector matches /workorder");
+                assert!(
+                    slash_trigger_overlaps_token_ranges(
+                        &tr_overlap,
+                        textarea.tokens().iter().map(|s| s.range()),
+                    ),
+                    "cursor touching existing inline skill token must suppress `/` popup"
+                );
+
+                // 3. Anti-double-space when replacing mid-sentence trigger already followed by a space.
+                textarea.insert("先用 /sys 排查", window, cx);
+                let mid_text = textarea.value().to_string();
+                let sys_end = mid_text.find("/sys").unwrap() + "/sys".len();
+                textarea.set_selected_range(sys_end..sys_end, cx);
+                let tr2 = detect_slash_trigger(&mid_text, textarea.cursor()).expect("detect /sys");
+                assert!(
+                    !slash_trigger_overlaps_token_ranges(
+                        &tr2,
+                        textarea.tokens().iter().map(|s| s.range()),
+                    ),
+                    "second `/sys` trigger must not overlap earlier `/workorder` token"
+                );
+                let token2 = InlineToken::new(
+                    inline_skill_token_id(SlashSkillSource::UserAgents, "systematic-debugging"),
+                    "/systematic-debugging",
+                );
+                textarea
+                    .replace_range_with_token(tr2.start_byte..tr2.end_byte, token2, window, cx)
+                    .expect("replace mid-sentence /sys with inline token");
+                let pos2 = textarea.cursor();
+                let after_mid = textarea.value().to_string();
+                match decide_trailing_space_after_inline_token(&after_mid, pos2) {
+                    TrailingSpaceAction::AdvanceTo(next_pos) => {
+                        textarea.set_selected_range(next_pos..next_pos, cx);
+                    }
+                    TrailingSpaceAction::InsertSpace => {
+                        panic!("existing space after `/systematic-debugging` must be reused without double space");
+                    }
+                }
+                assert_eq!(
+                    textarea.value().as_ref(),
+                    "/workorder 先用 /systematic-debugging 排查"
+                );
+                assert!(
+                    !textarea.value().contains("  "),
+                    "no double spaces should be introduced"
+                );
+                assert_eq!(textarea.tokens().len(), 2);
+
+                // 4. Draft extract -> rebuild round-trip preserves exact multi-token spans.
+                let content = textarea.content();
+                let extracted = extract_draft_inline_tokens(&content);
+                assert_eq!(extracted.len(), 2);
+                let rebuilt = build_input_content_from_draft(content.text().as_ref(), &extracted);
+                assert_eq!(extract_draft_inline_tokens(&rebuilt), extracted);
+
+                *verified_flag.lock().unwrap() = true;
+            });
+            cx.new(|_| gpui::Empty)
+        });
+        cx.spawn(async move |cx| {
+            let result = opened.await;
+            let _ = tx.send(result.is_ok());
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert!(
+        *verified.lock().unwrap(),
+        "headless WO-173 TextareaState inline token verification must execute"
+    );
+}
+
+#[test]
+fn wo173_multi_skill_expand_for_codex_pi_agy_and_queue_roundtrip() {
+    use crate::composer::slash::{ConfirmedSlashCommand, ConfirmedSlashKind};
+    use workbench_core::model::{
+        DraftInlineToken, SlashSkillSource, ThreadRunState, expand_inline_skill_tokens_for_harness,
+        inline_skill_token_id,
+    };
+
+    use super::compose::{
+        ThreadMessageQueueState, enqueue_draft_into_queue, merge_queued_messages_for_target,
+        restore_queued_message_to_store_draft,
+    };
+
+    let mut store = WorkbenchStore::empty_state();
+    let tid = store
+        .submit_message("建立会话")
+        .expect("create active thread");
+    if let Some(thread) = store.threads.iter_mut().find(|t| t.id == tid) {
+        thread.state = ThreadRunState::Running {
+            action_summary: "执行中".into(),
+        };
+    }
+
+    let draft_text = "先用 /systematic-debugging 排查，再用 /test-driven-development 补单测";
+    let s1 = draft_text.find("/systematic-debugging").unwrap();
+    let s2 = draft_text.find("/test-driven-development").unwrap();
+    let tokens = vec![
+        DraftInlineToken {
+            start: s1,
+            end: s1 + "/systematic-debugging".len(),
+            id: inline_skill_token_id(SlashSkillSource::Workspace, "systematic-debugging"),
+            text: "/systematic-debugging".into(),
+            label: "/systematic-debugging".into(),
+        },
+        DraftInlineToken {
+            start: s2,
+            end: s2 + "/test-driven-development".len(),
+            id: inline_skill_token_id(SlashSkillSource::UserAgents, "test-driven-development"),
+            text: "/test-driven-development".into(),
+            label: "/test-driven-development".into(),
+        },
+    ];
+
+    // Direct 3-harness expansion.
+    assert_eq!(
+        expand_inline_skill_tokens_for_harness(draft_text, &tokens, HarnessKind::Codex),
+        "先用 $systematic-debugging 排查，再用 $test-driven-development 补单测"
+    );
+    assert_eq!(
+        expand_inline_skill_tokens_for_harness(draft_text, &tokens, HarnessKind::Pi),
+        "先用 /skill:systematic-debugging 排查，再用 /skill:test-driven-development 补单测"
+    );
+    assert_eq!(
+        expand_inline_skill_tokens_for_harness(draft_text, &tokens, HarnessKind::Agy),
+        "先用 /systematic-debugging 排查，再用 /test-driven-development 补单测"
+    );
+
+    // Enqueue -> Edit restore -> Re-enqueue -> Merge preserves inline tokens across all 3 harnesses.
+    let saved = store.set_draft_content(Some(&tid), draft_text.into(), tokens.clone());
+    assert_eq!(saved.inline_tokens, tokens);
+
+    let mut confirmed = BTreeMap::new();
+    let mut queue = ThreadMessageQueueState::default();
+    let (queued, cleared) =
+        enqueue_draft_into_queue(&mut store, &mut confirmed, &mut queue, &tid, draft_text.into())
+            .expect("enqueue draft with inline skill tokens");
+    assert_eq!(queued.inline_tokens, tokens);
+    assert!(cleared.inline_tokens.is_empty());
+
+    // Queue preview naturally shows in-place skill order without external confirmed_slash chip.
+    assert!(queued.to_preview().summary.contains("/systematic-debugging"));
+
+    // Merge expands queued inline skill tokens per target harness.
+    let merged_codex =
+        merge_queued_messages_for_target(std::slice::from_ref(&queued), HarnessKind::Codex, false)
+            .expect("merge codex")
+            .expect("non-empty");
+    assert_eq!(
+        merged_codex.content,
+        "先用 $systematic-debugging 排查，再用 $test-driven-development 补单测"
+    );
+    let merged_pi =
+        merge_queued_messages_for_target(std::slice::from_ref(&queued), HarnessKind::Pi, false)
+            .expect("merge pi")
+            .expect("non-empty");
+    assert_eq!(
+        merged_pi.content,
+        "先用 /skill:systematic-debugging 排查，再用 /skill:test-driven-development 补单测"
+    );
+
+    // Coexistence with a retained LocalTemplate confirmed slash command.
+    let mut with_tpl = queued.clone();
+    with_tpl.confirmed_slash = Some(ConfirmedSlashCommand {
+        name: "review".into(),
+        kind: ConfirmedSlashKind::LocalTemplate {
+            body: "严格审查改动".into(),
+            config_summary: None,
+        },
+    });
+    let merged_with_tpl =
+        merge_queued_messages_for_target(&[with_tpl], HarnessKind::Codex, false)
+            .expect("merge with local template")
+            .expect("non-empty");
+    assert_eq!(
+        merged_with_tpl.content,
+        "严格审查改动\n\n先用 $systematic-debugging 排查，再用 $test-driven-development 补单测"
+    );
+
+    // Edit-from-queue restores both text and inline_tokens back into store draft.
+    let popped = queue.pop_front(&tid).expect("pop queued item");
+    let restored = restore_queued_message_to_store_draft(&mut store, &mut confirmed, &tid, popped);
+    assert_eq!(restored.text, draft_text);
+    assert_eq!(restored.inline_tokens, tokens);
+    assert_eq!(store.draft_inline_tokens_for(Some(&tid)), tokens.as_slice());
+}
+
+#[test]
+fn wo173_draft_payload_inline_tokens_roundtrip_and_rollback_restore() {
+    use workbench_core::model::{
+        DraftInlineToken, SlashSkillSource, decode_draft_attachments_full_json,
+        encode_draft_attachments_full_json, inline_skill_token_id,
+    };
+
+    use super::compose::{
+        OptimisticRollbackPayload, apply_optimistic_rollback_scoped,
+        build_input_content_from_draft, extract_draft_inline_tokens, shift_inline_tokens_for_edit,
+    };
+
+    // 1. Legacy draft attachment JSON without `inline_tokens` decodes cleanly with empty Vec.
+    let (legacy_refs, legacy_anns, legacy_files, legacy_tokens) =
+        decode_draft_attachments_full_json(r#"{"references":[],"annotations":[]}"#);
+    assert!(legacy_refs.is_empty());
+    assert!(legacy_anns.is_empty());
+    assert!(legacy_files.is_empty());
+    assert!(legacy_tokens.is_empty());
+
+    // 2. Corrupted / out-of-bounds / mismatched token spans degrade cleanly without panic.
+    let text = "/workorder 核对状态";
+    let valid_tok = DraftInlineToken {
+        start: 0,
+        end: "/workorder".len(),
+        id: inline_skill_token_id(SlashSkillSource::Workspace, "workorder"),
+        text: "/workorder".into(),
+        label: "/workorder".into(),
+    };
+    let encoded_env =
+        encode_draft_attachments_full_json(&[], &[], &[], std::slice::from_ref(&valid_tok))
+            .expect("encode full draft envelope");
+    let (_, _, _, decoded_tokens) = decode_draft_attachments_full_json(&encoded_env);
+    assert_eq!(decoded_tokens, vec![valid_tok.clone()]);
+    let bad_oob = DraftInlineToken {
+        start: 500,
+        end: 510,
+        id: inline_skill_token_id(SlashSkillSource::Workspace, "ghost"),
+        text: "/ghost".into(),
+        label: "/ghost".into(),
+    };
+    let bad_mismatch = DraftInlineToken {
+        start: 0,
+        end: "/workorder".len(),
+        id: inline_skill_token_id(SlashSkillSource::Workspace, "other"),
+        text: "/other".into(),
+        label: "/other".into(),
+    };
+    let content = build_input_content_from_draft(text, &[valid_tok.clone(), bad_oob, bad_mismatch]);
+    assert_eq!(extract_draft_inline_tokens(&content), vec![valid_tok.clone()]);
+
+    // 3. Shifting inline tokens when editing a prefix preserves later tokens accurately.
+    let before = "@foo /workorder";
+    let tok_after_mention = DraftInlineToken {
+        start: "@foo ".len(),
+        end: before.len(),
+        id: valid_tok.id.clone(),
+        text: "/workorder".into(),
+        label: "/workorder".into(),
+    };
+    let after = "@src/main.rs /workorder";
+    let shifted = shift_inline_tokens_for_edit(
+        &[tok_after_mention],
+        0.."@foo".len(),
+        "@src/main.rs".len(),
+        after,
+    );
+    assert_eq!(shifted.len(), 1);
+    assert_eq!(&after[shifted[0].start..shifted[0].end], "/workorder");
+
+    // 4. Optimistic new-thread rollback restores saved_draft_inline_tokens losslessly.
+    let mut store = WorkbenchStore::empty_state();
+    let ws1 = store.active_workspace_id.clone();
+    let temp = store
+        .begin_optimistic_new_thread_with_images("$workorder 核对状态", Vec::new(), Vec::new())
+        .expect("optimistic temp thread");
+    let mut cache = super::navigation::WorkspaceEmptyDraftCache {
+        owner_workspace_id: Some(ws1.clone()),
+        stashed: BTreeMap::new(),
+    };
+    let mut slashes = BTreeMap::new();
+    let switched = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut cache,
+        &mut slashes,
+        OptimisticRollbackPayload {
+            temp_thread_id: temp,
+            saved_workspace_id: ws1,
+            saved_draft_text: text.into(),
+            saved_draft_inline_tokens: vec![valid_tok.clone()],
+            saved_draft_references: Vec::new(),
+            saved_draft_annotations: Vec::new(),
+            saved_draft_images: Vec::new(),
+            saved_draft_files: Vec::new(),
+            saved_confirmed_slash: None,
+        },
+    );
+    assert!(switched);
+    assert_eq!(store.draft_for(None), text);
+    assert_eq!(store.draft_inline_tokens_for(None), &[valid_tok]);
+}
+
+#[test]
+fn wo173_skill_confirm_uses_zap_icon_and_never_extracts_to_top_tray() {
+    use crate::composer::slash::abbreviate_skill_md_path;
+
+    // 1. Path abbreviation strips workspace root cleanly.
+    assert_eq!(
+        abbreviate_skill_md_path(
+            r"C:\repo\myproj\.agents\skills\workorder\SKILL.md",
+            Some(r"C:\repo\myproj"),
+        ),
+        ".agents/skills/workorder/SKILL.md"
+    );
+
+    // 2. Verify `compose.rs` confirms `SlashMenuItem::Skill` via `replace_range_with_token`
+    //    (preserving Undo) and NEVER converts it into a top-tray `ConfirmedSlashKind::Skill`.
+    let compose_src = include_str!("compose.rs");
+    let select_fn_start = compose_src
+        .find("pub fn select_slash_menu_index(")
+        .expect("select_slash_menu_index exists");
+    let select_fn_end = compose_src[select_fn_start..]
+        .find("pub fn open_slash_template_manager(")
+        .map(|off| select_fn_start + off)
+        .expect("open_slash_template_manager exists");
+    let select_fn_body = &compose_src[select_fn_start..select_fn_end];
+    assert!(select_fn_body.contains("replace_range_with_token"));
+    assert!(select_fn_body.contains("decide_trailing_space_after_inline_token"));
+    assert!(
+        !select_fn_body.contains("ConfirmedSlashKind::Skill"),
+        "SlashMenuItem::Skill must never be extracted into top-tray ConfirmedSlashKind::Skill"
+    );
+    assert!(compose_src.contains("slash_trigger_overlaps_token_ranges"));
+
+    // 3. Verify composer Textarea mounts native `.token` / `.on_token_click` / `.on_token_hover`.
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains(".token(|token_ctx, _window, cx|"));
+    assert!(composer_src.contains(".on_token_click("));
+    assert!(composer_src.contains(".on_token_hover("));
+
+    // 4. Verify WO-173 inline Skill renderer & hover card use `IconName::Zap` exclusively
+    //    (never `IconName::Sparkles` per user revision).
+    let slash_src = include_str!("../composer/slash.rs");
+    assert!(slash_src.contains("IconName::Zap.path()"));
+    assert!(
+        !slash_src.contains("IconName::Sparkles"),
+        "WO-173 user revision requires replacing all IconName::Sparkles with IconName::Zap"
+    );
 }

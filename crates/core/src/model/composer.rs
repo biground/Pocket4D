@@ -597,6 +597,16 @@ pub fn sanitize_reference_short_label(title: &str) -> String {
     }
 }
 
+/// One atomic inline token persisted inside a composer [`DraftPayload`] (`WO-173`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftInlineToken {
+    pub start: usize,
+    pub end: usize,
+    pub id: String,
+    pub text: String,
+    pub label: String,
+}
+
 /// Unified versioned draft payload binding composer text and attached thread reference chips
 /// under a single monotonically increasing `version` (`M4-06`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -611,6 +621,8 @@ pub struct DraftPayload {
     pub images: Vec<ImageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FilePathAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_tokens: Vec<DraftInlineToken>,
     #[serde(default)]
     pub version: u64,
 }
@@ -628,6 +640,7 @@ impl DraftPayload {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            inline_tokens: Vec::new(),
             version,
         }
     }
@@ -638,6 +651,7 @@ impl DraftPayload {
             && self.annotations.is_empty()
             && self.images.is_empty()
             && self.files.is_empty()
+            && self.inline_tokens.is_empty()
     }
 
     pub fn thread_id(&self) -> Option<&str> {
@@ -800,5 +814,43 @@ mod tests {
         };
         assert_eq!(partial.format_elapsed().as_deref(), Some("9s"));
         assert_eq!(partial.format_context_usage().as_deref(), Some("上下文 640"));
+    }
+
+    #[test]
+    fn wo173_draft_payload_inline_tokens_serde_roundtrip_and_backward_compat() {
+        // Legacy JSON missing `inline_tokens` must deserialize cleanly with an empty Vec.
+        let legacy_json = r#"{"draft_key":"thr-1","text":"hello","references":[],"version":3}"#;
+        let legacy: DraftPayload =
+            serde_json::from_str(legacy_json).expect("deserialize legacy DraftPayload");
+        assert!(legacy.inline_tokens.is_empty());
+        assert_eq!(legacy.text, "hello");
+        assert_eq!(legacy.version, 3);
+
+        // Empty `inline_tokens` is omitted on serialization (`skip_serializing_if`).
+        let legacy_reencoded = serde_json::to_string(&legacy).expect("re-encode legacy");
+        assert!(!legacy_reencoded.contains("inline_tokens"));
+
+        // Draft with inline tokens round-trips losslessly.
+        let payload = DraftPayload {
+            draft_key: "thr-1".into(),
+            text: "/workorder 查看进度".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            inline_tokens: vec![DraftInlineToken {
+                start: 0,
+                end: "/workorder".len(),
+                id: "skill:workspace:workorder".into(),
+                text: "/workorder".into(),
+                label: "/workorder".into(),
+            }],
+            version: 4,
+        };
+        let encoded = serde_json::to_string(&payload).expect("serialize DraftPayload");
+        assert!(encoded.contains("inline_tokens"));
+        let decoded: DraftPayload =
+            serde_json::from_str(&encoded).expect("deserialize DraftPayload");
+        assert_eq!(decoded, payload);
     }
 }

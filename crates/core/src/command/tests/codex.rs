@@ -283,6 +283,7 @@ fn core_runtime_lazily_starts_codex_persists_native_session_streams_and_resumes_
                     annotations: Vec::new(),
                     images: Vec::new(),
                     files: Vec::new(),
+                    inline_tokens: Vec::new(),
                     version: 1,
                 },
             })

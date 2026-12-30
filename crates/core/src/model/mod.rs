@@ -54,7 +54,8 @@ pub const DEFAULT_THREAD_SEARCH_PAGE_SIZE: usize = 50;
 
 pub use annotations::{
     AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, WORKBENCH_ANCHOR_URL_PREFIX,
-    decode_draft_attachments_json, decode_draft_attachments_with_files_json,
+    decode_draft_attachments_full_json, decode_draft_attachments_json,
+    decode_draft_attachments_with_files_json, encode_draft_attachments_full_json,
     encode_draft_attachments_json, encode_draft_attachments_with_files_json,
     escape_annotation_field, extract_annotation_anchor_indices, format_prompt_with_annotations,
     is_draft_attachments_json_empty, linkify_annotation_anchors_markdown,
@@ -79,11 +80,11 @@ pub use cards::{
     sanitize_single_line_summary,
 };
 pub use composer::{
-    ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, MAX_MANUAL_EXCERPT_BYTES,
-    ModelOption, PromptSubmittedOutcome, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
-    ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
-    decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
-    sanitize_reference_short_label,
+    ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftInlineToken, DraftPayload,
+    MAX_MANUAL_EXCERPT_BYTES, ModelOption, PromptSubmittedOutcome, StopTurnOutcome, SubmitOrigin,
+    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TurnMetrics,
+    append_excerpt_to_draft_text, decide_composer_enter_action, format_compact_tokens,
+    format_manual_thread_excerpt_block, sanitize_reference_short_label,
 };
 pub use files::{
     DEFAULT_MAX_DIR_CHILDREN, DEFAULT_MAX_FILE_PREVIEW_BYTES,
@@ -138,14 +139,17 @@ pub use search::{
 };
 pub use slash::{
     AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,
-    DEFAULT_MAX_DISCOVERED_SKILLS, HarnessSlashCommand, SlashKeyAction, SlashMenuItem,
-    SlashMenuProjection, SlashPromptTemplate, SlashSkillEntry, SlashSkillSource,
-    SlashTriggerMatch, builtin_slash_commands_for_harness, decide_slash_key_action,
-    default_skill_scan_roots, detect_slash_trigger, format_skill_invocation_text,
-    format_slash_template_markdown, is_folded_agy_command, normalize_agy_slash_commands,
-    normalize_slash_command_name, normalize_slash_skills, parse_skill_markdown,
-    parse_slash_template_json, parse_slash_template_markdown, replace_slash_trigger,
-    resolve_user_home_dir, scan_installed_skills, scan_skills_in_roots,
+    DEFAULT_MAX_DISCOVERED_SKILLS, HarnessSlashCommand, INLINE_SKILL_TOKEN_ID_PREFIX,
+    SlashKeyAction, SlashMenuItem, SlashMenuProjection, SlashPromptTemplate, SlashSkillEntry,
+    SlashSkillSource, SlashTriggerMatch, TrailingSpaceAction, builtin_slash_commands_for_harness,
+    decide_slash_key_action, decide_trailing_space_after_inline_token, default_skill_scan_roots,
+    detect_slash_trigger, expand_inline_skill_tokens_for_harness,
+    find_user_message_skill_highlight_ranges, format_skill_invocation_text,
+    format_slash_template_markdown, inline_skill_token_id, is_folded_agy_command,
+    normalize_agy_slash_commands, normalize_slash_command_name, normalize_slash_skills,
+    parse_inline_skill_token_id, parse_skill_markdown, parse_slash_template_json,
+    parse_slash_template_markdown, replace_slash_trigger, resolve_user_home_dir,
+    scan_installed_skills, scan_skills_in_roots, slash_trigger_overlaps_token_ranges,
     validate_slash_template_name,
 };
 pub use transcript::{
@@ -9109,6 +9113,13 @@ impl WorkbenchStore {
             .map_or(0, |d| d.version)
     }
 
+    pub fn draft_inline_tokens_for(&self, thread_id: Option<&str>) -> &[DraftInlineToken] {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map(|d| d.inline_tokens.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn draft_payload_for(&self, thread_id: Option<&str>) -> DraftPayload {
         self.drafts
             .get(&thread_id.map(str::to_string))
@@ -9122,8 +9133,9 @@ impl WorkbenchStore {
         let _ = self.set_draft_text(thread_id, text);
     }
 
-    /// Updates composer draft text for `thread_id`, preserving attached references, bumping
-    /// `version` if text changed, and returning the updated [`DraftPayload`].
+    /// Updates composer draft text for `thread_id`, preserving attached references, pruning any
+    /// inline tokens that no longer match `text`, bumping `version` if changed, and returning the
+    /// updated [`DraftPayload`].
     pub fn set_draft_text(&mut self, thread_id: Option<&str>, text: String) -> DraftPayload {
         let key = thread_id.map(str::to_string);
         let entry = self
@@ -9131,7 +9143,35 @@ impl WorkbenchStore {
             .entry(key)
             .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
         if entry.text != text {
+            entry.inline_tokens.retain(|tok| {
+                tok.start < tok.end
+                    && tok.end <= text.len()
+                    && text.is_char_boundary(tok.start)
+                    && text.is_char_boundary(tok.end)
+                    && &text[tok.start..tok.end] == tok.text.as_str()
+            });
             entry.text = text;
+            entry.version = entry.version.saturating_add(1);
+        }
+        entry.clone()
+    }
+
+    /// Atomically updates composer draft text and its persisted inline tokens (`WO-173`), bumping
+    /// `version` if either changed and returning the updated [`DraftPayload`].
+    pub fn set_draft_content(
+        &mut self,
+        thread_id: Option<&str>,
+        text: String,
+        inline_tokens: Vec<DraftInlineToken>,
+    ) -> DraftPayload {
+        let key = thread_id.map(str::to_string);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        if entry.text != text || entry.inline_tokens != inline_tokens {
+            entry.text = text;
+            entry.inline_tokens = inline_tokens;
             entry.version = entry.version.saturating_add(1);
         }
         entry.clone()
@@ -9396,6 +9436,7 @@ impl WorkbenchStore {
                 annotations: Vec::new(),
                 images: Vec::new(),
                 files: Vec::new(),
+                inline_tokens: Vec::new(),
                 version: 0,
             };
             self.hydrate_draft_from_db(key.as_deref(), Some(payload));

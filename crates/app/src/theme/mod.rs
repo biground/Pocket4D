@@ -2008,6 +2008,8 @@ pub struct ThemeTokens {
     pub brand_fg: Hsla,
     pub accent_soft: Hsla,
     pub accent_ink: Hsla,
+    /// Cached `palette.cat_agent` accent for in-place Skill tokens (`WO-173`).
+    pub skill_accent: Hsla,
 
     pub good: Hsla,
     pub good_ink: Hsla,
@@ -2088,6 +2090,33 @@ pub struct WishSlipColors {
     pub chip_bg: Hsla,
     pub chip_border: Hsla,
     pub chip_hover: Hsla,
+}
+
+/// Derived jade-cyan palette for in-place composer inline Skill capsules (`WO-173`).
+/// Anchored strictly to `palette.cat_agent` (Dark `#77CBB9` / Light `#186153`).
+#[derive(Debug, Clone, Copy)]
+pub struct InlineSkillTokenColors {
+    pub accent: Hsla,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub icon: Hsla,
+    pub slash: Hsla,
+    pub fg: Hsla,
+    pub bg_hover: Hsla,
+    pub border_hover: Hsla,
+    pub fg_hover: Hsla,
+    pub bg_selected: Hsla,
+    pub border_selected: Hsla,
+    pub icon_selected: Hsla,
+    pub slash_selected: Hsla,
+    pub fg_selected: Hsla,
+    pub bg_readonly: Hsla,
+    pub border_readonly: Hsla,
+    pub icon_readonly: Hsla,
+    pub fg_readonly: Hsla,
+    pub bg_disabled: Hsla,
+    pub border_disabled: Hsla,
+    pub fg_disabled: Hsla,
 }
 
 impl Global for GpuiTheme {}
@@ -2188,6 +2217,7 @@ impl GpuiTheme {
             brand_fg: Hsla::from(rgb(p.brand_fg)),
             accent_soft: Hsla::from(rgb(p.accent_soft)),
             accent_ink: Hsla::from(rgb(p.accent_ink)),
+            skill_accent: Hsla::from(rgb(p.cat_agent)),
             good: Hsla::from(rgb(p.good)),
             good_ink: Hsla::from(rgb(p.good_ink)),
             caution: Hsla::from(rgb(p.caution)),
@@ -2413,6 +2443,37 @@ impl GpuiTheme {
             chip_bg: b.opacity(if dark { 0.06 } else { 0.05 }),
             chip_border: b.opacity(0.14),
             chip_hover: b.opacity(if dark { 0.10 } else { 0.08 }),
+        }
+    }
+
+    /// Derived jade-cyan role colors for in-place composer inline Skill capsules and Wish Slip
+    /// Skill highlights (`WO-173`), anchored strictly to `palette.cat_agent`.
+    pub fn inline_skill_token_colors(&self) -> InlineSkillTokenColors {
+        let dark = self.mode == ThemeMode::Dark;
+        let accent = self.skill_accent;
+        let fg_selected = self.text;
+        InlineSkillTokenColors {
+            accent,
+            bg: accent.opacity(if dark { 0.14 } else { 0.10 }),
+            border: accent.opacity(if dark { 0.36 } else { 0.30 }),
+            icon: accent,
+            slash: accent.opacity(if dark { 0.62 } else { 0.58 }),
+            fg: accent,
+            bg_hover: accent.opacity(if dark { 0.22 } else { 0.16 }),
+            border_hover: accent.opacity(if dark { 0.62 } else { 0.55 }),
+            fg_hover: if dark { self.text } else { accent },
+            bg_selected: accent.opacity(if dark { 0.30 } else { 0.24 }),
+            border_selected: accent.opacity(0.92),
+            icon_selected: if dark { self.text } else { accent },
+            slash_selected: fg_selected.opacity(0.68),
+            fg_selected,
+            bg_readonly: accent.opacity(if dark { 0.09 } else { 0.07 }),
+            border_readonly: accent.opacity(if dark { 0.24 } else { 0.20 }),
+            icon_readonly: accent.opacity(0.68),
+            fg_readonly: self.text_muted,
+            bg_disabled: self.inset,
+            border_disabled: self.line,
+            fg_disabled: self.text_ghost,
         }
     }
 
@@ -6072,5 +6133,91 @@ mod tests {
         let conf_on = prefs.to_conf_string();
         assert!(conf_on.contains("desktop_notifications_enabled=true\n"));
         assert!(UiPreferences::from_conf_str(&conf_on).desktop_notifications_enabled);
+    }
+
+    #[test]
+    fn wo173_inline_skill_token_colors_dark_light_wcag_contrast() {
+        fn hsla_to_srgb_rgb(c: Hsla) -> (f64, f64, f64) {
+            let rgba: gpui::Rgba = c.into();
+            (f64::from(rgba.r), f64::from(rgba.g), f64::from(rgba.b))
+        }
+        fn composite_over(fg: Hsla, bg: Hsla) -> (f64, f64, f64) {
+            let a = f64::from(fg.a).clamp(0.0, 1.0);
+            let (fr, fg_c, fb) = hsla_to_srgb_rgb(fg);
+            let (br, bg_c, bb) = hsla_to_srgb_rgb(bg);
+            (
+                fr * a + br * (1.0 - a),
+                fg_c * a + bg_c * (1.0 - a),
+                fb * a + bb * (1.0 - a),
+            )
+        }
+        fn rel_lum((r, g, b): (f64, f64, f64)) -> f64 {
+            let lin = |ch: f64| {
+                if ch <= 0.03928 {
+                    ch / 12.92
+                } else {
+                    ((ch + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        fn contrast(fg: Hsla, surface: (f64, f64, f64)) -> f64 {
+            let l1 = rel_lum(hsla_to_srgb_rgb(fg));
+            let l2 = rel_lum(surface);
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        for (mode, expected_cat_agent) in [
+            (ThemeMode::Dark, 0x77CBB9_u32),
+            (ThemeMode::Light, 0x186153_u32),
+        ] {
+            let theme = GpuiTheme::new(mode, fonts.clone());
+            assert_eq!(theme.palette.cat_agent, expected_cat_agent);
+            let colors = theme.inline_skill_token_colors();
+            assert_eq!(colors.accent, Hsla::from(rgb(expected_cat_agent)));
+
+            let base_surface = if mode == ThemeMode::Dark {
+                theme.panel
+            } else {
+                theme.floating
+            };
+            let default_bg = composite_over(colors.bg, base_surface);
+            let hover_bg = composite_over(colors.bg_hover, base_surface);
+            let selected_bg = composite_over(colors.bg_selected, base_surface);
+
+            assert!(
+                contrast(colors.fg, default_bg) >= 4.5,
+                "{mode:?} default skill text must satisfy WCAG AA (>= 4.5:1)"
+            );
+            assert!(
+                contrast(colors.fg_hover, hover_bg) >= 4.5,
+                "{mode:?} hover skill text must satisfy WCAG AA (>= 4.5:1)"
+            );
+            assert!(
+                contrast(colors.fg_selected, selected_bg) >= 6.5,
+                "{mode:?} selected skill text must be high-contrast (>= 6.5:1)"
+            );
+            assert!(colors.border_selected.a >= 0.90);
+            assert!(colors.border_hover.a > colors.border.a);
+            assert!(colors.border_readonly.a < colors.border.a);
+        }
     }
 }

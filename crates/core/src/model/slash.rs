@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::composer::DraftInlineToken;
 use super::mention::fuzzy_match_score;
 use super::{HarnessKind, ThinkingLevel};
 
@@ -159,6 +160,450 @@ impl SlashSkillSource {
             Self::UserPi => "Pi Skill",
         }
     }
+
+    /// Stable machine code used in `InlineToken::id` (`skill:<code>:<name>`, `WO-173`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::UserAgents => "user_agents",
+            Self::UserGemini => "user_gemini",
+            Self::UserCodex => "user_codex",
+            Self::UserPi => "user_pi",
+        }
+    }
+
+    /// Parses a [`SlashSkillSource`] from its stable machine code (`WO-173`).
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace" => Some(Self::Workspace),
+            "user_agents" => Some(Self::UserAgents),
+            "user_gemini" => Some(Self::UserGemini),
+            "user_codex" => Some(Self::UserCodex),
+            "user_pi" => Some(Self::UserPi),
+            _ => None,
+        }
+    }
+}
+
+/// Namespace prefix for in-place composer Skill `InlineToken` IDs (`WO-173`).
+pub const INLINE_SKILL_TOKEN_ID_PREFIX: &str = "skill:";
+
+/// Formats a canonical `InlineToken::id` for an installed Skill (`skill:<source_code>:<name>`).
+pub fn inline_skill_token_id(source: SlashSkillSource, name: &str) -> String {
+    format!(
+        "{INLINE_SKILL_TOKEN_ID_PREFIX}{}:{}",
+        source.code(),
+        normalize_slash_command_name(name)
+    )
+}
+
+/// Parses an `InlineToken::id` carrying the `skill:` namespace prefix into `(source, skill_name)`.
+pub fn parse_inline_skill_token_id(id: &str) -> Option<(Option<SlashSkillSource>, &str)> {
+    let rest = id.strip_prefix(INLINE_SKILL_TOKEN_ID_PREFIX)?;
+    if let Some((src_code, name)) = rest.split_once(':')
+        && let Some(src) = SlashSkillSource::from_code(src_code)
+        && !name.is_empty()
+    {
+        return Some((Some(src), name));
+    }
+    (!rest.is_empty()).then_some((None, rest))
+}
+
+/// Trailing-space decision after replacing a `/query` trigger with an inline Skill token (`WO-173`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailingSpaceAction {
+    /// Reuse existing horizontal whitespace immediately after the token by advancing cursor.
+    AdvanceTo(usize),
+    /// Insert a single ASCII space `" "` immediately after the token.
+    InsertSpace,
+}
+
+/// Prevents double spaces when inserting an inline Skill token while keeping a trailing space
+/// ready for follow-up arguments (`WO-173`). Newlines are never consumed so cursor stays on line.
+pub fn decide_trailing_space_after_inline_token(
+    text: &str,
+    cursor_after_token: usize,
+) -> TrailingSpaceAction {
+    if let Some(ch) = text
+        .get(cursor_after_token..)
+        .and_then(|s| s.chars().next())
+        && (ch == ' ' || ch == '\t' || ch == '\u{3000}')
+    {
+        TrailingSpaceAction::AdvanceTo(cursor_after_token + ch.len_utf8())
+    } else {
+        TrailingSpaceAction::InsertSpace
+    }
+}
+
+/// Returns `true` when `trigger` overlaps any existing inline token byte range (`WO-173`),
+/// preventing `/` completion from re-opening when the caret moves onto an already confirmed token.
+pub fn slash_trigger_overlaps_token_ranges<R>(
+    trigger: &SlashTriggerMatch,
+    ranges: impl IntoIterator<Item = R>,
+) -> bool
+where
+    R: std::borrow::Borrow<std::ops::Range<usize>>,
+{
+    ranges.into_iter().any(|item| {
+        let r = item.borrow();
+        r.start < trigger.end_byte && trigger.start_byte < r.end
+    })
+}
+
+/// Expands all valid in-place `skill:` inline tokens in `text` into the target harness's native
+/// Skill trigger syntax while preserving natural word order and surrounding prose (`WO-173`):
+/// - `HarnessKind::Codex` -> `$<name>`
+/// - `HarnessKind::Pi` -> `/skill:<name>`
+/// - `HarnessKind::Agy` -> `/<name>`
+///
+/// Out-of-bounds, overlapping, or text-mismatched tokens degrade safely and are ignored.
+pub fn expand_inline_skill_tokens_for_harness(
+    text: &str,
+    tokens: &[DraftInlineToken],
+    harness: HarnessKind,
+) -> String {
+    if tokens.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let mut valid: Vec<&DraftInlineToken> = tokens
+        .iter()
+        .filter(|t| {
+            t.id.starts_with(INLINE_SKILL_TOKEN_ID_PREFIX)
+                && t.start < t.end
+                && t.end <= text.len()
+                && text.is_char_boundary(t.start)
+                && text.is_char_boundary(t.end)
+                && &text[t.start..t.end] == t.text.as_str()
+        })
+        .collect();
+    if valid.is_empty() {
+        return text.to_string();
+    }
+    valid.sort_by_key(|t| (t.start, t.end));
+
+    let mut out = String::with_capacity(text.len() + valid.len() * 7);
+    let mut cursor = 0usize;
+    for tok in valid {
+        if tok.start < cursor {
+            continue;
+        }
+        let name = normalize_slash_command_name(&tok.text);
+        if name.is_empty() {
+            continue;
+        }
+        out.push_str(&text[cursor..tok.start]);
+        match harness {
+            HarnessKind::Codex => {
+                out.push('$');
+                out.push_str(&name);
+            }
+            HarnessKind::Pi => {
+                out.push_str("/skill:");
+                out.push_str(&name);
+            }
+            HarnessKind::Agy => {
+                out.push('/');
+                out.push_str(&name);
+            }
+        }
+        cursor = tok.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn is_skill_word_terminator(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '/' | '\\'
+                | '`'
+                | '\''
+                | '"'
+                | ','
+                | ';'
+                | '!'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '$'
+                | '，'
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+}
+
+fn is_trailing_sentence_punct(ch: char) -> bool {
+    matches!(ch, '.' | ':' | ',' | ';' | '!' | '?')
+}
+
+fn is_valid_codex_skill_name(name: &str, known_lower: &BTreeSet<String>) -> bool {
+    if !is_valid_skill_name(name) {
+        return false;
+    }
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if known_lower.contains(&lower) {
+        return true;
+    }
+    // Exclude ALL_CAPS environment variables (`$PATH`, `$HOME`, `$P4D_CLI_PATH`) unless installed.
+    name.chars().any(|c| c.is_ascii_lowercase())
+}
+
+fn scan_plain_segment_for_skills(
+    raw: &str,
+    seg_start: usize,
+    seg_end: usize,
+    known_lower: &BTreeSet<String>,
+    out: &mut Vec<std::ops::Range<usize>>,
+) {
+    let segment = &raw[seg_start..seg_end];
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let mut prev_is_boundary = seg_start == 0
+        || raw[..seg_start]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+
+    while i < segment.len() {
+        let ch = segment[i..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+
+        if ch == '`' {
+            // Inline code span: count opening backticks and skip to matching closing run if present.
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let after_open = i + ticks;
+            let mut scan = after_open;
+            let mut closed_at = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let mut run = 0usize;
+                    while scan + run < bytes.len() && bytes[scan + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == ticks {
+                        closed_at = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end_ix) = closed_at {
+                i = end_ix;
+            } else {
+                i = after_open;
+            }
+            prev_is_boundary = false;
+            continue;
+        }
+
+        if prev_is_boundary && (ch == '/' || ch == '$') {
+            if ch == '/' && segment[i..].starts_with("/skill:") {
+                let name_start = i + "/skill:".len();
+                let mut end = name_start;
+                while end < segment.len() {
+                    let c = segment[end..].chars().next().expect("valid char");
+                    if is_skill_word_terminator(c) {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                let next_char = segment[end..].chars().next();
+                let is_path_continuation = matches!(next_char, Some('/' | '\\'));
+                let mut trimmed_end = end;
+                while trimmed_end > name_start {
+                    let last = segment[name_start..trimmed_end]
+                        .chars()
+                        .next_back()
+                        .expect("non-empty");
+                    if is_trailing_sentence_punct(last) {
+                        trimmed_end -= last.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let name = &segment[name_start..trimmed_end];
+                if !is_path_continuation && is_valid_skill_name(name) {
+                    out.push((seg_start + i)..(seg_start + trimmed_end));
+                    i = trimmed_end;
+                    prev_is_boundary = false;
+                    continue;
+                }
+            } else if ch == '/' && !segment[i..].starts_with("//") {
+                let name_start = i + 1;
+                let mut end = name_start;
+                while end < segment.len() {
+                    let c = segment[end..].chars().next().expect("valid char");
+                    if is_skill_word_terminator(c) {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                let next_char = segment[end..].chars().next();
+                let is_path_continuation = matches!(next_char, Some('/' | '\\'));
+                let mut trimmed_end = end;
+                while trimmed_end > name_start {
+                    let last = segment[name_start..trimmed_end]
+                        .chars()
+                        .next_back()
+                        .expect("non-empty");
+                    if is_trailing_sentence_punct(last) {
+                        trimmed_end -= last.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let name = &segment[name_start..trimmed_end];
+                if !is_path_continuation
+                    && is_valid_skill_name(name)
+                    && known_lower.contains(&name.to_ascii_lowercase())
+                {
+                    out.push((seg_start + i)..(seg_start + trimmed_end));
+                    i = trimmed_end;
+                    prev_is_boundary = false;
+                    continue;
+                }
+            } else if ch == '$' && !segment[i..].starts_with("$$") {
+                let name_start = i + 1;
+                let mut end = name_start;
+                while end < segment.len() {
+                    let c = segment[end..].chars().next().expect("valid char");
+                    if is_skill_word_terminator(c) {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                let next_char = segment[end..].chars().next();
+                let is_inline_math = next_char == Some('$');
+                let mut trimmed_end = end;
+                while trimmed_end > name_start {
+                    let last = segment[name_start..trimmed_end]
+                        .chars()
+                        .next_back()
+                        .expect("non-empty");
+                    if is_trailing_sentence_punct(last) {
+                        trimmed_end -= last.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let name = &segment[name_start..trimmed_end];
+                if !is_inline_math && is_valid_codex_skill_name(name, known_lower) {
+                    out.push((seg_start + i)..(seg_start + trimmed_end));
+                    i = trimmed_end;
+                    prev_is_boundary = false;
+                    continue;
+                }
+            }
+        }
+
+        prev_is_boundary = ch.is_whitespace();
+        i += ch_len;
+    }
+}
+
+/// Scans a sent user message for in-place Skill invocation tokens outside fenced code blocks and
+/// inline code spans so Wish Slip bubbles can render subtle jade-cyan inline highlights (`WO-173`):
+/// - `/skill:<name>` (Pi native trigger)
+/// - `$<name>` (Codex native trigger, excluding numbers/math/ALL_CAPS env vars)
+/// - `/<name>` matching `known_skill_names` (Agy native trigger, excluding filesystem paths)
+pub fn find_user_message_skill_highlight_ranges(
+    raw: &str,
+    known_skill_names: &BTreeSet<String>,
+) -> Vec<std::ops::Range<usize>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let known_lower: BTreeSet<String> = known_skill_names
+        .iter()
+        .map(|s| normalize_slash_command_name(s).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut plain_start: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for line in raw.split_inclusive('\n') {
+        let line_no_nl = line.trim_end_matches(['\r', '\n']);
+        let leading_spaces = line_no_nl.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = if leading_spaces <= 3 {
+            &line_no_nl[leading_spaces..]
+        } else {
+            line_no_nl
+        };
+
+        if let Some((fence_byte, fence_len)) = fence {
+            let run = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+            if leading_spaces <= 3
+                && run >= fence_len
+                && trimmed[run..].bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                fence = None;
+            }
+        } else if leading_spaces <= 3
+            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+        {
+            if let Some(start) = plain_start.take() {
+                scan_plain_segment_for_skills(raw, start, offset, &known_lower, &mut out);
+            }
+            let fence_byte = trimmed.as_bytes()[0];
+            let fence_len = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+            fence = Some((fence_byte, fence_len));
+        } else if plain_start.is_none() {
+            plain_start = Some(offset);
+        }
+
+        offset += line.len();
+    }
+
+    if let Some(start) = plain_start {
+        scan_plain_segment_for_skills(raw, start, raw.len(), &known_lower, &mut out);
+    }
+    out
 }
 
 /// One installed `SKILL.md` discovered from workspace or user skill directories (`WO-009`).
@@ -1564,6 +2009,161 @@ mod tests {
         assert_eq!(
             format_skill_invocation_text(HarnessKind::Agy, "workorder", "查看看板"),
             "/workorder 查看看板"
+        );
+    }
+
+    #[test]
+    fn wo173_expand_inline_skill_tokens_for_codex_pi_agy_single_and_multiple() {
+        // 1. Single leading skill expands byte-identically to legacy `format_skill_invocation_text`.
+        let leading = "/workorder 查看看板";
+        let lead_tok = DraftInlineToken {
+            start: 0,
+            end: "/workorder".len(),
+            id: inline_skill_token_id(SlashSkillSource::Workspace, "workorder"),
+            text: "/workorder".into(),
+            label: "/workorder".into(),
+        };
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(leading, &[lead_tok.clone()], HarnessKind::Codex),
+            format_skill_invocation_text(HarnessKind::Codex, "workorder", "查看看板")
+        );
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(leading, &[lead_tok.clone()], HarnessKind::Pi),
+            format_skill_invocation_text(HarnessKind::Pi, "workorder", "查看看板")
+        );
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(leading, &[lead_tok], HarnessKind::Agy),
+            format_skill_invocation_text(HarnessKind::Agy, "workorder", "查看看板")
+        );
+
+        // 2. Multiple mid-sentence skills preserve natural prose order across all 3 harnesses.
+        let text = "先用 /systematic-debugging 定位，再用 /test-driven-development 补测试";
+        let s1 = text.find("/systematic-debugging").unwrap();
+        let s2 = text.find("/test-driven-development").unwrap();
+        let tokens = vec![
+            DraftInlineToken {
+                start: s2,
+                end: s2 + "/test-driven-development".len(),
+                id: inline_skill_token_id(SlashSkillSource::UserAgents, "test-driven-development"),
+                text: "/test-driven-development".into(),
+                label: "/test-driven-development".into(),
+            },
+            DraftInlineToken {
+                start: s1,
+                end: s1 + "/systematic-debugging".len(),
+                id: inline_skill_token_id(SlashSkillSource::Workspace, "systematic-debugging"),
+                text: "/systematic-debugging".into(),
+                label: "/systematic-debugging".into(),
+            },
+        ];
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(text, &tokens, HarnessKind::Codex),
+            "先用 $systematic-debugging 定位，再用 $test-driven-development 补测试"
+        );
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(text, &tokens, HarnessKind::Pi),
+            "先用 /skill:systematic-debugging 定位，再用 /skill:test-driven-development 补测试"
+        );
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(text, &tokens, HarnessKind::Agy),
+            "先用 /systematic-debugging 定位，再用 /test-driven-development 补测试"
+        );
+
+        // 3. Out-of-bounds, mismatched, or non-skill tokens degrade safely without panic.
+        let broken = vec![
+            DraftInlineToken {
+                start: 999,
+                end: 1005,
+                id: inline_skill_token_id(SlashSkillSource::Workspace, "ghost"),
+                text: "/ghost".into(),
+                label: "/ghost".into(),
+            },
+            DraftInlineToken {
+                start: s1,
+                end: s1 + "/systematic-debugging".len(),
+                id: "file:src/main.rs".into(),
+                text: "/systematic-debugging".into(),
+                label: "/systematic-debugging".into(),
+            },
+            DraftInlineToken {
+                start: s1,
+                end: s1 + 3,
+                id: inline_skill_token_id(SlashSkillSource::Workspace, "wrong"),
+                text: "/wrong".into(),
+                label: "/wrong".into(),
+            },
+        ];
+        assert_eq!(
+            expand_inline_skill_tokens_for_harness(text, &broken, HarnessKind::Codex),
+            text
+        );
+    }
+
+    #[test]
+    fn wo173_trailing_space_and_slash_trigger_token_overlap_guards() {
+        // Trailing space anti-double-space rules.
+        assert_eq!(
+            decide_trailing_space_after_inline_token("/workorder", "/workorder".len()),
+            TrailingSpaceAction::InsertSpace
+        );
+        assert_eq!(
+            decide_trailing_space_after_inline_token("/workorder next", "/workorder".len()),
+            TrailingSpaceAction::AdvanceTo("/workorder ".len())
+        );
+        assert_eq!(
+            decide_trailing_space_after_inline_token("/workorder\nnext", "/workorder".len()),
+            TrailingSpaceAction::InsertSpace
+        );
+
+        // Cursor returning to right edge of confirmed token must be suppressed as overlapping.
+        let text = "/workorder 查看";
+        let tr = detect_slash_trigger(text, "/workorder".len()).expect("detects /workorder");
+        let existing_token_range = 0.."/workorder".len();
+        assert!(slash_trigger_overlaps_token_ranges(&tr, [&existing_token_range]));
+
+        // A brand-new `/tdd` typed after a space does NOT overlap the earlier token.
+        let text2 = "/workorder /tdd";
+        let tr2 = detect_slash_trigger(text2, text2.len()).expect("detects /tdd");
+        assert!(!slash_trigger_overlaps_token_ranges(&tr2, [&existing_token_range]));
+
+        // Source code round-trip & token id parse.
+        for src in [
+            SlashSkillSource::Workspace,
+            SlashSkillSource::UserAgents,
+            SlashSkillSource::UserGemini,
+            SlashSkillSource::UserCodex,
+            SlashSkillSource::UserPi,
+        ] {
+            let id = inline_skill_token_id(src, "workorder");
+            assert_eq!(parse_inline_skill_token_id(&id), Some((Some(src), "workorder")));
+            assert_eq!(SlashSkillSource::from_code(src.code()), Some(src));
+        }
+    }
+
+    #[test]
+    fn wo173_user_message_skill_highlight_ranges_respects_code_and_env_guards() {
+        let mut known = BTreeSet::new();
+        known.insert("workorder".to_string());
+        known.insert("systematic-debugging".to_string());
+
+        let msg = concat!(
+            "先用 $workorder 和 /skill:systematic-debugging，再跑 /workorder。\n",
+            "行内代码 `$workorder` `/skill:workorder` `/workorder` 与 $PATH $100 $x$ /workorder/sub 不高亮\n",
+            "```bash\n",
+            "$workorder /skill:systematic-debugging /workorder\n",
+            "```\n",
+            "结尾 /skill:grill-me"
+        );
+        let ranges = find_user_message_skill_highlight_ranges(msg, &known);
+        let matched: Vec<&str> = ranges.iter().map(|r| &msg[r.clone()]).collect();
+        assert_eq!(
+            matched,
+            vec![
+                "$workorder",
+                "/skill:systematic-debugging",
+                "/workorder",
+                "/skill:grill-me",
+            ]
         );
     }
 }

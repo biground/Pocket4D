@@ -3337,7 +3337,9 @@ pub fn render_composer_card(
                                 .max_h(px(textarea_frame_height(geom.max_height(), scale)))
                                 .overflow_hidden()
                                 .mb(px(COMPOSER_TOOLBAR_GAP))
-                                .child(
+                                .child({
+                                    let click_shell = paste_shell.clone();
+                                    let hover_shell = paste_shell.clone();
                                     Textarea::new(props.textarea)
                                         .appearance(false)
                                         .bordered(false)
@@ -3345,6 +3347,19 @@ pub fn render_composer_card(
                                         .line_height(px(geom.line_h))
                                         .text_color(theme.text)
                                         .bg(gpui::transparent_black())
+                                        .token(|token_ctx, _window, cx| {
+                                            slash::render_inline_skill_token(token_ctx, cx)
+                                        })
+                                        .on_token_click(move |ev, window, cx| {
+                                            let _ = click_shell.update(cx, |this, cx| {
+                                                this.on_inline_skill_token_click(ev, window, cx);
+                                            });
+                                        })
+                                        .on_token_hover(move |ev, _window, cx| {
+                                            let _ = hover_shell.update(cx, |this, cx| {
+                                                this.on_inline_skill_token_hover(ev, cx);
+                                            });
+                                        })
                                         .on_paste(move |clipboard, _window, cx| {
                                             paste_shell
                                                 .update(cx, |this, cx| {
@@ -3353,8 +3368,8 @@ pub fn render_composer_card(
                                                     )
                                                 })
                                                 .unwrap_or(false)
-                                        }),
-                                )
+                                        })
+                                })
                                 .when_some(ghost, |container, suggestion| {
                                     container.child(render_prediction_ghost(
                                         props.textarea.clone(),
