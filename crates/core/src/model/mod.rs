@@ -702,6 +702,347 @@ pub fn clean_markdown_preview(raw: &str, max_chars: usize) -> String {
     truncated
 }
 
+fn truncate_preview_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    while truncated.chars().last().is_some_and(char::is_whitespace) {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
+fn is_valid_prompt_skill_ident(name: &str) -> bool {
+    if name.len() < 2 {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return false;
+    }
+    // Exclude ALL_CAPS environment variables like `$PATH` or `$HOME`.
+    let has_lower = name.chars().any(|c| c.is_ascii_lowercase());
+    has_lower
+}
+
+/// Extracts canonical `/<skill>` tokens and returns `(skills, has_non_skill_prose)` from plain
+/// user prompt body text (`WO-174`). Pure in-memory scan with zero disk IO.
+fn analyze_prompt_body_skills(body: &str) -> (Vec<String>, bool) {
+    if body.trim().is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut skills: Vec<String> = Vec::new();
+    let mut has_prose = false;
+
+    for raw_token in body.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '，' | '.' | '。' | ';' | '；' | '!' | '！' | '?' | '？' | '(' | ')' | '（' | '）'
+            )
+        });
+        if token.is_empty() {
+            continue;
+        }
+        let skill_name = if let Some(rest) = token.strip_prefix("/skill:") {
+            is_valid_prompt_skill_ident(rest).then_some(rest)
+        } else if let Some(rest) = token.strip_prefix('$') {
+            is_valid_prompt_skill_ident(rest).then_some(rest)
+        } else if let Some(rest) = token.strip_prefix('/') {
+            // Standalone `/skill-name` (must not contain another `/` or `.`, excluding paths).
+            (!rest.contains('/') && !rest.contains('.') && is_valid_prompt_skill_ident(rest))
+                .then_some(rest)
+        } else {
+            None
+        };
+
+        if let Some(name) = skill_name {
+            let formatted = format!("/{name}");
+            if !skills.iter().any(|existing| existing.eq_ignore_ascii_case(&formatted)) {
+                skills.push(formatted);
+            }
+        } else {
+            has_prose = true;
+        }
+    }
+
+    (skills, has_prose)
+}
+
+fn unescape_basic_xml_entities(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tag_content<'a>(src: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = src.find(open)? + open.len();
+    let end = src[start..].find(close)? + start;
+    Some(src[start..end].trim())
+}
+
+fn strip_legacy_xml_annotations_for_summary(raw: &str) -> (String, Vec<(String, String)>) {
+    if !raw.contains("<user_annotations>") && !raw.contains("<referenced_excerpts>") {
+        return (raw.to_string(), Vec::new());
+    }
+    let mut remaining = raw.to_string();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+
+    if let Some(open_pos) = remaining.find("<referenced_excerpts>")
+        && let Some(rel_close) = remaining[open_pos..].find("</referenced_excerpts>")
+    {
+        let close_end = open_pos + rel_close + "</referenced_excerpts>".len();
+        let block = &remaining[open_pos + "<referenced_excerpts>".len()..open_pos + rel_close];
+        let mut cursor = 0usize;
+        while let Some(ex_rel) = block[cursor..].find("<excerpt") {
+            let ex_start = cursor + ex_rel;
+            let Some(gt_rel) = block[ex_start..].find('>') else {
+                break;
+            };
+            let body_start = ex_start + gt_rel + 1;
+            let Some(end_rel) = block[body_start..].find("</excerpt>") else {
+                break;
+            };
+            let quote = unescape_basic_xml_entities(block[body_start..body_start + end_rel].trim());
+            if !quote.is_empty() {
+                pairs.push((quote, String::new()));
+            }
+            cursor = body_start + end_rel + "</excerpt>".len();
+        }
+        let before_raw = remaining[..open_pos].trim_end();
+        let before = before_raw
+            .rsplit_once('\n')
+            .filter(|(_, last)| last.trim_start().starts_with("[Referenced Excerpts"))
+            .map(|(head, _)| head.trim_end())
+            .unwrap_or_else(|| {
+                if before_raw.trim_start().starts_with("[Referenced Excerpts") {
+                    ""
+                } else {
+                    before_raw
+                }
+            });
+        let after = remaining[close_end..].trim_start();
+        remaining = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before.to_string(),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+    }
+
+    if let Some(open_pos) = remaining.find("<user_annotations>")
+        && let Some(rel_close) = remaining[open_pos..].find("</user_annotations>")
+    {
+        let close_end = open_pos + rel_close + "</user_annotations>".len();
+        let block = &remaining[open_pos + "<user_annotations>".len()..open_pos + rel_close];
+        let mut cursor = 0usize;
+        while let Some(ann_rel) = block[cursor..].find("<annotation") {
+            let ann_start = cursor + ann_rel;
+            let Some(gt_rel) = block[ann_start..].find('>') else {
+                break;
+            };
+            let body_start = ann_start + gt_rel + 1;
+            let Some(end_rel) = block[body_start..].find("</annotation>") else {
+                break;
+            };
+            let ann_body = &block[body_start..body_start + end_rel];
+            let quote = extract_xml_tag_content(ann_body, "<quoted_excerpt>", "</quoted_excerpt>")
+                .map(unescape_basic_xml_entities)
+                .unwrap_or_default();
+            let note = extract_xml_tag_content(ann_body, "<annotation_note>", "</annotation_note>")
+                .map(unescape_basic_xml_entities)
+                .unwrap_or_default();
+            if !quote.is_empty() || !note.is_empty() {
+                pairs.push((quote, note));
+            }
+            cursor = body_start + end_rel + "</annotation>".len();
+        }
+        let before_raw = remaining[..open_pos].trim_end();
+        let before = before_raw
+            .rsplit_once('\n')
+            .filter(|(_, last)| last.trim_start().starts_with("[User Annotations"))
+            .map(|(head, _)| head.trim_end())
+            .unwrap_or_else(|| {
+                if before_raw.trim_start().starts_with("[User Annotations") {
+                    ""
+                } else {
+                    before_raw
+                }
+            });
+        let after = remaining[close_end..].trim_start();
+        remaining = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before.to_string(),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+    }
+
+    (remaining, pairs)
+}
+
+/// Builds a rich, never-empty summary for one user prompt following the strict priority order
+/// (`WO-174`):
+/// 1. Prose body (`正文`)
+/// 2. Skill invocation (`Skill`, e.g. `/workorder`, `/grill-me`)
+/// 3. Inline annotation quote / note (`批注引文`) or quoted thread reference
+/// 4. Screenshot / file attachment filename(s) (`截图/附件文件名`)
+/// 5. Defensive turn label (`第 #N 轮提问`, NEVER `（无文本提问）`).
+pub fn summarize_user_prompt_for_anchor(
+    content: &str,
+    references: &[ThreadReference],
+    annotations: &[DraftAnnotation],
+    images: &[ImageAttachment],
+    turn_index: usize,
+    max_chars: usize,
+) -> String {
+    let (clean_xml_body, legacy_ann_pairs) = if annotations.is_empty() {
+        strip_legacy_xml_annotations_for_summary(content)
+    } else {
+        (content.to_string(), Vec::new())
+    };
+    let (body_without_files, trailing_files) = {
+        let (b, files) = split_trailing_file_paths(&clean_xml_body);
+        // Guard against single-segment `/skill-name` or `/skill:name` invocations being mistaken
+        // for a Unix root file path when there is no preceding prose paragraph (`WO-174`).
+        if b.is_empty() && !files.is_empty() {
+            let (maybe_skills, maybe_prose) = analyze_prompt_body_skills(&clean_xml_body);
+            if !maybe_prose && !maybe_skills.is_empty() {
+                (clean_xml_body.as_str(), Vec::new())
+            } else {
+                (b, files)
+            }
+        } else {
+            (b, files)
+        }
+    };
+
+    // 1. Prose body & 2. Skill fallback
+    let (skills, has_prose) = analyze_prompt_body_skills(body_without_files);
+    if has_prose {
+        let cleaned = clean_markdown_preview(body_without_files, max_chars);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if !skills.is_empty() {
+        return truncate_preview_chars(&skills.join(" "), max_chars);
+    }
+
+    // 3. Annotations (prefer noted annotations first, then pure quotes, then legacy XML pairs)
+    let mut effective_anns: Vec<(String, String)> = Vec::new();
+    for ann in annotations.iter().filter(|a| !a.is_quote_only()) {
+        effective_anns.push((ann.quote.clone(), ann.note.clone()));
+    }
+    for ann in annotations.iter().filter(|a| a.is_quote_only()) {
+        effective_anns.push((ann.quote.clone(), ann.note.clone()));
+    }
+    if effective_anns.is_empty() {
+        effective_anns = legacy_ann_pairs;
+    }
+    if let Some((raw_quote, raw_note)) = effective_anns.first() {
+        let quote = clean_markdown_preview(raw_quote, 42);
+        let note = clean_markdown_preview(raw_note, 64);
+        let suffix = if effective_anns.len() > 1 {
+            format!(" (+{})", effective_anns.len() - 1)
+        } else {
+            String::new()
+        };
+        let summary = match (!quote.is_empty(), !note.is_empty()) {
+            (true, true) => format!("「{quote}」→ {note}{suffix}"),
+            (true, false) => format!("❝ {quote}{suffix}"),
+            (false, true) => format!("批注：{note}{suffix}"),
+            (false, false) => String::new(),
+        };
+        if !summary.is_empty() {
+            return truncate_preview_chars(&summary, max_chars);
+        }
+    }
+    if !references.is_empty() {
+        let ref_names: Vec<String> = references
+            .iter()
+            .take(2)
+            .map(|r| {
+                let t = r.title.trim();
+                if t.is_empty() {
+                    r.thread_id.clone()
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect();
+        let more = if references.len() > 2 {
+            format!(" 等 {} 条", references.len())
+        } else {
+            String::new()
+        };
+        return truncate_preview_chars(
+            &format!("引用：{}{more}", ref_names.join("、")),
+            max_chars,
+        );
+    }
+
+    // 4. Screenshot / file attachment filename(s)
+    let img_names: Vec<String> = images.iter().map(ImageAttachment::display_name).collect();
+    let file_names: Vec<String> = trailing_files
+        .iter()
+        .map(FilePathAttachment::display_name)
+        .collect();
+    if !img_names.is_empty() || !file_names.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if !img_names.is_empty() {
+            let preview_names = img_names
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            if img_names.len() == 1 {
+                parts.push(format!("截图：{preview_names}"));
+            } else {
+                let extra = if img_names.len() > 3 { "…" } else { "" };
+                parts.push(format!("截图 ({})：{preview_names}{extra}", img_names.len()));
+            }
+        }
+        if !file_names.is_empty() {
+            let preview_names = file_names
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            if file_names.len() == 1 {
+                parts.push(format!("附件：{preview_names}"));
+            } else {
+                let extra = if file_names.len() > 3 { "…" } else { "" };
+                parts.push(format!("附件 ({})：{preview_names}{extra}", file_names.len()));
+            }
+        }
+        return truncate_preview_chars(&parts.join(" · "), max_chars);
+    }
+
+    // 5. Ultimate non-empty turn label (never emits `（无文本提问）`)
+    let display_turn = turn_index.max(1);
+    format!("第 #{display_turn} 轮提问")
+}
+
 /// Projects chronologically ordered `(item_seq, &TranscriptItem)` rows into real user-prompt
 /// navigation anchors, filtering out `thread watch` wake messages and attaching the last non-empty
 /// assistant reply preview before the next real user turn (`WO-028`).
@@ -726,18 +1067,22 @@ pub(crate) fn append_prompt_anchor_item(
             id,
             content,
             timestamp,
+            references,
+            annotations,
             images,
-            ..
         } => {
             if is_watch_wake_prompt_text(content) {
                 return;
             }
-            let mut prompt_preview =
-                clean_markdown_preview(content, DEFAULT_PROMPT_PREVIEW_MAX_CHARS);
-            if prompt_preview.is_empty() && !images.is_empty() {
-                prompt_preview = format!("[图片消息 ×{}]", images.len());
-            }
             let turn_index = anchors.len() + 1;
+            let prompt_preview = summarize_user_prompt_for_anchor(
+                content,
+                references,
+                annotations,
+                images,
+                turn_index,
+                DEFAULT_PROMPT_PREVIEW_MAX_CHARS,
+            );
             anchors.push(ThreadPromptAnchor {
                 item_seq,
                 item_id: id.clone(),
