@@ -266,6 +266,10 @@ const LAZY_PLACEHOLDER_PREFIX: &str = "__wb_lazy__:";
 const EMPTY_PLACEHOLDER_PREFIX: &str = "__wb_empty__:";
 const MAX_SNIPPET_READ_BYTES: usize = 6 * 1024;
 const MAX_SVG_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const LIBRARY_THUMB_MAX_EDGE: u32 = 480;
+const MAX_PREVIEW_DECODE_PIXELS: u64 = 64_000_000;
+const MEDIA_THUMB_STAGE_PADDING_PX: f32 = 6.0;
+const MEDIA_PLACEHOLDER_STAGE_MAX_H: f32 = 64.0;
 const MAX_CONCURRENT_HTML_CAPTURES: usize = 2;
 const HTML_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -439,6 +443,10 @@ impl AssetKind {
 /// Embedded SVG icon used for the Library "jump to source thread & latest reply" action (`WO-030`).
 /// Guaranteed to exist in `crates/app/src/main.rs`'s `WorkbenchIcons` allowlist.
 pub const LIBRARY_JUMP_TO_SOURCE_ICON: IconName = IconName::MessageSquare;
+
+/// Embedded SVG icon used for the Library "built-in lightbox preview" action (`WO-171`).
+/// Guaranteed to exist in `crates/app/src/main.rs`'s `WorkbenchIcons` allowlist.
+pub const LIBRARY_LIGHTBOX_PREVIEW_ICON: IconName = IconName::Maximize2;
 
 /// Provenance anchor pointing to the latest conversation thread and reply/item
 /// that generated, modified, or referenced a Library asset (`WO-030`).
@@ -2394,10 +2402,96 @@ pub fn collect_session_assets(
 #[derive(Clone)]
 pub struct CachedThumbEntry {
     pub image: Option<Arc<Image>>,
+    pub natural_width: Option<u32>,
+    pub natural_height: Option<u32>,
     pub html_skeleton: Option<HtmlSkeletonPreview>,
     pub cache_hit: bool,
     pub failed: bool,
     pub owns_gpu_asset: bool,
+}
+
+/// Decoded thumbnail payload returned by [`load_preview_image_blocking`] (`WO-171`).
+/// Preserves the original (post-EXIF-orientation) pixel dimensions even when oversized raster
+/// images are downscaled to `<= LIBRARY_THUMB_MAX_EDGE` px on a background thread.
+#[derive(Clone, Debug)]
+struct LoadedPreviewImage {
+    image: Arc<Image>,
+    natural_width: Option<u32>,
+    natural_height: Option<u32>,
+}
+
+/// Computes the CSS `object-fit: scale-down` logical display size `(width, height)` for an image
+/// with natural pixel dimensions `(natural_w, natural_h)` inside a thumbnail stage `(stage_w, stage_h)`
+/// (`WO-171`).
+///
+/// - Small images (`natural_w <= stage_w` and `natural_h <= stage_h`) stay at their exact natural
+///   logical size and are never upscaled or blurred.
+/// - Larger landscape/portrait/square images scale down proportionally so the full image fits
+///   inside the stage without clipping.
+pub fn compute_media_thumb_scale_down_size(
+    natural_w: u32,
+    natural_h: u32,
+    stage_w: f32,
+    stage_h: f32,
+) -> Option<(f32, f32)> {
+    if natural_w == 0
+        || natural_h == 0
+        || !stage_w.is_finite()
+        || !stage_h.is_finite()
+        || stage_w <= 0.0
+        || stage_h <= 0.0
+    {
+        return None;
+    }
+    let nw = natural_w as f32;
+    let nh = natural_h as f32;
+    let scale = (stage_w / nw).min(stage_h / nh).min(1.0);
+    let display_w = (nw * scale).min(stage_w).max(1.0);
+    let display_h = (nh * scale).min(stage_h).max(1.0);
+    Some((display_w, display_h))
+}
+
+/// Computes thumbnail stage height for a media grid card (`WO-171`).
+/// Keeps full `thumb_h` while an image is displayed or loading (zero layout jitter), and uses
+/// a restrained compact height for non-image or unpreviewable placeholder states.
+fn media_card_stage_height(thumb_h: f32, has_loaded_image: bool, is_loading: bool) -> f32 {
+    if has_loaded_image || is_loading {
+        thumb_h
+    } else {
+        thumb_h.min(MEDIA_PLACEHOLDER_STAGE_MAX_H)
+    }
+}
+
+/// Returns the optional lightweight corner badge for a media thumbnail card (`WO-171`).
+/// Suppresses redundant `PNG`/`JPG`/`WEBP`/`GIF`/`SVG` badges on regular image files while
+/// keeping compact format tags for video, audio, or extensionless assets.
+pub fn media_thumbnail_corner_badge(asset: &SessionAsset) -> Option<String> {
+    let ext = asset
+        .resolved_path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .or_else(|| {
+            Path::new(&asset.display_path)
+                .extension()
+                .and_then(|e| e.to_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+
+    match asset.kind {
+        AssetKind::Video => Some(ext.unwrap_or_else(|| "VIDEO".to_string())),
+        AssetKind::Audio => Some(ext.unwrap_or_else(|| "AUDIO".to_string())),
+        AssetKind::Image => match ext {
+            Some(_) => None,
+            None => Some("IMG".to_string()),
+        },
+        _ => match ext {
+            Some(_) => None,
+            None => Some("FILE".to_string()),
+        },
+    }
 }
 
 /// Pure in-memory session progress fingerprint used to revalidate missing media files whenever
@@ -2452,7 +2546,7 @@ fn build_library_media_probe_epoch(
 }
 
 enum ThumbLoadOutcome {
-    Present(Option<Arc<Image>>),
+    Present(Option<LoadedPreviewImage>),
     Missing,
     Indeterminate,
 }
@@ -2843,7 +2937,7 @@ impl LibraryPanelState {
                                 clear_revealed_key = Some(key_cb.clone());
                             }
                         }
-                        ThumbLoadOutcome::Present(image) => {
+                        ThumbLoadOutcome::Present(loaded) => {
                             this.checked_media_keys.insert(key_cb.clone());
                             this.missing_media_keys.remove(&key_cb);
                             if let Some(prev) = this.thumb_cache.remove(&key_cb)
@@ -2852,11 +2946,21 @@ impl LibraryPanelState {
                             {
                                 old_img.remove_asset(cx);
                             }
+                            let (image, natural_width, natural_height) = match loaded {
+                                Some(loaded) => (
+                                    Some(loaded.image),
+                                    loaded.natural_width,
+                                    loaded.natural_height,
+                                ),
+                                None => (None, None, None),
+                            };
                             let failed = image.is_none();
                             this.thumb_cache.insert(
                                 key_cb,
                                 CachedThumbEntry {
                                     image,
+                                    natural_width,
+                                    natural_height,
                                     html_skeleton: None,
                                     cache_hit: false,
                                     failed,
@@ -2876,6 +2980,8 @@ impl LibraryPanelState {
                                 key_cb,
                                 CachedThumbEntry {
                                     image: None,
+                                    natural_width: None,
+                                    natural_height: None,
                                     html_skeleton: None,
                                     cache_hit: false,
                                     failed: true,
@@ -2946,6 +3052,8 @@ impl LibraryPanelState {
                     key_cb,
                     CachedThumbEntry {
                         image,
+                        natural_width: None,
+                        natural_height: None,
                         html_skeleton: skeleton,
                         cache_hit,
                         failed,
@@ -2960,7 +3068,235 @@ impl LibraryPanelState {
     }
 }
 
-fn load_preview_image_blocking(path: &Path) -> Option<Arc<Image>> {
+fn oriented_dimensions(
+    width: u32,
+    height: u32,
+    orientation: image::metadata::Orientation,
+) -> (u32, u32) {
+    match orientation {
+        image::metadata::Orientation::Rotate90
+        | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH
+        | image::metadata::Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
+}
+
+fn gpui_format_from_raster(fmt: image::ImageFormat) -> Option<ImageFormat> {
+    match fmt {
+        image::ImageFormat::Png => Some(ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
+        image::ImageFormat::WebP => Some(ImageFormat::Webp),
+        image::ImageFormat::Gif => Some(ImageFormat::Gif),
+        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
+        _ => None,
+    }
+}
+
+fn encode_downscaled_thumb_png(img: &image::DynamicImage, max_edge: u32) -> Option<Vec<u8>> {
+    if max_edge == 0 || img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let resized = if img.width() > max_edge || img.height() > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
+    } else {
+        img.clone()
+    };
+    let mut buf = Vec::new();
+    if resized
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .is_ok()
+    {
+        return Some(buf);
+    }
+    buf.clear();
+    image::DynamicImage::ImageRgba8(resized.to_rgba8())
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .ok()?;
+    Some(buf)
+}
+
+fn prepare_preview_image_bytes(fmt: ImageFormat, bytes: Vec<u8>) -> Option<LoadedPreviewImage> {
+    use image::{AnimationDecoder as _, ImageDecoder as _};
+
+    if bytes.is_empty() {
+        return None;
+    }
+    // Non-raster / vector / unsupported-by-image-crate formats pass through untouched.
+    if matches!(fmt, ImageFormat::Svg | ImageFormat::Ico) {
+        return Some(LoadedPreviewImage {
+            image: Arc::new(Image::from_bytes(fmt, bytes)),
+            natural_width: None,
+            natural_height: None,
+        });
+    }
+
+    // GIF: preserve multi-frame animated GIFs untouched; downscale oversized static 1-frame GIFs.
+    if fmt == ImageFormat::Gif {
+        let (raw_w, raw_h, is_animated, single_frame_rgba) = {
+            let decoder =
+                image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes.as_slice())).ok()?;
+            let (w, h) = decoder.dimensions();
+            if w == 0
+                || h == 0
+                || u64::from(w).saturating_mul(u64::from(h)) > MAX_PREVIEW_DECODE_PIXELS
+            {
+                return None;
+            }
+            let mut frames = decoder.into_frames();
+            let first = frames.next();
+            let animated = frames.next().is_some();
+            let rgba =
+                if !animated && (w > LIBRARY_THUMB_MAX_EDGE || h > LIBRARY_THUMB_MAX_EDGE) {
+                    first.and_then(Result::ok).map(image::Frame::into_buffer)
+                } else {
+                    None
+                };
+            (w, h, animated, rgba)
+        };
+        if !is_animated
+            && let Some(rgba) = single_frame_rgba
+            && let Some(encoded) = encode_downscaled_thumb_png(
+                &image::DynamicImage::ImageRgba8(rgba),
+                LIBRARY_THUMB_MAX_EDGE,
+            )
+        {
+            return Some(LoadedPreviewImage {
+                image: Arc::new(Image::from_bytes(ImageFormat::Png, encoded)),
+                natural_width: Some(raw_w),
+                natural_height: Some(raw_h),
+            });
+        }
+        return Some(LoadedPreviewImage {
+            image: Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)),
+            natural_width: Some(raw_w),
+            natural_height: Some(raw_h),
+        });
+    }
+
+    // Animated WebP: preserve animation frames untouched while recording natural dimensions.
+    if fmt == ImageFormat::Webp {
+        let animated_dims = if let Ok(mut decoder) =
+            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes.as_slice()))
+            && decoder.has_animation()
+        {
+            let (raw_w, raw_h) = decoder.dimensions();
+            let orientation = decoder
+                .orientation()
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            let (nat_w, nat_h) = oriented_dimensions(raw_w, raw_h, orientation);
+            Some((nat_w, nat_h))
+        } else {
+            None
+        };
+        if let Some((nat_w, nat_h)) = animated_dims {
+            return Some(LoadedPreviewImage {
+                image: Arc::new(Image::from_bytes(ImageFormat::Webp, bytes)),
+                natural_width: (nat_w > 0).then_some(nat_w),
+                natural_height: (nat_h > 0).then_some(nat_h),
+            });
+        }
+    }
+
+    // Static raster images (PNG / JPEG / static WebP / BMP): inspect header first.
+    let expected_raster_fmt = match fmt {
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+        _ => {
+            return Some(LoadedPreviewImage {
+                image: Arc::new(Image::from_bytes(fmt, bytes)),
+                natural_width: None,
+                natural_height: None,
+            });
+        }
+    };
+
+    let (actual_raster_fmt, effective_gpui_fmt, nat_w, nat_h, orientation) = {
+        let direct = image::ImageReader::with_format(
+            std::io::Cursor::new(bytes.as_slice()),
+            expected_raster_fmt,
+        )
+        .into_decoder();
+        match direct {
+            Ok(mut decoder) => {
+                let (raw_w, raw_h) = decoder.dimensions();
+                let orientation = decoder
+                    .orientation()
+                    .unwrap_or(image::metadata::Orientation::NoTransforms);
+                let (w, h) = oriented_dimensions(raw_w, raw_h, orientation);
+                (expected_raster_fmt, fmt, w, h, orientation)
+            }
+            Err(_) => {
+                let guessed_reader =
+                    image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
+                        .with_guessed_format()
+                        .ok()?;
+                let guessed_fmt = guessed_reader.format()?;
+                let gpui_fmt = gpui_format_from_raster(guessed_fmt)?;
+                let mut decoder = guessed_reader.into_decoder().ok()?;
+                let (raw_w, raw_h) = decoder.dimensions();
+                let orientation = decoder
+                    .orientation()
+                    .unwrap_or(image::metadata::Orientation::NoTransforms);
+                let (w, h) = oriented_dimensions(raw_w, raw_h, orientation);
+                (guessed_fmt, gpui_fmt, w, h, orientation)
+            }
+        }
+    };
+
+    if nat_w == 0 || nat_h == 0 {
+        return None;
+    }
+
+    // Small / already-bounded raster image: never upscale; forward original bytes directly.
+    if nat_w <= LIBRARY_THUMB_MAX_EDGE && nat_h <= LIBRARY_THUMB_MAX_EDGE {
+        return Some(LoadedPreviewImage {
+            image: Arc::new(Image::from_bytes(effective_gpui_fmt, bytes)),
+            natural_width: Some(nat_w),
+            natural_height: Some(nat_h),
+        });
+    }
+
+    if u64::from(nat_w).saturating_mul(u64::from(nat_h)) > MAX_PREVIEW_DECODE_PIXELS {
+        return None;
+    }
+
+    // Oversized raster image: decode, apply EXIF orientation, high-quality Lanczos3 downscale
+    // to long edge <= 480px, and re-encode as crisp PNG thumbnail.
+    let decoder = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes.as_slice()),
+        actual_raster_fmt,
+    )
+    .into_decoder()
+    .ok()?;
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder).ok()?;
+    dyn_img.apply_orientation(orientation);
+    let encoded = encode_downscaled_thumb_png(&dyn_img, LIBRARY_THUMB_MAX_EDGE)?;
+    Some(LoadedPreviewImage {
+        image: Arc::new(Image::from_bytes(ImageFormat::Png, encoded)),
+        natural_width: Some(nat_w),
+        natural_height: Some(nat_h),
+    })
+}
+
+fn load_preview_image_blocking(path: &Path) -> Option<LoadedPreviewImage> {
+    let fmt = AssetKind::image_format_for_path(path)?;
+    let max_bytes = if fmt == ImageFormat::Svg {
+        MAX_SVG_PREVIEW_BYTES
+    } else {
+        MAX_IMAGE_ATTACHMENT_BYTES
+    };
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > max_bytes as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    prepare_preview_image_bytes(fmt, bytes)
+}
+
+fn load_original_image_blocking(path: &Path) -> Option<Arc<Image>> {
     let fmt = AssetKind::image_format_for_path(path)?;
     let max_bytes = if fmt == ImageFormat::Svg {
         MAX_SVG_PREVIEW_BYTES
@@ -3092,7 +3428,7 @@ impl LibraryLightbox {
                         match source {
                             LightboxSource::Workspace(preview) => match preview.probe_blocking() {
                                 WorkspaceMediaProbe::Present(path) => {
-                                    LightboxLoadOutcome::Loaded(load_preview_image_blocking(&path))
+                                    LightboxLoadOutcome::Loaded(load_original_image_blocking(&path))
                                 }
                                 WorkspaceMediaProbe::Missing => LightboxLoadOutcome::MissingOnDisk,
                                 WorkspaceMediaProbe::Indeterminate => {
@@ -3100,7 +3436,7 @@ impl LibraryLightbox {
                                 }
                             },
                             LightboxSource::Attachment(path) => {
-                                LightboxLoadOutcome::Loaded(load_preview_image_blocking(&path))
+                                LightboxLoadOutcome::Loaded(load_original_image_blocking(&path))
                             }
                         }
                     })
@@ -4969,7 +5305,7 @@ pub fn render_library_tab(
     // Compute viewport-driven `visible_start` for the media grid from actual scroll offset so
     // scrolling past item 24 advances the lazy 24-item media thumbnail prefetch window.
     let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
-    let est_media_row_h = thumb_h + 62.0;
+    let est_media_row_h = thumb_h + 52.0;
     let visible_start = ((scroll_y / est_media_row_h).floor() as usize).saturating_mul(2);
     if visible_start != stored_visible_start {
         let lib_sync = library_entity.clone();
@@ -5095,6 +5431,10 @@ pub fn render_library_tab(
                                 key,
                                 CachedThumbEntry {
                                     image,
+                                    natural_width: (attachment.width > 0)
+                                        .then_some(attachment.width),
+                                    natural_height: (attachment.height > 0)
+                                        .then_some(attachment.height),
                                     html_skeleton: None,
                                     cache_hit: ok,
                                     failed: !ok,
@@ -5364,6 +5704,7 @@ pub fn render_library_tab(
                     chunk[0],
                     left_idx,
                     active_filter,
+                    col_w,
                     thumb_h,
                     left_thumb.as_ref(),
                     left_loading,
@@ -5385,6 +5726,7 @@ pub fn render_library_tab(
                         right_asset,
                         right_idx,
                         active_filter,
+                        col_w,
                         thumb_h,
                         right_thumb.as_ref(),
                         right_loading,
@@ -5406,6 +5748,7 @@ pub fn render_library_tab(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .items_start()
                         .gap(px(10.))
                         .child(left_tile)
                         .child(right_tile),
@@ -5580,12 +5923,130 @@ fn render_library_section_header(
         )
 }
 
+struct GridLightboxAction {
+    asset: SessionAsset,
+    cached_image: Option<Arc<Image>>,
+    library_entity: Entity<LibraryPanelState>,
+    lightbox_entity: Entity<LibraryLightbox>,
+    shell: WeakEntity<WorkbenchShell>,
+}
+
+/// Pure single-line path display model for the top `render_revealed_file` card (`WO-171`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevealedFilePathDisplay {
+    single_line_text: String,
+    tooltip_text: String,
+    single_line_truncate: bool,
+}
+
+fn build_revealed_file_path_display(file: &FileReveal) -> RevealedFilePathDisplay {
+    let mut full_path = file
+        .asset
+        .resolved_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&file.asset.display_path))
+        .display()
+        .to_string();
+    if let Some(lines) = &file.lines {
+        full_path.push_str(&format!("#L{}", lines.start()));
+        if lines.start() != lines.end() {
+            full_path.push_str(&format!("-L{}", lines.end()));
+        }
+    }
+    let single_line_text = full_path.replace(['\r', '\n'], " ");
+    RevealedFilePathDisplay {
+        tooltip_text: full_path,
+        single_line_text,
+        single_line_truncate: true,
+    }
+}
+
+fn open_library_asset_in_os(
+    shell_this: &mut WorkbenchShell,
+    asset: &SessionAsset,
+    is_remote: bool,
+    cx: &mut Context<WorkbenchShell>,
+) {
+    if is_remote || shell_this.store().is_remote_composer_target() {
+        shell_this.show_toast(
+            ToastTone::Info,
+            format!("远端文件 {} 无法在本机直接打开", asset.name),
+            cx,
+        );
+        return;
+    }
+    let open_path = asset
+        .image_attachment
+        .as_ref()
+        .and_then(|att| shell_this.original_image_path(&att.rel_path))
+        .or_else(|| asset.resolved_path.clone());
+    let preview_fallback =
+        (!asset.is_media() && asset.is_workspace_relative()).then(|| asset.display_path.clone());
+    let missing_media_key =
+        is_local_disk_backed_media_asset(asset, is_remote).then(|| asset.key.clone());
+
+    if let Some(path) = open_path {
+        FileAction::Open(path).schedule(
+            shell_this,
+            Some(format!("已调用系统应用打开 {}", asset.name)),
+            preview_fallback,
+            missing_media_key,
+            cx,
+        );
+    } else if let Some(rel) = preview_fallback {
+        shell_this.open_workspace_file_preview(rel, cx);
+    } else {
+        shell_this.show_toast(
+            ToastTone::Info,
+            format!("暂无本机路径可打开 {}", asset.name),
+            cx,
+        );
+    }
+}
+
+fn reveal_library_asset_in_os(
+    shell_this: &mut WorkbenchShell,
+    asset: &SessionAsset,
+    is_remote: bool,
+    cx: &mut Context<WorkbenchShell>,
+) {
+    if is_remote || shell_this.store().is_remote_composer_target() {
+        shell_this.show_toast(
+            ToastTone::Info,
+            format!("远端文件 {} 无法在本机定位", asset.name),
+            cx,
+        );
+        return;
+    }
+    let reveal_path = asset
+        .image_attachment
+        .as_ref()
+        .and_then(|att| shell_this.original_image_path(&att.rel_path))
+        .or_else(|| asset.resolved_path.clone());
+    if let Some(path) = reveal_path {
+        FileAction::Reveal(path).schedule(
+            shell_this,
+            Some(format!("已打开所在位置：{}", asset.name)),
+            None,
+            None,
+            cx,
+        );
+    } else {
+        shell_this.show_toast(
+            ToastTone::Info,
+            format!("暂无本机路径可定位 {}", asset.name),
+            cx,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_media_grid_card(
     theme: &GpuiTheme,
     asset: &SessionAsset,
     ix: usize,
     active_filter: LibraryFilter,
+    thumb_w: f32,
     thumb_h: f32,
     thumb_entry: Option<&CachedThumbEntry>,
     is_loading: bool,
@@ -5598,26 +6059,37 @@ fn render_media_grid_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
+    let is_image_asset = asset.kind == AssetKind::Image || asset.image_attachment.is_some();
+    let has_loaded_image = is_image_asset && thumb_entry.and_then(|e| e.image.as_ref()).is_some();
+    let stage_h = media_card_stage_height(thumb_h, has_loaded_image, is_loading);
 
     let preview_surface = render_media_thumbnail_surface(
         theme,
         asset,
-        thumb_h,
+        thumb_w,
+        stage_h,
         thumb_entry,
         is_loading,
+        is_remote,
     );
 
-    let click_asset = asset.clone();
-    let click_thumb_img = thumb_entry.and_then(|e| e.image.clone());
-    let click_lib = library_entity.clone();
-    let click_lb = lightbox_entity.clone();
-    let click_shell = shell;
+    let card_asset = asset.clone();
+    let card_lib = library_entity.clone();
+    let lightbox_action = (asset.kind == AssetKind::Image || asset.image_attachment.is_some())
+        .then(|| GridLightboxAction {
+            asset: asset.clone(),
+            cached_image: thumb_entry.and_then(|e| e.image.clone()),
+            library_entity: library_entity.clone(),
+            lightbox_entity: lightbox_entity.clone(),
+            shell,
+        });
+    let name_tooltip = asset.display_path.clone();
 
     div()
         .id(("library-grid-card", ix))
         .flex_1()
         .min_w(px(0.))
-        .rounded(px(10.))
+        .rounded(px(8.))
         .bg(theme.panel)
         .border_1()
         .border_color(if is_selected {
@@ -5627,61 +6099,56 @@ fn render_media_grid_card(
         })
         .shadow(theme.sh_xs.clone())
         .overflow_hidden()
+        .cursor_pointer()
         .hover(|s| s.border_color(theme.line_strong))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let sel_key = card_asset.key.clone();
+            card_lib.update(cx, |lib, cx| {
+                lib.selected_asset_key = Some(sel_key);
+                cx.notify();
+            });
+            open_library_asset_in_os(this, &card_asset, is_remote, cx);
+        }))
         .flex()
         .flex_col()
-        // 16:10 media thumbnail preview button
+        // Media thumbnail stage (clicking anywhere outside action buttons opens in OS default app)
         .child(
             div()
                 .id(("library-tile-preview", ix))
                 .relative()
                 .w_full()
-                .h(px(thumb_h))
-                .bg(theme.inset)
+                .h(px(stage_h))
                 .border_b_1()
                 .border_color(theme.line)
                 .overflow_hidden()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let sel_key = click_asset.key.clone();
-                    click_lib.update(cx, |lib, cx| {
-                        lib.selected_asset_key = Some(sel_key);
-                        cx.notify();
-                    });
-                    open_library_asset_preview(
-                        this,
-                        &click_asset,
-                        click_thumb_img.clone(),
-                        &click_lib,
-                        &click_lb,
-                        is_remote,
-                        click_shell.clone(),
-                        window,
-                        cx,
-                    );
-                }))
                 .child(preview_surface),
         )
-        // Compact card footer: filename + status pill + Direct Open / Reveal in Folder
+        // Compact card footer: filename + subordinate origin badge & 3 streamlined icon actions
         .child(
             div()
-                .px(px(8.))
-                .pt(px(6.))
-                .pb(px(5.))
+                .px(px(7.))
+                .pt(px(5.))
+                .pb(px(4.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
+                        .id(("library-tile-name", ix))
+                        .w_full()
+                        .min_w(px(0.))
                         .text_size(theme.fonts.meta())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .truncate()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(name_tooltip.clone()).build(window, cx)
+                        })
                         .child(asset.name.clone()),
                 )
                 .child(
                     div()
-                        .h(px(24.))
+                        .h(px(20.))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -5694,6 +6161,7 @@ fn render_media_grid_card(
                             "grid",
                             is_remote,
                             active_jump_scope,
+                            lightbox_action,
                             cx,
                         )),
                 ),
@@ -5707,26 +6175,14 @@ fn render_revealed_file(
     active_jump_scope: (Option<&str>, Option<&str>),
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
-    let mut path = file
-        .asset
-        .resolved_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new(&file.asset.display_path))
-        .display()
-        .to_string();
-    if let Some(lines) = &file.lines {
-        path.push_str(&format!("#L{}", lines.start()));
-        if lines.start() != lines.end() {
-            path.push_str(&format!("-L{}", lines.end()));
-        }
-    }
+    let path_display = build_revealed_file_path_display(file);
     render_file_list_row(
         theme,
         &file.asset,
         usize::MAX,
         LibraryFilter::All,
         true,
-        Some(path),
+        Some(path_display),
         &files.library,
         &files.lightbox,
         false,
@@ -5742,7 +6198,7 @@ fn render_file_list_row(
     ix: usize,
     active_filter: LibraryFilter,
     is_selected: bool,
-    full_path: Option<String>,
+    revealed_path: Option<RevealedFilePathDisplay>,
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
@@ -5756,11 +6212,15 @@ fn render_file_list_row(
         AssetKind::Code => theme.signal(SignalPriority::Running).ink,
         AssetKind::Document | AssetKind::Other => theme.text_muted,
     };
-    let show_path = full_path.is_some();
-    let meta_line = full_path
-        .clone()
+    let show_path = revealed_path.is_some();
+    let truncate_meta = revealed_path
+        .as_ref()
+        .is_none_or(|d| d.single_line_truncate);
+    let meta_line = revealed_path
+        .as_ref()
+        .map(|d| d.single_line_text.clone())
         .unwrap_or_else(|| format_file_list_meta(asset));
-    let path_tooltip = full_path.or_else(|| {
+    let path_tooltip = revealed_path.map(|d| d.tooltip_text).or_else(|| {
         asset
             .resolved_path
             .as_ref()
@@ -5888,19 +6348,16 @@ fn render_file_list_row(
                         .child(
                             div()
                                 .id(("library-list-meta", ix))
+                                .w_full()
+                                .min_w(px(0.))
                                 .font(theme.fonts.mono_font.clone())
-                                .when(show_path, |line| {
-                                    line.text_size(px(theme.typo.prose_size))
-                                        .text_color(theme.text_muted)
-                                        .whitespace_normal()
-                                        .max_h(px(112.))
-                                        .overflow_y_scroll()
+                                .text_size(theme.fonts.micro_label())
+                                .text_color(if show_path {
+                                    theme.text_muted
+                                } else {
+                                    theme.text_faint
                                 })
-                                .when(!show_path, |line| {
-                                    line.text_size(theme.fonts.micro_label())
-                                        .text_color(theme.text_faint)
-                                        .truncate()
-                                })
+                                .when(truncate_meta, |line| line.truncate())
                                 .child(meta_line),
                         ),
                 ),
@@ -5912,6 +6369,7 @@ fn render_file_list_row(
             "list",
             is_remote,
             active_jump_scope,
+            None,
             cx,
         ))
 }
@@ -5919,95 +6377,140 @@ fn render_file_list_row(
 fn render_media_thumbnail_surface(
     theme: &GpuiTheme,
     asset: &SessionAsset,
-    thumb_h: f32,
+    stage_outer_w: f32,
+    stage_outer_h: f32,
     thumb_entry: Option<&CachedThumbEntry>,
     is_loading: bool,
+    is_remote: bool,
 ) -> gpui::AnyElement {
-    let ext_badge = asset
-        .resolved_path
-        .as_ref()
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .or_else(|| {
-            Path::new(&asset.display_path)
-                .extension()
-                .and_then(|e| e.to_str())
-        })
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| match asset.kind {
-            AssetKind::Video => "VIDEO".to_string(),
-            AssetKind::Audio => "AUDIO".to_string(),
-            _ => "IMG".to_string(),
-        });
+    let corner_badge = media_thumbnail_corner_badge(asset);
 
-    if asset.kind == AssetKind::Image
+    if (asset.kind == AssetKind::Image || asset.image_attachment.is_some())
         && let Some(image) = thumb_entry.and_then(|e| e.image.clone())
     {
+        let (stage_bg, checker_color) = match theme.mode {
+            workbench_core::theme::ThemeMode::Dark => (
+                gpui::Hsla::from(gpui::rgb(0x202126)),
+                gpui::Hsla::from(gpui::rgb(0xffffff)).opacity(0.055),
+            ),
+            workbench_core::theme::ThemeMode::Light => (
+                gpui::Hsla::from(gpui::rgb(0xe8e5de)),
+                gpui::Hsla::from(gpui::rgb(0x2a2c30)).opacity(0.065),
+            ),
+        };
+        let stage_inner_w = (stage_outer_w - MEDIA_THUMB_STAGE_PADDING_PX * 2.0).max(1.0);
+        let stage_inner_h = (stage_outer_h - MEDIA_THUMB_STAGE_PADDING_PX * 2.0).max(1.0);
+        let image_el = if let Some((display_w, display_h)) = thumb_entry
+            .and_then(|e| e.natural_width.zip(e.natural_height))
+            .and_then(|(w, h)| {
+                compute_media_thumb_scale_down_size(w, h, stage_inner_w, stage_inner_h)
+            })
+        {
+            img(image)
+                .w(px(display_w))
+                .h(px(display_h))
+                .max_w_full()
+                .max_h_full()
+                .object_fit(ObjectFit::Contain)
+        } else {
+            img(image).size_full().object_fit(ObjectFit::Contain)
+        };
+
         return div()
             .relative()
             .size_full()
+            .bg(stage_bg)
             .child(
-                img(image)
-                    .w_full()
-                    .h(px(thumb_h))
-                    .object_fit(ObjectFit::Cover),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::checkerboard(checker_color, 8.0)),
             )
-            .child(render_corner_badge(theme, ext_badge))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .p(px(MEDIA_THUMB_STAGE_PADDING_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(image_el),
+            )
+            .when_some(corner_badge, |stage, badge| {
+                stage.child(render_corner_badge(theme, badge))
+            })
             .into_any_element();
     }
 
-    let placeholder_label = match asset.kind {
+    let (placeholder_icon, placeholder_label) = match asset.kind {
         AssetKind::Image => {
             if is_loading {
-                "异步解码中…"
+                (IconName::Palette, "加载中…")
+            } else if is_remote {
+                (IconName::Palette, "远端图片")
             } else if thumb_entry.is_some_and(|entry| entry.failed) {
-                "无法预览"
+                (IconName::EyeOff, "无法预览")
             } else {
-                "媒体预览"
+                (IconName::Palette, "图片预览")
             }
         }
-        AssetKind::Video => "视频资产",
-        AssetKind::Audio => "音频资产",
-        _ => "媒体预览",
+        AssetKind::Video => (IconName::Palette, "视频文件"),
+        AssetKind::Audio => (IconName::Palette, "音频文件"),
+        _ => (IconName::FileText, "媒体文件"),
     };
 
     div()
         .relative()
         .size_full()
+        .bg(theme.subtle_fill())
+        .p(px(MEDIA_THUMB_STAGE_PADDING_PX))
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(5.))
-        .child(
-            svg()
-                .path(IconName::Palette.path())
-                .size(px(18.))
-                .text_color(theme.brand.opacity(0.8)),
-        )
         .child(
             div()
-                .text_size(theme.fonts.engine_badge())
-                .text_color(theme.text_faint)
-                .child(placeholder_label),
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(theme.panel.opacity(0.85))
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    svg()
+                        .path(placeholder_icon.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.micro_label())
+                        .text_color(theme.text_faint)
+                        .child(placeholder_label),
+                ),
         )
-        .child(render_corner_badge(theme, ext_badge))
+        .when_some(corner_badge, |stage, badge| {
+            stage.child(render_corner_badge(theme, badge))
+        })
         .into_any_element()
 }
 
 fn render_corner_badge(theme: &GpuiTheme, label: String) -> impl IntoElement {
     div()
         .absolute()
-        .right(px(4.))
-        .bottom(px(4.))
-        .px(px(5.))
+        .right(px(5.))
+        .bottom(px(5.))
+        .px(px(4.))
         .py(px(1.))
-        .rounded(px(4.))
-        .bg(theme.panel.opacity(0.92))
+        .rounded(px(3.))
+        .bg(theme.panel.opacity(0.84))
         .border_1()
-        .border_color(theme.line_strong)
+        .border_color(theme.line)
         .text_size(theme.fonts.engine_badge())
-        .text_color(theme.text_muted)
+        .text_color(theme.text_faint)
         .child(label)
 }
 
@@ -6018,9 +6521,9 @@ fn render_origin_badge(theme: &GpuiTheme, origin: AssetOrigin) -> impl IntoEleme
         AssetOrigin::Referenced => (theme.hover, theme.text_muted),
     };
     div()
-        .px(px(5.))
-        .h(px(18.))
-        .rounded(px(4.))
+        .px(px(4.))
+        .h(px(16.))
+        .rounded(px(3.))
         .bg(bg)
         .flex_shrink_0()
         .flex()
@@ -6034,6 +6537,7 @@ fn render_origin_badge(theme: &GpuiTheme, origin: AssetOrigin) -> impl IntoEleme
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_asset_quick_actions(
     theme: &GpuiTheme,
     asset: &SessionAsset,
@@ -6041,6 +6545,7 @@ fn render_asset_quick_actions(
     scope: &'static str,
     is_remote: bool,
     active_jump_scope: (Option<&str>, Option<&str>),
+    grid_lightbox: Option<GridLightboxAction>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
     let (active_thread_id, active_remote_host_id) = active_jump_scope;
@@ -6048,16 +6553,13 @@ fn render_asset_quick_actions(
         .source
         .clone()
         .filter(|src| src.should_show_jump_button(active_thread_id, active_remote_host_id));
-    let open_path = asset.resolved_path.clone();
-    let reveal_path = asset.resolved_path.clone();
-    let open_rel = asset
-        .is_workspace_relative()
-        .then(|| asset.display_path.clone());
-    let missing_media_key_open =
-        is_local_disk_backed_media_asset(asset, is_remote).then(|| asset.key.clone());
-    let name_open = asset.name.clone();
-    let name_reveal = asset.name.clone();
-    let btn_w = if scope == "grid" { px(22.) } else { px(24.) };
+    let open_asset = asset.clone();
+    let reveal_asset = asset.clone();
+    let is_grid = scope == "grid";
+    let btn_w = if is_grid { px(20.) } else { px(24.) };
+    let btn_h = if is_grid { px(20.) } else { px(22.) };
+    let btn_radius = if is_grid { px(4.) } else { px(5.) };
+    let icon_size = if is_grid { px(12.) } else { px(13.) };
 
     div()
         .flex()
@@ -6071,8 +6573,8 @@ fn render_asset_quick_actions(
                 div()
                     .id(SharedString::from(format!("btn-asset-jump-{scope}-{ix}")))
                     .w(btn_w)
-                    .h(px(22.))
-                    .rounded(px(5.))
+                    .h(btn_h)
+                    .rounded(btn_radius)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover).text_color(theme.brand))
                     .active(|s| s.bg(theme.active))
@@ -6087,7 +6589,51 @@ fn render_asset_quick_actions(
                     .child(
                         svg()
                             .path(LIBRARY_JUMP_TO_SOURCE_ICON.path())
-                            .size(px(13.))
+                            .size(icon_size)
+                            .text_color(theme.text_muted),
+                    ),
+            )
+        })
+        // Grid-only Action: Built-in lightbox preview (`WO-171`)
+        .when_some(grid_lightbox.filter(|_| is_grid), |row, lb_action| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-asset-lightbox-{scope}-{ix}"
+                    )))
+                    .w(btn_w)
+                    .h(btn_h)
+                    .rounded(btn_radius)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.brand))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(|window, cx| Tooltip::new("内置灯箱预览").build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let sel_key = lb_action.asset.key.clone();
+                        lb_action.library_entity.update(cx, |lib, cx| {
+                            lib.selected_asset_key = Some(sel_key);
+                            cx.notify();
+                        });
+                        open_library_asset_preview(
+                            this,
+                            &lb_action.asset,
+                            lb_action.cached_image.clone(),
+                            &lb_action.library_entity,
+                            &lb_action.lightbox_entity,
+                            is_remote,
+                            lb_action.shell.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        svg()
+                            .path(LIBRARY_LIGHTBOX_PREVIEW_ICON.path())
+                            .size(icon_size)
                             .text_color(theme.text_muted),
                     ),
             )
@@ -6096,14 +6642,14 @@ fn render_asset_quick_actions(
             asset
                 .resolved_path
                 .clone()
-                .filter(|_| !is_remote && scope == "list"),
+                .filter(|_| !is_remote && !is_grid),
             |row, path| {
                 row.child(
                     div()
                         .id(SharedString::from(format!("btn-asset-copy-{scope}-{ix}")))
                         .w(btn_w)
-                        .h(px(22.))
-                        .rounded(px(5.))
+                        .h(btn_h)
+                        .rounded(btn_radius)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
                         .flex()
@@ -6120,69 +6666,48 @@ fn render_asset_quick_actions(
                         .child(
                             svg()
                                 .path(IconName::Copy.path())
-                                .size(px(13.))
+                                .size(icon_size)
                                 .text_color(theme.text_muted),
                         ),
                 )
             },
         )
-        // Action 1: Direct open file (OS default app, fallback to inline preview)
-        .child(
-            div()
-                .id(SharedString::from(format!("btn-asset-open-{scope}-{ix}")))
-                .tooltip(|window, cx| Tooltip::new("使用系统默认应用打开").build(window, cx))
-                .w(btn_w)
-                .h(px(22.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.brand))
-                .active(|s| s.bg(theme.active))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if is_remote {
-                        this.show_toast(
-                            ToastTone::Info,
-                            format!("远端文件 {name_open} 无法在本机直接打开"),
-                            cx,
-                        );
-                        return;
-                    }
-                    if let Some(ref p) = open_path {
-                        FileAction::Open(p.clone()).schedule(
-                            this,
-                            Some(format!("已调用系统应用打开 {name_open}")),
-                            open_rel.clone(),
-                            missing_media_key_open.clone(),
-                            cx,
-                        );
-                    } else if let Some(ref rel) = open_rel {
-                        this.open_workspace_file_preview(rel.clone(), cx);
-                    } else {
-                        this.show_toast(
-                            ToastTone::Info,
-                            format!("暂无本机路径可打开 {name_open}"),
-                            cx,
-                        );
-                    }
-                }))
-                .child(
-                    svg()
-                        .path(IconName::ArrowUpRight.path())
-                        .size(px(13.))
-                        .text_color(theme.text_muted),
-                ),
-        )
-        // Action 2: Reveal in OS folder (`explorer /select,<path>` on Windows, `xdg-open <parent>` on Linux)
+        // List-only Action: Direct open file in OS default app (media grid cards open in OS
+        // default app when clicking anywhere outside action buttons, `WO-171`).
+        .when(!is_grid, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("btn-asset-open-{scope}-{ix}")))
+                    .tooltip(|window, cx| Tooltip::new("使用系统默认应用打开").build(window, cx))
+                    .w(btn_w)
+                    .h(btn_h)
+                    .rounded(btn_radius)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.brand))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        open_library_asset_in_os(this, &open_asset, is_remote, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::ArrowUpRight.path())
+                            .size(icon_size)
+                            .text_color(theme.text_muted),
+                    ),
+            )
+        })
+        // Action: Reveal in OS folder (`explorer /select,<path>` on Windows, `xdg-open <parent>` on Linux)
         .child(
             div()
                 .id(SharedString::from(format!("btn-asset-reveal-{scope}-{ix}")))
                 .tooltip(|window, cx| Tooltip::new("在文件管理器中显示").build(window, cx))
                 .w(btn_w)
-                .h(px(22.))
-                .rounded(px(5.))
+                .h(btn_h)
+                .rounded(btn_radius)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover).text_color(theme.brand))
                 .active(|s| s.bg(theme.active))
@@ -6191,34 +6716,12 @@ fn render_asset_quick_actions(
                 .justify_center()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if is_remote {
-                        this.show_toast(
-                            ToastTone::Info,
-                            format!("远端文件 {name_reveal} 无法在本机定位"),
-                            cx,
-                        );
-                        return;
-                    }
-                    if let Some(ref p) = reveal_path {
-                        FileAction::Reveal(p.clone()).schedule(
-                            this,
-                            Some(format!("已打开所在位置：{name_reveal}")),
-                            None,
-                            None,
-                            cx,
-                        );
-                    } else {
-                        this.show_toast(
-                            ToastTone::Info,
-                            format!("暂无本机路径可定位 {name_reveal}"),
-                            cx,
-                        );
-                    }
+                    reveal_library_asset_in_os(this, &reveal_asset, is_remote, cx);
                 }))
                 .child(
                     svg()
                         .path(IconName::FolderOpen.path())
-                        .size(px(13.))
+                        .size(icon_size)
                         .text_color(theme.text_muted),
                 ),
         )
@@ -9727,5 +10230,341 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo171_scale_down_preserves_small_images_and_fits_landscape_and_portrait_aspect_ratios() {
+        // Small icons MUST NOT be upscaled beyond their natural logical pixel size.
+        assert_eq!(
+            compute_media_thumb_scale_down_size(24, 24, 148.0, 88.0),
+            Some((24.0, 24.0))
+        );
+        assert_eq!(
+            compute_media_thumb_scale_down_size(64, 32, 148.0, 88.0),
+            Some((64.0, 32.0))
+        );
+        assert_eq!(
+            compute_media_thumb_scale_down_size(148, 88, 148.0, 88.0),
+            Some((148.0, 88.0))
+        );
+
+        // Wide landscape images scale down proportionally bounded by stage width.
+        let (lw, lh) = compute_media_thumb_scale_down_size(1600, 400, 148.0, 88.0).unwrap();
+        assert!((lw - 148.0).abs() < 1e-3);
+        assert!((lh - 37.0).abs() < 1e-3);
+        assert!((lw / lh - 4.0).abs() < 1e-3);
+
+        let (hd_w, hd_h) = compute_media_thumb_scale_down_size(1920, 1080, 160.0, 100.0).unwrap();
+        assert!((hd_w - 160.0).abs() < 1e-3);
+        assert!((hd_h - 90.0).abs() < 1e-3);
+
+        // Tall portrait images scale down proportionally bounded by stage height.
+        let (pw, ph) = compute_media_thumb_scale_down_size(1080, 2400, 148.0, 88.0).unwrap();
+        assert!((ph - 88.0).abs() < 1e-3);
+        assert!((pw - 39.6).abs() < 1e-2);
+        assert!((pw / ph - (1080.0 / 2400.0)).abs() < 1e-3);
+
+        // Single-axis overflow still preserves aspect ratio without cropping.
+        let (sw, sh) = compute_media_thumb_scale_down_size(200, 40, 148.0, 88.0).unwrap();
+        assert!((sw - 148.0).abs() < 1e-3);
+        assert!((sh - 29.6).abs() < 1e-2);
+
+        let (tw, th) = compute_media_thumb_scale_down_size(40, 200, 148.0, 88.0).unwrap();
+        assert!((th - 88.0).abs() < 1e-3);
+        assert!((tw - 17.6).abs() < 1e-2);
+
+        // Degenerate inputs cleanly return None.
+        assert_eq!(compute_media_thumb_scale_down_size(0, 100, 148.0, 88.0), None);
+        assert_eq!(compute_media_thumb_scale_down_size(100, 0, 148.0, 88.0), None);
+        assert_eq!(compute_media_thumb_scale_down_size(100, 100, 0.0, 88.0), None);
+        assert_eq!(
+            compute_media_thumb_scale_down_size(100, 100, f32::NAN, 88.0),
+            None
+        );
+
+        // Placeholder stage uses restrained compact height; loaded & loading images preserve full height.
+        assert_eq!(media_card_stage_height(110.0, true, false), 110.0);
+        assert_eq!(media_card_stage_height(110.0, false, true), 110.0);
+        assert_eq!(
+            media_card_stage_height(110.0, false, false),
+            MEDIA_PLACEHOLDER_STAGE_MAX_H
+        );
+        assert_eq!(media_card_stage_height(56.0, false, false), 56.0);
+    }
+
+    #[test]
+    fn wo171_load_preview_image_blocking_keeps_small_images_and_downscales_oversized_rasters() {
+        let root = make_wo165_temp_workspace("wo171-thumb-decode");
+
+        // 1. Small PNG (48x32) stays at original natural size and exact original bytes.
+        let small_png_path = root.join("icon_small.png");
+        let mut small_png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            48,
+            32,
+            image::Rgba([24, 144, 255, 220]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut small_png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        std::fs::write(&small_png_path, &small_png_bytes).unwrap();
+        let small_loaded =
+            load_preview_image_blocking(&small_png_path).expect("small png must load");
+        assert_eq!(small_loaded.natural_width, Some(48));
+        assert_eq!(small_loaded.natural_height, Some(32));
+        assert_eq!(small_loaded.image.format(), ImageFormat::Png);
+        assert_eq!(small_loaded.image.bytes(), small_png_bytes.as_slice());
+
+        // 2. Oversized landscape PNG (1200x600) records natural (1200, 600) and downscales to 480x240.
+        let big_png_path = root.join("landscape_big.png");
+        let mut big_png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1200,
+            600,
+            image::Rgba([16, 185, 129, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut big_png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        std::fs::write(&big_png_path, &big_png_bytes).unwrap();
+        let big_png = load_preview_image_blocking(&big_png_path).expect("big png must load");
+        assert_eq!(big_png.natural_width, Some(1200));
+        assert_eq!(big_png.natural_height, Some(600));
+        assert_eq!(big_png.image.format(), ImageFormat::Png);
+        let (tw, th) = image::ImageReader::with_format(
+            std::io::Cursor::new(big_png.image.bytes()),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .unwrap();
+        assert_eq!((tw, th), (480, 240));
+        assert!(tw.max(th) <= LIBRARY_THUMB_MAX_EDGE);
+
+        // 3. Oversized portrait JPEG (500x1000) records natural (500, 1000) and downscales to 240x480.
+        let big_jpg_path = root.join("portrait_big.jpg");
+        let mut big_jpg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            500,
+            1000,
+            image::Rgb([220, 90, 40]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut big_jpg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        std::fs::write(&big_jpg_path, &big_jpg_bytes).unwrap();
+        let big_jpg = load_preview_image_blocking(&big_jpg_path).expect("big jpg must load");
+        assert_eq!(big_jpg.natural_width, Some(500));
+        assert_eq!(big_jpg.natural_height, Some(1000));
+        assert_eq!(big_jpg.image.format(), ImageFormat::Png);
+        let (jw, jh) = image::ImageReader::with_format(
+            std::io::Cursor::new(big_jpg.image.bytes()),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .unwrap();
+        assert_eq!((jw, jh), (240, 480));
+
+        // 4. Oversized BMP (960x480) & static WebP (800x400) downscale cleanly to <= 480px.
+        let big_bmp_path = root.join("wide_big.bmp");
+        let mut big_bmp_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            960,
+            480,
+            image::Rgb([90, 120, 210]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut big_bmp_bytes),
+            image::ImageFormat::Bmp,
+        )
+        .unwrap();
+        std::fs::write(&big_bmp_path, &big_bmp_bytes).unwrap();
+        let big_bmp = load_preview_image_blocking(&big_bmp_path).expect("big bmp must load");
+        assert_eq!(big_bmp.natural_width, Some(960));
+        assert_eq!(big_bmp.natural_height, Some(480));
+        assert_eq!(
+            image::ImageReader::with_format(
+                std::io::Cursor::new(big_bmp.image.bytes()),
+                image::ImageFormat::Png,
+            )
+            .into_dimensions()
+            .unwrap(),
+            (480, 240)
+        );
+
+        let big_webp_path = root.join("alpha_big.webp");
+        let mut big_webp_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            800,
+            400,
+            image::Rgba([20, 180, 120, 180]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut big_webp_bytes),
+            image::ImageFormat::WebP,
+        )
+        .unwrap();
+        std::fs::write(&big_webp_path, &big_webp_bytes).unwrap();
+        let big_webp = load_preview_image_blocking(&big_webp_path).expect("big webp must load");
+        assert_eq!(big_webp.natural_width, Some(800));
+        assert_eq!(big_webp.natural_height, Some(400));
+        assert_eq!(
+            image::ImageReader::with_format(
+                std::io::Cursor::new(big_webp.image.bytes()),
+                image::ImageFormat::Png,
+            )
+            .into_dimensions()
+            .unwrap(),
+            (480, 240)
+        );
+
+        // 5. SVG passes through untouched without rasterization.
+        let svg_path = root.join("vector_logo.svg");
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"></svg>";
+        std::fs::write(&svg_path, svg_bytes).unwrap();
+        let loaded_svg = load_preview_image_blocking(&svg_path).expect("svg must load");
+        assert_eq!(loaded_svg.image.format(), ImageFormat::Svg);
+        assert_eq!(loaded_svg.natural_width, None);
+        assert_eq!(loaded_svg.natural_height, None);
+        assert_eq!(loaded_svg.image.bytes(), svg_bytes);
+
+        // 6. Multi-frame animated GIF (> 480px) is preserved untouched as GIF (never flattened to PNG).
+        let anim_gif_path = root.join("animated_big.gif");
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut gif_bytes, 30);
+            let f1 = image::Frame::new(image::RgbaImage::from_pixel(
+                600,
+                300,
+                image::Rgba([255, 0, 0, 255]),
+            ));
+            let f2 = image::Frame::new(image::RgbaImage::from_pixel(
+                600,
+                300,
+                image::Rgba([0, 0, 255, 255]),
+            ));
+            encoder.encode_frame(f1).unwrap();
+            encoder.encode_frame(f2).unwrap();
+        }
+        std::fs::write(&anim_gif_path, &gif_bytes).unwrap();
+        let loaded_gif = load_preview_image_blocking(&anim_gif_path).expect("animated gif loads");
+        assert_eq!(loaded_gif.image.format(), ImageFormat::Gif);
+        assert_eq!(loaded_gif.natural_width, Some(600));
+        assert_eq!(loaded_gif.natural_height, Some(300));
+        assert_eq!(loaded_gif.image.bytes(), gif_bytes.as_slice());
+
+        // 7. Corrupt raster bytes fail cleanly so UI renders the compact unpreviewable state.
+        let corrupt_path = root.join("broken.png");
+        std::fs::write(&corrupt_path, b"not-a-valid-png").unwrap();
+        assert!(load_preview_image_blocking(&corrupt_path).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo171_revealed_file_single_line_path_corner_badges_and_lightbox_icon() {
+        use gpui::AssetSource as _;
+
+        // 1. Pinned revealed file path always formats for single-line truncation with full tooltip.
+        let deep_link = LocalFileLink::parse(
+            "file:///C:/Users/dev/WorkSpace/Very/Deep/Nested/Directory/Structure/preview_report.png#L12-L48",
+        )
+        .unwrap();
+        let reveal_range = FileReveal::from_link(deep_link, Some("C:/other")).unwrap();
+        let display_range = build_revealed_file_path_display(&reveal_range);
+        assert!(display_range.single_line_truncate);
+        assert!(!display_range.single_line_text.contains('\n'));
+        assert!(!display_range.single_line_text.contains('\r'));
+        assert!(
+            display_range
+                .tooltip_text
+                .ends_with("preview_report.png#L12-L48")
+        );
+        assert_eq!(display_range.single_line_text, display_range.tooltip_text);
+
+        let single_line_link =
+            LocalFileLink::parse("crates/app/src/right_panel/files.rs#L7").unwrap();
+        let reveal_single = FileReveal::from_link(single_line_link, Some("C:/repo")).unwrap();
+        let display_single = build_revealed_file_path_display(&reveal_single);
+        assert!(display_single.single_line_truncate);
+        assert!(display_single.tooltip_text.ends_with("files.rs#L7"));
+        assert!(!display_single.tooltip_text.contains("-L"));
+
+        // 2. Regular image files drop redundant PNG/JPG/WebP/GIF/SVG corner badges;
+        //    video, audio, and extensionless assets retain lightweight badges.
+        for img_path in [
+            "assets/hero.png",
+            "photos/shot.JPG",
+            "ui/preview.webp",
+            "anim/demo.gif",
+            "icons/logo.svg",
+            "bitmaps/tile.bmp",
+        ] {
+            let asset = make_test_asset(img_path, AssetOrigin::Generated, false);
+            assert_eq!(
+                media_thumbnail_corner_badge(&asset),
+                None,
+                "{img_path} should not render a redundant corner badge"
+            );
+        }
+        assert_eq!(
+            media_thumbnail_corner_badge(&make_test_asset(
+                "clips/capture.mp4",
+                AssetOrigin::Generated,
+                false,
+            )),
+            Some("MP4".to_string())
+        );
+        assert_eq!(
+            media_thumbnail_corner_badge(&make_test_asset(
+                "audio/voice.mp3",
+                AssetOrigin::Referenced,
+                true,
+            )),
+            Some("MP3".to_string())
+        );
+
+        let mut extless_img = make_test_asset("attachments/pasted_shot", AssetOrigin::Referenced, true);
+        extless_img.kind = AssetKind::Image;
+        assert_eq!(
+            media_thumbnail_corner_badge(&extless_img),
+            Some("IMG".to_string())
+        );
+        let mut extless_video = make_test_asset("clips/raw_stream", AssetOrigin::Generated, false);
+        extless_video.kind = AssetKind::Video;
+        assert_eq!(
+            media_thumbnail_corner_badge(&extless_video),
+            Some("VIDEO".to_string())
+        );
+        let mut extless_audio = make_test_asset("audio/raw_pcm", AssetOrigin::Generated, false);
+        extless_audio.kind = AssetKind::Audio;
+        assert_eq!(
+            media_thumbnail_corner_badge(&extless_audio),
+            Some("AUDIO".to_string())
+        );
+
+        // 3. All WO-171 icons (lightbox preview & unpreviewable placeholder) exist in WorkbenchIcons.
+        for icon in [
+            LIBRARY_LIGHTBOX_PREVIEW_ICON,
+            LIBRARY_JUMP_TO_SOURCE_ICON,
+            IconName::FolderOpen,
+            IconName::EyeOff,
+            IconName::Palette,
+        ] {
+            let path = icon.path();
+            let bytes = crate::WorkbenchIcons
+                .load(path.as_ref())
+                .expect("WorkbenchIcons::load should not fail")
+                .unwrap_or_else(|| {
+                    panic!("WorkbenchIcons missing embedded SVG asset for {path}")
+                });
+            let svg_str = std::str::from_utf8(bytes.as_ref()).expect("valid UTF-8 SVG");
+            assert!(svg_str.contains("<svg") && svg_str.contains("</svg>"));
+        }
     }
 }
