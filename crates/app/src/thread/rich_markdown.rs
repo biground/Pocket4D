@@ -239,16 +239,17 @@ fn shared_svg_font_env() -> &'static SharedSvgFontEnv {
 }
 
 /// Returns the system CJK font family resolved from `usvg::fontdb::Database` at process init.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolved_svg_cjk_font_family() -> &'static str {
     &shared_svg_font_env().cjk_family
 }
 
-/// Builds hardened `usvg::Options` backed by the shared system-font database (CJK-aware)
-/// and a no-op external `ImageHrefResolver` so untrusted SVGs cannot read local files.
-fn build_hardened_usvg_options() -> usvg::Options<'static> {
+/// Builds hardened `usvg::Options` backed by the shared process-wide system-font database
+/// (CJK-aware, zero font reload) and a no-op external `ImageHrefResolver` so untrusted SVGs
+/// cannot read local files.
+pub(crate) fn shared_hardened_usvg_options(dpi: f32) -> usvg::Options<'static> {
     let env = shared_svg_font_env();
     let mut opts = usvg::Options::default();
+    opts.dpi = dpi;
     opts.font_family = env.cjk_family.clone();
     opts.font_size = 15.0;
     opts.languages = vec!["zh-CN".to_string(), "zh".to_string(), "en".to_string()];
@@ -258,6 +259,11 @@ fn build_hardened_usvg_options() -> usvg::Options<'static> {
         resolve_string: Box::new(|_, _| None),
     };
     opts
+}
+
+/// Builds hardened `usvg::Options` at standard 96 DPI for Mermaid & user SVG diagrams.
+fn build_hardened_usvg_options() -> usvg::Options<'static> {
+    shared_hardened_usvg_options(96.0)
 }
 
 // ============================================================================

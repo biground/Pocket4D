@@ -24,6 +24,7 @@ use gpui::{
     App, ClipboardItem, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, svg,
+    swap_rgba_pa_to_bgra,
 };
 use gpui_base::{
     GlobalState, Scrollbar, ScrollbarHandle as _, ScrollbarMode, text::markdown_ast as mdast,
@@ -35,13 +36,15 @@ use gpui_component::text::{
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use latex_rust::{
-    Color as LatexColor, Dim, MathFont, MathStyle, PngBackground, PngOptions,
-    layout_with_em_size_pt, parse as parse_latex_ast, render_png,
+    Color as LatexColor, Dim, Error as LatexError, FontError as LatexFontError, MathFont,
+    MathStyle, PngBackground, PngOptions, SvgOptions, layout_with_em_size_pt,
+    parse as parse_latex_ast, render_png, render_svg_with_metrics,
 };
+use resvg::{tiny_skia, usvg};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
-use crate::thread::table;
+use crate::thread::{rich_markdown, table};
 
 /// Stable custom block name registered with `gpui-base`'s `MarkdownExtensions` for display math.
 pub const WORKBENCH_DISPLAY_MATH_BLOCK_NAME: &str = "workbench-display-math";
@@ -71,6 +74,21 @@ const MAX_FORMULA_TEXTURE_WIDTH_PX: f32 = 4096.0;
 const MAX_FORMULA_TEXTURE_HEIGHT_PX: f32 = 2048.0;
 const MAX_FORMULA_TEXTURE_PIXELS: f32 = 4_000_000.0;
 const MAX_PENDING_GPU_DROPS: usize = 64;
+
+/// Optical scale factor for system CJK `<text>` glyphs inside STIX Two Math layout so
+/// ideographs align harmoniously in weight and visual cap height with STIX math symbols.
+const CJK_TEXT_OPTICAL_SCALE: f32 = 0.88;
+/// Symmetrical horizontal side-bearing padding (in em) split evenly around each CJK box.
+const CJK_PLACEHOLDER_SIDE_PAD_EM: f32 = 0.04;
+/// Minimum placeholder width (in em) so `latex-rust` always lays out a positive-width box.
+const CJK_PLACEHOLDER_MIN_WIDTH_EM: f32 = 0.25;
+/// `latex-rust` 4.0.2 `\colorbox` pads its inner box by `3 mu = 1/6 em` on every side (`pad_box`).
+/// Pairing `inner height = 12 mu` and `inner depth = 0` yields total height `15 mu = 5/6 em`
+/// above the baseline and `3 mu = 1/6 em` below, so `H + D = 18 mu = 1.0 em` exactly and
+/// `H / (H + D) = 5/6` at every TeX math style (`Display`, `Text`, `Script`, `ScriptScript`).
+const CJK_COLORBOX_PAD_EM: f32 = 1.0 / 6.0;
+const CJK_PLACEHOLDER_ASCENT_RATIO: f32 = 5.0 / 6.0;
+const MAX_CJK_REWRITE_DEPTH: usize = 64;
 
 /// Whether a math span is inline (`$...$` / `\(...\)`) or display (`$$...$$` / `\[...\]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1222,16 +1240,1187 @@ fn stix_math_font() -> Option<&'static MathFont> {
     FONT.get_or_init(|| MathFont::stix_two_math().ok()).as_ref()
 }
 
-/// Fast validation checking whether `latex` parses cleanly in `latex-rust` within memory limits.
+// ============================================================================
+// Pure-Rust CJK / Non-STIX Hybrid SVG + `resvg` Pipeline (`WO-172`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CjkTextStyle {
+    bold: bool,
+    italic: bool,
+}
+
+impl CjkTextStyle {
+    const NORMAL: Self = Self {
+        bold: false,
+        italic: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceholderAtomKind {
+    Ord,
+    Op { display_limits: bool },
+}
+
+#[derive(Debug, Clone)]
+struct CjkPlaceholder {
+    marker_hex: String,
+    text: String,
+    style: CjkTextStyle,
+}
+
+struct HybridMathSvg {
+    svg: String,
+    width_pt: f32,
+    height_pt: f32,
+    baseline_pt: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    replaced_count: usize,
+}
+
+/// Returns `true` when `ch` is non-ASCII and absent from the embedded STIX Two Math font.
+fn is_char_missing_from_stix(ch: char, font: &MathFont) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
+    font.glyph(ch).is_err()
+}
+
+/// Zero-allocation fast check for whether `latex` contains any character missing from STIX Two
+/// Math (such as CJK ideographs or fullwidth punctuation). Pure ASCII exits on the first branch.
+fn formula_has_non_stix_chars(latex: &str, font: &MathFont) -> bool {
+    if latex.is_ascii() {
+        return false;
+    }
+    latex.chars().any(|ch| is_char_missing_from_stix(ch, font))
+}
+
+/// Escapes text and attribute values for safe embedding inside SVG XML without injection.
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_wide_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6B
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn estimate_cjk_text_width_em(text: &str, style: CjkTextStyle) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            w += 0.30;
+        } else if is_wide_cjk_char(ch) {
+            w += 1.00;
+        } else if ch.is_ascii_uppercase() {
+            w += 0.66;
+        } else if matches!(ch, 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';') {
+            w += 0.32;
+        } else {
+            w += 0.56;
+        }
+    }
+    let bold_factor = if style.bold { 1.04 } else { 1.0 };
+    let italic_pad = if style.italic { 0.06 } else { 0.0 };
+    (w * bold_factor * CJK_TEXT_OPTICAL_SCALE + italic_pad + CJK_PLACEHOLDER_SIDE_PAD_EM)
+        .max(CJK_PLACEHOLDER_MIN_WIDTH_EM)
+}
+
+/// Measures the exact advance width (in math `em`) of `text` using the process-wide `usvg`
+/// system CJK font database (zero font reload), falling back to script-aware estimation if needed.
+fn measure_cjk_text_width_em(text: &str, style: CjkTextStyle) -> f32 {
+    const PROBE_FONT_SIZE: f32 = 100.0;
+    let family = escape_xml_text(rich_markdown::resolved_svg_cjk_font_family());
+    let escaped = escape_xml_text(text);
+    let weight_attr = if style.bold {
+        r#" font-weight="700""#
+    } else {
+        ""
+    };
+    let style_attr = if style.italic {
+        r#" font-style="italic""#
+    } else {
+        ""
+    };
+    let probe_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="200"><text x="0" y="150" font-family="{family}" font-size="{PROBE_FONT_SIZE}"{weight_attr}{style_attr} xml:space="preserve">{escaped}</text></svg>"#
+    );
+    let opts = rich_markdown::shared_hardened_usvg_options(72.0);
+    let measured_px = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tree = usvg::Tree::from_str(&probe_svg, &opts).ok()?;
+        for node in tree.root().children() {
+            if let usvg::Node::Text(text_node) = node {
+                let w = text_node.bounding_box().width();
+                if w.is_finite() && w > 0.0 {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }))
+    .ok()
+    .flatten();
+
+    if let Some(w_px) = measured_px {
+        let italic_pad = if style.italic { 0.06 } else { 0.0 };
+        ((w_px / PROBE_FONT_SIZE) * CJK_TEXT_OPTICAL_SCALE
+            + italic_pad
+            + CJK_PLACEHOLDER_SIDE_PAD_EM)
+            .max(CJK_PLACEHOLDER_MIN_WIDTH_EM)
+    } else {
+        estimate_cjk_text_width_em(text, style)
+    }
+}
+
+struct MarkerColorAllocator {
+    next_id: u32,
+    avoid_rgb: (u8, u8, u8),
+    source_lower: String,
+}
+
+impl MarkerColorAllocator {
+    fn new(fg_rgb: (u8, u8, u8), raw_latex: &str) -> Self {
+        Self {
+            next_id: 1,
+            avoid_rgb: fg_rgb,
+            source_lower: raw_latex.to_ascii_lowercase(),
+        }
+    }
+
+    fn alloc(&mut self) -> Result<(String, String), String> {
+        while self.next_id <= 0xfe_fe {
+            let id = self.next_id;
+            self.next_id += 1;
+            let r = 0xfeu8;
+            let g = (((id >> 8) & 0xff) as u8).wrapping_add(1);
+            let b = ((id & 0xff) as u8).wrapping_add(1);
+            if g == 0 || b == 0 || (r, g, b) == self.avoid_rgb {
+                continue;
+            }
+            let hex_bare = format!("{r:02x}{g:02x}{b:02x}");
+            if self.source_lower.contains(&hex_bare) {
+                continue;
+            }
+            let hex_css = format!("#{hex_bare}");
+            return Ok((hex_bare, hex_css));
+        }
+        Err("too many CJK placeholder segments in formula".into())
+    }
+}
+
+struct CjkRewriteContext<'a> {
+    font: &'a MathFont,
+    extra_missing: Option<char>,
+    measure_with_font: bool,
+    colors: MarkerColorAllocator,
+    placeholders: Vec<CjkPlaceholder>,
+}
+
+impl CjkRewriteContext<'_> {
+    fn is_missing(&self, ch: char) -> bool {
+        if self.extra_missing == Some(ch) {
+            return true;
+        }
+        is_char_missing_from_stix(ch, self.font)
+    }
+
+    fn has_missing(&self, s: &str) -> bool {
+        s.chars().any(|ch| self.is_missing(ch))
+    }
+
+    fn emit_placeholder(
+        &mut self,
+        text: String,
+        style: CjkTextStyle,
+        atom_kind: PlaceholderAtomKind,
+    ) -> Result<String, String> {
+        let (hex_bare, hex_css) = self.colors.alloc()?;
+        let width_em = if self.measure_with_font {
+            measure_cjk_text_width_em(&text, style)
+        } else {
+            estimate_cjk_text_width_em(&text, style)
+        };
+        let raw_inner_w = width_em - 2.0 * CJK_COLORBOX_PAD_EM;
+        let inner_w = if raw_inner_w.abs() < 0.00005 {
+            0.0
+        } else {
+            raw_inner_w
+        };
+        self.placeholders.push(CjkPlaceholder {
+            marker_hex: hex_css,
+            text,
+            style,
+        });
+        // Verified against `latex-rust` 4.0.2: `\colorbox[HTML]{rrggbb}{...}` emits a single
+        // `<rect ... fill="#rrggbb"/>` whose inner `\hspace` + `\rule{0em}{12mu}` (strut) produce
+        // zero `<path>` elements and exact dimensions `width = width_em`, `height = 15mu (5/6 em)`,
+        // `depth = 3mu (1/6 em)`, automatically scaled by TeX script/fraction/size styles.
+        let box_expr = format!(
+            r"\colorbox[HTML]{{{hex_bare}}}{{\hspace{{{inner_w:.4}em}}\rule{{0em}}{{12mu}}}}"
+        );
+        Ok(match atom_kind {
+            PlaceholderAtomKind::Ord => format!(r"\mathord{{{box_expr}}}"),
+            PlaceholderAtomKind::Op {
+                display_limits: false,
+            } => format!(r"\mathop{{{box_expr}}}"),
+            PlaceholderAtomKind::Op {
+                display_limits: true,
+            } => format!(r"\mathop{{{box_expr}}}\displaylimits "),
+        })
+    }
+}
+
+fn skip_ascii_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && is_ascii_math_ws(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Extracts the inner byte range `(body_start, body_end)` of a balanced `{...}` group whose
+/// opening `{` sits at `open_brace`, respecting backslash escapes and `%` comments.
+fn extract_braced_group(s: &str, open_brace: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open_brace + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if let Some(next_ch) = s[i..].chars().next() {
+                    i += next_ch.len_utf8();
+                }
+            }
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open_brace + 1, i));
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Scans inline math inside a `\text{...}` body starting at `start` (right after `$` or `\(`)
+/// until its matching closing `$` or `\)` at brace depth 0.
+fn scan_embedded_text_math(body: &str, start: usize, close_paren: bool) -> Option<(&str, usize)> {
+    let bytes = body.as_bytes();
+    let mut i = start;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if close_paren && brace_depth == 0 && bytes.get(i + 1) == Some(&b')') {
+                    return Some((&body[start..i], i + 2));
+                }
+                i += 1;
+                if let Some(next_ch) = body[i..].chars().next() {
+                    i += next_ch.len_utf8();
+                }
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+                i += 1;
+            }
+            b'$' if !close_paren && brace_depth == 0 => {
+                return Some((&body[start..i], i + 1));
+            }
+            _ => {
+                let ch = body[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+enum TextBodyPiece {
+    StyledText(String, CjkTextStyle),
+    Math(String),
+}
+
+fn push_styled_text_piece(pieces: &mut Vec<TextBodyPiece>, buf: &mut String, style: CjkTextStyle) {
+    if buf.is_empty() {
+        return;
+    }
+    let taken = std::mem::take(buf);
+    if let Some(TextBodyPiece::StyledText(prev, prev_style)) = pieces.last_mut()
+        && *prev_style == style
+    {
+        prev.push_str(&taken);
+        return;
+    }
+    pieces.push(TextBodyPiece::StyledText(taken, style));
+}
+
+fn collect_text_body_pieces(
+    body: &str,
+    ctx: &mut CjkRewriteContext<'_>,
+    style: CjkTextStyle,
+    depth: usize,
+    pieces: &mut Vec<TextBodyPiece>,
+) -> Result<bool, String> {
+    if depth > MAX_CJK_REWRITE_DEPTH {
+        return Err("CJK math text nesting limit exceeded".into());
+    }
+    let bytes = body.as_bytes();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = body[i..].chars().next().expect("valid utf-8 boundary");
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                while i < bytes.len() && is_ascii_math_ws(bytes[i]) {
+                    i += 1;
+                }
+                buf.push(' ');
+            }
+            '%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            '~' => {
+                buf.push(' ');
+                i += 1;
+            }
+            '{' | '}' => {
+                i += 1;
+            }
+            '$' => {
+                let Some((math_src, next_i)) = scan_embedded_text_math(body, i + 1, false) else {
+                    return Ok(false);
+                };
+                push_styled_text_piece(pieces, &mut buf, style);
+                let rewritten = rewrite_math_mode(math_src, ctx, CjkTextStyle::NORMAL, depth + 1)?;
+                pieces.push(TextBodyPiece::Math(rewritten));
+                i = next_i;
+            }
+            '\\' => {
+                if i + 1 >= bytes.len() {
+                    return Ok(false);
+                }
+                let next_ch = body[i + 1..].chars().next().expect("valid utf-8 boundary");
+                if !next_ch.is_ascii_alphabetic() {
+                    let next_i = i + 1 + next_ch.len_utf8();
+                    match next_ch {
+                        '{' | '}' | '$' | '%' | '&' | '#' | '_' => {
+                            buf.push(next_ch);
+                            i = next_i;
+                        }
+                        ' ' | '\t' | '\n' | '\r' => {
+                            buf.push(' ');
+                            i = next_i;
+                        }
+                        '(' => {
+                            let Some((math_src, end_i)) =
+                                scan_embedded_text_math(body, next_i, true)
+                            else {
+                                return Ok(false);
+                            };
+                            push_styled_text_piece(pieces, &mut buf, style);
+                            let rewritten =
+                                rewrite_math_mode(math_src, ctx, CjkTextStyle::NORMAL, depth + 1)?;
+                            pieces.push(TextBodyPiece::Math(rewritten));
+                            i = end_i;
+                        }
+                        _ => return Ok(false),
+                    }
+                } else {
+                    let mut cmd_end = i + 1;
+                    while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                        cmd_end += 1;
+                    }
+                    let cmd = &body[i + 1..cmd_end];
+                    let after_ws = skip_ascii_ws(body, cmd_end);
+                    match cmd {
+                        "ldots" | "dots" => {
+                            buf.push('\u{2026}');
+                            i = after_ws;
+                        }
+                        "quad" => {
+                            buf.push_str("  ");
+                            i = after_ws;
+                        }
+                        "qquad" => {
+                            buf.push_str("    ");
+                            i = after_ws;
+                        }
+                        "textbackslash" => {
+                            buf.push('\\');
+                            i = after_ws;
+                        }
+                        "textasciicircum" => {
+                            buf.push('^');
+                            i = after_ws;
+                        }
+                        "textasciitilde" => {
+                            buf.push('~');
+                            i = after_ws;
+                        }
+                        "text" | "mbox" | "textrm" | "textbf" | "textit" | "textsf" | "texttt"
+                        | "textnormal" | "textup" | "textsl" | "textsc" | "emph" => {
+                            let Some((inner_start, inner_end)) =
+                                extract_braced_group(body, after_ws)
+                            else {
+                                return Ok(false);
+                            };
+                            let nested_style = match cmd {
+                                "textbf" => CjkTextStyle {
+                                    bold: true,
+                                    italic: style.italic,
+                                },
+                                "textit" | "textsl" | "emph" => CjkTextStyle {
+                                    bold: style.bold,
+                                    italic: true,
+                                },
+                                "textrm" | "textnormal" | "textup" => CjkTextStyle::NORMAL,
+                                _ => style,
+                            };
+                            push_styled_text_piece(pieces, &mut buf, style);
+                            if !collect_text_body_pieces(
+                                &body[inner_start..inner_end],
+                                ctx,
+                                nested_style,
+                                depth + 1,
+                                pieces,
+                            )? {
+                                return Ok(false);
+                            }
+                            i = inner_end + 1;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => {
+                buf.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    push_styled_text_piece(pieces, &mut buf, style);
+    Ok(true)
+}
+
+fn rewrite_text_body(
+    body: &str,
+    ctx: &mut CjkRewriteContext<'_>,
+    style: CjkTextStyle,
+    depth: usize,
+) -> Result<Option<String>, String> {
+    let mut pieces = Vec::new();
+    if !collect_text_body_pieces(body, ctx, style, depth, &mut pieces)? {
+        return Ok(None);
+    }
+    if pieces.is_empty() {
+        return Ok(Some(r"\text{}".to_string()));
+    }
+    if pieces.len() == 1 {
+        return match pieces.pop().expect("len == 1") {
+            TextBodyPiece::StyledText(text, st) => {
+                Ok(Some(ctx.emit_placeholder(text, st, PlaceholderAtomKind::Ord)?))
+            }
+            TextBodyPiece::Math(math) => Ok(Some(format!("{{{math}}}"))),
+        };
+    }
+    let mut out = String::from("{");
+    for piece in pieces {
+        match piece {
+            TextBodyPiece::StyledText(text, st) => {
+                out.push_str(&ctx.emit_placeholder(text, st, PlaceholderAtomKind::Ord)?);
+            }
+            TextBodyPiece::Math(math) => {
+                out.push_str(&math);
+            }
+        }
+    }
+    out.push('}');
+    Ok(Some(out))
+}
+
+fn unescape_simple_operator_text(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = body[i..].chars().next().expect("valid utf-8 boundary");
+        match ch {
+            '\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                let next_ch = body[i + 1..].chars().next().expect("valid utf-8 boundary");
+                if !next_ch.is_ascii_alphabetic() {
+                    let next_i = i + 1 + next_ch.len_utf8();
+                    match next_ch {
+                        '{' | '}' | '$' | '%' | '&' | '#' | '_' | '-' => {
+                            out.push(next_ch);
+                            i = next_i;
+                        }
+                        ' ' | '\t' | '\n' | '\r' | ',' | ':' | ';' => {
+                            out.push(' ');
+                            i = next_i;
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ' ' | '\t' | '\n' | '\r' => {
+                while i < bytes.len() && is_ascii_math_ws(bytes[i]) {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Returns `true` when the body of `\mathrm{...}` / `\mathbf{...}` / `\mathit{...}` is a plain
+/// label without TeX math structure (so it can become one clean CJK text placeholder rather than
+/// fragmenting around spaces).
+fn is_plain_math_font_label(body: &str) -> bool {
+    !body.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\'
+                | b'_'
+                | b'^'
+                | b'$'
+                | b'{'
+                | b'}'
+                | b'&'
+                | b'%'
+                | b'+'
+                | b'-'
+                | b'='
+                | b'<'
+                | b'>'
+                | b'*'
+                | b'/'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b','
+                | b';'
+                | b'|'
+        )
+    })
+}
+
+fn rewrite_math_mode(
+    src: &str,
+    ctx: &mut CjkRewriteContext<'_>,
+    ambient_style: CjkTextStyle,
+    depth: usize,
+) -> Result<String, String> {
+    if depth > MAX_CJK_REWRITE_DEPTH {
+        return Err("CJK math rewrite nesting limit exceeded".into());
+    }
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                out.push('\\');
+                break;
+            }
+            let next_ch = src[i + 1..].chars().next().expect("valid utf-8 boundary");
+            if !next_ch.is_ascii_alphabetic() {
+                let end = i + 1 + next_ch.len_utf8();
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+
+            let mut cmd_end = i + 1;
+            while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                cmd_end += 1;
+            }
+            let cmd = &src[i + 1..cmd_end];
+
+            match cmd {
+                "begin" | "end" | "label" | "ref" | "eqref" => {
+                    let after_ws = skip_ascii_ws(src, cmd_end);
+                    if let Some((_, body_end)) = extract_braced_group(src, after_ws) {
+                        out.push_str(&src[i..body_end + 1]);
+                        i = body_end + 1;
+                    } else {
+                        out.push_str(&src[i..cmd_end]);
+                        i = cmd_end;
+                    }
+                    continue;
+                }
+                "definecolor" => {
+                    let mut end = cmd_end;
+                    for _ in 0..3 {
+                        let after_ws = skip_ascii_ws(src, end);
+                        if let Some((_, body_end)) = extract_braced_group(src, after_ws) {
+                            end = body_end + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push_str(&src[i..end]);
+                    i = end;
+                    continue;
+                }
+                "text" | "textrm" | "textbf" | "textit" | "mbox" | "textsf" | "texttt"
+                | "textnormal" | "textup" | "textsl" | "emph" => {
+                    let after_ws = skip_ascii_ws(src, cmd_end);
+                    if let Some((body_start, body_end)) = extract_braced_group(src, after_ws) {
+                        let body = &src[body_start..body_end];
+                        if ctx.has_missing(body) {
+                            let cmd_style = match cmd {
+                                "textbf" => CjkTextStyle {
+                                    bold: true,
+                                    italic: ambient_style.italic,
+                                },
+                                "textit" | "textsl" | "emph" => CjkTextStyle {
+                                    bold: ambient_style.bold,
+                                    italic: true,
+                                },
+                                "textrm" | "textnormal" | "textup" => CjkTextStyle::NORMAL,
+                                _ => ambient_style,
+                            };
+                            if let Some(rewritten) =
+                                rewrite_text_body(body, ctx, cmd_style, depth + 1)?
+                            {
+                                out.push_str(&rewritten);
+                                i = body_end + 1;
+                                continue;
+                            }
+                        }
+                        out.push_str(&src[i..body_end + 1]);
+                        i = body_end + 1;
+                    } else {
+                        out.push_str(&src[i..cmd_end]);
+                        i = cmd_end;
+                    }
+                    continue;
+                }
+                "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "bold" => {
+                    let after_ws = skip_ascii_ws(src, cmd_end);
+                    if let Some((body_start, body_end)) = extract_braced_group(src, after_ws) {
+                        let body = &src[body_start..body_end];
+                        if ctx.has_missing(body) {
+                            let font_style = match cmd {
+                                "mathbf" | "bold" => CjkTextStyle {
+                                    bold: true,
+                                    italic: false,
+                                },
+                                "mathit" => CjkTextStyle {
+                                    bold: false,
+                                    italic: true,
+                                },
+                                _ => CjkTextStyle::NORMAL,
+                            };
+                            if is_plain_math_font_label(body) {
+                                let collapsed =
+                                    body.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if !collapsed.is_empty() {
+                                    let ph = ctx.emit_placeholder(
+                                        collapsed,
+                                        font_style,
+                                        PlaceholderAtomKind::Ord,
+                                    )?;
+                                    out.push_str(&ph);
+                                    i = body_end + 1;
+                                    continue;
+                                }
+                            } else {
+                                let inner = rewrite_math_mode(body, ctx, font_style, depth + 1)?;
+                                out.push('\\');
+                                out.push_str(cmd);
+                                out.push('{');
+                                out.push_str(&inner);
+                                out.push('}');
+                                i = body_end + 1;
+                                continue;
+                            }
+                        }
+                        out.push_str(&src[i..body_end + 1]);
+                        i = body_end + 1;
+                    } else {
+                        out.push_str(&src[i..cmd_end]);
+                        i = cmd_end;
+                    }
+                    continue;
+                }
+                "operatorname" | "operatornamewithlimits" => {
+                    let mut scan = skip_ascii_ws(src, cmd_end);
+                    let has_star = bytes.get(scan) == Some(&b'*');
+                    if has_star {
+                        scan = skip_ascii_ws(src, scan + 1);
+                    }
+                    let display_limits = cmd == "operatornamewithlimits" || has_star;
+                    if let Some((body_start, body_end)) = extract_braced_group(src, scan) {
+                        let body = &src[body_start..body_end];
+                        if ctx.has_missing(body)
+                            && let Some(op_text) = unescape_simple_operator_text(body)
+                        {
+                            let ph = ctx.emit_placeholder(
+                                op_text,
+                                CjkTextStyle::NORMAL,
+                                PlaceholderAtomKind::Op { display_limits },
+                            )?;
+                            out.push_str(&ph);
+                            i = body_end + 1;
+                            continue;
+                        }
+                        out.push_str(&src[i..body_end + 1]);
+                        i = body_end + 1;
+                    } else {
+                        out.push_str(&src[i..cmd_end]);
+                        i = cmd_end;
+                    }
+                    continue;
+                }
+                _ => {
+                    out.push_str(&src[i..cmd_end]);
+                    i = cmd_end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = src[i..].chars().next().expect("valid utf-8 boundary");
+        if ctx.is_missing(ch) {
+            let run_start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = src[i..].chars().next().expect("valid utf-8 boundary");
+                if ctx.is_missing(next_ch) {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let run_text = src[run_start..i].to_string();
+            let ph = ctx.emit_placeholder(run_text, ambient_style, PlaceholderAtomKind::Ord)?;
+            out.push_str(&ph);
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+fn rewrite_cjk_placeholders_for_validation(trimmed: &str, font: &MathFont) -> Option<String> {
+    let mut ctx = CjkRewriteContext {
+        font,
+        extra_missing: None,
+        measure_with_font: false,
+        colors: MarkerColorAllocator::new((0, 0, 0), trimmed),
+        placeholders: Vec::new(),
+    };
+    let rewritten = rewrite_math_mode(trimmed, &mut ctx, CjkTextStyle::NORMAL, 0).ok()?;
+    if ctx.placeholders.is_empty() {
+        return None;
+    }
+    Some(rewritten)
+}
+
+fn extract_svg_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let needle = attr.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() + 2 <= bytes.len() {
+        let rel = tag[pos..].find(attr)?;
+        let abs = pos + rel;
+        pos = abs + needle.len();
+        if abs == 0 || !bytes[abs - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = &tag[abs + needle.len()..];
+        let Some(after_eq) = rest.strip_prefix("=\"") else {
+            continue;
+        };
+        let end = after_eq.find('"')?;
+        return Some(&after_eq[..end]);
+    }
+    None
+}
+
+fn substitute_svg_cjk_placeholders(
+    raw_svg: &str,
+    placeholders: &[CjkPlaceholder],
+    fg_hex: &str,
+    cjk_family: &str,
+) -> Result<(String, usize), String> {
+    let by_hex: HashMap<&str, &CjkPlaceholder> = placeholders
+        .iter()
+        .map(|ph| (ph.marker_hex.as_str(), ph))
+        .collect();
+    let escaped_family = escape_xml_text(cjk_family);
+
+    let mut out = String::with_capacity(raw_svg.len() + placeholders.len() * 128);
+    let mut fill_stack: Vec<&str> = vec![fg_hex];
+    let mut replaced = 0usize;
+
+    for line in raw_svg.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<g ") {
+            let next_fill = extract_svg_attr(trimmed, "fill")
+                .unwrap_or_else(|| *fill_stack.last().unwrap_or(&fg_hex));
+            fill_stack.push(next_fill);
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed == "</g>" {
+            if fill_stack.len() > 1 {
+                fill_stack.pop();
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("<rect ")
+            && let Some(fill) = extract_svg_attr(trimmed, "fill")
+            && let Some(ph) = by_hex.get(fill)
+        {
+            let rx: f32 = extract_svg_attr(trimmed, "x")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| "missing or invalid placeholder rect x".to_string())?;
+            let ry: f32 = extract_svg_attr(trimmed, "y")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| "missing or invalid placeholder rect y".to_string())?;
+            let rh: f32 = extract_svg_attr(trimmed, "height")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| "missing or invalid placeholder rect height".to_string())?;
+            if !rx.is_finite() || !ry.is_finite() || !rh.is_finite() || rh <= 0.0 {
+                return Err("non-finite or non-positive placeholder rect geometry".into());
+            }
+
+            let box_em_pt = rh;
+            let text_font_size = (box_em_pt * CJK_TEXT_OPTICAL_SCALE).max(1.0);
+            let text_x = rx + (CJK_PLACEHOLDER_SIDE_PAD_EM * 0.5) * box_em_pt;
+            let text_baseline_y = ry + rh * CJK_PLACEHOLDER_ASCENT_RATIO;
+            let effective_fill = escape_xml_text(fill_stack.last().copied().unwrap_or(fg_hex));
+            let weight_attr = if ph.style.bold {
+                r#" font-weight="700""#
+            } else {
+                ""
+            };
+            let style_attr = if ph.style.italic {
+                r#" font-style="italic""#
+            } else {
+                ""
+            };
+            let escaped_text = escape_xml_text(&ph.text);
+
+            out.push_str(&format!(
+                r#"<text x="{text_x:.4}" y="{text_baseline_y:.4}" font-family="{escaped_family}" font-size="{text_font_size:.4}" fill="{effective_fill}" stroke="none"{weight_attr}{style_attr} xml:space="preserve">{escaped_text}</text>"#
+            ));
+            out.push('\n');
+            replaced += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok((out, replaced))
+}
+
+fn build_cjk_hybrid_svg(
+    trimmed: &str,
+    font: &MathFont,
+    display_mode: bool,
+    fg_rgb: (u8, u8, u8),
+    font_size_pt: Dim,
+    em_pt_f32: f32,
+    extra_missing: Option<char>,
+) -> Result<HybridMathSvg, String> {
+    let mut ctx = CjkRewriteContext {
+        font,
+        extra_missing,
+        measure_with_font: true,
+        colors: MarkerColorAllocator::new(fg_rgb, trimmed),
+        placeholders: Vec::new(),
+    };
+    let rewritten = rewrite_math_mode(trimmed, &mut ctx, CjkTextStyle::NORMAL, 0)?;
+
+    let ast = parse_latex_ast(&rewritten).map_err(|e| format!("latex parse error: {e}"))?;
+    let style = if display_mode {
+        MathStyle::Display
+    } else {
+        MathStyle::Text
+    };
+    let tree = layout_with_em_size_pt(&ast, font, style, &font_size_pt)
+        .map_err(|e| format!("latex layout error: {e}"))?;
+
+    let em_dev_px = em_pt_f32 * MATH_HIDPI_SCALE;
+    let w_em = f32::from_bits(tree.width.to_ieee32_bits());
+    let h_em = f32::from_bits(tree.height.to_ieee32_bits());
+    let d_em = f32::from_bits(tree.depth.to_ieee32_bits());
+    if !w_em.is_finite() || !h_em.is_finite() || !d_em.is_finite() {
+        return Err("non-finite latex layout box".into());
+    }
+    let est_w = (w_em.max(0.0) * em_dev_px).ceil().max(1.0);
+    let est_h = ((h_em.max(0.0) + d_em.max(0.0)) * em_dev_px)
+        .ceil()
+        .max(1.0);
+    if est_w > MAX_FORMULA_TEXTURE_WIDTH_PX
+        || est_h > MAX_FORMULA_TEXTURE_HEIGHT_PX
+        || est_w * est_h > MAX_FORMULA_TEXTURE_PIXELS
+    {
+        return Err(format!(
+            "latex bitmap {est_w}x{est_h} exceeds texture memory guard"
+        ));
+    }
+
+    let svg_options = SvgOptions {
+        font_size_pt,
+        color: LatexColor::rgb(fg_rgb.0, fg_rgb.1, fg_rgb.2),
+        display: display_mode,
+    };
+    let svg_image = render_svg_with_metrics(&tree, font, &svg_options)
+        .map_err(|e| format!("latex svg error: {e}"))?;
+
+    let fg_hex = rgb8_to_hex(fg_rgb);
+    let cjk_family = rich_markdown::resolved_svg_cjk_font_family();
+    let (patched_svg, replaced_count) =
+        substitute_svg_cjk_placeholders(&svg_image.svg, &ctx.placeholders, &fg_hex, cjk_family)?;
+
+    let width_pt = f32::from_bits(svg_image.width_pt.to_ieee32_bits());
+    let height_pt = f32::from_bits(svg_image.height_pt.to_ieee32_bits());
+    let baseline_pt = f32::from_bits(svg_image.baseline_pt.to_ieee32_bits());
+    Ok(HybridMathSvg {
+        svg: patched_svg,
+        width_pt,
+        height_pt,
+        baseline_pt,
+        replaced_count,
+    })
+}
+
+fn rasterize_latex_cjk_hybrid(
+    trimmed: &str,
+    font: &MathFont,
+    display_mode: bool,
+    fg_rgb: (u8, u8, u8),
+    font_size_pt: Dim,
+    em_pt_f32: f32,
+    extra_missing: Option<char>,
+) -> Result<RenderedMathFormula, String> {
+    let svg_doc = build_cjk_hybrid_svg(
+        trimmed,
+        font,
+        display_mode,
+        fg_rgb,
+        font_size_pt,
+        em_pt_f32,
+        extra_missing,
+    )?;
+
+    let width_pt = svg_doc.width_pt;
+    let height_pt = svg_doc.height_pt;
+    let baseline_pt = svg_doc.baseline_pt;
+    if !width_pt.is_finite()
+        || !height_pt.is_finite()
+        || !baseline_pt.is_finite()
+        || width_pt <= 0.0
+        || height_pt <= 0.0
+    {
+        return Err("non-finite or empty hybrid math svg dimensions".into());
+    }
+
+    let src_w_f = (width_pt * MATH_HIDPI_SCALE).ceil().max(1.0);
+    let src_h_f = (height_pt * MATH_HIDPI_SCALE).ceil().max(1.0);
+    if src_w_f > MAX_FORMULA_TEXTURE_WIDTH_PX
+        || src_h_f > MAX_FORMULA_TEXTURE_HEIGHT_PX
+        || src_w_f * src_h_f > MAX_FORMULA_TEXTURE_PIXELS
+    {
+        return Err(format!(
+            "latex cjk bitmap {src_w_f}x{src_h_f} exceeds texture memory guard"
+        ));
+    }
+
+    // Use 72 DPI so `width="...pt" height="...pt"` maps 1:1 to logical DIP (identical to
+    // `latex-rust::render_png` at 144 DPI = 72 * 2x HiDPI).
+    let opts = rich_markdown::shared_hardened_usvg_options(72.0);
+    let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        usvg::Tree::from_str(&svg_doc.svg, &opts)
+    }))
+    .map_err(|_| "usvg panicked while parsing hybrid math svg".to_string())?
+    .map_err(|e| format!("usvg parse error on hybrid math svg: {e}"))?;
+
+    let tree_size = tree.size();
+    let tree_w = tree_size.width();
+    let tree_h = tree_size.height();
+    if !tree_w.is_finite() || !tree_h.is_finite() || tree_w <= 0.0 || tree_h <= 0.0 {
+        return Err(format!("invalid hybrid math svg size: {tree_w}x{tree_h}"));
+    }
+
+    let src_w = src_w_f as u32;
+    let src_h = src_h_f as u32;
+    let dst_w = src_w.saturating_add(FORMULA_PAD_DEV_PX * 2);
+    let dst_h = src_h.saturating_add(FORMULA_PAD_DEV_PX * 2);
+    if (dst_w as f32) > MAX_FORMULA_TEXTURE_WIDTH_PX
+        || (dst_h as f32) > MAX_FORMULA_TEXTURE_HEIGHT_PX
+        || (dst_w as f32) * (dst_h as f32) > MAX_FORMULA_TEXTURE_PIXELS
+    {
+        return Err(format!(
+            "padded latex cjk bitmap {dst_w}x{dst_h} exceeds texture memory guard"
+        ));
+    }
+
+    let mut pixmap = tiny_skia::Pixmap::new(dst_w, dst_h)
+        .ok_or_else(|| format!("failed to allocate {dst_w}x{dst_h} math pixmap"))?;
+    let pad = FORMULA_PAD_DEV_PX as f32;
+    let transform = tiny_skia::Transform::from_row(
+        MATH_HIDPI_SCALE,
+        0.0,
+        0.0,
+        MATH_HIDPI_SCALE,
+        pad,
+        pad,
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // `tiny-skia` outputs premultiplied RGBA; GPUI `RenderImage` expects straight BGRA.
+    let mut bytes = pixmap.take();
+    for chunk in bytes.chunks_exact_mut(4) {
+        swap_rgba_pa_to_bgra(chunk);
+    }
+    let bgra = image::RgbaImage::from_raw(dst_w, dst_h, bytes)
+        .ok_or_else(|| "failed to assemble BGRA RenderImage frame for hybrid math".to_string())?;
+    let render_image = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+
+    let logical_width_px = dst_w as f32 / MATH_HIDPI_SCALE;
+    let logical_height_px = dst_h as f32 / MATH_HIDPI_SCALE;
+    let baseline_dev_px = (baseline_pt.max(0.0) * MATH_HIDPI_SCALE) + pad;
+    let logical_baseline_px = (baseline_dev_px / MATH_HIDPI_SCALE).clamp(0.0, logical_height_px);
+
+    Ok(RenderedMathFormula {
+        image: render_image,
+        device_width: dst_w,
+        device_height: dst_h,
+        logical_width_px,
+        logical_height_px,
+        logical_baseline_px,
+    })
+}
+
+/// Fast validation checking whether `latex` parses cleanly in `latex-rust` within memory limits
+/// (including CJK / non-STIX text segments handled by the hybrid SVG pipeline).
 pub fn is_parseable_latex(latex: &str) -> bool {
     let trimmed = latex.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= MAX_FORMULA_SOURCE_BYTES
-        && parse_latex_ast(trimmed).is_ok()
+    if trimmed.is_empty() || trimmed.len() > MAX_FORMULA_SOURCE_BYTES {
+        return false;
+    }
+    if parse_latex_ast(trimmed).is_ok() {
+        return true;
+    }
+    if !trimmed.is_ascii()
+        && let Some(font) = stix_math_font()
+        && formula_has_non_stix_chars(trimmed, font)
+        && let Some(rewritten) = rewrite_cjk_placeholders_for_validation(trimmed, font)
+    {
+        return parse_latex_ast(&rewritten).is_ok();
+    }
+    false
 }
 
 /// Parses, lays out with embedded STIX Two Math, rasterizes at 2x HiDPI with transparent
 /// background and theme ink color, converts RGBA -> BGRA, and builds an `Arc<gpui::RenderImage>`.
+/// Pure ASCII / STIX-supported formulas stay on the zero-overhead `latex-rust` PNG fast path;
+/// formulas containing CJK / non-STIX glyphs (or returning `MissingGlyph`) seamlessly use the
+/// pure-Rust hybrid SVG + `resvg` system-font pipeline (`WO-172`).
 pub fn rasterize_latex_to_render_image(
     latex: &str,
     display_mode: bool,
@@ -1246,8 +2435,8 @@ pub fn rasterize_latex_to_render_image(
         return Err("latex expression exceeds source byte limit".into());
     }
 
-    let font = stix_math_font().ok_or_else(|| "embedded STIX Two Math font unavailable".to_string())?;
-    let ast = parse_latex_ast(trimmed).map_err(|e| format!("latex parse error: {e}"))?;
+    let font =
+        stix_math_font().ok_or_else(|| "embedded STIX Two Math font unavailable".to_string())?;
 
     let base_px = if font_size_px.is_finite() {
         font_size_px.clamp(12.0, 48.0)
@@ -1263,13 +2452,39 @@ pub fn rasterize_latex_to_render_image(
     let font_size_pt = Dim::ratio(em_half_pt, 2);
     let em_pt_f32 = em_half_pt as f32 / 2.0;
 
+    if formula_has_non_stix_chars(trimmed, font) {
+        return rasterize_latex_cjk_hybrid(
+            trimmed,
+            font,
+            display_mode,
+            fg_rgb,
+            font_size_pt,
+            em_pt_f32,
+            None,
+        );
+    }
+
+    let ast = parse_latex_ast(trimmed).map_err(|e| format!("latex parse error: {e}"))?;
     let style = if display_mode {
         MathStyle::Display
     } else {
         MathStyle::Text
     };
-    let tree = layout_with_em_size_pt(&ast, font, style, &font_size_pt)
-        .map_err(|e| format!("latex layout error: {e}"))?;
+    let tree = match layout_with_em_size_pt(&ast, font, style, &font_size_pt) {
+        Ok(tree) => tree,
+        Err(LatexError::Font(LatexFontError::MissingGlyph { ch })) => {
+            return rasterize_latex_cjk_hybrid(
+                trimmed,
+                font,
+                display_mode,
+                fg_rgb,
+                font_size_pt,
+                em_pt_f32,
+                Some(ch),
+            );
+        }
+        Err(e) => return Err(format!("latex layout error: {e}")),
+    };
 
     let em_dev_px = em_pt_f32 * MATH_HIDPI_SCALE;
     let w_em = f32::from_bits(tree.width.to_ieee32_bits());
@@ -2451,5 +3666,323 @@ mod tests {
             normalize_latex_markdown(invalid_paren).is_none(),
             "unparseable \\(...\\) must remain untouched verbatim"
         );
+    }
+
+    #[test]
+    fn wo172_repro_block_and_inline_cjk_formulas_parse_normalize_and_rasterize() {
+        let dark_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Dark).text);
+        let font = stix_math_font().expect("STIX Two Math must load");
+        let cjk_family = rich_markdown::resolved_svg_cjk_font_family();
+        assert!(
+            !cjk_family.is_empty(),
+            "resolved system CJK font family must not be empty"
+        );
+
+        let block_cases = [
+            (
+                "incremental_step",
+                r"\text{增量}_i = (\min(L, lv_i) - lv_{i-1}) \times m_i",
+                1usize,
+            ),
+            (
+                "overflow_increment",
+                r"\text{超档增量} = (L - lv_k) \times m_k",
+                1usize,
+            ),
+            (
+                "converted_mana_cap",
+                r"\text{转换后理论魔力上限} = \max(1, \text{累加总魔力})",
+                2usize,
+            ),
+        ];
+
+        for (name, latex, expected_placeholders) in block_cases {
+            let single_line_md = format!("$${latex}$$");
+            assert!(
+                may_contain_latex_math(&single_line_md),
+                "{name}: fast-path detector must accept block CJK math"
+            );
+            assert!(
+                is_parseable_latex(latex),
+                "{name}: is_parseable_latex must accept CJK formula"
+            );
+            let spans = scan_latex_math_spans(&single_line_md);
+            assert_eq!(spans.len(), 1, "{name}: should scan one display span");
+            assert_eq!(spans[0].kind, MathKind::Display);
+            assert_eq!(spans[0].latex, latex);
+
+            let norm = normalize_latex_markdown(&single_line_md)
+                .unwrap_or_else(|| panic!("{name}: single-line $$...$$ must normalize"));
+            assert_eq!(norm.display, format!("$$\n{latex}\n$$"));
+            let parsed = parse_display_math_source(latex, Some(&norm.display))
+                .unwrap_or_else(|| panic!("{name}: DisplayMathPlugin must accept CJK block"));
+            assert_eq!(parsed.latex.as_ref(), latex);
+
+            let em_half_pt = ((16.0 * DISPLAY_OPTICAL_SCALE) * 2.0).round() as i64;
+            let svg_doc = build_cjk_hybrid_svg(
+                latex,
+                font,
+                true,
+                dark_ink,
+                Dim::ratio(em_half_pt, 2),
+                em_half_pt as f32 / 2.0,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{name}: hybrid svg build failed: {e}"));
+            assert_eq!(
+                svg_doc.replaced_count, expected_placeholders,
+                "{name}: every CJK placeholder rect must be replaced with <text>"
+            );
+            assert!(
+                svg_doc.svg.contains("<text "),
+                "{name}: hybrid svg must emit <text> elements for CJK"
+            );
+            assert!(
+                svg_doc.svg.contains(&escape_xml_text(cjk_family)),
+                "{name}: hybrid svg must reference resolved system CJK font family"
+            );
+            assert!(
+                !svg_doc.svg.contains("fill=\"#fe"),
+                "{name}: no placeholder marker color may remain in patched svg"
+            );
+
+            let rendered = rasterize_latex_to_render_image(latex, true, dark_ink, 16.0)
+                .unwrap_or_else(|e| panic!("{name}: hybrid rasterization failed: {e}"));
+            assert_valid_bgra_render_image(&rendered, dark_ink, name);
+        }
+
+        // Inline CJK formula: `$\text{初始魔力} = m_0$` and `\(\text{初始魔力} = m_0\)`.
+        let inline_latex = r"\text{初始魔力} = m_0";
+        let inline_md = format!("角色初始属性满足 ${inline_latex}$，随后按档位累加。");
+        assert!(may_contain_latex_math(&inline_md));
+        assert!(is_parseable_latex(inline_latex));
+        let inline_spans = scan_latex_math_spans(&inline_md);
+        assert_eq!(inline_spans.len(), 1);
+        assert_eq!(inline_spans[0].kind, MathKind::Inline);
+        assert_eq!(inline_spans[0].latex, inline_latex);
+        assert!(
+            normalize_latex_markdown(&inline_md).is_none(),
+            "clean inline $...$ CJK formula needs no normalization rewrite"
+        );
+        assert_eq!(
+            validate_inline_math_slice(&inline_md, inline_spans[0].range.clone(), inline_latex)
+                .as_deref(),
+            Some(inline_latex)
+        );
+
+        let inline_paren_md = format!(r"角色初始属性满足 \({inline_latex}\)。");
+        let norm_paren = normalize_latex_markdown(&inline_paren_md)
+            .expect(r"inline \(...\) CJK formula should normalize to $...$");
+        assert_eq!(norm_paren.display, format!("角色初始属性满足 ${inline_latex}$。"));
+
+        let inline_rendered = rasterize_latex_to_render_image(inline_latex, false, dark_ink, 16.0)
+            .expect("inline CJK formula must rasterize");
+        assert_valid_bgra_render_image(&inline_rendered, dark_ink, "inline_initial_mana");
+    }
+
+    #[test]
+    fn wo172_cjk_formulas_dark_light_themes_and_lru_cache_isolation() {
+        let dark_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Dark).text);
+        let light_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Light).text);
+        // Non-grayscale accent specifically catches any R<->B channel swap in the resvg path.
+        let accent_ink = (220u8, 120u8, 40u8);
+        assert_ne!(rgb8_to_hex(dark_ink), rgb8_to_hex(light_ink));
+
+        let cases = [
+            (
+                "block_increment",
+                r"\text{增量}_i = (\min(L, lv_i) - lv_{i-1}) \times m_i",
+                true,
+            ),
+            (
+                "block_overflow",
+                r"\text{超档增量} = (L - lv_k) \times m_k",
+                true,
+            ),
+            (
+                "block_mana_cap",
+                r"\text{转换后理论魔力上限} = \max(1, \text{累加总魔力})",
+                true,
+            ),
+            ("inline_initial", r"\text{初始魔力} = m_0", false),
+        ];
+
+        for (name, latex, display_mode) in cases {
+            for (theme_name, rgb) in [
+                ("dark", dark_ink),
+                ("light", light_ink),
+                ("accent", accent_ink),
+            ] {
+                let rendered = rasterize_latex_to_render_image(latex, display_mode, rgb, 16.0)
+                    .unwrap_or_else(|e| panic!("{name}/{theme_name} failed: {e}"));
+                assert_valid_bgra_render_image(&rendered, rgb, &format!("{name}/{theme_name}"));
+            }
+        }
+
+        let mut cache = MathRenderCache::new(8);
+        let formula = r"\text{转换后理论魔力上限} = \max(1, \text{累加总魔力})";
+        let dark_img = cache
+            .get_or_render(formula, true, dark_ink, 16.0)
+            .expect("dark CJK formula cached");
+        let dark_hit = cache
+            .get_or_render(formula, true, dark_ink, 16.0)
+            .expect("dark CJK formula cache hit");
+        let light_img = cache
+            .get_or_render(formula, true, light_ink, 16.0)
+            .expect("light CJK formula cached");
+        assert!(Arc::ptr_eq(&dark_img.image, &dark_hit.image));
+        assert!(!Arc::ptr_eq(&dark_img.image, &light_img.image));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn wo172_cjk_xml_special_chars_escaped_safely_without_injection() {
+        let dark_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Dark).text);
+        let font = stix_math_font().expect("STIX Two Math must load");
+
+        let cases = [
+            (
+                "escaped_amp_and_angles",
+                r#"\text{魔力 < 上限 \& 增量 > 0}"#,
+                "魔力 &lt; 上限 &amp; 增量 &gt; 0",
+            ),
+            (
+                "raw_amp_quotes_and_tag_payload",
+                r#"\text{状态 <script>"A" & 'B'</script>} = 1"#,
+                "状态 &lt;script&gt;&quot;A&quot; &amp; &apos;B&apos;&lt;/script&gt;",
+            ),
+        ];
+
+        for (name, latex, expected_escaped) in cases {
+            assert!(
+                is_parseable_latex(latex),
+                "{name}: formula with XML special chars in CJK text must be parseable"
+            );
+            let em_half_pt = ((16.0 * DISPLAY_OPTICAL_SCALE) * 2.0).round() as i64;
+            let svg_doc = build_cjk_hybrid_svg(
+                latex,
+                font,
+                true,
+                dark_ink,
+                Dim::ratio(em_half_pt, 2),
+                em_half_pt as f32 / 2.0,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{name}: hybrid svg build failed: {e}"));
+            assert_eq!(svg_doc.replaced_count, 1);
+            assert!(
+                svg_doc.svg.contains(expected_escaped),
+                "{name}: expected escaped XML text {expected_escaped:?} in svg:\n{}",
+                svg_doc.svg
+            );
+            assert!(
+                !svg_doc.svg.contains("<script>"),
+                "{name}: raw unescaped <script> tag must never appear in svg"
+            );
+
+            let rendered = rasterize_latex_to_render_image(latex, true, dark_ink, 16.0)
+                .unwrap_or_else(|e| panic!("{name}: rasterization failed: {e}"));
+            assert_valid_bgra_render_image(&rendered, dark_ink, name);
+        }
+    }
+
+    #[test]
+    fn wo172_cjk_text_command_variants_bare_cjk_and_tex_layout_structures() {
+        let dark_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Dark).text);
+        let font = stix_math_font().expect("STIX Two Math must load");
+
+        let rich_variants = concat!(
+            r"\textrm{正体} + \textbf{粗体} + \textit{斜体} + \mathrm{数学体} ",
+            r"+ \operatorname{中文算子}(x) + \mbox{盒装} + 裸露中文"
+        );
+        assert!(is_parseable_latex(rich_variants));
+
+        let em_half_pt = ((16.0 * DISPLAY_OPTICAL_SCALE) * 2.0).round() as i64;
+        let svg_doc = build_cjk_hybrid_svg(
+            rich_variants,
+            font,
+            true,
+            dark_ink,
+            Dim::ratio(em_half_pt, 2),
+            em_half_pt as f32 / 2.0,
+            None,
+        )
+        .expect("all CJK text command variants + bare CJK must build svg");
+        assert_eq!(svg_doc.replaced_count, 7);
+        assert!(
+            svg_doc.svg.contains(r#"font-weight="700""#),
+            "\\textbf CJK must preserve bold font weight"
+        );
+        assert!(
+            svg_doc.svg.contains(r#"font-style="italic""#),
+            "\\textit CJK must preserve italic font style"
+        );
+
+        let rendered_variants =
+            rasterize_latex_to_render_image(rich_variants, true, dark_ink, 16.0)
+                .expect("all CJK text command variants must rasterize");
+        assert_valid_bgra_render_image(&rendered_variants, dark_ink, "cjk_text_variants");
+
+        // Complex TeX structures with CJK: fractions, stretchy delimiters, scripts, and limits.
+        let complex_cases = [
+            (
+                "fraction_with_stretchy_parens",
+                r"\left(\frac{\text{累加总魔力}}{\text{初始魔力}}\right) + \operatorname*{中文极限}_{i=1} x_i",
+            ),
+            ("bare_cjk_scripts", r"增量_i = \frac{分子}{分母} + x_{\text{上限}}^{\text{权重}}"),
+        ];
+        for (name, latex) in complex_cases {
+            assert!(is_parseable_latex(latex), "{name} must parse");
+            let rendered = rasterize_latex_to_render_image(latex, true, dark_ink, 16.0)
+                .unwrap_or_else(|e| panic!("{name} must rasterize: {e}"));
+            assert_valid_bgra_render_image(&rendered, dark_ink, name);
+        }
+
+        // Genuinely invalid LaTeX commands containing CJK must still fail cleanly.
+        assert!(!is_parseable_latex(r"\definitelyNotARealLatexCommand{中文}"));
+        assert!(
+            rasterize_latex_to_render_image(
+                r"\definitelyNotARealLatexCommand{中文}",
+                true,
+                dark_ink,
+                16.0
+            )
+            .is_err()
+        );
+        assert!(!is_parseable_latex(
+            r"\text{中文 \definitelyNotARealLatexCommand{1}}"
+        ));
+    }
+
+    #[test]
+    fn wo172_pure_ascii_and_stix_formulas_stay_on_fast_path_unaffected() {
+        let dark_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Dark).text);
+        let light_ink = palette_rgb(ColorPalette::for_mode(ThemeMode::Light).text);
+        let font = stix_math_font().expect("STIX Two Math must load");
+
+        let fast_path_formulas = [
+            (r"\Delta\theta_{\text{CW}}", false),
+            (r"\frac{-b \pm \sqrt{b^2-4ac}}{2a}", true),
+            (r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}", true),
+            ("α + β = γ", false),
+        ];
+
+        for (latex, display_mode) in fast_path_formulas {
+            assert!(
+                !formula_has_non_stix_chars(latex, font),
+                "STIX-supported formula must remain on zero-overhead render_png fast path: {latex}"
+            );
+            assert!(is_parseable_latex(latex));
+            for rgb in [dark_ink, light_ink] {
+                let rendered = rasterize_latex_to_render_image(latex, display_mode, rgb, 16.0)
+                    .unwrap_or_else(|e| panic!("fast-path formula {latex} failed: {e}"));
+                assert_valid_bgra_render_image(&rendered, rgb, latex);
+            }
+        }
+
+        // CJK formulas are positively routed to the hybrid path.
+        assert!(formula_has_non_stix_chars(r"\text{增量}_i", font));
+        assert!(formula_has_non_stix_chars(r"\text{初始魔力} = m_0", font));
+        assert!(formula_has_non_stix_chars("裸露中文", font));
     }
 }
