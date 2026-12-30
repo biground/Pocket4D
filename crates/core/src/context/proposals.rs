@@ -48,7 +48,7 @@ pub const CONTEXT_APPROVAL_FIXED_RULE_TEXT: &str =
 /// Concise one-shot stop notice sent on the next ordinary turn after a user disables
 /// long-session optimization on a thread that previously received the fixed approval rule.
 pub const CONTEXT_APPROVAL_STOP_NOTICE_TEXT: &str =
-    "【固定规则停用】本会话已关闭超长会话优化，请停止提交保留建议；已批准的必留事实与凭证指引继续有效。";
+    "【固定规则停用】本会话已关闭超长会话优化，请停止提交保留建议；已批准的固定事实与凭证指引继续有效。";
 
 fn default_require_approval_true() -> bool {
     true
@@ -380,11 +380,11 @@ pub fn normalize_model_proposal_payload(
             let norm_key = normalize_topic_key(&topic_key)?;
             let norm_content = content.trim().to_string();
             if norm_content.is_empty() {
-                return Err(ProposalValidationError::Invalid("必留事实 content 不能为空".into()));
+                return Err(ProposalValidationError::Invalid("固定事实 content 不能为空".into()));
             }
             if norm_content.len() > MAX_PROPOSAL_CONTENT_BYTES {
                 return Err(ProposalValidationError::Invalid(format!(
-                    "必留事实 content 超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
+                    "固定事实 content 超出 {MAX_PROPOSAL_CONTENT_BYTES} B 上限"
                 )));
             }
             ensure_no_managed_secret(&norm_content, SecretSurface::PinnedFact)?;

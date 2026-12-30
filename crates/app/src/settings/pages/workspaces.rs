@@ -916,7 +916,7 @@ fn render_workspace_context_drawer(
                         .text_size(font_px)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(format!("项目必留事实（{} 条，支持原地纠正）", project_facts.len())),
+                        .child(format!("项目固定事实（{} 条，支持原地编辑）", project_facts.len())),
                 )
                 .children(project_facts.into_iter().enumerate().map(|(f_idx, f)| {
                     let pid_rev = project_id.to_string();
@@ -946,7 +946,7 @@ fn render_workspace_context_drawer(
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(format!(
-                                        "原地纠正项目事实（v{} → v{}）",
+                                        "编辑项目固定事实（v{} → v{}）",
                                         edit_state.expected_revision,
                                         edit_state.expected_revision + 1
                                     )),
@@ -1042,7 +1042,7 @@ fn render_workspace_context_drawer(
                                                     .text_size(font_px)
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme.brand_fg)
-                                                    .child(if is_saving { "保存中…" } else { "保存纠正" }),
+                                                    .child(if is_saving { "保存中…" } else { "保存" }),
                                             ),
                                     )
                                     .child(
@@ -1139,6 +1139,7 @@ fn render_workspace_context_drawer(
                                         .hover(|s| s.bg(theme.hover))
                                         .flex()
                                         .items_center()
+                                        .gap(px(4.))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.begin_edit_workspace_fact(
                                                 fact_edit.clone(),
@@ -1147,10 +1148,16 @@ fn render_workspace_context_drawer(
                                             );
                                         }))
                                         .child(
+                                            svg()
+                                                .path(IconName::Pencil.path())
+                                                .size(px(14.))
+                                                .text_color(theme.text),
+                                        )
+                                        .child(
                                             div()
                                                 .text_size(font_px)
                                                 .text_color(theme.text)
-                                                .child("纠正"),
+                                                .child("编辑"),
                                         ),
                                 )
                                 .child(
@@ -1223,7 +1230,7 @@ fn render_workspace_context_drawer(
                                             div()
                                                 .text_size(font_px)
                                                 .text_color(theme.text)
-                                                .child("新增项目必留事实"),
+                                                .child("新增项目固定事实"),
                                         ),
                                 ),
                         ),

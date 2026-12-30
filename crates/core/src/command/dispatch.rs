@@ -722,6 +722,7 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
+        let existing_meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
         let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
@@ -754,17 +755,83 @@ impl CoreWorker {
             if applied_live_pi {
                 self.touch_pi_activity(thread_id);
             }
-            if !self.active_agy_turns.contains_key(thread_id)
-                && let Some(sid) = self.agy_session_ids.get(thread_id).cloned()
+            let is_agy_thread = self.agy_session_ids.contains_key(thread_id)
+                || existing_meta
+                    .as_ref()
+                    .is_some_and(|m| m.harness == HarnessKind::Agy);
+            let has_pending_agy_interaction = self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == thread_id);
+            if is_agy_thread
+                && !self.active_agy_turns.contains_key(thread_id)
+                && !has_pending_agy_interaction
             {
-                self.apply_agy_config_overrides(
-                    thread_id,
-                    &sid,
-                    model_id.as_deref(),
-                    thinking_level,
-                )
-                .map_err(|err| err.to_string())?;
-                self.touch_agy_activity(thread_id);
+                let next_model = model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let saved_model = existing_meta
+                    .as_ref()
+                    .and_then(|m| m.model_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(sid) = self.agy_session_ids.get(thread_id).cloned() {
+                    let prev_family = self
+                        .live_agy_session_family(thread_id, saved_model)
+                        .unwrap_or_else(|| {
+                            let live_model = self.live_agy_current_model(thread_id);
+                            agy_model_family_for_model(live_model.as_deref().or(saved_model))
+                        });
+                    let crosses_family = next_model
+                        .is_some_and(|next| agy_model_family_for_model(Some(next)) != prev_family);
+                    if crosses_family {
+                        if let Some(next_mid) = next_model {
+                            self.validate_agy_model_against_live_catalog(thread_id, next_mid)
+                                .map_err(|err| err.to_string())?;
+                            let prev_model = self
+                                .live_agy_current_model(thread_id)
+                                .or_else(|| saved_model.map(str::to_string));
+                            let next_family = agy_model_family_for_model(Some(next_mid));
+                            self.reset_agy_native_session_for_model_family_switch(
+                                thread_id,
+                                prev_family,
+                                next_family,
+                                prev_model.as_deref(),
+                                Some(next_mid),
+                                Some(sid.as_str()),
+                                now,
+                            );
+                        }
+                    } else {
+                        self.apply_agy_config_overrides(
+                            thread_id,
+                            &sid,
+                            model_id.as_deref(),
+                            thinking_level,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        self.touch_agy_activity(thread_id);
+                    }
+                } else if let Some(persisted_sid) = existing_meta
+                    .as_ref()
+                    .and_then(|m| m.native_session_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && agy_model_switch_crosses_family(saved_model, next_model)
+                {
+                    let prev_family = agy_model_family_for_model(saved_model);
+                    let next_family = agy_model_family_for_model(next_model);
+                    self.reset_agy_native_session_for_model_family_switch(
+                        thread_id,
+                        prev_family,
+                        next_family,
+                        saved_model,
+                        next_model,
+                        Some(persisted_sid),
+                        now,
+                    );
+                }
             }
             Ok(())
         })();
@@ -3208,6 +3275,15 @@ impl CoreWorker {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
                 } else if let Some(pid) = project_id.as_deref() {
+                    for (tid, _, _) in self
+                        .db
+                        .list_threads_for_workspace(pid)
+                        .unwrap_or_default()
+                    {
+                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&tid, now) {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                    }
                     self.build_project_context_event(pid, now).map(Some)
                 } else {
                     Ok(None)
@@ -3276,6 +3352,15 @@ impl CoreWorker {
                     self.build_thread_context_inspector_snapshot(tid, now)
                         .map(|snap| Some(CoreEvent::ThreadContextInspectorLoaded(snap)))
                 } else if let Some(pid) = project_id.as_deref().or(revoked.project_id.as_deref()) {
+                    for (tid, _, _) in self
+                        .db
+                        .list_threads_for_workspace(pid)
+                        .unwrap_or_default()
+                    {
+                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&tid, now) {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                        }
+                    }
                     self.build_project_context_event(pid, now).map(Some)
                 } else {
                     Ok(None)
@@ -3431,17 +3516,37 @@ impl CoreWorker {
                         if let Some(ref pid) = step0_pid {
                             self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
                         }
+                        let mut emitted_tids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         for tid in &mut_res.affected_thread_ids {
-                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                            if emitted_tids.insert(tid.clone())
+                                && let Ok(snap) =
+                                    self.build_thread_context_inspector_snapshot(tid, now)
+                            {
                                 self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
                             }
                         }
                         if existing_fact
                             .as_ref()
                             .is_some_and(|f| f.scope_kind == crate::context::FactScopeKind::Project)
-                            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
                         {
-                            self.emit(ev);
+                            for (tid, _, _) in self
+                                .db
+                                .list_threads_for_workspace(&mut_res.project_id)
+                                .unwrap_or_default()
+                            {
+                                if emitted_tids.insert(tid.clone())
+                                    && let Ok(snap) =
+                                        self.build_thread_context_inspector_snapshot(&tid, now)
+                                {
+                                    self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+                                }
+                            }
+                            if let Ok(ev) =
+                                self.build_project_context_event(&mut_res.project_id, now)
+                            {
+                                self.emit(ev);
+                            }
                         }
                         Ok(Some(CoreEvent::ContextMutationResult {
                             operation_id,

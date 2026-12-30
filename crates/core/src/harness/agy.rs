@@ -56,6 +56,139 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Environment variable disabling agy's background auto-updater (`A-03` / P1-6).
 /// Prevents Windows background updater focus-stealing and mid-probe binary replacement.
 pub const AGY_CLI_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+/// Optional environment variable overriding the Gemini-family rules directory
+/// (defaults to `<HOME>/.p4d-rules/gemini`) for `agy` ACP `additionalDirectories`
+/// and `agy --print --add-dir` isolation (`WO-175`).
+pub const P4D_AGY_GEMINI_RULES_DIR_ENV: &str = "P4D_AGY_GEMINI_RULES_DIR";
+
+/// Serializes unit tests that mutate [`P4D_AGY_GEMINI_RULES_DIR_ENV`] across the crate.
+#[cfg(test)]
+pub(crate) static AGY_RULES_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Model family classification for `agy` per-family rules directory isolation (`WO-175`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgyModelFamily {
+    Gemini,
+    Claude,
+    Other,
+}
+
+impl AgyModelFamily {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Claude => "claude",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Classifies an optional `agy` model identifier into its model family (`WO-175`).
+///
+/// - Contains `"gemini"` (ASCII case-insensitive) -> [`AgyModelFamily::Gemini`]
+/// - Contains `"claude"` (ASCII case-insensitive) -> [`AgyModelFamily::Claude`]
+/// - Empty, `None`, or any other model -> [`AgyModelFamily::Other`]
+pub fn agy_model_family_for_model(model_id: Option<&str>) -> AgyModelFamily {
+    let Some(trimmed) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AgyModelFamily::Other;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        AgyModelFamily::Gemini
+    } else if lower.contains("claude") {
+        AgyModelFamily::Claude
+    } else {
+        AgyModelFamily::Other
+    }
+}
+
+/// Returns `true` when switching an existing `agy` session from `current_model` to `next_model`
+/// crosses a model-family boundary (e.g. `Gemini <-> Claude` or `Gemini <-> Other`), requiring a
+/// clean native `agy` session reset so historical rules do not leak (`WO-175`).
+///
+/// Same-family switches (e.g. `gemini-4-neon <-> gemini-4-carbon`, `claude-sonnet <-> claude-opus`)
+/// and unset/blank `next_model` return `false` so the native session can be reused.
+pub fn agy_model_switch_crosses_family(
+    current_model: Option<&str>,
+    next_model: Option<&str>,
+) -> bool {
+    let Some(next) = next_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    agy_model_family_for_model(current_model) != agy_model_family_for_model(Some(next))
+}
+
+fn resolve_agy_gemini_rules_dir_override_from_env() -> Option<PathBuf> {
+    let raw = std::env::var_os(P4D_AGY_GEMINI_RULES_DIR_ENV)?;
+    if let Some(s) = raw.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    } else if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+fn resolve_agy_rules_home_dir() -> Option<PathBuf> {
+    crate::model::resolve_user_home_dir().or_else(std::env::home_dir)
+}
+
+/// Pure rules-directory resolver with explicit override and home-directory inputs (`WO-175`).
+///
+/// Only [`AgyModelFamily::Gemini`] returns the rules directory (`gemini_rules_dir_override` if
+/// provided and non-empty, otherwise `<home_dir>/.p4d-rules/gemini`), and ONLY when that path
+/// exists on disk and is a directory (`Path::is_dir`). Claude, other, empty, and `None` models
+/// always return an empty `Vec`.
+pub fn resolve_agy_additional_dirs_for_model_with_paths(
+    model_id: Option<&str>,
+    gemini_rules_dir_override: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
+    if agy_model_family_for_model(model_id) != AgyModelFamily::Gemini {
+        return Vec::new();
+    }
+    let explicit_override = gemini_rules_dir_override.and_then(|p| {
+        if let Some(s) = p.to_str() {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        } else {
+            (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
+        }
+    });
+    let candidate = explicit_override.or_else(|| {
+        home_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|home| home.join(".p4d-rules").join("gemini"))
+    });
+    match candidate {
+        Some(dir) if dir.is_dir() => vec![dir.to_string_lossy().into_owned()],
+        _ => Vec::new(),
+    }
+}
+
+/// Resolves native `additionalDirectories` / `--add-dir` paths for `model_id` (`WO-175`).
+///
+/// - Gemini family: checks `P4D_AGY_GEMINI_RULES_DIR` if set and non-empty, else
+///   `<HOME>/.p4d-rules/gemini`, returning the directory only when it exists and is a directory.
+/// - Claude / Other / empty / `None`: always returns an empty list.
+pub fn resolve_agy_additional_dirs_for_model(model_id: Option<&str>) -> Vec<String> {
+    let override_dir = resolve_agy_gemini_rules_dir_override_from_env();
+    let home_dir = if override_dir.is_none() {
+        resolve_agy_rules_home_dir()
+    } else {
+        None
+    };
+    resolve_agy_additional_dirs_for_model_with_paths(
+        model_id,
+        override_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
 
 /// Platform-aware probe timeout for agy ACP startup/readiness checks (`A-03` / P1-6).
 /// Windows keeps >= 15s to tolerate slow `agy.exe` cold start and session listing.
@@ -1557,6 +1690,8 @@ pub struct AgyClient {
     /// Latest session mode ID reported by ACP (`session/new`, `session/load`, `session/set_mode`,
     /// or `session/update` mode/config updates), used to guard full-access auto-approval against `plan`.
     acp_reported_mode: Arc<Mutex<Option<String>>>,
+    /// Model family bound to this client's opened ACP session (`WO-175`).
+    opened_model_family: Arc<Mutex<Option<AgyModelFamily>>>,
     /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
@@ -1710,6 +1845,7 @@ impl AgyClient {
             launched_with_skip_permissions,
             acp_available_mode_ids: Arc::new(Mutex::new(Vec::new())),
             acp_reported_mode: Arc::new(Mutex::new(None)),
+            opened_model_family: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
             next_id: AtomicI64::new(1),
             stderr_lines,
@@ -1745,6 +1881,21 @@ impl AgyClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+        }
+    }
+
+    /// Returns the [`AgyModelFamily`] bound to this client's opened ACP session (`WO-175`).
+    pub fn opened_model_family(&self) -> Option<AgyModelFamily> {
+        self.opened_model_family
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    /// Records the [`AgyModelFamily`] bound to this client's opened ACP session (`WO-175`).
+    pub fn set_opened_model_family(&self, family: AgyModelFamily) {
+        if let Ok(mut guard) = self.opened_model_family.lock() {
+            *guard = Some(family);
         }
     }
 
@@ -6400,5 +6551,377 @@ mod tests {
         assert_eq!(fallback.additions, 1200);
         assert_eq!(fallback.deletions, 1200);
         assert_eq!(apply_unified_diff_to_lines(&old_big, &fallback), new_big);
+    }
+
+    struct ScopedAgyRulesDirEnv {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedAgyRulesDirEnv {
+        fn set(value: Option<&std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(P4D_AGY_GEMINI_RULES_DIR_ENV);
+            // SAFETY: callers hold `AGY_RULES_ENV_TEST_LOCK` for the full scope.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(P4D_AGY_GEMINI_RULES_DIR_ENV, v),
+                    None => std::env::remove_var(P4D_AGY_GEMINI_RULES_DIR_ENV),
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for ScopedAgyRulesDirEnv {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `AGY_RULES_ENV_TEST_LOCK` for the full scope.
+            unsafe {
+                match self.prev.as_ref() {
+                    Some(v) => std::env::set_var(P4D_AGY_GEMINI_RULES_DIR_ENV, v),
+                    None => std::env::remove_var(P4D_AGY_GEMINI_RULES_DIR_ENV),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wo175_model_family_classification_gemini_claude_other_and_none() {
+        for model in [
+            "gemini-4-neon",
+            "GEMINI-4-CARBON",
+            "google/Gemini-3-Flash",
+            "  gemini-2.5-pro  ",
+        ] {
+            assert_eq!(
+                agy_model_family_for_model(Some(model)),
+                AgyModelFamily::Gemini,
+                "expected Gemini family for {model:?}"
+            );
+        }
+
+        for model in [
+            "claude-sonnet-4-5",
+            "CLAUDE-OPUS-4-6",
+            "anthropic/Claude-3.7-Sonnet",
+            "  claude-haiku  ",
+        ] {
+            assert_eq!(
+                agy_model_family_for_model(Some(model)),
+                AgyModelFamily::Claude,
+                "expected Claude family for {model:?}"
+            );
+        }
+
+        for model in [Some("gpt-5.4"), Some("o3-mini"), Some(""), Some("   "), None] {
+            assert_eq!(
+                agy_model_family_for_model(model),
+                AgyModelFamily::Other,
+                "expected Other family for {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wo175_resolve_additional_dirs_with_paths_and_env_override() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "p4d-wo175-rules-dir-{}-{nanos}",
+            std::process::id()
+        ));
+        let fake_home = root.join("home");
+        let default_gemini_dir = fake_home.join(".p4d-rules").join("gemini");
+        let override_dir = root.join("custom-gemini-rules");
+        let missing_dir = root.join("does-not-exist");
+        let file_not_dir = root.join("not-a-dir.txt");
+
+        std::fs::create_dir_all(&default_gemini_dir).expect("create default gemini rules dir");
+        std::fs::create_dir_all(&override_dir).expect("create override gemini rules dir");
+        std::fs::write(&file_not_dir, "plain file").expect("create regular file");
+
+        let default_str = default_gemini_dir.to_string_lossy().into_owned();
+        let override_str = override_dir.to_string_lossy().into_owned();
+
+        // 1. Default `<HOME>/.p4d-rules/gemini` returned only for Gemini when directory exists.
+        assert_eq!(
+            resolve_agy_additional_dirs_for_model_with_paths(
+                Some("gemini-4-neon"),
+                None,
+                Some(&fake_home),
+            ),
+            vec![default_str.clone()]
+        );
+        assert!(
+            resolve_agy_additional_dirs_for_model_with_paths(
+                Some("gemini-4-neon"),
+                None,
+                Some(&missing_dir),
+            )
+            .is_empty()
+        );
+
+        // 2. Explicit override takes precedence and does NOT fall back when nonexistent or file.
+        assert_eq!(
+            resolve_agy_additional_dirs_for_model_with_paths(
+                Some("GEMINI-4-CARBON"),
+                Some(&override_dir),
+                Some(&fake_home),
+            ),
+            vec![override_str.clone()]
+        );
+        assert!(
+            resolve_agy_additional_dirs_for_model_with_paths(
+                Some("gemini-4-neon"),
+                Some(&missing_dir),
+                Some(&fake_home),
+            )
+            .is_empty()
+        );
+        assert!(
+            resolve_agy_additional_dirs_for_model_with_paths(
+                Some("gemini-4-neon"),
+                Some(&file_not_dir),
+                Some(&fake_home),
+            )
+            .is_empty()
+        );
+
+        // 3. Claude, Other, empty, and None NEVER return rules dirs even when dirs exist.
+        for non_gemini in [
+            Some("claude-sonnet-4-5"),
+            Some("CLAUDE-OPUS-4-6"),
+            Some("gpt-5.4"),
+            Some(""),
+            Some("   "),
+            None,
+        ] {
+            assert!(
+                resolve_agy_additional_dirs_for_model_with_paths(
+                    non_gemini,
+                    Some(&override_dir),
+                    Some(&fake_home),
+                )
+                .is_empty(),
+                "non-Gemini model {non_gemini:?} must never receive rules dirs"
+            );
+        }
+
+        // 4. Environment variable `P4D_AGY_GEMINI_RULES_DIR` override behavior.
+        let _env_lock = AGY_RULES_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let _guard = ScopedAgyRulesDirEnv::set(Some(override_dir.as_os_str()));
+            assert_eq!(
+                resolve_agy_additional_dirs_for_model(Some("gemini-4-neon")),
+                vec![override_str]
+            );
+            assert!(resolve_agy_additional_dirs_for_model(Some("claude-sonnet-4-5")).is_empty());
+            assert!(resolve_agy_additional_dirs_for_model(Some("gpt-5.4")).is_empty());
+            assert!(resolve_agy_additional_dirs_for_model(None).is_empty());
+        }
+        {
+            let _guard = ScopedAgyRulesDirEnv::set(Some(missing_dir.as_os_str()));
+            assert!(resolve_agy_additional_dirs_for_model(Some("gemini-4-neon")).is_empty());
+        }
+        {
+            let _guard = ScopedAgyRulesDirEnv::set(Some(file_not_dir.as_os_str()));
+            assert!(resolve_agy_additional_dirs_for_model(Some("gemini-4-neon")).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo175_model_switch_crosses_family_predicate() {
+        // Same-family switches reuse native session.
+        assert!(!agy_model_switch_crosses_family(
+            Some("gemini-4-neon"),
+            Some("gemini-4-carbon"),
+        ));
+        assert!(!agy_model_switch_crosses_family(
+            Some("GEMINI-4-NEON"),
+            Some("google/gemini-3-flash"),
+        ));
+        assert!(!agy_model_switch_crosses_family(
+            Some("claude-sonnet-4-5"),
+            Some("claude-opus-4-6"),
+        ));
+        assert!(!agy_model_switch_crosses_family(
+            Some("gpt-5.4"),
+            Some("o3-mini"),
+        ));
+
+        // Cross-family switches require clean native session reset.
+        assert!(agy_model_switch_crosses_family(
+            Some("gemini-4-neon"),
+            Some("claude-sonnet-4-5"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            Some("claude-sonnet-4-5"),
+            Some("gemini-4-neon"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            Some("gemini-4-neon"),
+            Some("gpt-5.4"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            Some("gpt-5.4"),
+            Some("gemini-4-neon"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            Some("claude-sonnet-4-5"),
+            Some("gpt-5.4"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            None,
+            Some("gemini-4-neon"),
+        ));
+        assert!(agy_model_switch_crosses_family(
+            None,
+            Some("claude-sonnet-4-5"),
+        ));
+
+        // Unset / blank target model does not trigger cross-family reset.
+        assert!(!agy_model_switch_crosses_family(
+            Some("gemini-4-neon"),
+            None,
+        ));
+        assert!(!agy_model_switch_crosses_family(
+            Some("gemini-4-neon"),
+            Some("   "),
+        ));
+        assert!(!agy_model_switch_crosses_family(None, None));
+    }
+
+    #[test]
+    fn wo175_acp_open_load_fork_additional_dirs_without_system_prompt() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+        let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let id = msg.get("id").cloned();
+                recorded_srv
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params));
+                match method.as_str() {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "sessionId": "agy-wire-new" }
+                        }),
+                    ),
+                    "session/load" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {}
+                        }),
+                    ),
+                    "session/fork" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "sessionId": "agy-wire-fork" }
+                        }),
+                    ),
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        client.initialize().expect("initialize");
+
+        let gemini_dirs = vec!["C:\\rules\\gemini".to_string()];
+        client
+            .session_new("C:\\repo", &gemini_dirs)
+            .expect("gemini session/new");
+        client
+            .session_load("agy-wire-new", "C:\\repo", &gemini_dirs)
+            .expect("gemini session/load");
+        client
+            .session_fork("agy-wire-new", "C:\\repo", Some("msg-1"), &gemini_dirs)
+            .expect("gemini session/fork");
+
+        client.session_new("C:\\repo", &[]).expect("claude session/new");
+        client
+            .session_load("agy-wire-new", "C:\\repo", &[])
+            .expect("claude session/load");
+        client
+            .session_fork("agy-wire-new", "C:\\repo", None, &[])
+            .expect("claude session/fork");
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+
+        let calls = recorded.lock().unwrap();
+        let open_calls: Vec<&(String, Value)> = calls
+            .iter()
+            .filter(|(m, _)| matches!(m.as_str(), "session/new" | "session/load" | "session/fork"))
+            .collect();
+        assert_eq!(open_calls.len(), 6);
+
+        for (method, params) in &open_calls[..3] {
+            assert_eq!(
+                params.get("additionalDirectories"),
+                Some(&json!(["C:\\rules\\gemini"])),
+                "Gemini {method} must send additionalDirectories"
+            );
+            assert!(
+                params.get("_meta").is_none()
+                    && !params.to_string().contains("systemPrompt")
+                    && !params.to_string().contains("system_prompt"),
+                "Gemini {method} must never inject systemPrompt"
+            );
+        }
+
+        for (method, params) in &open_calls[3..] {
+            assert!(
+                params.get("additionalDirectories").is_none(),
+                "Claude {method} must omit additionalDirectories"
+            );
+            assert!(
+                params.get("_meta").is_none()
+                    && !params.to_string().contains("systemPrompt")
+                    && !params.to_string().contains("system_prompt"),
+                "Claude {method} must never inject systemPrompt"
+            );
+        }
     }
 }

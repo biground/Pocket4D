@@ -1367,11 +1367,16 @@ impl CoreWorker {
             };
         }
 
+        let target_model = source
+            .model_id
+            .clone()
+            .or_else(|| self.live_agy_current_model(&source.id));
+        let additional_dirs = resolve_agy_additional_dirs_for_model(target_model.as_deref());
         let fork_res = client.session_fork(
             &source_native_sid,
             &cwd_str,
             native_message_id.as_deref(),
-            &[],
+            &additional_dirs,
         );
         let _ = client.shutdown(Duration::from_secs(2));
 

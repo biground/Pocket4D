@@ -1106,10 +1106,10 @@ pub fn combine_handoff_band0_and_non_fact_body(
         return Ok(truncate_utf8_ellipsis(non_fact_clean, effective_budget));
     };
 
-    let b0_section = format!("### 0. 必留事实（不可裁剪基线）\n{b0}");
+    let b0_section = format!("### 0. 固定事实（不可裁剪基线）\n{b0}");
     if b0_section.len() > effective_budget {
         return Err(format!(
-            "跨引擎接力前置阻断：Band 0 必留事实（{} B）超出目标窗口交接预算上限（{} B），严禁静默裁剪必留事实",
+            "跨引擎接力前置阻断：Band 0 固定事实（{} B）超出目标窗口交接预算上限（{} B），严禁静默裁剪固定事实",
             b0_section.len(),
             effective_budget
         ));

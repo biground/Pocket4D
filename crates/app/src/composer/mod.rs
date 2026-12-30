@@ -1614,7 +1614,7 @@ fn menu_button(
             "了解超长会话优化原理".to_string()
         }
         ComposerPopupMenu::Usage(UsagePopoverKind::ContextFacts) => {
-            "查看必留事实与本轮上下文".to_string()
+            "查看固定事实与本轮上下文".to_string()
         }
         _ => label.to_string(),
     };

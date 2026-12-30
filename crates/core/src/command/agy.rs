@@ -764,14 +764,119 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn live_agy_current_model(&self, local_tid: &str) -> Option<String> {
+        self.agy_config_options.get(local_tid).and_then(|opts| {
+            opts.iter()
+                .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                .map(|o| o.current_value.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    }
+
+    pub(super) fn live_agy_session_family(
+        &self,
+        local_tid: &str,
+        fallback_model: Option<&str>,
+    ) -> Option<AgyModelFamily> {
+        let client = self.agy_clients.get(local_tid)?;
+        if let Some(family) = client.opened_model_family() {
+            return Some(family);
+        }
+        let live_model = self.live_agy_current_model(local_tid);
+        Some(agy_model_family_for_model(
+            live_model.as_deref().or(fallback_model),
+        ))
+    }
+
+    pub(super) fn validate_agy_model_against_live_catalog(
+        &self,
+        local_tid: &str,
+        desired_model: &str,
+    ) -> Result<(), HarnessError> {
+        let trimmed_mid = desired_model.trim();
+        if trimmed_mid.is_empty() {
+            return Ok(());
+        }
+        let Some(current_opts) = self.agy_config_options.get(local_tid) else {
+            return Ok(());
+        };
+        let available: Vec<&str> = current_opts
+            .iter()
+            .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+            .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
+            .unwrap_or_default();
+        if !available.is_empty()
+            && resolve_agy_model_config_target(current_opts, trimmed_mid).is_none()
+        {
+            return Err(HarnessError::new(format!(
+                "agy 当前会话不支持模型 '{trimmed_mid}'（可用列表：[{}]）",
+                available.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resets the native `agy` session binding and shuts down any live client when switching
+    /// across model families (e.g. `Gemini <-> Claude/Other`), ensuring a clean native session
+    /// without historical rules leakage (`WO-175`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reset_agy_native_session_for_model_family_switch(
+        &mut self,
+        local_tid: &str,
+        previous_family: AgyModelFamily,
+        next_family: AgyModelFamily,
+        previous_model: Option<&str>,
+        next_model: Option<&str>,
+        previous_native_sid: Option<&str>,
+        now: i64,
+    ) {
+        let prev_sid = previous_native_sid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.agy_session_ids.get(local_tid).cloned());
+        self.agy_pending_mode_restore.remove(local_tid);
+        self.shutdown_agy_session_for_thread(local_tid);
+        let _ = self.db.update_thread_native_session(local_tid, None, now);
+        let _ = self
+            .db
+            .advance_thread_native_epoch_for_relay(local_tid, None, now);
+        self.emit(CoreEvent::NativeSessionUpdated {
+            thread_id: local_tid.to_string(),
+            native_session_id: None,
+        });
+        let _ = self.db.append_journal_event(
+            Some(local_tid),
+            "agy.session.model_family_reset",
+            &serde_json::json!({
+                "previous_native_session_id": prev_sid,
+                "previous_model": previous_model,
+                "next_model": next_model,
+                "previous_family": previous_family.code(),
+                "next_family": next_family.code(),
+            })
+            .to_string(),
+            now,
+        );
+    }
+
     pub(super) fn ensure_agy_client_for_thread(
         &mut self,
         local_tid: &str,
         workspace_id: &str,
+        target_model_id: Option<&str>,
         submitted_at: Option<Instant>,
         now: i64,
     ) -> Result<AgyEnsureOutcome, HarnessError> {
-        self.ensure_agy_client_for_thread_inner(local_tid, workspace_id, submitted_at, None, now)
+        self.ensure_agy_client_for_thread_inner(
+            local_tid,
+            workspace_id,
+            target_model_id,
+            submitted_at,
+            None,
+            now,
+        )
     }
 
     pub(super) fn ensure_agy_client_for_thread_with_launch_hint(
@@ -785,6 +890,7 @@ impl CoreWorker {
         self.ensure_agy_client_for_thread_inner(
             local_tid,
             workspace_id,
+            None,
             submitted_at,
             Some(force_skip_permissions),
             now,
@@ -819,6 +925,7 @@ impl CoreWorker {
         &mut self,
         local_tid: &str,
         workspace_id: &str,
+        target_model_override: Option<&str>,
         submitted_at: Option<Instant>,
         skip_permissions_override: Option<bool>,
         now: i64,
@@ -848,22 +955,45 @@ impl CoreWorker {
             .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id);
         let require_skip_permissions =
             skip_permissions_override.unwrap_or(saved_is_skip_permissions);
+        let saved_model_id = saved_meta
+            .as_ref()
+            .and_then(|m| m.model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_target_model = target_model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let target_model_id = explicit_target_model
+            .clone()
+            .or_else(|| saved_model_id.clone());
+        let target_family = agy_model_family_for_model(target_model_id.as_deref());
+        let mut reset_for_model_family = false;
 
-        if let (Some(existing_client), Some(sid)) = (
-            self.agy_clients.get(local_tid),
-            self.agy_session_ids.get(local_tid).cloned(),
-        ) {
-            let launched_with_skip = existing_client.launched_with_skip_permissions();
-            if launched_with_skip == require_skip_permissions {
+        let existing_live = self
+            .agy_clients
+            .get(local_tid)
+            .zip(self.agy_session_ids.get(local_tid))
+            .map(|(client, sid)| (client.launched_with_skip_permissions(), sid.clone()));
+
+        if let Some((launched_with_skip, sid)) = existing_live {
+            let live_family = self
+                .live_agy_session_family(local_tid, saved_model_id.as_deref())
+                .unwrap_or(AgyModelFamily::Other);
+            let crosses_model_family =
+                target_model_id.is_some() && live_family != target_family;
+            if launched_with_skip == require_skip_permissions && !crosses_model_family {
                 self.touch_agy_activity(local_tid);
                 return Ok(AgyEnsureOutcome {
                     session_id: sid,
                     cold_resumed: false,
                     resume_latency_ms: None,
+                    reset_for_model_family: false,
                 });
             }
             // Never kill an active turn or pending user interaction mid-flight; once the thread
-            // is idle, the next prompt or mode ensure will restart the client with the new flag.
+            // is idle, the next prompt or mode ensure will restart/reset the client cleanly.
             let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
                 || self
                     .pending_agy_interactions
@@ -875,29 +1005,71 @@ impl CoreWorker {
                     session_id: sid,
                     cold_resumed: false,
                     resume_latency_ms: None,
+                    reset_for_model_family: false,
                 });
             }
             if self.agy_factory.is_none() {
                 return Err(HarnessError::new("agy ACP 适配器未启用"));
             }
-            if saved_native_session_id.is_none() {
-                let _ = self
-                    .db
-                    .update_thread_native_session(local_tid, Some(&sid), now);
-                saved_native_session_id = Some(sid.clone());
+            if crosses_model_family {
+                if let Some(ref next_mid) = target_model_id {
+                    self.validate_agy_model_against_live_catalog(local_tid, next_mid)?;
+                }
+                let prev_model = self
+                    .live_agy_current_model(local_tid)
+                    .or_else(|| saved_model_id.clone());
+                self.reset_agy_native_session_for_model_family_switch(
+                    local_tid,
+                    live_family,
+                    target_family,
+                    prev_model.as_deref(),
+                    target_model_id.as_deref(),
+                    Some(sid.as_str()),
+                    now,
+                );
+                saved_native_session_id = None;
+                reset_for_model_family = true;
+            } else {
+                if saved_native_session_id.is_none() {
+                    let _ = self
+                        .db
+                        .update_thread_native_session(local_tid, Some(&sid), now);
+                    saved_native_session_id = Some(sid.clone());
+                }
+                self.shutdown_agy_client_for_permission_restart(local_tid);
+                let _ = self.db.append_journal_event(
+                    Some(local_tid),
+                    "agy.session.permission_restart",
+                    &serde_json::json!({
+                        "native_session_id": saved_native_session_id.as_deref().unwrap_or(sid.as_str()),
+                        "previous_skip_permissions": launched_with_skip,
+                        "require_skip_permissions": require_skip_permissions,
+                    })
+                    .to_string(),
+                    now,
+                );
             }
-            self.shutdown_agy_client_for_permission_restart(local_tid);
-            let _ = self.db.append_journal_event(
-                Some(local_tid),
-                "agy.session.permission_restart",
-                &serde_json::json!({
-                    "native_session_id": saved_native_session_id.as_deref().unwrap_or(sid.as_str()),
-                    "previous_skip_permissions": launched_with_skip,
-                    "require_skip_permissions": require_skip_permissions,
-                })
-                .to_string(),
+        } else if saved_native_session_id.is_some()
+            && agy_model_switch_crosses_family(
+                saved_model_id.as_deref(),
+                explicit_target_model.as_deref(),
+            )
+        {
+            if self.agy_factory.is_none() {
+                return Err(HarnessError::new("agy ACP 适配器未启用"));
+            }
+            let prev_family = agy_model_family_for_model(saved_model_id.as_deref());
+            self.reset_agy_native_session_for_model_family_switch(
+                local_tid,
+                prev_family,
+                target_family,
+                saved_model_id.as_deref(),
+                explicit_target_model.as_deref(),
+                saved_native_session_id.as_deref(),
                 now,
             );
+            saved_native_session_id = None;
+            reset_for_model_family = true;
         }
         let Some(ref factory) = self.agy_factory else {
             return Err(HarnessError::new("agy ACP 适配器未启用"));
@@ -943,11 +1115,14 @@ impl CoreWorker {
         self.agy_prompt_image_support
             .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
+        let additional_dirs =
+            resolve_agy_additional_dirs_for_model(target_model_id.as_deref());
         let is_cold_resume = saved_native_session_id.is_some();
         // WO-160 P0: NEVER send `_meta.antigravity.systemPrompt.append` on Agy session/load or
         // session/new (triggers 4x custom agent quota billing).
+        // WO-175: Isolate Gemini-family rules strictly via native `additionalDirectories`.
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
-            match client.session_load(saved_sid, &cwd_str, &[]) {
+            match client.session_load(saved_sid, &cwd_str, &additional_dirs) {
                 Ok(res) => {
                     if res.session_id.trim() != saved_sid {
                         let got = res.session_id.clone();
@@ -968,7 +1143,7 @@ impl CoreWorker {
                 }
             }
         } else {
-            match client.session_new(&cwd_str, &[]) {
+            match client.session_new(&cwd_str, &additional_dirs) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
@@ -1056,6 +1231,10 @@ impl CoreWorker {
             &open_res.available_models,
             open_res.current_model_id.as_deref(),
         );
+        let effective_opened_model = target_model_id
+            .as_deref()
+            .or(current_model.as_deref());
+        client.set_opened_model_family(agy_model_family_for_model(effective_opened_model));
         if saved_meta
             .as_ref()
             .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
@@ -1315,6 +1494,7 @@ impl CoreWorker {
             session_id: sid,
             cold_resumed: is_cold_resume,
             resume_latency_ms,
+            reset_for_model_family,
         })
     }
 
@@ -1623,17 +1803,33 @@ impl CoreWorker {
         }
 
         let setup_res: Result<(String, i64, String, Option<String>), (HarnessError, bool)> = (|| {
-            let ensure = self
+            let pre_meta = self
+                .db
+                .get_thread_metadata(&thread.id, now)
+                .ok()
+                .flatten();
+            let desired_model = model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| pre_meta.as_ref().and_then(|m| m.model_id.clone()))
+                .or_else(|| thread.model_id.clone());
+            let AgyEnsureOutcome {
+                session_id: sid,
+                cold_resumed,
+                resume_latency_ms: _,
+                reset_for_model_family,
+            } = self
                 .ensure_agy_client_for_thread(
                     &thread.id,
                     &thread.workspace_id,
+                    desired_model.as_deref(),
                     Some(submitted_at),
                     now,
                 )
                 .map_err(|err| (err, false))?;
-            let sid = ensure.session_id;
-            let _ = (ensure.cold_resumed, ensure.resume_latency_ms);
-            if !ensure.cold_resumed {
+            if !cold_resumed {
                 let _ = self.db.bind_thread_frozen_prefix(
                     &thread.id,
                     None,
@@ -1695,6 +1891,26 @@ impl CoreWorker {
                 effective_thinking,
             )
             .map_err(|err| (err, false))?;
+
+            if reset_for_model_family
+                && refreshed_meta.as_ref().and_then(|m| m.model_id.as_deref())
+                    != effective_model.as_deref()
+                && self
+                    .db
+                    .update_thread_config(
+                        &thread.id,
+                        effective_model.as_deref(),
+                        effective_thinking,
+                        now,
+                    )
+                    .unwrap_or(false)
+            {
+                self.emit(CoreEvent::ThreadConfigUpdated {
+                    thread_id: thread.id.clone(),
+                    model_id: effective_model.clone(),
+                    thinking_level: effective_thinking,
+                });
+            }
 
             // WO-160 (T-03): Final send-point envelope assembly (first-turn concise bootstrap
             // <= 260 B + dynamic pinned facts / handoff / relay). Skips slash commands!

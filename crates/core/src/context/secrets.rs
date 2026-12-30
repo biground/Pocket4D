@@ -98,7 +98,7 @@ pub enum SecretSurface {
 impl SecretSurface {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::PinnedFact => "必留事实",
+            Self::PinnedFact => "固定事实",
             Self::ProjectConventions => "项目约定",
             Self::CredentialGuide => "凭证用途指引",
             Self::DelegationBrief => "任务简报 Brief",
