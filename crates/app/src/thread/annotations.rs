@@ -2,8 +2,11 @@
 //! cross-block / cross-message selection inspection, persistent `RangeHighlight` syncing,
 //! floating "添加批注" button & input popover, and cache eviction on thread switch (`V3-11`).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Hsla, InteractiveElement, IntoElement,
@@ -1051,6 +1054,7 @@ pub struct CachedMessageTextView {
     pub single_tilde_escapes: SharedSingleTildeEscapeMap,
     pub is_streaming: bool,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
+    cached_skill_ranges: Option<(u64, usize, u64, Vec<Range<usize>>)>,
 }
 
 /// Pure source-to-display mapping view borrowed from [`CachedMessageTextView`] so selection
@@ -1524,6 +1528,7 @@ pub fn resolve_display_user_message_annotations(
 
 /// Resolves the 1-based numbered noted annotations preceding `assistant_item_id`, skipping pure
 /// quote-only references and falling back to legacy XML parsing when needed (`WO-120A`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_numbered_assistant_annotations(
     transcript: &[TranscriptItem],
     assistant_item_id: &str,
@@ -1560,6 +1565,372 @@ struct NestedMessageTextView {
     state: WeakEntity<TextViewState>,
 }
 
+/// Pre-indexed submitted annotation span targeting a specific transcript message or preview document
+/// (`WO-183`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedAnnotationSpan {
+    pub annotation_id: String,
+    pub range: Range<usize>,
+}
+
+fn hash_str_bytes(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.len().hash(&mut hasher);
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_str_edges(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let bytes = s.as_bytes();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 64 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..32].hash(&mut hasher);
+        bytes[bytes.len() - 32..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn hash_skill_names(names: &BTreeSet<String>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.len().hash(&mut hasher);
+    for name in names {
+        name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn tool_status_tag(status: workbench_core::model::ToolStatus) -> u8 {
+    match status {
+        workbench_core::model::ToolStatus::Running => 1,
+        workbench_core::model::ToolStatus::Succeeded => 2,
+        workbench_core::model::ToolStatus::Failed => 3,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexedItemSig {
+    id: String,
+    kind: u8,
+    content_len: usize,
+    aux_len: usize,
+    aux_hash: u64,
+    flags: u8,
+}
+
+impl IndexedItemSig {
+    fn from_item(item: &TranscriptItem) -> Self {
+        let (kind, content_len, aux_len, aux_hash, flags) = Self::raw_fields(item);
+        Self {
+            id: item.id().to_string(),
+            kind,
+            content_len,
+            aux_len,
+            aux_hash,
+            flags,
+        }
+    }
+
+    fn raw_fields(item: &TranscriptItem) -> (u8, usize, usize, u64, u8) {
+        match item {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                annotations,
+                images,
+                ..
+            } => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                hash_str_edges(content).hash(&mut h);
+                references.len().hash(&mut h);
+                images.len().hash(&mut h);
+                annotations.len().hash(&mut h);
+                if let Some(first) = annotations.first() {
+                    first.id.hash(&mut h);
+                    first.target_item_id.hash(&mut h);
+                    first.source_start.hash(&mut h);
+                    first.source_end.hash(&mut h);
+                    first.note.len().hash(&mut h);
+                    first.extra_ranges.len().hash(&mut h);
+                }
+                if annotations.len() > 1
+                    && let Some(last) = annotations.last()
+                {
+                    last.id.hash(&mut h);
+                    last.target_item_id.hash(&mut h);
+                    last.source_start.hash(&mut h);
+                    last.source_end.hash(&mut h);
+                    last.note.len().hash(&mut h);
+                    last.extra_ranges.len().hash(&mut h);
+                }
+                (0, content.len(), annotations.len(), h.finish(), 0)
+            }
+            TranscriptItem::AssistantMessage {
+                content,
+                blocks,
+                is_streaming,
+                ..
+            } => (
+                1,
+                content.len(),
+                blocks.len(),
+                hash_str_edges(content),
+                u8::from(*is_streaming),
+            ),
+            TranscriptItem::ToolCall(rec) => {
+                let (payload_len, payload_hash) = match &rec.payload {
+                    workbench_core::model::ToolPayload::Diff { files } => {
+                        let confirmed = files.iter().filter(|f| f.confirmed).count();
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        confirmed.hash(&mut h);
+                        if let Some(last) = files.last() {
+                            last.path.hash(&mut h);
+                            last.confirmed.hash(&mut h);
+                        }
+                        (files.len(), h.finish())
+                    }
+                    workbench_core::model::ToolPayload::Command { output, .. } => {
+                        (output.len(), 0)
+                    }
+                    workbench_core::model::ToolPayload::ReadResult { path, preview, .. } => {
+                        (path.len().saturating_add(preview.len()), 0)
+                    }
+                    workbench_core::model::ToolPayload::Text { detail } => (detail.len(), 0),
+                };
+                (
+                    2,
+                    rec.summary.len(),
+                    payload_len,
+                    payload_hash,
+                    tool_status_tag(rec.status),
+                )
+            }
+            TranscriptItem::Interaction { card, .. } => (
+                3,
+                card.summary.len(),
+                0,
+                0,
+                u8::from(card.is_pending()),
+            ),
+            TranscriptItem::SystemNotice { content, .. } => {
+                (4, content.len(), 0, hash_str_edges(content), 0)
+            }
+        }
+    }
+
+    fn matches(&self, item: &TranscriptItem) -> bool {
+        if self.id.as_str() != item.id() {
+            return false;
+        }
+        let (kind, content_len, aux_len, aux_hash, flags) = Self::raw_fields(item);
+        self.kind == kind
+            && self.content_len == content_len
+            && self.aux_len == aux_len
+            && self.aux_hash == aux_hash
+            && self.flags == flags
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptIndexFingerprint {
+    thread_id: String,
+    transcript_len: usize,
+    total_transcript_items: usize,
+    archived_pages_len: usize,
+    archived_page_count: usize,
+    earliest_loaded_seq: Option<i64>,
+    latest_loaded_seq: Option<i64>,
+    updated_at_ms: i64,
+    turn_changes_len: usize,
+    first_sig: Option<IndexedItemSig>,
+    mid_sig: Option<IndexedItemSig>,
+    tail_sigs: [Option<IndexedItemSig>; 4],
+}
+
+impl TranscriptIndexFingerprint {
+    fn from_thread(thread: &ThreadSummary) -> Self {
+        let len = thread.transcript.len();
+        let first_sig = thread.transcript.first().map(IndexedItemSig::from_item);
+        let mid_sig = (len >= 3)
+            .then(|| thread.transcript.get(len / 2))
+            .flatten()
+            .map(IndexedItemSig::from_item);
+        let tail_start = len.saturating_sub(4);
+        let mut tail_sigs: [Option<IndexedItemSig>; 4] = [None, None, None, None];
+        for (slot, item) in thread.transcript[tail_start..].iter().enumerate() {
+            tail_sigs[slot] = Some(IndexedItemSig::from_item(item));
+        }
+        Self {
+            thread_id: thread.id.clone(),
+            transcript_len: len,
+            total_transcript_items: thread.total_transcript_items,
+            archived_pages_len: thread.archived_history_pages.len(),
+            archived_page_count: thread.archived_history_page_count(),
+            earliest_loaded_seq: thread.earliest_loaded_seq,
+            latest_loaded_seq: thread.latest_loaded_seq,
+            updated_at_ms: thread.updated_at_ms,
+            turn_changes_len: thread.turn_changes.len(),
+            first_sig,
+            mid_sig,
+            tail_sigs,
+        }
+    }
+
+    fn matches(&self, thread: &ThreadSummary) -> bool {
+        let len = thread.transcript.len();
+        if self.thread_id != thread.id
+            || self.transcript_len != len
+            || self.total_transcript_items != thread.total_transcript_items
+            || self.archived_pages_len != thread.archived_history_pages.len()
+            || self.archived_page_count != thread.archived_history_page_count()
+            || self.earliest_loaded_seq != thread.earliest_loaded_seq
+            || self.latest_loaded_seq != thread.latest_loaded_seq
+            || self.updated_at_ms != thread.updated_at_ms
+            || self.turn_changes_len != thread.turn_changes.len()
+        {
+            return false;
+        }
+        let matches_opt = |sig: &Option<IndexedItemSig>, item: Option<&TranscriptItem>| match (
+            sig, item,
+        ) {
+            (Some(s), Some(it)) => s.matches(it),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches_opt(&self.first_sig, thread.transcript.first()) {
+            return false;
+        }
+        let mid_item = (len >= 3).then(|| thread.transcript.get(len / 2)).flatten();
+        if !matches_opt(&self.mid_sig, mid_item) {
+            return false;
+        }
+        let tail_start = len.saturating_sub(4);
+        let tail = &thread.transcript[tail_start..];
+        for (slot, sig) in self.tail_sigs.iter().enumerate() {
+            if !matches_opt(sig, tail.get(slot)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Thread-level lazily rebuilt O(1) lookup index eliminating per-frame full-transcript scans in
+/// `retain_thread_items`, `sync_range_highlights_with_skills`, `inspect_annotatable_selection`,
+/// and `resolve_numbered_assistant_annotations` (`WO-183`).
+struct TranscriptCachedIndex {
+    fingerprint: TranscriptIndexFingerprint,
+    item_index_by_id: HashMap<String, usize>,
+    streaming_item_ids: Vec<String>,
+    submitted_annotations_by_target: HashMap<String, Vec<SubmittedAnnotationSpan>>,
+    submitted_targets_by_ann_id: HashMap<String, Vec<String>>,
+    numbered_assistant_annotations: HashMap<String, Arc<Vec<DraftAnnotation>>>,
+    has_user_message_slash: bool,
+    confirmed_transcript_diff_count: usize,
+}
+
+impl TranscriptCachedIndex {
+    fn build(thread: &ThreadSummary) -> Self {
+        let fingerprint = TranscriptIndexFingerprint::from_thread(thread);
+        let len = thread.transcript.len();
+        let mut item_index_by_id = HashMap::with_capacity(len);
+        let mut streaming_item_ids = Vec::new();
+        let mut submitted_annotations_by_target: HashMap<String, Vec<SubmittedAnnotationSpan>> =
+            HashMap::new();
+        let mut submitted_targets_by_ann_id: HashMap<String, Vec<String>> = HashMap::new();
+        let mut numbered_assistant_annotations: HashMap<String, Arc<Vec<DraftAnnotation>>> =
+            HashMap::new();
+        let mut has_user_message_slash = false;
+        let mut confirmed_diff_paths: HashSet<&str> = HashSet::new();
+        let mut current_turn_noted: Option<Arc<Vec<DraftAnnotation>>> = None;
+
+        for (idx, item) in thread.transcript.iter().enumerate() {
+            item_index_by_id.insert(item.id().to_string(), idx);
+            match item {
+                TranscriptItem::UserMessage {
+                    content,
+                    annotations,
+                    ..
+                } => {
+                    if !has_user_message_slash && content.contains('/') {
+                        has_user_message_slash = true;
+                    }
+                    for ann in annotations {
+                        for (tid, range) in ann.all_spans() {
+                            if range.start < range.end {
+                                submitted_annotations_by_target
+                                    .entry(tid.to_string())
+                                    .or_default()
+                                    .push(SubmittedAnnotationSpan {
+                                        annotation_id: ann.id.clone(),
+                                        range,
+                                    });
+                                let targets = submitted_targets_by_ann_id
+                                    .entry(ann.id.clone())
+                                    .or_default();
+                                if !targets.iter().any(|existing| existing == tid) {
+                                    targets.push(tid.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !annotations.is_empty()
+                        || content.contains("<user_annotations>")
+                        || content.contains("<referenced_excerpts>")
+                    {
+                        let (_, effective) =
+                            resolve_display_user_message_annotations(content, annotations);
+                        let noted: Vec<DraftAnnotation> = effective
+                            .into_iter()
+                            .filter(|ann| !ann.is_quote_only())
+                            .collect();
+                        current_turn_noted = (!noted.is_empty()).then(|| Arc::new(noted));
+                    } else {
+                        current_turn_noted = None;
+                    }
+                }
+                TranscriptItem::AssistantMessage {
+                    id, is_streaming, ..
+                } => {
+                    if *is_streaming {
+                        streaming_item_ids.push(id.clone());
+                    }
+                    if let Some(ref noted) = current_turn_noted {
+                        numbered_assistant_annotations.insert(id.clone(), Arc::clone(noted));
+                    } else {
+                        numbered_assistant_annotations.remove(id.as_str());
+                    }
+                }
+                TranscriptItem::ToolCall(tool) => {
+                    if tool.status.is_succeeded()
+                        && let workbench_core::model::ToolPayload::Diff { files } = &tool.payload
+                    {
+                        for file in files {
+                            if file.confirmed {
+                                confirmed_diff_paths.insert(file.path.as_str());
+                            }
+                        }
+                    }
+                }
+                TranscriptItem::Interaction { .. } | TranscriptItem::SystemNotice { .. } => {}
+            }
+        }
+
+        Self {
+            fingerprint,
+            item_index_by_id,
+            streaming_item_ids,
+            submitted_annotations_by_target,
+            submitted_targets_by_ann_id,
+            numbered_assistant_annotations,
+            has_user_message_slash,
+            confirmed_transcript_diff_count: confirmed_diff_paths.len(),
+        }
+    }
+}
+
 /// Per-active-thread cache of `Entity<TextViewState>` instances.
 ///
 /// Strictly evicted whenever switching threads (in lockstep with
@@ -1572,6 +1943,11 @@ pub struct TranscriptTextViewCache {
     nested_views: HashMap<String, Vec<NestedMessageTextView>>,
     clock: u64,
     protected_items: HashSet<String>,
+    transcript_index: RefCell<Option<TranscriptCachedIndex>>,
+    retained_fingerprint: Option<TranscriptIndexFingerprint>,
+    has_unverified_entries: bool,
+    index_rebuild_count: Cell<u64>,
+    retain_prune_count: Cell<u64>,
 }
 
 impl TranscriptTextViewCache {
@@ -1608,7 +1984,105 @@ impl TranscriptTextViewCache {
             existing.span = span;
         } else {
             views.push(NestedMessageTextView { span, state });
+            let known = self
+                .transcript_index
+                .borrow()
+                .as_ref()
+                .is_some_and(|idx| idx.item_index_by_id.contains_key(item_id));
+            if !known {
+                self.has_unverified_entries = true;
+            }
         }
+    }
+
+    /// Ensures the thread-level O(1) lookup index matches `thread`, rebuilding once in O(N) only
+    /// when `TranscriptIndexFingerprint` changes (`WO-183`).
+    fn ensure_transcript_index(&self, thread: &ThreadSummary) -> bool {
+        {
+            let index = self.transcript_index.borrow();
+            if index
+                .as_ref()
+                .is_some_and(|cached| cached.fingerprint.matches(thread))
+            {
+                return false;
+            }
+        }
+        let rebuilt = TranscriptCachedIndex::build(thread);
+        *self.transcript_index.borrow_mut() = Some(rebuilt);
+        self.index_rebuild_count
+            .set(self.index_rebuild_count.get().saturating_add(1));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_rebuild_count(&self) -> u64 {
+        self.index_rebuild_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_prune_count(&self) -> u64 {
+        self.retain_prune_count.get()
+    }
+
+    /// O(1) cached lookup replacing per-row `resolve_numbered_assistant_annotations` transcript
+    /// scans inside `gpui::list` (`WO-183`).
+    pub fn numbered_assistant_annotations(
+        &self,
+        thread: &ThreadSummary,
+        assistant_item_id: &str,
+    ) -> Vec<DraftAnnotation> {
+        self.ensure_transcript_index(thread);
+        self.transcript_index
+            .borrow()
+            .as_ref()
+            .and_then(|idx| idx.numbered_assistant_annotations.get(assistant_item_id))
+            .map(|list| list.as_ref().clone())
+            .unwrap_or_default()
+    }
+
+    /// O(1) cached lookup of submitted annotation spans targeting `target_item_id` (used by
+    /// right-panel file/Artifact previews to avoid per-frame transcript scans, `WO-183`).
+    pub fn submitted_annotations_for_target(
+        &self,
+        thread: &ThreadSummary,
+        target_item_id: &str,
+    ) -> Vec<SubmittedAnnotationSpan> {
+        self.ensure_transcript_index(thread);
+        self.transcript_index
+            .borrow()
+            .as_ref()
+            .and_then(|idx| idx.submitted_annotations_by_target.get(target_item_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// O(1) cached lookup of a transcript item's latest index in `thread.transcript` (`WO-183`).
+    pub fn find_item_index(&self, thread: &ThreadSummary, item_id: &str) -> Option<usize> {
+        self.ensure_transcript_index(thread);
+        self.transcript_index
+            .borrow()
+            .as_ref()
+            .and_then(|idx| idx.item_index_by_id.get(item_id).copied())
+    }
+
+    /// O(1) cached check for whether any `UserMessage` in `thread.transcript` contains `/`
+    /// (used to trigger lazy skill discovery once without per-frame transcript scans, `WO-183`).
+    pub fn has_user_message_slash(&self, thread: &ThreadSummary) -> bool {
+        self.ensure_transcript_index(thread);
+        self.transcript_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.has_user_message_slash)
+    }
+
+    /// O(1) cached confirmed diff file count across `thread.transcript` when `turn_changes` is
+    /// empty (`WO-183`).
+    pub fn confirmed_transcript_diff_count(&self, thread: &ThreadSummary) -> usize {
+        self.ensure_transcript_index(thread);
+        self.transcript_index
+            .borrow()
+            .as_ref()
+            .map_or(0, |idx| idx.confirmed_transcript_diff_count)
     }
 
     /// Releases every cached `Entity<TextViewState>` when switching threads (or entering empty
@@ -1618,33 +2092,45 @@ impl TranscriptTextViewCache {
         self.entries.clear();
         self.nested_views.clear();
         self.protected_items.clear();
+        self.transcript_index.borrow_mut().take();
+        self.retained_fingerprint = None;
+        self.has_unverified_entries = false;
         self.active_thread_id = next_thread_id;
         evicted
     }
 
     /// Drops cached entries whose message IDs are no longer in `thread` (for example after resync).
+    /// Uses an O(1) transcript fingerprint fast path so steady-state frames and scrolling never
+    /// scan `thread.transcript` (`WO-183`).
     pub fn retain_thread_items(&mut self, thread: &ThreadSummary) {
         if self.active_thread_id.as_deref() != Some(thread.id.as_str()) {
             self.evict_for_thread_switch(Some(thread.id.clone()));
             return;
         }
-        let mut remaining: HashSet<&str> = self
-            .entries
-            .keys()
-            .chain(self.nested_views.keys())
-            .map(String::as_str)
-            .collect();
-        for item in thread.transcript.iter().rev() {
-            remaining.remove(item.id());
-            if remaining.is_empty() {
+        if !self.has_unverified_entries
+            && self
+                .retained_fingerprint
+                .as_ref()
+                .is_some_and(|fp| fp.matches(thread))
+        {
+            return;
+        }
+        self.ensure_transcript_index(thread);
+        let next_fp = {
+            let index_ref = self.transcript_index.borrow();
+            let Some(index) = index_ref.as_ref() else {
                 return;
-            }
-        }
-        let stale: Vec<_> = remaining.into_iter().map(str::to_owned).collect();
-        for id in stale {
-            self.entries.remove(&id);
-            self.nested_views.remove(&id);
-        }
+            };
+            self.entries
+                .retain(|id, _| index.item_index_by_id.contains_key(id));
+            self.nested_views
+                .retain(|id, _| index.item_index_by_id.contains_key(id));
+            index.fingerprint.clone()
+        };
+        self.retained_fingerprint = Some(next_fp);
+        self.has_unverified_entries = false;
+        self.retain_prune_count
+            .set(self.retain_prune_count.get().saturating_add(1));
     }
 
     // A long selection may temporarily exceed the budget. Never detach a view
@@ -1771,6 +2257,7 @@ impl TranscriptTextViewCache {
             entry
                 .single_tilde_escapes
                 .sync(entry.single_tilde_normalized.as_ref());
+            entry.cached_skill_ranges = None;
             if display_changed {
                 entry.applied_highlight_sig.clear();
                 entry.state.update(cx, |tv, cx| {
@@ -1818,8 +2305,17 @@ impl TranscriptTextViewCache {
                 single_tilde_escapes,
                 is_streaming: false,
                 applied_highlight_sig: Vec::new(),
+                cached_skill_ranges: None,
             },
         );
+        if !self
+            .transcript_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.item_index_by_id.contains_key(item_id))
+        {
+            self.has_unverified_entries = true;
+        }
         state
     }
 
@@ -2003,8 +2499,17 @@ impl TranscriptTextViewCache {
                 single_tilde_escapes,
                 is_streaming,
                 applied_highlight_sig: Vec::new(),
+                cached_skill_ranges: None,
             },
         );
+        if !self
+            .transcript_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.item_index_by_id.contains_key(item_id))
+        {
+            self.has_unverified_entries = true;
+        }
         state
     }
 
@@ -2036,6 +2541,10 @@ impl TranscriptTextViewCache {
     /// Synchronizes persistent `RangeHighlight` overlays including low-priority in-place jade-cyan
     /// Skill highlights inside sent `UserMessage` Wish Slip bubbles (`WO-173`), layered beneath
     /// user annotations and search match highlights.
+    ///
+    /// Strictly bounded to O(`self.entries.len()` + `draft_annotations.len()`) on steady-state
+    /// frames (`WO-183`): offscreen messages without a mounted `TextViewState` never run skill
+    /// tokenization, highlight aggregation, or full-transcript scans.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_range_highlights_with_skills(
         &mut self,
@@ -2051,62 +2560,26 @@ impl TranscriptTextViewCache {
             return;
         }
 
-        // Collect desired source highlights keyed by target_item_id: (source_start, source_end, kind).
+        self.ensure_transcript_index(thread);
+
+        // Collect desired source highlights strictly for mounted `self.entries` (<= TEXT_VIEW_CAPACITY).
         // Painted in insertion order so later entries override earlier ones:
         // kind: 4/5 = low-priority UserMessage inline Skill highlight (Dark/Light, WO-173),
         //       0 = submitted annotation, 1 = draft annotation, 2 = focused annotation jump,
         //       3 = full-text search jump.
         type PendingHighlight = (Range<usize>, u8, Hsla);
-        let mut by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
         let skill_bg = theme.inline_skill_token_colors().bg;
         let skill_kind: u8 = if theme.mode == workbench_core::theme::ThemeMode::Dark {
             4
         } else {
             5
         };
+        let skill_names_sig = hash_skill_names(known_skill_names);
 
-        // Pass 1 (lowest visual priority): subtle jade-cyan highlights on sent UserMessage skill tokens.
-        for item in &thread.transcript {
-            if let TranscriptItem::UserMessage { id, content, .. } = item {
-                for range in find_user_message_skill_highlight_ranges(content, known_skill_names) {
-                    if range.start < range.end {
-                        by_item
-                            .entry(id.as_str())
-                            .or_default()
-                            .push((range, skill_kind, skill_bg));
-                    }
-                }
-            }
-        }
-
-        // Reconcile offscreen streams that finished without being rendered again.
+        // Reconcile LRU protection strictly from cached streaming IDs, active drafts,
+        // focused submitted annotation target(s), and search highlight (all O(1) / O(drafts)).
         self.protected_items.clear();
-        for item in &thread.transcript {
-            if let TranscriptItem::AssistantMessage {
-                id,
-                is_streaming: true,
-                ..
-            } = item
-            {
-                self.protected_items.insert(id.clone());
-            }
-            if let TranscriptItem::UserMessage { annotations, .. } = item {
-                for ann in annotations {
-                    let is_focused = focused_annotation_id == Some(ann.id.as_str());
-                    let (kind, color) = if is_focused {
-                        (2, theme.annotation_focused_highlight())
-                    } else {
-                        (0, theme.annotation_submitted_highlight())
-                    };
-                    for (tid, range) in ann.all_spans() {
-                        if range.start < range.end {
-                            by_item.entry(tid).or_default().push((range, kind, color));
-                        }
-                    }
-                }
-            }
-        }
-
+        let mut draft_by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
         for ann in draft_annotations {
             let is_focused = focused_annotation_id == Some(ann.id.as_str());
             let (kind, color) = if is_focused {
@@ -2116,26 +2589,40 @@ impl TranscriptTextViewCache {
             };
             for (tid, range) in ann.all_spans() {
                 if range.start < range.end {
-                    by_item.entry(tid).or_default().push((range, kind, color));
+                    self.protected_items.insert(tid.to_owned());
+                    if self.entries.contains_key(tid) {
+                        draft_by_item
+                            .entry(tid)
+                            .or_default()
+                            .push((range, kind, color));
+                    }
                 }
             }
         }
-
-        if let Some((target_item_id, range)) = search_highlight
+        if let Some((target_item_id, ref range)) = search_highlight
             && range.start < range.end
         {
-            by_item
-                .entry(target_item_id)
-                .or_default()
-                .push((range, 3, theme.search_match_highlight()));
+            self.protected_items.insert(target_item_id.to_owned());
         }
 
-        for (id, highlights) in &by_item {
-            // Historical submitted annotations and Wish Slip skill highlights are reconstructed on demand.
-            if highlights.iter().any(|(_, kind, _)| !matches!(*kind, 0 | 4 | 5)) {
-                self.protected_items.insert((*id).to_owned());
+        let index_ref = self.transcript_index.borrow();
+        let Some(index) = index_ref.as_ref() else {
+            return;
+        };
+        for streaming_id in &index.streaming_item_ids {
+            self.protected_items.insert(streaming_id.clone());
+        }
+        if let Some(focused_id) = focused_annotation_id
+            && let Some(targets) = index.submitted_targets_by_ann_id.get(focused_id)
+        {
+            for tid in targets {
+                self.protected_items.insert(tid.clone());
             }
         }
+
+        let mut desired: Vec<PendingHighlight> = Vec::new();
+        let mut next_sig: Vec<(usize, usize, u8)> = Vec::new();
+
         for (item_id, entry) in &mut self.entries {
             if entry.is_streaming {
                 if !entry.applied_highlight_sig.is_empty() {
@@ -2145,10 +2632,66 @@ impl TranscriptTextViewCache {
                 continue;
             }
 
-            let desired = by_item.get(item_id.as_str());
-            let next_sig: Vec<(usize, usize, u8)> = desired
-                .map(|list| list.iter().map(|(r, k, _)| (r.start, r.end, *k)).collect())
-                .unwrap_or_default();
+            desired.clear();
+
+            // Layer 1 (lowest visual priority): inline skill highlights for mounted UserMessages only.
+            if let Some(&raw_ix) = index.item_index_by_id.get(item_id.as_str())
+                && let Some(TranscriptItem::UserMessage { content, .. }) =
+                    thread.transcript.get(raw_ix)
+            {
+                let content_hash = hash_str_bytes(content);
+                let reuse_cached = entry.cached_skill_ranges.as_ref().is_some_and(
+                    |(cached_sig, cached_len, cached_hash, _)| {
+                        *cached_sig == skill_names_sig
+                            && *cached_len == content.len()
+                            && *cached_hash == content_hash
+                    },
+                );
+                if !reuse_cached {
+                    let computed =
+                        find_user_message_skill_highlight_ranges(content, known_skill_names);
+                    entry.cached_skill_ranges =
+                        Some((skill_names_sig, content.len(), content_hash, computed));
+                }
+                if let Some((_, _, _, ranges)) = entry.cached_skill_ranges.as_ref() {
+                    for range in ranges {
+                        if range.start < range.end {
+                            desired.push((range.clone(), skill_kind, skill_bg));
+                        }
+                    }
+                }
+            }
+
+            // Layer 2: submitted annotations indexed by target_item_id in O(1).
+            if let Some(spans) = index.submitted_annotations_by_target.get(item_id.as_str()) {
+                for span in spans {
+                    if span.range.start < span.range.end {
+                        let is_focused = focused_annotation_id == Some(span.annotation_id.as_str());
+                        let (kind, color) = if is_focused {
+                            (2, theme.annotation_focused_highlight())
+                        } else {
+                            (0, theme.annotation_submitted_highlight())
+                        };
+                        desired.push((span.range.clone(), kind, color));
+                    }
+                }
+            }
+
+            // Layer 3: unsent draft annotations targeting this mounted entry.
+            if let Some(drafts) = draft_by_item.get(item_id.as_str()) {
+                desired.extend(drafts.iter().cloned());
+            }
+
+            // Layer 4 (highest visual priority): active full-text search jump highlight.
+            if let Some((target_item_id, ref range)) = search_highlight
+                && target_item_id == item_id.as_str()
+                && range.start < range.end
+            {
+                desired.push((range.clone(), 3, theme.search_match_highlight()));
+            }
+
+            next_sig.clear();
+            next_sig.extend(desired.iter().map(|(r, k, _)| (r.start, r.end, *k)));
 
             if next_sig == entry.applied_highlight_sig {
                 continue;
@@ -2160,7 +2703,6 @@ impl TranscriptTextViewCache {
                 continue;
             }
 
-            let desired = desired.expect("non-empty signature implies desired list");
             let linkified = &entry.linkified;
             let user_markdown = entry.user_markdown.as_ref();
             let footnote_normalized = entry.footnote_normalized.as_ref();
@@ -2169,7 +2711,7 @@ impl TranscriptTextViewCache {
             let applied = entry.state.update(cx, |tv, cx| {
                 let rendered = tv.rendered_text();
                 let mut highlights = Vec::with_capacity(desired.len());
-                for (raw_range, _kind, color) in desired {
+                for (raw_range, _kind, color) in &desired {
                     let base_range = match user_markdown {
                         Some(umd) => umd.raw_to_display_range(raw_range.clone()),
                         None => linkified.raw_to_display_range(raw_range.clone()),
@@ -2199,7 +2741,8 @@ impl TranscriptTextViewCache {
             });
 
             if applied {
-                entry.applied_highlight_sig = next_sig;
+                entry.applied_highlight_sig.clear();
+                entry.applied_highlight_sig.extend_from_slice(&next_sig);
             } else {
                 entry.applied_highlight_sig.clear();
             }
@@ -2255,19 +2798,31 @@ impl TranscriptTextViewCache {
         // before we inspect `selected_source_range()` / `selected_text()` pre-paint (`WO-167`).
         let window_quote = TextSelection::selected_text(window, cx);
 
-        let mut candidates: Vec<SelectionCandidate<'_>> = Vec::new();
-        for item in &thread.transcript {
-            let (item_id, is_streaming) = match item {
-                TranscriptItem::AssistantMessage {
-                    id, is_streaming, ..
-                } => (id.as_str(), *is_streaming),
-                TranscriptItem::UserMessage { id, .. } => (id.as_str(), false),
-                _ => continue,
+        // Iterate strictly over mounted `self.entries` (<= TEXT_VIEW_CAPACITY) sorted by document
+        // index via the cached O(1) index so active text selection never scans offscreen turns (`WO-183`).
+        self.ensure_transcript_index(thread);
+        let mut ordered_entries: Vec<(usize, &str, &CachedMessageTextView, bool)> = {
+            let index_ref = self.transcript_index.borrow();
+            let Some(index) = index_ref.as_ref() else {
+                return None;
             };
+            self.entries
+                .iter()
+                .filter_map(|(item_id, entry)| {
+                    let &raw_ix = index.item_index_by_id.get(item_id.as_str())?;
+                    let is_streaming = match thread.transcript.get(raw_ix)? {
+                        TranscriptItem::AssistantMessage { is_streaming, .. } => *is_streaming,
+                        TranscriptItem::UserMessage { .. } => false,
+                        _ => return None,
+                    };
+                    Some((raw_ix, item_id.as_str(), entry, is_streaming))
+                })
+                .collect()
+        };
+        ordered_entries.sort_unstable_by_key(|(raw_ix, _, _, _)| *raw_ix);
 
-            let Some(entry) = self.entries.get(item_id) else {
-                continue;
-            };
+        let mut candidates: Vec<SelectionCandidate<'_>> = Vec::with_capacity(ordered_entries.len());
+        for (_, item_id, entry, is_streaming) in ordered_entries {
             let tv = entry.state.read(cx);
             let primary_is_selecting = tv.is_selecting();
             let primary_display_range = tv.selected_source_range();
@@ -5959,5 +6514,276 @@ mod tests {
         assert!(compose_prod.contains("已添加为本会话固定事实（待下一轮同步）"));
         assert!(compose_prod.contains("TextSelection::clear(window, cx)"));
         assert!(!compose_prod.contains(forbidden_legacy));
+    }
+
+    #[test]
+    fn wo183_text_view_cache_400_turns_retain_highlights_and_numbered_annotations() {
+        use std::sync::{Arc, Mutex};
+
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let theme = GpuiTheme::new(ThemeMode::Dark, FontConfig::detect(cx));
+            let mut cache = TranscriptTextViewCache::default();
+
+            let mut items = Vec::with_capacity(1210);
+            for turn in 0..400usize {
+                let mut user_anns = Vec::new();
+                if turn > 0 && turn % 100 == 0 {
+                    let prev_asst_id = format!("a-{}", turn - 1);
+                    user_anns.push(DraftAnnotation::new(
+                        format!("quote-only-{turn}"),
+                        prev_asst_id.clone(),
+                        0..6,
+                        "回答",
+                        "",
+                    ));
+                    user_anns.push(DraftAnnotation::new(
+                        format!("ann-{turn}"),
+                        prev_asst_id,
+                        0..12,
+                        "回答内容",
+                        format!("核对第 {turn} 轮批注"),
+                    ));
+                }
+                let user_text = if turn % 50 == 0 {
+                    format!("第 {turn} 轮：请运行 $workorder 检查模块 {turn}")
+                } else {
+                    format!("第 {turn} 轮：检查模块 {turn}")
+                };
+                items.push(TranscriptItem::user_with_attachments(
+                    format!("u-{turn}"),
+                    user_text,
+                    "10:00",
+                    Vec::new(),
+                    user_anns,
+                ));
+                items.push(TranscriptItem::system_notice(
+                    format!("n-{turn}"),
+                    format!("日志 {turn}"),
+                    "10:00",
+                ));
+                items.push(TranscriptItem::assistant(
+                    format!("a-{turn}"),
+                    format!("回答内容：已完成第 {turn} 轮模块处理 [#1]。"),
+                    "10:01",
+                    false,
+                ));
+            }
+            assert_eq!(items.len(), 1200);
+
+            let mut thread = sample_thread("thr-wo183-ann", items);
+            let mut known_skills = BTreeSet::new();
+            known_skills.insert("workorder".to_string());
+
+            // Mount ONLY 6 visible entries (top of scrolled thread + tail), leaving 1194 offscreen.
+            for &ix in &[0usize, 2, 299, 300, 302, 1199] {
+                match &thread.transcript[ix] {
+                    TranscriptItem::UserMessage { id, content, .. } => {
+                        let _ = cache.ensure_user_message(&thread.id, id, content, cx);
+                    }
+                    TranscriptItem::AssistantMessage {
+                        id,
+                        content,
+                        is_streaming,
+                        ..
+                    } => {
+                        let _ = cache.ensure_message(&thread.id, id, content, *is_streaming, 1, cx);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(cache.len(), 6);
+            assert!(cache.len() <= TEXT_VIEW_CAPACITY);
+
+            let draft = DraftAnnotation::new("draft-1", "a-399", 0..12, "回答内容", "草稿核对");
+
+            // First frame builds the thread index once and prunes once.
+            cache.retain_thread_items(&thread);
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                std::slice::from_ref(&draft),
+                None,
+                Some(("a-0", 0..12)),
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert_eq!(cache.index_rebuild_count(), 1);
+            assert_eq!(cache.retain_prune_count(), 1);
+            assert_eq!(cache.len(), 6);
+
+            // Verify mounted entries received exact layered highlights while offscreen stayed unmounted.
+            let u0_sig = &cache.get("u-0").unwrap().applied_highlight_sig;
+            assert_eq!(u0_sig.len(), 1);
+            assert_eq!(u0_sig[0].2, 4, "mounted u-0 must receive dark skill highlight");
+            let a0_sig = &cache.get("a-0").unwrap().applied_highlight_sig;
+            assert_eq!(a0_sig.len(), 1);
+            assert_eq!(a0_sig[0].2, 3, "mounted a-0 must receive search highlight");
+            let a99_idx = 299;
+            assert_eq!(thread.transcript[a99_idx].id(), "a-99");
+            let a99_sig = &cache.get("a-99").unwrap().applied_highlight_sig;
+            assert_eq!(
+                a99_sig.len(),
+                2,
+                "mounted a-99 must receive both submitted annotations from u-100"
+            );
+            assert!(a99_sig.iter().all(|(_, _, k)| *k == 0));
+            let a399_sig = &cache.get("a-399").unwrap().applied_highlight_sig;
+            assert_eq!(a399_sig.len(), 1);
+            assert_eq!(a399_sig[0].2, 1, "mounted a-399 must receive draft highlight");
+            assert!(
+                cache.get("u-50").is_none() && cache.get("a-199").is_none(),
+                "offscreen messages must never be mounted into TextView cache"
+            );
+
+            // Steady-state frames (20x) + O(1) numbered assistant lookups must NEVER rebuild or re-prune.
+            for _ in 0..20 {
+                cache.retain_thread_items(&thread);
+                cache.sync_range_highlights_with_skills(
+                    &thread,
+                    std::slice::from_ref(&draft),
+                    None,
+                    Some(("a-0", 0..12)),
+                    &known_skills,
+                    &theme,
+                    cx,
+                );
+                for target_id in ["a-0", "a-100", "a-200", "a-300", "a-399"] {
+                    assert_eq!(
+                        cache.numbered_assistant_annotations(&thread, target_id),
+                        resolve_numbered_assistant_annotations(&thread.transcript, target_id),
+                        "cached numbered annotations must match full scan for {target_id}"
+                    );
+                }
+            }
+            assert_eq!(cache.index_rebuild_count(), 1);
+            assert_eq!(cache.retain_prune_count(), 1);
+
+            // Invalidation 1: Append new user turn with a new submitted annotation targeting `a-399`
+            // plus a follow-up assistant reply -> cache rebuilds once and updates highlights & lookups.
+            let new_ann = DraftAnnotation::new(
+                "ann-400",
+                "a-399",
+                0..12,
+                "回答内容",
+                "新增第 400 轮批注",
+            );
+            thread.transcript.push(TranscriptItem::user_with_attachments(
+                "u-400",
+                "请处理新增批注",
+                "10:10",
+                Vec::new(),
+                vec![new_ann.clone()],
+            ));
+            thread.transcript.push(TranscriptItem::assistant(
+                "a-400",
+                "已按 [#1] 处理完毕",
+                "10:11",
+                false,
+            ));
+            cache.retain_thread_items(&thread);
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                &[],
+                None,
+                None,
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert_eq!(cache.index_rebuild_count(), 2);
+            assert_eq!(cache.retain_prune_count(), 2);
+            let a399_after = &cache.get("a-399").unwrap().applied_highlight_sig;
+            assert_eq!(a399_after.len(), 1);
+            assert_eq!(a399_after[0].2, 0, "new submitted annotation must appear on a-399");
+            assert_eq!(
+                cache.numbered_assistant_annotations(&thread, "a-400"),
+                vec![new_ann]
+            );
+            assert_eq!(
+                cache.numbered_assistant_annotations(&thread, "a-400"),
+                resolve_numbered_assistant_annotations(&thread.transcript, "a-400")
+            );
+
+            // Invalidation 2: Streaming message appended & finalized updates protected_items cleanly.
+            thread.transcript.push(TranscriptItem::assistant(
+                "a-stream-401",
+                "流式输出",
+                "10:12",
+                true,
+            ));
+            cache.retain_thread_items(&thread);
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                &[],
+                None,
+                None,
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert_eq!(cache.index_rebuild_count(), 3);
+            assert!(cache.protected_items.contains("a-stream-401"));
+
+            thread.transcript.last_mut().unwrap().finish_streaming();
+            cache.sync_range_highlights_with_skills(
+                &thread,
+                &[],
+                None,
+                None,
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert_eq!(cache.index_rebuild_count(), 4);
+            assert!(!cache.protected_items.contains("a-stream-401"));
+
+            // Invalidation 3: Prepending earlier history updates index and keeps mounted entries intact.
+            let older_ann = DraftAnnotation::new(
+                "ann-pre",
+                "a-pre-0",
+                0..6,
+                "旧回复",
+                "历史批注",
+            );
+            thread.transcript.splice(
+                0..0,
+                vec![
+                    TranscriptItem::user_with_attachments(
+                        "u-pre-1",
+                        "更早历史",
+                        "08:00",
+                        Vec::new(),
+                        vec![older_ann.clone()],
+                    ),
+                    TranscriptItem::assistant("a-pre-1", "更早回答 [#1]", "08:01", false),
+                ],
+            );
+            cache.retain_thread_items(&thread);
+            assert_eq!(cache.index_rebuild_count(), 5);
+            assert_eq!(cache.len(), 6);
+            assert_eq!(
+                cache.numbered_assistant_annotations(&thread, "a-pre-1"),
+                vec![older_ann]
+            );
+
+            // Invalidation 4: Dropping a message during resync prunes its stale TextView entry.
+            let removed = thread.transcript.pop().unwrap();
+            let _ = cache.ensure_message(&thread.id, removed.id(), "stale", false, 0, cx);
+            assert!(cache.get(removed.id()).is_some());
+            cache.retain_thread_items(&thread);
+            assert!(cache.get(removed.id()).is_none());
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-183 TextView cache verification must execute"
+        );
     }
 }

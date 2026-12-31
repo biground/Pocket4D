@@ -558,6 +558,7 @@ impl WorkbenchShell {
                 let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 if is_active {
                     self.store.apply_thread_prompt_anchors(thread_id, anchors);
+                    self.cached_prompt_anchors.bump_revision();
                 }
                 is_active
             }

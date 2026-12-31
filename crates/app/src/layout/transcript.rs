@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -30,10 +32,453 @@ pub(crate) fn resolve_transcript_tool_item_index(
 
 use crate::thread::annotations::{
     AnnotatableSelection, BtwQueueItem, PendingAnnotationPopover,
-    partition_quotes_and_noted_annotations, resolve_numbered_assistant_annotations,
+    partition_quotes_and_noted_annotations,
 };
 
 use super::{WorkbenchShell, question_input_key};
+
+/// O(1) structural fingerprint for caching `store.prompt_anchors_for_thread(thread)` across render
+/// frames without cloning or deep-comparing hundreds of `ThreadPromptAnchor` entries (`WO-183`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptAnchorBoundarySig {
+    item_id: String,
+    item_seq: i64,
+    preview_len: usize,
+    turn_index: usize,
+}
+
+impl PromptAnchorBoundarySig {
+    fn from_anchor(anchor: &workbench_core::model::ThreadPromptAnchor) -> Self {
+        Self {
+            item_id: anchor.item_id.clone(),
+            item_seq: anchor.item_seq,
+            preview_len: anchor.prompt_preview.len(),
+            turn_index: anchor.turn_index,
+        }
+    }
+
+    fn matches(&self, anchor: &workbench_core::model::ThreadPromptAnchor) -> bool {
+        self.item_id == anchor.item_id
+            && self.item_seq == anchor.item_seq
+            && self.preview_len == anchor.prompt_preview.len()
+            && self.turn_index == anchor.turn_index
+    }
+}
+
+fn prompt_str_edge_hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let bytes = s.as_bytes();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 64 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..32].hash(&mut h);
+        bytes[bytes.len() - 32..].hash(&mut h);
+    }
+    h.finish()
+}
+
+fn prompt_item_kind(item: &TranscriptItem) -> u8 {
+    match item {
+        TranscriptItem::UserMessage { .. } => 0,
+        TranscriptItem::AssistantMessage { .. } => 1,
+        TranscriptItem::ToolCall(_) => 2,
+        TranscriptItem::Interaction { .. } => 3,
+        TranscriptItem::SystemNotice { .. } => 4,
+    }
+}
+
+fn prompt_item_content_len(item: &TranscriptItem) -> usize {
+    match item {
+        TranscriptItem::UserMessage { content, .. }
+        | TranscriptItem::AssistantMessage { content, .. }
+        | TranscriptItem::SystemNotice { content, .. } => content.len(),
+        TranscriptItem::ToolCall(rec) => rec.summary.len(),
+        TranscriptItem::Interaction { card, .. } => card.summary.len(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptUserSig {
+    id: String,
+    content_len: usize,
+    content_edge_hash: u64,
+    annotations_len: usize,
+    images_len: usize,
+    references_len: usize,
+}
+
+impl PromptUserSig {
+    fn from_item(item: &TranscriptItem) -> Option<Self> {
+        let TranscriptItem::UserMessage {
+            id,
+            content,
+            references,
+            annotations,
+            images,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        Some(Self {
+            id: id.clone(),
+            content_len: content.len(),
+            content_edge_hash: prompt_str_edge_hash(content),
+            annotations_len: annotations.len(),
+            images_len: images.len(),
+            references_len: references.len(),
+        })
+    }
+
+    fn matches(&self, item: &TranscriptItem) -> bool {
+        let TranscriptItem::UserMessage {
+            id,
+            content,
+            references,
+            annotations,
+            images,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        self.id == *id
+            && self.content_len == content.len()
+            && self.annotations_len == annotations.len()
+            && self.images_len == images.len()
+            && self.references_len == references.len()
+            && self.content_edge_hash == prompt_str_edge_hash(content)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptAnchorsFingerprint {
+    thread_id: String,
+    is_remote: bool,
+    is_active: bool,
+    revision: u64,
+    transcript_len: usize,
+    first_id: Option<String>,
+    last_id: Option<String>,
+    last_kind: u8,
+    last_content_len: usize,
+    last_user_idx: Option<usize>,
+    last_user_sig: Option<PromptUserSig>,
+    prompt_index_len: Option<usize>,
+    prompt_index_first: Option<PromptAnchorBoundarySig>,
+    prompt_index_last: Option<PromptAnchorBoundarySig>,
+    remote_seq_len: Option<usize>,
+    remote_first_seq: Option<i64>,
+    remote_last_seq: Option<i64>,
+    archived_pages_len: usize,
+    archived_page_count: usize,
+    earliest_loaded_seq: Option<i64>,
+    active_item_seqs_len: usize,
+    updated_at_ms: i64,
+}
+
+impl PromptAnchorsFingerprint {
+    fn from_state(
+        store: &WorkbenchStore,
+        thread: &workbench_core::model::ThreadSummary,
+        revision: u64,
+    ) -> Self {
+        let is_remote = store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| std::ptr::eq(&r.thread, thread));
+        let is_active = !is_remote && store.active_thread_id.as_deref() == Some(thread.id.as_str());
+        let last_item = thread.transcript.last();
+        let last_user_idx = thread
+            .transcript
+            .iter()
+            .rposition(|item| matches!(item, TranscriptItem::UserMessage { .. }));
+        let last_user_sig = last_user_idx
+            .and_then(|ix| thread.transcript.get(ix))
+            .and_then(PromptUserSig::from_item);
+        let prompt_index = (!is_remote)
+            .then(|| store.prompt_anchors.get(&thread.id))
+            .flatten();
+        let (remote_seq_len, remote_first_seq, remote_last_seq) = if is_remote
+            && let Some(ref r) = store.active_remote_thread
+        {
+            (
+                Some(r.items_by_seq.len()),
+                r.items_by_seq.first_key_value().map(|(k, _)| *k),
+                r.items_by_seq.last_key_value().map(|(k, _)| *k),
+            )
+        } else {
+            (None, None, None)
+        };
+        Self {
+            thread_id: thread.id.clone(),
+            is_remote,
+            is_active,
+            revision,
+            transcript_len: thread.transcript.len(),
+            first_id: thread.transcript.first().map(|it| it.id().to_string()),
+            last_id: last_item.map(|it| it.id().to_string()),
+            last_kind: last_item.map_or(u8::MAX, prompt_item_kind),
+            last_content_len: last_item.map_or(0, prompt_item_content_len),
+            last_user_idx,
+            last_user_sig,
+            prompt_index_len: prompt_index.map(Vec::len),
+            prompt_index_first: prompt_index
+                .and_then(|v| v.first())
+                .map(PromptAnchorBoundarySig::from_anchor),
+            prompt_index_last: prompt_index
+                .and_then(|v| v.last())
+                .map(PromptAnchorBoundarySig::from_anchor),
+            remote_seq_len,
+            remote_first_seq,
+            remote_last_seq,
+            archived_pages_len: thread.archived_history_pages.len(),
+            archived_page_count: thread.archived_history_page_count(),
+            earliest_loaded_seq: thread.earliest_loaded_seq,
+            active_item_seqs_len: store.active_thread_item_seqs.len(),
+            updated_at_ms: thread.updated_at_ms,
+        }
+    }
+
+    fn matches(
+        &self,
+        store: &WorkbenchStore,
+        thread: &workbench_core::model::ThreadSummary,
+        revision: u64,
+    ) -> bool {
+        let is_remote = store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| std::ptr::eq(&r.thread, thread));
+        let is_active = !is_remote && store.active_thread_id.as_deref() == Some(thread.id.as_str());
+        if self.thread_id != thread.id
+            || self.is_remote != is_remote
+            || self.is_active != is_active
+            || self.revision != revision
+            || self.transcript_len != thread.transcript.len()
+            || self.archived_pages_len != thread.archived_history_pages.len()
+            || self.archived_page_count != thread.archived_history_page_count()
+            || self.earliest_loaded_seq != thread.earliest_loaded_seq
+            || self.active_item_seqs_len != store.active_thread_item_seqs.len()
+            || self.updated_at_ms != thread.updated_at_ms
+        {
+            return false;
+        }
+        if self.first_id.as_deref() != thread.transcript.first().map(TranscriptItem::id) {
+            return false;
+        }
+        let last_item = thread.transcript.last();
+        if self.last_id.as_deref() != last_item.map(TranscriptItem::id)
+            || self.last_kind != last_item.map_or(u8::MAX, prompt_item_kind)
+            || self.last_content_len != last_item.map_or(0, prompt_item_content_len)
+        {
+            return false;
+        }
+        let last_user_ok = match (self.last_user_idx, &self.last_user_sig) {
+            (Some(ix), Some(sig)) => thread.transcript.get(ix).is_some_and(|it| sig.matches(it)),
+            (None, None) => true,
+            _ => false,
+        };
+        if !last_user_ok {
+            return false;
+        }
+        let prompt_index = (!is_remote)
+            .then(|| store.prompt_anchors.get(&thread.id))
+            .flatten();
+        if self.prompt_index_len != prompt_index.map(Vec::len) {
+            return false;
+        }
+        let boundary_ok = |sig: &Option<PromptAnchorBoundarySig>,
+                           anchor: Option<&workbench_core::model::ThreadPromptAnchor>| {
+            match (sig, anchor) {
+                (Some(s), Some(a)) => s.matches(a),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if !boundary_ok(&self.prompt_index_first, prompt_index.and_then(|v| v.first()))
+            || !boundary_ok(&self.prompt_index_last, prompt_index.and_then(|v| v.last()))
+        {
+            return false;
+        }
+        let (remote_seq_len, remote_first_seq, remote_last_seq) = if is_remote
+            && let Some(ref r) = store.active_remote_thread
+        {
+            (
+                Some(r.items_by_seq.len()),
+                r.items_by_seq.first_key_value().map(|(k, _)| *k),
+                r.items_by_seq.last_key_value().map(|(k, _)| *k),
+            )
+        } else {
+            (None, None, None)
+        };
+        self.remote_seq_len == remote_seq_len
+            && self.remote_first_seq == remote_first_seq
+            && self.remote_last_seq == remote_last_seq
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptAnchorsRefreshOutcome {
+    pub changed_thread: bool,
+    pub changed_anchors: bool,
+    pub anchors_now_empty: bool,
+    pub hit_fast_path: bool,
+}
+
+/// Per-frame O(1)-fingerprint cache for `ThreadPromptAnchor`s plus O(1)/O(log A) transcript index
+/// mapping eliminating per-frame `prompt_anchors_for_thread` clones and O(A×N) active-anchor scans
+/// (`WO-183`).
+#[derive(Debug, Default)]
+pub(crate) struct PromptAnchorsCache {
+    thread_id: Option<String>,
+    fingerprint: Option<PromptAnchorsFingerprint>,
+    anchors: Vec<workbench_core::model::ThreadPromptAnchor>,
+    anchor_raw_indices: Vec<Option<usize>>,
+    loaded_positions: Vec<(usize, usize)>,
+    loaded_positions_monotonic: bool,
+    revision: u64,
+    rebuild_count: u64,
+}
+
+impl PromptAnchorsCache {
+    pub(crate) fn clear(&mut self) {
+        self.thread_id = None;
+        self.fingerprint = None;
+        self.anchors.clear();
+        self.anchor_raw_indices.clear();
+        self.loaded_positions.clear();
+        self.loaded_positions_monotonic = true;
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.fingerprint = None;
+    }
+
+    pub(crate) fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+
+    pub(crate) fn anchors(&self) -> &[workbench_core::model::ThreadPromptAnchor] {
+        self.anchors.as_slice()
+    }
+
+    pub(crate) fn anchor_raw_indices(&self) -> &[Option<usize>] {
+        self.anchor_raw_indices.as_slice()
+    }
+
+    pub(crate) fn raw_index_for_anchor(&self, anchor_index: usize) -> Option<usize> {
+        self.anchor_raw_indices.get(anchor_index).copied().flatten()
+    }
+
+    pub(crate) fn is_anchor_loaded(
+        &self,
+        anchor_index: usize,
+        anchor: &workbench_core::model::ThreadPromptAnchor,
+        thread: &workbench_core::model::ThreadSummary,
+    ) -> bool {
+        if self.raw_index_for_anchor(anchor_index).is_some() {
+            return true;
+        }
+        if let Some(earliest) = thread.earliest_loaded_seq {
+            return anchor.item_seq >= earliest;
+        }
+        thread.archived_history_pages.is_empty() && !thread.has_older_history
+    }
+
+    pub(crate) fn active_anchor_id(
+        &self,
+        top_transcript_index: Option<usize>,
+        is_at_bottom: bool,
+    ) -> Option<String> {
+        crate::thread::prompt_rail::compute_active_prompt_anchor_id_indexed(
+            &self.anchors,
+            &self.loaded_positions,
+            self.loaded_positions_monotonic,
+            top_transcript_index,
+            is_at_bottom,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    pub(crate) fn refresh(&mut self, store: &WorkbenchStore) -> PromptAnchorsRefreshOutcome {
+        let Some(thread) = store.active_display_thread() else {
+            let had_any = self.thread_id.is_some() || !self.anchors.is_empty();
+            if had_any {
+                self.clear();
+            }
+            return PromptAnchorsRefreshOutcome {
+                changed_thread: had_any,
+                changed_anchors: had_any,
+                anchors_now_empty: true,
+                hit_fast_path: !had_any,
+            };
+        };
+
+        if self
+            .fingerprint
+            .as_ref()
+            .is_some_and(|fp| fp.matches(store, thread, self.revision))
+        {
+            return PromptAnchorsRefreshOutcome {
+                changed_thread: false,
+                changed_anchors: false,
+                anchors_now_empty: self.anchors.is_empty(),
+                hit_fast_path: true,
+            };
+        }
+
+        let next_fp = PromptAnchorsFingerprint::from_state(store, thread, self.revision);
+        let next = store.prompt_anchors_for_thread(thread);
+        let changed_thread = self.thread_id.as_deref() != Some(thread.id.as_str());
+        let changed_anchors = changed_thread || self.anchors != next;
+
+        // Build O(N + A) index once on cache miss so active anchor lookup & minimap marks stay O(1)/O(log A).
+        let mut first_pos_by_id: HashMap<&str, usize> =
+            HashMap::with_capacity(thread.transcript.len());
+        for (raw_ix, item) in thread.transcript.iter().enumerate() {
+            first_pos_by_id.entry(item.id()).or_insert(raw_ix);
+        }
+        let mut anchor_raw_indices = Vec::with_capacity(next.len());
+        let mut loaded_positions = Vec::new();
+        let mut monotonic = true;
+        let mut prev_raw: Option<usize> = None;
+        for (anchor_ix, anchor) in next.iter().enumerate() {
+            let raw = first_pos_by_id.get(anchor.item_id.as_str()).copied();
+            anchor_raw_indices.push(raw);
+            if let Some(raw_ix) = raw {
+                if let Some(prev) = prev_raw
+                    && raw_ix < prev
+                {
+                    monotonic = false;
+                }
+                prev_raw = Some(raw_ix);
+                loaded_positions.push((raw_ix, anchor_ix));
+            }
+        }
+
+        self.thread_id = Some(thread.id.clone());
+        self.fingerprint = Some(next_fp);
+        self.anchors = next;
+        self.anchor_raw_indices = anchor_raw_indices;
+        self.loaded_positions = loaded_positions;
+        self.loaded_positions_monotonic = monotonic;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+
+        PromptAnchorsRefreshOutcome {
+            changed_thread,
+            changed_anchors,
+            anchors_now_empty: self.anchors.is_empty(),
+            hit_fast_path: false,
+        }
+    }
+}
 
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = crate::cards::OUTPUT_PAGE_BYTES;
 const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(160);
@@ -634,7 +1079,7 @@ impl WorkbenchShell {
         self.prompt_scrub.reset();
         self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
         self.prompt_scrub_restore_task = None;
-        self.cached_prompt_anchors = (None, Vec::new());
+        self.cached_prompt_anchors.clear();
         self.pending_newer_history_thread = None;
         self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
@@ -1672,7 +2117,8 @@ impl WorkbenchShell {
             return;
         };
         let Some(ann) = self.store.active_display_thread().and_then(|thread| {
-            resolve_numbered_assistant_annotations(&thread.transcript, assistant_item_id)
+            self.transcript
+                .numbered_assistant_annotations(thread, assistant_item_id)
                 .get(ann_idx)
                 .cloned()
         }) else {
@@ -1726,7 +2172,9 @@ impl WorkbenchShell {
                     let max_idx = if *is_streaming {
                         0
                     } else {
-                        resolve_numbered_assistant_annotations(&thread.transcript, id).len()
+                        self.transcript
+                            .numbered_assistant_annotations(thread, id)
+                            .len()
                     };
                     (content.clone(), *is_streaming, max_idx)
                 }
@@ -1987,6 +2435,15 @@ impl WorkbenchShell {
         self.transcript.display_row_at(thread, display_ix)
     }
 
+    pub(crate) fn numbered_assistant_annotations_for(
+        &self,
+        thread: &workbench_core::model::ThreadSummary,
+        assistant_item_id: &str,
+    ) -> Vec<DraftAnnotation> {
+        self.transcript
+            .numbered_assistant_annotations(thread, assistant_item_id)
+    }
+
     /// Scrolls the active thread to the currently targeted full-text search hit message and calls
     /// `TextViewState::reveal_range` on the matched source span (`V3-16`).
     pub(super) fn reveal_active_search_jump_target(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2006,7 +2463,9 @@ impl WorkbenchShell {
                     let max_idx = if *is_streaming {
                         0
                     } else {
-                        resolve_numbered_assistant_annotations(&thread.transcript, id).len()
+                        self.transcript
+                            .numbered_assistant_annotations(thread, id)
+                            .len()
                     };
                     (id.clone(), content.clone(), *is_streaming, max_idx)
                 }
@@ -2275,33 +2734,22 @@ impl WorkbenchShell {
         }
     }
 
-    /// Synchronizes the cached prompt anchor slice for the active thread during render (`WO-174`)
-    /// so `mouse_move` reads anchors in O(1) with zero transcript rescans or disk IO.
+    /// Synchronizes the cached prompt anchor slice for the active thread during render (`WO-174` /
+    /// `WO-183`) using an O(1) structural fingerprint so unchanged frames skip `prompt_anchors_for_thread`
+    /// allocations and deep comparisons completely.
     pub(super) fn refresh_cached_prompt_anchors(&mut self) {
-        let Some(thread) = self.store.active_display_thread() else {
-            if self.cached_prompt_anchors.0.is_some() || !self.cached_prompt_anchors.1.is_empty() {
-                self.cached_prompt_anchors = (None, Vec::new());
-            }
+        let outcome = self.cached_prompt_anchors.refresh(&self.store);
+        if self.store.active_display_thread().is_none() {
             if self.prompt_scrub.reset() {
                 self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
                 self.prompt_scrub_restore_task = None;
             }
             return;
-        };
-        let tid = thread.id.clone();
-        let next = self.store.prompt_anchors_for_thread(thread);
-        if self.cached_prompt_anchors.0.as_deref() != Some(tid.as_str()) {
+        }
+        if outcome.changed_thread || (outcome.changed_anchors && outcome.anchors_now_empty) {
             self.prompt_scrub.reset();
             self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
             self.prompt_scrub_restore_task = None;
-            self.cached_prompt_anchors = (Some(tid), next);
-        } else if self.cached_prompt_anchors.1 != next {
-            if next.is_empty() {
-                self.prompt_scrub.reset();
-                self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-                self.prompt_scrub_restore_task = None;
-            }
-            self.cached_prompt_anchors.1 = next;
         }
     }
 
@@ -2331,12 +2779,19 @@ impl WorkbenchShell {
         let top = self.transcript.list_state.logical_scroll_top();
         let top_anchor = self.transcript.top_anchor_snapshot(thread);
         let top_visible_ix = self.transcript.top_visible_transcript_index(thread);
-        let active_id = crate::thread::prompt_rail::compute_active_prompt_anchor_id(
-            anchors,
-            &thread.transcript,
-            top_visible_ix,
-            was_at_bottom,
-        );
+        let active_id = if self.cached_prompt_anchors.thread_id() == Some(thread.id.as_str())
+            && self.cached_prompt_anchors.anchors().len() == anchors.len()
+        {
+            self.cached_prompt_anchors
+                .active_anchor_id(top_visible_ix, was_at_bottom)
+        } else {
+            crate::thread::prompt_rail::compute_active_prompt_anchor_id(
+                anchors,
+                &thread.transcript,
+                top_visible_ix,
+                was_at_bottom,
+            )
+        };
         let origin_anchor_index = active_id
             .as_deref()
             .and_then(|id| anchors.iter().position(|a| a.item_id == id));
@@ -2610,11 +3065,11 @@ impl WorkbenchShell {
             return;
         };
 
-        if self.cached_prompt_anchors.0.as_deref() != Some(thread_id.as_str()) {
+        if self.cached_prompt_anchors.thread_id() != Some(thread_id.as_str()) {
             self.refresh_cached_prompt_anchors();
         }
         if !crate::thread::prompt_rail::should_show_prompt_anchor_rail(
-            self.cached_prompt_anchors.1.len(),
+            self.cached_prompt_anchors.anchors().len(),
             vw,
             metrics.main_width,
         ) {
@@ -2627,9 +3082,10 @@ impl WorkbenchShell {
         let Some(thread) = self.store.active_display_thread() else {
             return;
         };
-        let anchors = &self.cached_prompt_anchors.1;
+        let anchors = self.cached_prompt_anchors.anchors();
         let pre_origin = (!self.prompt_scrub.is_peeking())
             .then(|| self.capture_prompt_scrub_origin(thread, anchors));
+        let anchor_cache = &self.cached_prompt_anchors;
         let outcome = self.prompt_scrub.on_pointer_move(
             &thread_id,
             vp,
@@ -2637,7 +3093,13 @@ impl WorkbenchShell {
             px_x,
             px_y,
             anchors,
-            |anchor| crate::thread::prompt_rail::is_prompt_anchor_loaded(anchor, thread),
+            |anchor| {
+                if let Some(ix) = anchors.iter().position(|a| a.item_id == anchor.item_id) {
+                    anchor_cache.is_anchor_loaded(ix, anchor, thread)
+                } else {
+                    crate::thread::prompt_rail::is_prompt_anchor_loaded(anchor, thread)
+                }
+            },
             || {
                 pre_origin.unwrap_or(crate::thread::prompt_rail::ScrubOriginSnapshot {
                     was_at_bottom: true,
@@ -2690,9 +3152,14 @@ impl WorkbenchShell {
         let Some(thread) = self.store.active_display_thread() else {
             return false;
         };
-        let anchors = &self.cached_prompt_anchors.1;
+        let anchors = self.cached_prompt_anchors.anchors();
+        let anchor_cache = &self.cached_prompt_anchors;
         let stepped = self.prompt_scrub.on_wheel_step(delta_steps, anchors, |a| {
-            crate::thread::prompt_rail::is_prompt_anchor_loaded(a, thread)
+            if let Some(ix) = anchors.iter().position(|cand| cand.item_id == a.item_id) {
+                anchor_cache.is_anchor_loaded(ix, a, thread)
+            } else {
+                crate::thread::prompt_rail::is_prompt_anchor_loaded(a, thread)
+            }
         });
         if let Some((_, _, loaded)) = stepped {
             self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
@@ -2740,7 +3207,12 @@ impl WorkbenchShell {
         // Unloaded early history turn: pull intermediate history and jump cleanly while keeping
         // the `↩ 原处` return bookmark intact.
         self.prompt_scrub.programmatic_scroll_guard = false;
-        if let Some(anchor) = self.cached_prompt_anchors.1.get(lock.anchor_index).cloned() {
+        if let Some(anchor) = self
+            .cached_prompt_anchors
+            .anchors()
+            .get(lock.anchor_index)
+            .cloned()
+        {
             self.jump_to_prompt_anchor(anchor, cx);
         }
     }

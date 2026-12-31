@@ -14,6 +14,7 @@
 //!   fields/methods for zero-breaking compatibility with `layout/*` and `thread/annotations.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +46,7 @@ use workbench_core::theme::{SignalPriority, ToolCategory};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::{GpuiTheme, ToastTone};
-use crate::thread::annotations::AnnotatableSelection;
+use crate::thread::annotations::{AnnotatableSelection, SubmittedAnnotationSpan};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum GitGroup {
@@ -792,6 +793,7 @@ pub fn is_local_disk_backed_media_asset(asset: &SessionAsset, is_remote: bool) -
 ///
 /// Always preserves remote host assets, in-memory image attachments (`image_attachment.is_some()`),
 /// and non-media files.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn filter_existing_library_assets(
     assets: Vec<SessionAsset>,
     missing_media_keys: &BTreeSet<String>,
@@ -807,6 +809,32 @@ pub fn filter_existing_library_assets(
                 && missing_media_keys.contains(&asset.key))
         })
         .collect()
+}
+
+fn filter_existing_library_assets_ref(
+    assets: &[SessionAsset],
+    extra_revealed: Option<&SessionAsset>,
+    missing_media_keys: &BTreeSet<String>,
+    is_remote: bool,
+) -> Vec<SessionAsset> {
+    let keep = |asset: &SessionAsset| {
+        is_remote
+            || missing_media_keys.is_empty()
+            || !(is_local_disk_backed_media_asset(asset, is_remote)
+                && missing_media_keys.contains(&asset.key))
+    };
+    let mut out = Vec::with_capacity(assets.len() + usize::from(extra_revealed.is_some()));
+    for asset in assets {
+        if keep(asset) {
+            out.push(asset.clone());
+        }
+    }
+    if let Some(extra) = extra_revealed
+        && keep(extra)
+    {
+        out.push(extra.clone());
+    }
+    out
 }
 
 /// Normalizes a local path into a Library `SessionAsset::key` when it refers to a media file
@@ -2693,6 +2721,374 @@ enum HtmlThumbLoadOutcome {
     Indeterminate,
 }
 
+/// O(1) structural summary of one boundary/tail transcript item for caching `collect_session_assets`
+/// without scanning full transcripts on every render frame (`WO-183`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LibraryItemSig {
+    id: String,
+    kind: u8,
+    content_len: usize,
+    aux_len: usize,
+    flags: u8,
+}
+
+impl LibraryItemSig {
+    fn from_item(item: &TranscriptItem) -> Self {
+        let (kind, content_len, aux_len, flags) = Self::raw_fields(item);
+        Self {
+            id: item.id().to_string(),
+            kind,
+            content_len,
+            aux_len,
+            flags,
+        }
+    }
+
+    fn raw_fields(item: &TranscriptItem) -> (u8, usize, usize, u8) {
+        match item {
+            TranscriptItem::UserMessage {
+                content,
+                images,
+                annotations,
+                ..
+            } => (
+                0,
+                content.len(),
+                images.len().saturating_mul(1024).saturating_add(annotations.len()),
+                0,
+            ),
+            TranscriptItem::AssistantMessage {
+                content,
+                is_streaming,
+                ..
+            } => (1, content.len(), 0, u8::from(*is_streaming)),
+            TranscriptItem::ToolCall(rec) => {
+                let payload_len = match &rec.payload {
+                    ToolPayload::Diff { files } => files.len(),
+                    ToolPayload::ReadResult { path, preview, .. } => {
+                        path.len().saturating_add(preview.len())
+                    }
+                    ToolPayload::Text { detail } => detail.len(),
+                    ToolPayload::Command { output, .. } => output.len(),
+                };
+                let status_flag = match rec.status {
+                    workbench_core::model::ToolStatus::Running => 1,
+                    workbench_core::model::ToolStatus::Succeeded => 2,
+                    workbench_core::model::ToolStatus::Failed => 3,
+                };
+                (2, rec.summary.len(), payload_len, status_flag)
+            }
+            TranscriptItem::Interaction { card, .. } => {
+                (3, card.summary.len(), 0, u8::from(card.is_pending()))
+            }
+            TranscriptItem::SystemNotice { content, .. } => (4, content.len(), 0, 0),
+        }
+    }
+
+    fn matches(&self, item: &TranscriptItem) -> bool {
+        if self.id.as_str() != item.id() {
+            return false;
+        }
+        let (kind, content_len, aux_len, flags) = Self::raw_fields(item);
+        self.kind == kind
+            && self.content_len == content_len
+            && self.aux_len == aux_len
+            && self.flags == flags
+    }
+}
+
+fn hash_draft_text(text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.len().hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
+fn hash_draft_images(images: &[ImageAttachment]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    images.len().hash(&mut h);
+    for img in images {
+        img.id.hash(&mut h);
+        img.file_name.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn thread_state_tag(state: &workbench_core::model::ThreadRunState) -> u8 {
+    match state {
+        workbench_core::model::ThreadRunState::Idle => 0,
+        workbench_core::model::ThreadRunState::Running { .. } => 1,
+        workbench_core::model::ThreadRunState::NeedsAttention => 2,
+        workbench_core::model::ThreadRunState::Completed => 3,
+    }
+}
+
+/// Strictly O(1) cache key for [`collect_session_assets`] + [`build_library_media_probe_epoch`]
+/// (`WO-183`), covering `(thread_scope, workspace_path, changes_revision, transcript fingerprint,
+/// archived pages, draft mentions/images, and manual refresh revision)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LibraryAssetsFingerprint {
+    thread_scope: String,
+    workspace_root: Option<String>,
+    changes_revision: u64,
+    refresh_revision: u64,
+    is_remote: bool,
+    remote_meta: Option<(String, String, String, usize)>,
+    thread_id: Option<String>,
+    thread_title: Option<String>,
+    updated_at_ms: i64,
+    state_tag: u8,
+    pending_interactions_len: usize,
+    transcript_len: usize,
+    total_transcript_items: usize,
+    earliest_loaded_seq: Option<i64>,
+    latest_loaded_seq: Option<i64>,
+    archived_page_count: usize,
+    archived_pages_len: usize,
+    archived_first_page_len: usize,
+    archived_first_item_id: Option<String>,
+    archived_last_page_len: usize,
+    archived_last_item_id: Option<String>,
+    turn_changes_len: usize,
+    turn_changes_last_sig: Option<(String, usize, usize, bool)>,
+    active_item_seqs_len: usize,
+    first_sig: Option<LibraryItemSig>,
+    mid_sig: Option<LibraryItemSig>,
+    tail_sigs: [Option<LibraryItemSig>; 4],
+    draft_key: Option<String>,
+    draft_text_len: usize,
+    draft_text_hash: u64,
+    draft_images_len: usize,
+    draft_images_hash: u64,
+}
+
+impl LibraryAssetsFingerprint {
+    fn from_store(
+        store: &workbench_core::model::WorkbenchStore,
+        workspace_path: Option<&str>,
+        changes_revision: u64,
+        refresh_revision: u64,
+        thread_scope: &str,
+    ) -> Self {
+        let is_remote = store.is_remote_composer_target();
+        let remote_meta = store.active_remote_thread.as_ref().map(|r| {
+            (
+                r.host_id.clone(),
+                r.shared_workspace_id.clone(),
+                r.summary.title.clone(),
+                r.items_by_seq.len(),
+            )
+        });
+        let draft_key = store.active_composer_draft_key();
+        let draft_text = store.draft_for(draft_key.as_deref());
+        let draft_images = store.draft_images_for(draft_key.as_deref());
+
+        if let Some(thread) = store.active_display_thread() {
+            let len = thread.transcript.len();
+            let first_sig = thread.transcript.first().map(LibraryItemSig::from_item);
+            let mid_sig = (len >= 3)
+                .then(|| thread.transcript.get(len / 2))
+                .flatten()
+                .map(LibraryItemSig::from_item);
+            let tail_start = len.saturating_sub(4);
+            let mut tail_sigs: [Option<LibraryItemSig>; 4] = [None, None, None, None];
+            for (slot, item) in thread.transcript[tail_start..].iter().enumerate() {
+                tail_sigs[slot] = Some(LibraryItemSig::from_item(item));
+            }
+            let archived_first = thread.archived_history_pages.first();
+            let archived_last = thread.archived_history_pages.last();
+            Self {
+                thread_scope: thread_scope.to_string(),
+                workspace_root: workspace_path.map(str::to_string),
+                changes_revision,
+                refresh_revision,
+                is_remote,
+                remote_meta,
+                thread_id: Some(thread.id.clone()),
+                thread_title: Some(thread.title.clone()),
+                updated_at_ms: thread.updated_at_ms,
+                state_tag: thread_state_tag(&thread.state),
+                pending_interactions_len: thread.pending_interactions.len(),
+                transcript_len: len,
+                total_transcript_items: thread.total_transcript_items,
+                earliest_loaded_seq: thread.earliest_loaded_seq,
+                latest_loaded_seq: thread.latest_loaded_seq,
+                archived_page_count: thread.archived_history_page_count(),
+                archived_pages_len: thread.archived_history_pages.len(),
+                archived_first_page_len: archived_first.map_or(0, Vec::len),
+                archived_first_item_id: archived_first
+                    .and_then(|p| p.first())
+                    .map(|it| it.id().to_string()),
+                archived_last_page_len: archived_last.map_or(0, Vec::len),
+                archived_last_item_id: archived_last
+                    .and_then(|p| p.last())
+                    .map(|it| it.id().to_string()),
+                turn_changes_len: thread.turn_changes.len(),
+                turn_changes_last_sig: thread.turn_changes.last().map(|f| {
+                    (f.path.clone(), f.additions, f.deletions, f.confirmed)
+                }),
+                active_item_seqs_len: store.active_thread_item_seqs.len(),
+                first_sig,
+                mid_sig,
+                tail_sigs,
+                draft_key,
+                draft_text_len: draft_text.len(),
+                draft_text_hash: hash_draft_text(draft_text),
+                draft_images_len: draft_images.len(),
+                draft_images_hash: hash_draft_images(draft_images),
+            }
+        } else {
+            Self {
+                thread_scope: thread_scope.to_string(),
+                workspace_root: workspace_path.map(str::to_string),
+                changes_revision,
+                refresh_revision,
+                is_remote,
+                remote_meta,
+                thread_id: None,
+                thread_title: None,
+                updated_at_ms: 0,
+                state_tag: 0,
+                pending_interactions_len: 0,
+                transcript_len: 0,
+                total_transcript_items: 0,
+                earliest_loaded_seq: None,
+                latest_loaded_seq: None,
+                archived_page_count: 0,
+                archived_pages_len: 0,
+                archived_first_page_len: 0,
+                archived_first_item_id: None,
+                archived_last_page_len: 0,
+                archived_last_item_id: None,
+                turn_changes_len: 0,
+                turn_changes_last_sig: None,
+                active_item_seqs_len: store.active_thread_item_seqs.len(),
+                first_sig: None,
+                mid_sig: None,
+                tail_sigs: [None, None, None, None],
+                draft_key,
+                draft_text_len: draft_text.len(),
+                draft_text_hash: hash_draft_text(draft_text),
+                draft_images_len: draft_images.len(),
+                draft_images_hash: hash_draft_images(draft_images),
+            }
+        }
+    }
+
+    fn matches(
+        &self,
+        store: &workbench_core::model::WorkbenchStore,
+        workspace_path: Option<&str>,
+        changes_revision: u64,
+        refresh_revision: u64,
+        thread_scope: &str,
+    ) -> bool {
+        if self.thread_scope != thread_scope
+            || self.workspace_root.as_deref() != workspace_path
+            || self.changes_revision != changes_revision
+            || self.refresh_revision != refresh_revision
+            || self.is_remote != store.is_remote_composer_target()
+            || self.active_item_seqs_len != store.active_thread_item_seqs.len()
+        {
+            return false;
+        }
+        let remote_ok = match (&self.remote_meta, store.active_remote_thread.as_ref()) {
+            (Some((h, ws, title, seq_len)), Some(r)) => {
+                h == &r.host_id
+                    && ws == &r.shared_workspace_id
+                    && title == &r.summary.title
+                    && *seq_len == r.items_by_seq.len()
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !remote_ok {
+            return false;
+        }
+        let draft_key = store.active_composer_draft_key();
+        if self.draft_key != draft_key {
+            return false;
+        }
+        let draft_text = store.draft_for(draft_key.as_deref());
+        let draft_images = store.draft_images_for(draft_key.as_deref());
+        if self.draft_text_len != draft_text.len()
+            || self.draft_images_len != draft_images.len()
+            || self.draft_text_hash != hash_draft_text(draft_text)
+            || self.draft_images_hash != hash_draft_images(draft_images)
+        {
+            return false;
+        }
+        let Some(thread) = store.active_display_thread() else {
+            return self.thread_id.is_none();
+        };
+        let len = thread.transcript.len();
+        if self.thread_id.as_deref() != Some(thread.id.as_str())
+            || self.thread_title.as_deref() != Some(thread.title.as_str())
+            || self.updated_at_ms != thread.updated_at_ms
+            || self.state_tag != thread_state_tag(&thread.state)
+            || self.pending_interactions_len != thread.pending_interactions.len()
+            || self.transcript_len != len
+            || self.total_transcript_items != thread.total_transcript_items
+            || self.earliest_loaded_seq != thread.earliest_loaded_seq
+            || self.latest_loaded_seq != thread.latest_loaded_seq
+            || self.archived_page_count != thread.archived_history_page_count()
+            || self.archived_pages_len != thread.archived_history_pages.len()
+            || self.turn_changes_len != thread.turn_changes.len()
+        {
+            return false;
+        }
+        let archived_first = thread.archived_history_pages.first();
+        let archived_last = thread.archived_history_pages.last();
+        if self.archived_first_page_len != archived_first.map_or(0, Vec::len)
+            || self.archived_first_item_id.as_deref()
+                != archived_first.and_then(|p| p.first()).map(TranscriptItem::id)
+            || self.archived_last_page_len != archived_last.map_or(0, Vec::len)
+            || self.archived_last_item_id.as_deref()
+                != archived_last.and_then(|p| p.last()).map(TranscriptItem::id)
+        {
+            return false;
+        }
+        let tc_ok = match (&self.turn_changes_last_sig, thread.turn_changes.last()) {
+            (Some((p, a, d, c)), Some(f)) => {
+                p == &f.path && *a == f.additions && *d == f.deletions && *c == f.confirmed
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !tc_ok {
+            return false;
+        }
+        let matches_opt = |sig: &Option<LibraryItemSig>, item: Option<&TranscriptItem>| match (
+            sig, item,
+        ) {
+            (Some(s), Some(it)) => s.matches(it),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches_opt(&self.first_sig, thread.transcript.first()) {
+            return false;
+        }
+        let mid_item = (len >= 3).then(|| thread.transcript.get(len / 2)).flatten();
+        if !matches_opt(&self.mid_sig, mid_item) {
+            return false;
+        }
+        let tail_start = len.saturating_sub(4);
+        let tail = &thread.transcript[tail_start..];
+        for (slot, sig) in self.tail_sigs.iter().enumerate() {
+            if !matches_opt(sig, tail.get(slot)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) struct CachedSessionAssets {
+    fingerprint: LibraryAssetsFingerprint,
+    assets: Arc<Vec<SessionAsset>>,
+    probe_epoch: LibraryMediaProbeEpoch,
+}
+
 /// Interactive state for the right panel `Library` + `上下文` views, owned as a GPUI `Entity`
 /// inside [`RightPanelFilesState`] so interactions and async snapshot loads work cleanly within
 /// `right_panel/{mod.rs, files.rs}`.
@@ -2706,6 +3102,9 @@ pub struct LibraryPanelState {
     pub html_detail_key: Option<String>,
     pub last_thread_key: Option<String>,
     pub(crate) last_probe_epoch: Option<LibraryMediaProbeEpoch>,
+    pub(crate) session_assets_cache: Option<CachedSessionAssets>,
+    pub(crate) session_assets_refresh_rev: u64,
+    pub(crate) session_assets_rebuilds: u64,
     pub dismissed_context_keys: BTreeMap<String, BTreeSet<String>>,
     pub thumb_cache: BTreeMap<String, CachedThumbEntry>,
     pub in_flight_thumbs: BTreeSet<String>,
@@ -2719,6 +3118,51 @@ pub struct LibraryPanelState {
 }
 
 impl LibraryPanelState {
+    /// Returns cached `(Arc<Vec<SessionAsset>>, LibraryMediaProbeEpoch, cache_hit)` in strict O(1)
+    /// when `(thread_scope, workspace_path, changes_revision, transcript fingerprint)` has not
+    /// changed since the previous render (`WO-183`). Only runs [`collect_session_assets`] and
+    /// [`build_library_media_probe_epoch`] on genuine cache miss.
+    pub(crate) fn cached_or_collect_session_assets(
+        &mut self,
+        store: &workbench_core::model::WorkbenchStore,
+        workspace_path: Option<&str>,
+        changes_revision: u64,
+        thread_scope: &str,
+    ) -> (Arc<Vec<SessionAsset>>, LibraryMediaProbeEpoch, bool) {
+        if let Some(cached) = self.session_assets_cache.as_ref()
+            && cached.fingerprint.matches(
+                store,
+                workspace_path,
+                changes_revision,
+                self.session_assets_refresh_rev,
+                thread_scope,
+            )
+        {
+            return (Arc::clone(&cached.assets), cached.probe_epoch.clone(), true);
+        }
+        let fingerprint = LibraryAssetsFingerprint::from_store(
+            store,
+            workspace_path,
+            changes_revision,
+            self.session_assets_refresh_rev,
+            thread_scope,
+        );
+        let assets = Arc::new(collect_session_assets(store, workspace_path));
+        let probe_epoch = build_library_media_probe_epoch(
+            store,
+            workspace_path,
+            changes_revision,
+            thread_scope,
+        );
+        self.session_assets_cache = Some(CachedSessionAssets {
+            fingerprint,
+            assets: Arc::clone(&assets),
+            probe_epoch: probe_epoch.clone(),
+        });
+        self.session_assets_rebuilds = self.session_assets_rebuilds.saturating_add(1);
+        (assets, probe_epoch, false)
+    }
+
     pub fn evict_gpu_images(&mut self, cx: &mut App) {
         for entry in self.thumb_cache.values_mut() {
             if entry.owns_gpu_asset
@@ -2733,6 +3177,7 @@ impl LibraryPanelState {
         self.checked_media_keys.clear();
         self.in_flight_media_probes.clear();
         self.last_probe_epoch = None;
+        self.session_assets_cache = None;
         self.probe_generation = self.probe_generation.wrapping_add(1);
         self.thumb_generation = self.thumb_generation.wrapping_add(1);
         self.active_html_captures = 0;
@@ -2764,6 +3209,8 @@ impl LibraryPanelState {
     /// Manually re-probes local media assets and refreshes cached local image & HTML thumbnails (`WO-165` / `WO-179`).
     pub fn refresh_media_probes(&mut self, cx: &mut App) {
         self.revalidate_media_probes();
+        self.session_assets_refresh_rev = self.session_assets_refresh_rev.wrapping_add(1);
+        self.session_assets_cache = None;
         self.thumb_generation = self.thumb_generation.wrapping_add(1);
         let media_thumb_keys: Vec<String> = self
             .thumb_cache
@@ -4207,9 +4654,47 @@ impl CachedFilePreview {
 
     /// Synchronizes persistent V3-11 `RangeHighlight` overlays onto the previewed file/Artifact
     /// `TextViewState` for matching draft and submitted annotations.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_range_highlights(
         &mut self,
         thread: Option<&ThreadSummary>,
+        draft_annotations: &[DraftAnnotation],
+        focused_annotation_id: Option<&str>,
+        theme: &GpuiTheme,
+        cx: &mut App,
+    ) {
+        let target_id = self.annotation_target_id();
+        let mut submitted_spans = Vec::new();
+        if let Some(thread) = thread {
+            for item in &thread.transcript {
+                if let TranscriptItem::UserMessage { annotations, .. } = item {
+                    for ann in annotations {
+                        for (tid, range) in ann.all_spans() {
+                            if tid == target_id.as_str() && range.start < range.end {
+                                submitted_spans.push(SubmittedAnnotationSpan {
+                                    annotation_id: ann.id.clone(),
+                                    range,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_range_highlights_with_submitted(
+            &submitted_spans,
+            draft_annotations,
+            focused_annotation_id,
+            theme,
+            cx,
+        );
+    }
+
+    /// O(1)-indexed variant of [`Self::sync_range_highlights`] accepting pre-indexed submitted
+    /// spans targeting `self.annotation_target_id()` so render never scans full transcripts (`WO-183`).
+    pub fn sync_range_highlights_with_submitted(
+        &mut self,
+        submitted_spans: &[SubmittedAnnotationSpan],
         draft_annotations: &[DraftAnnotation],
         focused_annotation_id: Option<&str>,
         theme: &GpuiTheme,
@@ -4221,23 +4706,15 @@ impl CachedFilePreview {
         let target_id = self.annotation_target_id();
         let mut desired: Vec<(Range<usize>, u8, Hsla)> = Vec::new();
 
-        if let Some(thread) = thread {
-            for item in &thread.transcript {
-                if let TranscriptItem::UserMessage { annotations, .. } = item {
-                    for ann in annotations {
-                        let is_focused = focused_annotation_id == Some(ann.id.as_str());
-                        let (kind, color) = if is_focused {
-                            (2, theme.annotation_focused_highlight())
-                        } else {
-                            (0, theme.annotation_submitted_highlight())
-                        };
-                        for (tid, range) in ann.all_spans() {
-                            if tid == target_id.as_str() && range.start < range.end {
-                                desired.push((range, kind, color));
-                            }
-                        }
-                    }
-                }
+        for span in submitted_spans {
+            if span.range.start < span.range.end {
+                let is_focused = focused_annotation_id == Some(span.annotation_id.as_str());
+                let (kind, color) = if is_focused {
+                    (2, theme.annotation_focused_highlight())
+                } else {
+                    (0, theme.annotation_submitted_highlight())
+                };
+                desired.push((span.range.clone(), kind, color));
             }
         }
 
@@ -5532,12 +6009,6 @@ pub fn render_library_tab(
     let library_entity = props.files.library.clone();
     let lightbox_entity = props.files.lightbox.clone();
     let thread_scope = library_thread_scope(props.store);
-    let probe_epoch = build_library_media_probe_epoch(
-        props.store,
-        props.workspace_path,
-        props.files.panel.changes_revision,
-        &thread_scope,
-    );
 
     // 1. If a read-only file preview is open (local or remote), render the full-height preview pane
     //    with `← 返回` navigation.
@@ -5581,17 +6052,24 @@ pub fn render_library_tab(
         }
     }
 
-    let mut raw_assets = collect_session_assets(props.store, props.workspace_path);
+    // Reuse cached `Arc<Vec<SessionAsset>>` and `probe_epoch` in O(1) when the session fingerprint
+    // is unchanged instead of rescanning the entire transcript + archived pages every frame (`WO-183`).
+    let (raw_assets_arc, probe_epoch, _) = library_entity.update(cx, |lib, _| {
+        lib.cached_or_collect_session_assets(
+            props.store,
+            props.workspace_path,
+            props.files.panel.changes_revision,
+            &thread_scope,
+        )
+    });
     let revealed = props
         .files
         .revealed_file
         .as_ref()
         .filter(|_| !props.is_remote);
-    if let Some(file) = revealed
-        && !raw_assets.iter().any(|a| a.key == file.asset.key)
-    {
-        raw_assets.push(file.asset.clone());
-    }
+    let extra_revealed = revealed.filter(|file| {
+        !raw_assets_arc.iter().any(|a| a.key == file.asset.key)
+    });
 
     // Snapshot state from LibraryPanelState without mutating during render.
     let (
@@ -5650,14 +6128,33 @@ pub fn render_library_tab(
 
     // Plan non-blocking background disk existence probes on raw assets (before hiding
     // `effective_missing` so revalidation after regeneration or manual refresh can recover them).
-    let probe_targets = plan_media_existence_probes(
-        &raw_assets,
+    let mut probe_targets = plan_media_existence_probes(
+        raw_assets_arc.as_slice(),
         effective_checked,
         effective_in_flight_probes,
         props.is_remote,
         props.workspace_path,
     );
-    let all_assets = filter_existing_library_assets(raw_assets, effective_missing, props.is_remote);
+    if let Some(extra) = extra_revealed {
+        let extra_targets = plan_media_existence_probes(
+            std::slice::from_ref(&extra.asset),
+            effective_checked,
+            effective_in_flight_probes,
+            props.is_remote,
+            props.workspace_path,
+        );
+        for (k, t) in extra_targets {
+            if !probe_targets.iter().any(|(existing, _)| existing == &k) {
+                probe_targets.push((k, t));
+            }
+        }
+    }
+    let all_assets = filter_existing_library_assets_ref(
+        raw_assets_arc.as_slice(),
+        extra_revealed.map(|f| &f.asset),
+        effective_missing,
+        props.is_remote,
+    );
 
     // Exact 16:10 thumbnail height for the media grid derived from panel width.
     let inner_w = (props.panel_width - 32.0).max(240.0);
@@ -11636,5 +12133,187 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&workspace_root);
         let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn wo183_session_assets_cache_400_turns_o1_hit_and_invalidation() {
+        use workbench_core::model::{
+            HarnessKind, ThreadRunState, ThreadSummary, ToolCallRecord, ToolStatus, TurnMetrics,
+            WorkbenchStore,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        let mut transcript = Vec::with_capacity(1200);
+        for turn in 0..400usize {
+            let user_msg = if turn % 40 == 0 {
+                format!("第 {turn} 轮请查看 @src/mod_{turn}.rs")
+            } else {
+                format!("第 {turn} 轮常规对话")
+            };
+            transcript.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                user_msg,
+                "10:00",
+            ));
+            transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("t-{turn}"),
+                category: ToolCategory::Read,
+                tool_name: "read_file".into(),
+                summary: format!("读取 src/file_{turn}.rs"),
+                status: ToolStatus::Succeeded,
+                line_count: Some(20),
+                duration_ms: Some(12),
+                payload: ToolPayload::ReadResult {
+                    path: format!("src/mod_{}.rs", turn % 10),
+                    line_range: Some("1-20".into()),
+                    preview: "fn main() {}".into(),
+                },
+                expanded: false,
+            }));
+            let asst_msg = if turn % 80 == 0 {
+                format!("已生成图表 docs/chart_{turn}.png 供审阅。")
+            } else {
+                format!("第 {turn} 轮处理完成。")
+            };
+            transcript.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                asst_msg,
+                "10:01",
+                false,
+            ));
+        }
+        assert_eq!(transcript.len(), 1200);
+
+        let thread = ThreadSummary {
+            id: "thr-wo183-lib".into(),
+            workspace_id: store.active_workspace_id.clone(),
+            title: "400 轮资产库缓存压测".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 20_000,
+            turn_metrics: TurnMetrics::default(),
+            pending_interactions: Vec::new(),
+            transcript,
+            archived_history_pages: vec![vec![TranscriptItem::user(
+                "u-arch-0",
+                "更早归档引用 @docs/archive_spec.md",
+                "09:00",
+            )]],
+            total_transcript_items: 1201,
+            earliest_loaded_seq: Some(2),
+            latest_loaded_seq: Some(1201),
+            has_older_history: true,
+            has_newer_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        };
+        store.threads.push(thread);
+        store.active_thread_id = Some("thr-wo183-lib".into());
+
+        let scope = library_thread_scope(&store);
+        let mut lib = LibraryPanelState::default();
+
+        // First call computes raw assets + probe epoch once and matches full scan identically.
+        let (assets_1, epoch_1, hit_1) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_1);
+        assert_eq!(lib.session_assets_rebuilds, 1);
+        assert_eq!(
+            assets_1.as_ref(),
+            &collect_session_assets(&store, Some("/repo"))
+        );
+        assert_eq!(
+            epoch_1,
+            build_library_media_probe_epoch(&store, Some("/repo"), 1, &scope)
+        );
+        assert!(assets_1.iter().any(|a| a.display_path.ends_with("archive_spec.md")));
+
+        // 30 steady-state frames hit O(1) cache and reuse the exact same Arc without rescanning.
+        for _ in 0..30 {
+            let (assets_n, epoch_n, hit_n) =
+                lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+            assert!(hit_n, "steady-state library render must hit O(1) cache");
+            assert!(
+                Arc::ptr_eq(&assets_1, &assets_n),
+                "cache hit must reuse Arc<Vec<SessionAsset>> without cloning"
+            );
+            assert_eq!(epoch_n, epoch_1);
+        }
+        assert_eq!(lib.session_assets_rebuilds, 1);
+
+        // 1) Appending a new message referencing a new file invalidates cache & adds asset.
+        store.threads[0].transcript.push(TranscriptItem::user(
+            "u-400",
+            "新增引用 @src/brand_new.rs",
+            "10:15",
+        ));
+        let (assets_2, _, hit_2) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_2);
+        assert_eq!(lib.session_assets_rebuilds, 2);
+        assert!(assets_2.iter().any(|a| a.display_path.ends_with("brand_new.rs")));
+        assert_eq!(
+            assets_2.as_ref(),
+            &collect_session_assets(&store, Some("/repo"))
+        );
+
+        // 2) Streaming assistant update mentioning a generated image invalidates cache.
+        store.threads[0].transcript.push(TranscriptItem::assistant(
+            "a-400",
+            "正在生成…",
+            "10:16",
+            true,
+        ));
+        let (_, _, hit_3) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_3);
+        store.threads[0]
+            .transcript
+            .last_mut()
+            .unwrap()
+            .append_assistant_delta(" 输出在 docs/streamed_plot.png");
+        let (assets_4, _, hit_4) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_4);
+        assert!(
+            assets_4
+                .iter()
+                .any(|a| a.display_path.ends_with("streamed_plot.png"))
+        );
+
+        // 3) Loading earlier archived history invalidates cache cleanly.
+        assert_eq!(store.load_earlier_history("thr-wo183-lib"), 1);
+        let (assets_5, _, hit_5) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_5);
+        assert_eq!(
+            assets_5.as_ref(),
+            &collect_session_assets(&store, Some("/repo"))
+        );
+
+        // 4) Editing composer draft with `@draft_ref.rs` or bumping changes_revision invalidates cache.
+        let draft_key = store.active_composer_draft_key();
+        let _ = store.set_draft(draft_key.as_deref(), "顺便看 @src/draft_ref.rs".into());
+        let (assets_6, _, hit_6) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_6);
+        assert!(assets_6.iter().any(|a| a.display_path.ends_with("draft_ref.rs")));
+
+        // 5) Switching workspace path invalidates cache even on the same thread.
+        let (_, _, hit_7) =
+            lib.cached_or_collect_session_assets(&store, Some("/other-repo"), 1, &scope);
+        assert!(!hit_7);
+        let (_, _, hit_8) =
+            lib.cached_or_collect_session_assets(&store, Some("/other-repo"), 1, &scope);
+        assert!(hit_8);
     }
 }

@@ -1754,7 +1754,13 @@ impl WorkbenchShell {
         let can_rename = active.is_some() && !store.is_viewing_archived_thread();
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
-        let changes = active.map_or(0, confirmed_count);
+        let changes = active.map_or(0, |t| {
+            if !t.turn_changes.is_empty() {
+                t.turn_changes.iter().filter(|file| file.confirmed).count()
+            } else {
+                self.transcript.confirmed_transcript_diff_count(t)
+            }
+        });
         let pending_count = crate::window::compute_todo_attention_summary(store).total_pending();
         let selected = if !metrics.right_panel_visible {
             None
@@ -2356,6 +2362,7 @@ impl WorkbenchShell {
 }
 
 /// Match ThreadSummary::confirmed_file_changes without cloning diff hunks on every render.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn confirmed_count(thread: &workbench_core::model::ThreadSummary) -> usize {
     use workbench_core::model::{ToolPayload, TranscriptItem};
     if !thread.turn_changes.is_empty() {
@@ -3782,8 +3789,15 @@ impl Render for WorkbenchShell {
             window.request_animation_frame();
         }
         if let Some(preview) = self.right_files.preview.as_mut() {
-            preview.sync_range_highlights(
-                active_display_thread,
+            let target_id = preview.annotation_target_id();
+            let submitted_spans = active_display_thread
+                .map(|thread| {
+                    self.transcript
+                        .submitted_annotations_for_target(thread, &target_id)
+                })
+                .unwrap_or_default();
+            preview.sync_range_highlights_with_submitted(
+                &submitted_spans,
                 draft_anns,
                 self.transcript.focused_annotation_id.as_deref(),
                 &theme,
@@ -3809,10 +3823,11 @@ impl Render for WorkbenchShell {
                 .as_ref()
                 .filter(|jump| jump.thread_id == thread.id)
                 .and_then(|jump| {
-                    let item = thread
+                    let item = self
                         .transcript
-                        .iter()
-                        .find(|it| it.id() == jump.item_id)?;
+                        .text_views
+                        .find_item_index(thread, &jump.item_id)
+                        .and_then(|ix| thread.transcript.get(ix))?;
                     let content = match item {
                         workbench_core::model::TranscriptItem::UserMessage { content, .. }
                         | workbench_core::model::TranscriptItem::AssistantMessage {
@@ -3845,13 +3860,7 @@ impl Render for WorkbenchShell {
             if self.store.active_remote_thread.is_none()
                 && self.slash_skills_scanned_key.is_none()
                 && !self.slash_skills_scan_in_flight
-                && thread.transcript.iter().any(|it| {
-                    matches!(
-                        it,
-                        workbench_core::model::TranscriptItem::UserMessage { content, .. }
-                            if content.contains('/')
-                    )
-                })
+                && self.transcript.text_views.has_user_message_slash(thread)
             {
                 need_lazy_skill_scan = true;
             }
@@ -4119,16 +4128,13 @@ impl Render for WorkbenchShell {
         let core_error = self.last_core_error.as_deref();
         let list_state = self.transcript.list_state.clone();
         let transcript_focus = self.transcript.focus_handle.clone();
-        let prompt_anchors = self.cached_prompt_anchors.1.as_slice();
+        let prompt_anchors = self.cached_prompt_anchors.anchors();
+        let prompt_anchor_raw_indices = self.cached_prompt_anchors.anchor_raw_indices();
         let active_prompt_anchor_id = self.store.active_display_thread().and_then(|thread| {
             let top_ix = self.transcript.top_visible_transcript_index(thread);
             let is_at_bottom = self.transcript.scroll_anchor.is_at_bottom();
-            crate::thread::prompt_rail::compute_active_prompt_anchor_id(
-                prompt_anchors,
-                &thread.transcript,
-                top_ix,
-                is_at_bottom,
-            )
+            self.cached_prompt_anchors
+                .active_anchor_id(top_ix, is_at_bottom)
         });
         let hovered_prompt_anchor_index = self.hovered_prompt_anchor_index;
         let pending_prompt_anchor_jump_item_id = self
@@ -4143,7 +4149,14 @@ impl Render for WorkbenchShell {
                 if !scrub.target_loaded {
                     return None;
                 }
-                let raw_ix = thread.find_transcript_item_index(&scrub.target_item_id)?;
+                let raw_ix = self
+                    .cached_prompt_anchors
+                    .raw_index_for_anchor(scrub.target_anchor_index)
+                    .or_else(|| {
+                        self.transcript
+                            .text_views
+                            .find_item_index(thread, &scrub.target_item_id)
+                    })?;
                 self.transcript
                     .display_row_for_transcript_index(thread, raw_ix)
             });
@@ -4182,7 +4195,13 @@ impl Render for WorkbenchShell {
             vw - update_width,
             chrome_mode,
             crate::window::compute_todo_attention_summary(store).total_pending(),
-            store.active_display_thread().map_or(0, confirmed_count),
+            store.active_display_thread().map_or(0, |t| {
+                if !t.turn_changes.is_empty() {
+                    t.turn_changes.iter().filter(|file| file.confirmed).count()
+                } else {
+                    self.transcript.confirmed_transcript_diff_count(t)
+                }
+            }),
             self.has_secondary_context_strip(),
         );
         let plan_popover_top = TOPBAR_HEIGHT + tab_strip_height + header_plan.context_height;
@@ -4425,6 +4444,7 @@ impl Render for WorkbenchShell {
                     core_error,
                     focus_rings,
                     prompt_anchors,
+                    prompt_anchor_raw_indices: Some(prompt_anchor_raw_indices),
                     active_prompt_anchor_id: active_prompt_anchor_id.as_deref(),
                     hovered_prompt_anchor_index,
                     pending_prompt_anchor_jump_item_id,
