@@ -1740,6 +1740,13 @@ enum WorkerAsyncResult {
         duration_ms: u64,
         completed: bool,
     },
+    /// Completed background read-only SQLite load of historical stitched handoff episodes (`WO-186`).
+    HandoffChainPrefixLoaded {
+        load_gen: u64,
+        thread_id: String,
+        chain: crate::model::HandoffChainSnapshot,
+        stitched_prefix_episodes: Vec<crate::model::StitchedEpisodeData>,
+    },
 }
 
 enum LocalSessionPreparedItem {

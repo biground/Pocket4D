@@ -4226,6 +4226,9 @@ impl CoreWorker {
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
         self.close_active_remote_thread_view();
+        self.handoff_state.prefix_load_gen =
+            self.handoff_state.prefix_load_gen.saturating_add(1);
+        let prefix_load_gen = self.handoff_state.prefix_load_gen;
         match self.db.get_thread_metadata(&thread_id, now) {
             Ok(Some(mut thread)) => {
                 if let Ok(Some(session_file)) = self.db.get_thread_native_session_file(&thread_id) {
@@ -4233,9 +4236,6 @@ impl CoreWorker {
                         thread_id: thread_id.clone(),
                         native_session_file: Some(session_file),
                     });
-                }
-                if let Ok(inspector) = self.build_thread_context_inspector_snapshot(&thread_id, now) {
-                    self.emit(CoreEvent::ThreadContextInspectorLoaded(inspector));
                 }
                 if thread.harness == HarnessKind::Agy
                     && let Some(confirmed_mode) = self
@@ -4315,14 +4315,18 @@ impl CoreWorker {
                         });
                         if is_chain_head
                             && let Some(chain) = handoff_chain
-                            && let Ok(prefix_episodes) =
-                                self.db.load_stitched_prefix_episodes(&chain, now)
                         {
-                            self.emit(CoreEvent::HandoffChainViewLoaded {
-                                thread_id: thread_id.clone(),
+                            self.dispatch_handoff_prefix_load(
+                                thread_id.clone(),
                                 chain,
-                                stitched_prefix_episodes: prefix_episodes,
-                            });
+                                now,
+                                prefix_load_gen,
+                            );
+                        }
+                        if let Ok(inspector) =
+                            self.build_thread_context_inspector_snapshot(&thread_id, now)
+                        {
+                            self.emit(CoreEvent::ThreadContextInspectorLoaded(inspector));
                         }
                         if let Some(obs) = pending_agy_usage_obs {
                             self.schedule_agy_usage_collect(&thread_id, obs, now);
@@ -4336,6 +4340,70 @@ impl CoreWorker {
             }
             Ok(None) => Err(format!("thread '{thread_id}' not found")),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Loads historical stitched handoff episodes for a selected chain head without blocking
+    /// `CoreWorker` (`WO-186`):
+    /// - For file-backed SQLite databases (`self.db.path().is_some()`), opens a concurrent WAL
+    ///   read-only connection on a background worker thread and delivers the result via
+    ///   `async_result_tx` so subsequent `LoadThreadPromptAnchors`, thread switches, and prompt
+    ///   submissions are never head-of-line blocked.
+    /// - For in-memory databases (`:memory:`), preserves synchronous fallback for unit tests.
+    fn dispatch_handoff_prefix_load(
+        &mut self,
+        thread_id: String,
+        chain: crate::model::HandoffChainSnapshot,
+        now: i64,
+        load_gen: u64,
+    ) {
+        self.prune_finished_handoff_prefix_workers();
+        if let Some(db_path) = self.db.path().map(std::path::Path::to_path_buf) {
+            let result_tx = self.async_result_tx.clone();
+            let thread_id_bg = thread_id.clone();
+            let chain_bg = chain.clone();
+            match thread::Builder::new()
+                .name("handoff-prefix-load".to_string())
+                .spawn(move || {
+                    if let Ok(ro_db) = WorkbenchDb::open_readonly(&db_path)
+                        && let Ok(prefix_episodes) =
+                            ro_db.load_stitched_prefix_episodes(&chain_bg, now)
+                    {
+                        let _ = result_tx.send(WorkerAsyncResult::HandoffChainPrefixLoaded {
+                            load_gen,
+                            thread_id: thread_id_bg,
+                            chain: chain_bg,
+                            stitched_prefix_episodes: prefix_episodes,
+                        });
+                    }
+                }) {
+                Ok(handle) => {
+                    self.handoff_state.prefix_load_workers.push(handle);
+                    return;
+                }
+                Err(_) => {
+                    // OS thread spawn failed; fall through to synchronous load.
+                }
+            }
+        }
+        if let Ok(prefix_episodes) = self.db.load_stitched_prefix_episodes(&chain, now) {
+            self.emit(CoreEvent::HandoffChainViewLoaded {
+                thread_id,
+                chain,
+                stitched_prefix_episodes: prefix_episodes,
+            });
+        }
+    }
+
+    fn prune_finished_handoff_prefix_workers(&mut self) {
+        let mut idx = 0;
+        while idx < self.handoff_state.prefix_load_workers.len() {
+            if self.handoff_state.prefix_load_workers[idx].is_finished() {
+                let handle = self.handoff_state.prefix_load_workers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
         }
     }
 }

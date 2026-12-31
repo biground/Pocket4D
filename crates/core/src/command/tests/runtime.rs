@@ -2859,20 +2859,24 @@ fn wo028_core_runtime_loads_prompt_anchors_and_loads_until_seq() {
             thread_id: thread_id.clone(),
         })
         .unwrap();
-    let anchors = match wait_event(&handle, &mut guard).event {
-        CoreEvent::ThreadPromptAnchorsLoaded {
-            thread_id: tid,
-            anchors,
-        } => {
-            assert_eq!(tid, thread_id);
-            store.apply_thread_prompt_anchors(tid, anchors.clone());
-            anchors
+    let anchors = loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadPromptAnchorsLoaded {
+                thread_id: tid,
+                anchors,
+            } => {
+                assert_eq!(tid, thread_id);
+                store.apply_thread_prompt_anchors(tid, anchors.clone());
+                break anchors;
+            }
+            CoreEvent::ThreadContextInspectorLoaded(_) => continue,
+            other => panic!("expected ThreadPromptAnchorsLoaded, got {other:?}"),
         }
-        other => panic!("expected ThreadPromptAnchorsLoaded, got {other:?}"),
     };
     assert_eq!(anchors.len(), 12);
     assert_eq!(anchors[1].item_id, "rt-u-2");
-    assert_eq!(anchors[1].reply_preview.as_deref(), Some("回答 #2"));
+    // WO-186: `list_thread_user_prompt_anchors` intentionally skips assistant rows for ms-level thread open.
+    assert_eq!(anchors[1].reply_preview, None);
 
     // Jump to unloaded turn #2 via LoadTranscriptUntilSeq -> OlderTranscriptPageLoaded.
     let target_seq = anchors[1].item_seq;
@@ -3503,4 +3507,423 @@ fn wo_026_r031_hydrate_restores_cross_page_unpinned_and_pinned_session_tabs_and_
 
     handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo186_select_thread_handoff_chain_async_file_and_sync_memory_emit_events() {
+    use crate::model::{
+        HandoffMode, HandoffTriggerKind, SubmitOrigin, ThinkingLevel, ToolCallRecord, ToolPayload,
+        ToolStatus,
+    };
+    use crate::store::{CommitHandoffParams, HandoffUserPromptAppend};
+
+    // Part A: File-backed SQLite DB -> `SelectThread` emits `ThreadSelected` immediately and
+    // dispatches `load_stitched_prefix_episodes` on a background WAL read-only worker so
+    // `CoreWorker` stays unblocked for follow-up commands.
+    let dir = std::env::temp_dir().join(format!(
+        "wb-wo186-handoff-async-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let t0 = 1_798_300_000_000_i64;
+
+    let make_blob_tool = |id: &str, label: &str| {
+        TranscriptItem::tool_call(ToolCallRecord {
+            id: id.to_string(),
+            category: crate::theme::ToolCategory::Exec,
+            tool_name: "bash".into(),
+            summary: label.to_string(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(900),
+            duration_ms: Some(8),
+            payload: ToolPayload::Command {
+                command: format!("run {label}"),
+                output: format!("{label}-payload\n").repeat(900), // > 8 KiB -> payload_blobs
+                exit_code: Some(0),
+                cwd: None,
+            },
+            expanded: false,
+        })
+    };
+
+    let (head_tid, other_tid) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+        let ws = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), t0)
+            .unwrap();
+        let t1 = db
+            .create_thread(
+                &ws.id,
+                "三段接力超长会话",
+                HarnessKind::Codex,
+                Some("gpt-5.4"),
+                Some(ThinkingLevel::High),
+                None,
+                t0,
+            )
+            .unwrap();
+        db.append_transcript_item(
+            &t1.id,
+            &TranscriptItem::user("ep0-u1", "第一段用户提问", "10:00"),
+            t0 + 10,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &t1.id,
+            &make_blob_tool("ep0-tool1", "ep0-blob"),
+            t0 + 11,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &t1.id,
+            &TranscriptItem::assistant("ep0-a1", "第一段完成", "10:01", false),
+            t0 + 12,
+        )
+        .unwrap();
+
+        let hop1 = db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: t1.id.clone(),
+                    target_harness: HarnessKind::Pi,
+                    target_model_id: Some("claude-sonnet-4".into()),
+                    target_thinking_level: Some(ThinkingLevel::High),
+                    trigger_kind: HandoffTriggerKind::ManualSwitch,
+                    handoff_mode: HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: None,
+                    from_cwd: Some(ws_dir.to_string_lossy().into_owned()),
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 256,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("第一段完成".into()),
+                    append_user_message: Some(HandoffUserPromptAppend {
+                        content: "第二段继续排查".into(),
+                        origin: SubmitOrigin::user(Some(&t1.id), 1),
+                        references: Vec::new(),
+                        annotations: Vec::new(),
+                        images: Vec::new(),
+                    }),
+                    pending_non_fact_body: None,
+                    pending_target_window_tokens: None,
+                    pending_replay_user_input: None,
+                },
+                t0 + 100,
+            )
+            .unwrap();
+        let t2_id = hop1.new_head_thread.id.clone();
+        db.append_transcript_item(
+            &t2_id,
+            &make_blob_tool("ep1-tool1", "ep1-blob"),
+            t0 + 110,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &t2_id,
+            &TranscriptItem::assistant("ep1-a1", "第二段完成", "10:02", false),
+            t0 + 112,
+        )
+        .unwrap();
+
+        let hop2 = db
+            .commit_cross_harness_handoff(
+                &CommitHandoffParams {
+                    source_thread_id: t2_id.clone(),
+                    target_harness: HarnessKind::Agy,
+                    target_model_id: Some("gemini-2.5-pro".into()),
+                    target_thinking_level: Some(ThinkingLevel::High),
+                    trigger_kind: HandoffTriggerKind::ManualSwitch,
+                    handoff_mode: HandoffMode::FreshThread,
+                    resume_target_thread_id: None,
+                    source_user_item_id: None,
+                    from_cwd: Some(ws_dir.to_string_lossy().into_owned()),
+                    from_git_branch: None,
+                    from_git_head_sha: None,
+                    carried_bytes: 256,
+                    omitted_turns: 0,
+                    drift_summary: None,
+                    carried_preview: Some("第二段完成".into()),
+                    append_user_message: Some(HandoffUserPromptAppend {
+                        content: "第三段最终验收".into(),
+                        origin: SubmitOrigin::user(Some(&t2_id), 2),
+                        references: Vec::new(),
+                        annotations: Vec::new(),
+                        images: Vec::new(),
+                    }),
+                    pending_non_fact_body: None,
+                    pending_target_window_tokens: None,
+                    pending_replay_user_input: None,
+                },
+                t0 + 200,
+            )
+            .unwrap();
+        let t3_id = hop2.new_head_thread.id.clone();
+        db.append_transcript_item(
+            &t3_id,
+            &make_blob_tool("ep2-tool1", "ep2-blob"),
+            t0 + 210,
+        )
+        .unwrap();
+
+        let other = db
+            .create_thread(&ws.id, "普通会话", HarnessKind::Codex, None, None, None, t0 + 300)
+            .unwrap();
+        db.append_transcript_item(
+            &other.id,
+            &TranscriptItem::user("other-u1", "普通会话问题", "10:10"),
+            t0 + 301,
+        )
+        .unwrap();
+        (t3_id, other.id)
+    };
+
+    let cfg = CoreRuntimeConfig {
+        enable_control_pipe: false,
+        ..Default::default()
+    };
+    let handle = CoreRuntime::spawn_file(db_path.clone(), cfg.clone());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: head_tid.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::LoadThreadPromptAnchors {
+            thread_id: head_tid.clone(),
+        })
+        .unwrap();
+
+    let mut selected_seq: Option<u64> = None;
+    let mut handoff_loaded_seq: Option<u64> = None;
+    let mut saw_anchors = false;
+    let mut tail_blob_ids = Vec::new();
+    let mut prefix_episode_count = 0usize;
+    let mut prefix_blob_ids = Vec::new();
+    let mut prefix_item_total = 0usize;
+
+    for _ in 0..20 {
+        let ev = wait_event(&handle, &mut guard);
+        match ev.event {
+            CoreEvent::ThreadSelected {
+                thread, tail_page, ..
+            } if thread.id == head_tid => {
+                selected_seq = Some(ev.seq);
+                tail_blob_ids = tail_page
+                    .payload_blobs
+                    .iter()
+                    .map(|b| b.item_id.clone())
+                    .collect();
+            }
+            CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors }
+                if thread_id == head_tid =>
+            {
+                assert_eq!(anchors.len(), 1);
+                saw_anchors = true;
+            }
+            CoreEvent::HandoffChainViewLoaded {
+                thread_id,
+                chain,
+                stitched_prefix_episodes,
+            } if thread_id == head_tid => {
+                handoff_loaded_seq = Some(ev.seq);
+                assert_eq!(chain.episodes.len(), 3);
+                prefix_episode_count = stitched_prefix_episodes.len();
+                for ep in &stitched_prefix_episodes {
+                    prefix_item_total += ep.items.len();
+                    for b in &ep.payload_blobs {
+                        prefix_blob_ids.push(b.item_id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if selected_seq.is_some() && handoff_loaded_seq.is_some() && saw_anchors {
+            break;
+        }
+    }
+
+    let sel_seq = selected_seq.expect("ThreadSelected must be emitted for file-backed chain head");
+    let hoff_seq = handoff_loaded_seq
+        .expect("HandoffChainViewLoaded must be emitted asynchronously for file-backed chain head");
+    assert!(
+        sel_seq < hoff_seq,
+        "ThreadSelected (seq={sel_seq}) must precede async HandoffChainViewLoaded (seq={hoff_seq})"
+    );
+    assert!(saw_anchors, "LoadThreadPromptAnchors must complete without blocking");
+    assert_eq!(tail_blob_ids, vec!["ep2-tool1".to_string()]);
+    assert_eq!(prefix_episode_count, 2);
+    assert_eq!(prefix_item_total, 6, "Episode 0 (3 items) + Episode 1 (3 items) = 6 prefix items");
+    assert_eq!(
+        prefix_blob_ids,
+        vec!["ep0-tool1".to_string(), "ep1-tool1".to_string()]
+    );
+
+    // Quick follow-up switch to another thread succeeds cleanly.
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: other_tid.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    let mut switched_other = false;
+    for _ in 0..10 {
+        let ev = wait_event(&handle, &mut guard);
+        if matches!(ev.event, CoreEvent::ThreadSelected { ref thread, .. } if thread.id == other_tid)
+        {
+            switched_other = true;
+            break;
+        }
+    }
+    assert!(switched_other, "switching to another thread must succeed promptly");
+
+    handle.shutdown_sync();
+    std::fs::remove_dir_all(&dir).expect("readonly handoff worker must close file handles on shutdown");
+
+    // Part B: In-memory SQLite DB (`:memory:`) -> synchronous fallback emits `ThreadSelected`
+    // immediately followed by `HandoffChainViewLoaded`.
+    let mem_handle = CoreRuntime::spawn_in_memory(cfg);
+    let mut mem_guard = EventSeqGuard::new();
+
+    mem_handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: "/tmp/wo186-mem-handoff".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&mem_handle, &mut mem_guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    mem_handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "内存库接力链".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            native_session_id: None,
+        })
+        .unwrap();
+    let mem_t1 = match wait_event(&mem_handle, &mut mem_guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    mem_handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "内存库辅助会话".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let mem_other = match wait_event(&mem_handle, &mut mem_guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    mem_handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: mem_t1.clone(),
+            item: Box::new(TranscriptItem::user("mem-u1", "内存库首段提问", "10:00")),
+        })
+        .unwrap();
+    let _ = wait_event(&mem_handle, &mut mem_guard);
+    mem_handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: mem_t1.clone(),
+            item: Box::new(TranscriptItem::assistant("mem-a1", "内存库首段答复", "10:01", false)),
+        })
+        .unwrap();
+    let _ = wait_event(&mem_handle, &mut mem_guard);
+
+    mem_handle
+        .try_send(UiCommand::HandoffAndSubmitPrompt {
+            source_thread_id: mem_t1.clone(),
+            target_harness: HarnessKind::Pi,
+            model_id: Some("claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            handoff_mode: HandoffMode::FreshThread,
+            trigger_kind: HandoffTriggerKind::ManualSwitch,
+            content: "内存库第二段继续".into(),
+            origin: SubmitOrigin::user(Some(&mem_t1), 1),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+        })
+        .unwrap();
+
+    let mut mem_head_tid: Option<String> = None;
+    for _ in 0..15 {
+        let ev = wait_event(&mem_handle, &mut mem_guard);
+        if let CoreEvent::ThreadHandoffCommitted { new_head_thread, .. } = ev.event {
+            mem_head_tid = Some(new_head_thread.id);
+            break;
+        }
+    }
+    let mem_head_tid = mem_head_tid.expect("expected ThreadHandoffCommitted in memory runtime");
+
+    // Switch away then back onto the in-memory chain head to exercise `handle_select_thread_command`.
+    mem_handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: mem_other.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    for _ in 0..10 {
+        let ev = wait_event(&mem_handle, &mut mem_guard);
+        if matches!(ev.event, CoreEvent::ThreadSelected { ref thread, .. } if thread.id == mem_other)
+        {
+            break;
+        }
+    }
+
+    mem_handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: mem_head_tid.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    let mut mem_sel_seq: Option<u64> = None;
+    let mut mem_hoff_seq: Option<u64> = None;
+    let mut mem_prefix_items = 0usize;
+    for _ in 0..15 {
+        let ev = wait_event(&mem_handle, &mut mem_guard);
+        match ev.event {
+            CoreEvent::ThreadSelected { thread, .. } if thread.id == mem_head_tid => {
+                mem_sel_seq = Some(ev.seq);
+            }
+            CoreEvent::HandoffChainViewLoaded {
+                thread_id,
+                chain,
+                stitched_prefix_episodes,
+            } if thread_id == mem_head_tid => {
+                mem_hoff_seq = Some(ev.seq);
+                assert_eq!(chain.episodes.len(), 2);
+                assert_eq!(stitched_prefix_episodes.len(), 1);
+                mem_prefix_items = stitched_prefix_episodes[0].items.len();
+            }
+            _ => {}
+        }
+        if mem_sel_seq.is_some() && mem_hoff_seq.is_some() {
+            break;
+        }
+    }
+    let ms = mem_sel_seq.expect("expected ThreadSelected in memory fallback");
+    let mh = mem_hoff_seq.expect("expected synchronous HandoffChainViewLoaded in memory fallback");
+    assert!(ms < mh, "ThreadSelected must precede HandoffChainViewLoaded in memory fallback");
+    assert_eq!(mem_prefix_items, 2, "Episode 0 must contain the 2 original items");
+
+    mem_handle.shutdown_sync();
 }

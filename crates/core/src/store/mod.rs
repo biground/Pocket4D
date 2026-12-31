@@ -1369,6 +1369,7 @@ fn create_verified_pre_migration_backup(
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
 pub struct WorkbenchDb {
     conn: Connection,
+    db_path: Option<PathBuf>,
     journal_mode: String,
     schema_version: i64,
     attachments_dir: PathBuf,
@@ -1421,9 +1422,15 @@ impl WorkbenchDb {
                 )),
             )));
         }
+        let db_path = if path.as_os_str() == ":memory:" {
+            None
+        } else {
+            Some(path.to_path_buf())
+        };
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
+            db_path,
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
@@ -1470,9 +1477,15 @@ impl WorkbenchDb {
 
         init_draft_guard(&conn)?;
         drop(_migrate_lock);
+        let db_path = if path.as_os_str() == ":memory:" {
+            None
+        } else {
+            Some(path.to_path_buf())
+        };
         let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
+            db_path,
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
@@ -1500,11 +1513,17 @@ impl WorkbenchDb {
         init_draft_guard(&conn)?;
         Ok(Self {
             conn,
+            db_path: None,
             journal_mode,
             schema_version,
             prompt_cache: Default::default(),
             attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
+    }
+
+    /// Backing SQLite file path, or `None` when opened in-memory (`:memory:`).
+    pub fn path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
     }
 
     pub fn journal_mode(&self) -> &str {
@@ -5060,6 +5079,11 @@ impl WorkbenchDb {
             return Ok(initial);
         };
 
+        let prefix_budget = max_limit.saturating_sub(initial.items.len());
+        if prefix_budget == 0 {
+            return Ok(initial);
+        }
+
         let mut target_user_seq: Option<i64> = None;
         {
             let mut stmt = self.conn.prepare(
@@ -5080,29 +5104,101 @@ impl WorkbenchDb {
             }
         }
 
-        let expanded_limit = match target_user_seq {
+        // WO-186: Fetch ONLY the missing prefix range strictly before `earliest_seq` (bounded by
+        // `prefix_budget` via reverse scan + reverse so a truncated range always stays contiguous
+        // with `initial.items`), batch-load only prefix `payload_blobs`, and reuse `initial.items`
+        // and `initial.total_items` without re-reading or re-counting the initial tail page.
+        let now_ms = current_epoch_ms();
+        let mut prefix_items: Vec<SequencedTranscriptItem> = Vec::new();
+        match target_user_seq {
             Some(user_seq) => {
-                let extra_count: usize = self.conn.query_row(
-                    "SELECT COUNT(*)
+                let mut stmt = self.conn.prepare(
+                    "SELECT item_seq, payload_json, created_at_ms
                      FROM transcript_items
-                     WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3",
-                    params![thread_id, user_seq, earliest_seq],
-                    |r| Ok(r.get::<_, i64>(0)? as usize),
+                     WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3
+                     ORDER BY item_seq DESC
+                     LIMIT ?4",
                 )?;
-                initial
-                    .items
-                    .len()
-                    .saturating_add(extra_count)
-                    .min(max_limit)
+                let rows = stmt.query_map(
+                    params![thread_id, user_seq, earliest_seq, prefix_budget as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                for row in rows {
+                    let (item_seq, json, created_at_ms) = row?;
+                    let item =
+                        parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
+                    prefix_items.push(SequencedTranscriptItem { item_seq, item });
+                }
             }
-            None => max_limit,
-        };
-
-        if expanded_limit <= initial.items.len() {
-            return Ok(initial);
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT item_seq, payload_json, created_at_ms
+                     FROM transcript_items
+                     WHERE thread_id = ?1 AND item_seq < ?2
+                     ORDER BY item_seq DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![thread_id, earliest_seq, prefix_budget as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                for row in rows {
+                    let (item_seq, json, created_at_ms) = row?;
+                    let item =
+                        parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
+                    prefix_items.push(SequencedTranscriptItem { item_seq, item });
+                }
+            }
         }
 
-        self.load_transcript_tail(thread_id, expanded_limit)
+        if prefix_items.is_empty() {
+            return Ok(initial);
+        }
+        prefix_items.reverse();
+
+        let prefix_ids: Vec<&str> = prefix_items.iter().map(|s| s.item.id()).collect();
+        let mut payload_blobs = self.get_payload_blob_metas_batch(thread_id, &prefix_ids)?;
+        payload_blobs.extend(initial.payload_blobs);
+
+        let new_earliest_seq = prefix_items.first().map(|s| s.item_seq);
+        let has_more = if let Some(earliest) = new_earliest_seq {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, earliest],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+
+        prefix_items.reserve(initial.items.len());
+        prefix_items.extend(initial.items);
+
+        Ok(TranscriptPage {
+            thread_id: initial.thread_id,
+            items: prefix_items,
+            earliest_seq: new_earliest_seq,
+            latest_seq: initial.latest_seq,
+            total_items: initial.total_items,
+            has_more,
+            has_newer: initial.has_newer,
+            payload_blobs,
+        })
     }
 
     /// Loads up to `limit` older transcript items strictly preceding `before_seq` (upward pagination).
@@ -5235,11 +5331,17 @@ impl WorkbenchDb {
 
     /// Lists all real user-prompt navigation anchors for `thread_id` across the entire persisted
     /// transcript (including unloaded history), strictly excluding `thread watch` wake messages
-    /// and attaching the last non-empty assistant reply preview per turn (`WO-028`).
+    /// (`WO-028`, `WO-186`).
+    ///
+    /// Queries only `item_kind = 'user'` using the v27 composite index
+    /// `idx_transcript_items_thread_kind_seq` and intentionally skips assistant rows (leaving
+    /// `reply_preview` as `None` for backwards-compatible IPC/serde) so switching onto 300+ turn
+    /// threads avoids deserializing multi-megabyte assistant payloads.
     pub fn list_thread_user_prompt_anchors(
         &self,
         thread_id: &str,
     ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
+        const PROMPT_ANCHOR_CACHE_CAPACITY: usize = 16;
         let now_ms = current_epoch_ms();
         let day = calendar_parts_for_epoch_ms(now_ms).map(|(y, m, d, _, _)| (y, m, d));
         // Other connections (including import/maintenance) bypass local invalidation.
@@ -5262,8 +5364,7 @@ impl WorkbenchDb {
         let mut stmt = self.conn.prepare(
             "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
-             WHERE thread_id = ?1 AND item_seq > ?2
-               AND item_kind IN ('user', 'assistant')
+             WHERE thread_id = ?1 AND item_kind = 'user' AND item_seq > ?2
              ORDER BY item_seq ASC",
         )?;
         let mut rows = stmt.query(params![thread_id, entry.through])?;
@@ -5276,7 +5377,7 @@ impl WorkbenchDb {
         }
         let anchors = entry.anchors.clone();
         cache.push_front(entry);
-        cache.truncate(4);
+        cache.truncate(PROMPT_ANCHOR_CACHE_CAPACITY);
         Ok(anchors)
     }
 
@@ -5361,12 +5462,8 @@ impl WorkbenchDb {
             false
         };
 
-        let mut payload_blobs = Vec::new();
-        for seq_item in &items {
-            if let Some(meta) = self.get_payload_blob_meta(thread_id, seq_item.item.id())? {
-                payload_blobs.push(meta);
-            }
-        }
+        let item_ids: Vec<&str> = items.iter().map(|s| s.item.id()).collect();
+        let payload_blobs = self.get_payload_blob_metas_batch(thread_id, &item_ids)?;
 
         Ok(TranscriptPage {
             thread_id: thread_id.to_string(),
@@ -5975,6 +6072,81 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Batch-reads lightweight metadata for stored payload blobs scoped by `(thread_id, item_ids)`
+    /// without reading blob content (`WO-186`), chunked into bounded `IN (...)` queries to
+    /// eliminate N+1 SQLite round-trips on thread open while preserving input `item_ids` order.
+    pub fn get_payload_blob_metas_batch(
+        &self,
+        thread_id: &str,
+        item_ids: &[&str],
+    ) -> Result<Vec<PayloadBlobMeta>, StoreError> {
+        const CHUNK_SIZE: usize = 200;
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(item_ids.len());
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(item_ids.len());
+        for &id in item_ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let mut by_id: HashMap<String, PayloadBlobMeta> = HashMap::new();
+        for chunk in unique_ids.chunks(CHUNK_SIZE) {
+            let mut sql = String::with_capacity(110 + chunk.len() * 3);
+            sql.push_str(
+                "SELECT item_id, thread_id, kind, byte_len, line_count
+                 FROM payload_blobs
+                 WHERE thread_id = ? AND item_id IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(
+                    std::iter::once(thread_id).chain(chunk.iter().copied()),
+                ),
+                |row| {
+                    let kind_code: String = row.get(2)?;
+                    let kind = PayloadBlobKind::from_code(&kind_code)
+                        .unwrap_or(PayloadBlobKind::TextDetail);
+                    Ok(PayloadBlobMeta {
+                        item_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        kind,
+                        byte_len: row.get::<_, i64>(3)? as usize,
+                        line_count: row.get::<_, i64>(4)? as usize,
+                    })
+                },
+            )?;
+            for row in rows {
+                let meta = row?;
+                by_id.insert(meta.item_id.clone(), meta);
+            }
+        }
+
+        if by_id.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(by_id.len());
+        for id in unique_ids {
+            if let Some(meta) = by_id.remove(id) {
+                out.push(meta);
+            }
+        }
+        Ok(out)
     }
 
     /// Reads an on-demand byte range or line range slice from `payload_blobs` scoped strictly
@@ -13256,12 +13428,13 @@ mod tests {
         let first = db.list_thread_user_prompt_anchors(&tid).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(db.prompt_cache.borrow()[0].through, first[0].item_seq);
-        db.append_transcript_item(
-            &tid,
-            &TranscriptItem::user("wake", "[workbench thread watch] done", "10:01"),
-            4,
-        )
-        .unwrap();
+        let wake_seq = db
+            .append_transcript_item(
+                &tid,
+                &TranscriptItem::user("wake", "[workbench thread watch] done", "10:01"),
+                4,
+            )
+            .unwrap();
         let seq = db
             .append_transcript_item(
                 &tid,
@@ -13278,9 +13451,12 @@ mod tests {
             )
             .unwrap();
         let second = db.list_thread_user_prompt_anchors(&tid).unwrap();
-        assert_eq!(db.prompt_cache.borrow()[0].through, seq);
+        // WO-186: `list_thread_user_prompt_anchors` intentionally queries only `item_kind = 'user'`
+        // to avoid deserializing multi-MB assistant payloads on thread open, so `through` advances
+        // to the latest user row (`wake_seq`) and `reply_preview` remains `None`.
+        assert_eq!(db.prompt_cache.borrow()[0].through, wake_seq);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].reply_preview.as_deref(), Some("reply"));
+        assert_eq!(second[0].reply_preview, None);
         assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), second);
         db.conn
             .execute(
@@ -13294,16 +13470,27 @@ mod tests {
             6,
         )
         .unwrap();
+        // WO-186: assistant edits intentionally do not populate `reply_preview`.
         assert_eq!(
-            db.list_thread_user_prompt_anchors(&tid).unwrap()[0]
-                .reply_preview
-                .as_deref(),
-            Some("edited")
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[0].reply_preview,
+            None
         );
-        db.truncate_thread_transcript_from_seq(&tid, seq, 7)
+        // Editing a user row invalidates the prompt cache and reflects the updated prompt preview.
+        db.upsert_transcript_item(
+            &tid,
+            &TranscriptItem::user("a", "edited prompt", "10:00"),
+            7,
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_thread_user_prompt_anchors(&tid).unwrap()[0].prompt_preview,
+            "edited prompt"
+        );
+        db.upsert_transcript_item(&tid, &prompt, 8).unwrap();
+        db.truncate_thread_transcript_from_seq(&tid, seq, 9)
             .unwrap();
         assert_eq!(db.list_thread_user_prompt_anchors(&tid).unwrap(), first);
-        db.append_transcript_item(&tid, &TranscriptItem::user("reused", "new", "10:03"), 8)
+        db.append_transcript_item(&tid, &TranscriptItem::user("reused", "new", "10:03"), 10)
             .unwrap();
         assert_eq!(
             db.list_thread_user_prompt_anchors(&tid).unwrap()[1].turn_index,
@@ -13386,10 +13573,8 @@ mod tests {
             assert_eq!(anchor.item_id, format!("u-{turn}"));
             assert_eq!(anchor.item_seq, user_seqs[idx]);
             assert_eq!(anchor.prompt_preview, format!("第 {turn} 轮真实提问：优化 模块 {turn}"));
-            assert_eq!(
-                anchor.reply_preview.as_deref(),
-                Some(format!("完成第 {turn} 轮：验证 报告").as_str())
-            );
+            // WO-186: intentionally skips assistant scanning for ms-level thread switching.
+            assert_eq!(anchor.reply_preview, None);
         }
 
         // 2. Load only a small tail page (10 items -> last ~5 turns), leaving early turns unloaded.
@@ -14856,5 +15041,411 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo186_schema_v27_migration_and_explain_query_plan_uses_thread_kind_seq_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-wo186-v27-plan-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_798_000_000_000_i64;
+
+        // 1. Simulate a pre-v27 (v26) database without `idx_transcript_items_thread_kind_seq`.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open fresh db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 27);
+            assert_eq!(db.path(), Some(db_path.as_path()));
+
+            let ws = db.open_or_create_project("/tmp/wo186-v27", t0).unwrap();
+            let thr = db
+                .create_thread(&ws.id, "v26 legacy", HarnessKind::Codex, None, None, None, t0)
+                .unwrap();
+            db.append_transcript_item(
+                &thr.id,
+                &TranscriptItem::user("u-legacy", "legacy prompt", "10:00"),
+                t0 + 1,
+            )
+            .unwrap();
+            db.conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS idx_transcript_items_thread_kind_seq;
+                     DELETE FROM schema_migrations WHERE version >= 27;",
+                )
+                .unwrap();
+        }
+
+        // 2. Re-open upgrades v26 -> v27 safely and restores the composite index.
+        let db = WorkbenchDb::open(&db_path).expect("upgrade v26 -> v27");
+        assert_eq!(db.schema_version(), 27);
+        let idx_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'index' AND name = 'idx_transcript_items_thread_kind_seq'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists, "v27 migration must create idx_transcript_items_thread_kind_seq");
+
+        // 3. Assert EXPLAIN QUERY PLAN hits `idx_transcript_items_thread_kind_seq` for all 3 queries:
+        //    (a) list_thread_user_prompt_anchors
+        //    (b) load_transcript_tail_to_latest_user
+        //    (c) WO-184 search_thread_transcript(user_only = true)
+        let explain_details = |sql: &str| -> Vec<String> {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let anchor_plan = explain_details(
+            "SELECT item_seq, payload_json, created_at_ms
+             FROM transcript_items
+             WHERE thread_id = 't1' AND item_kind = 'user' AND item_seq > 0
+             ORDER BY item_seq ASC",
+        );
+        assert!(
+            anchor_plan.iter().any(|d| d
+                .contains("SEARCH transcript_items USING INDEX idx_transcript_items_thread_kind_seq")),
+            "list_thread_user_prompt_anchors must hit idx_transcript_items_thread_kind_seq, got: {anchor_plan:?}"
+        );
+        assert!(
+            !anchor_plan.iter().any(|d| d.contains("USE TEMP B-TREE")),
+            "list_thread_user_prompt_anchors must not sort with temp B-tree, got: {anchor_plan:?}"
+        );
+
+        let backfill_plan = explain_details(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = 't1' AND item_kind = 'user' AND item_seq < 500
+             ORDER BY item_seq DESC",
+        );
+        assert!(
+            backfill_plan.iter().any(|d| d
+                .contains("SEARCH transcript_items USING INDEX idx_transcript_items_thread_kind_seq")),
+            "load_transcript_tail_to_latest_user must hit idx_transcript_items_thread_kind_seq, got: {backfill_plan:?}"
+        );
+        assert!(
+            !backfill_plan.iter().any(|d| d.contains("USE TEMP B-TREE")),
+            "load_transcript_tail_to_latest_user must not sort with temp B-tree, got: {backfill_plan:?}"
+        );
+
+        let search_user_only_plan = explain_details(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = 't1' AND item_kind = 'user'
+             ORDER BY item_seq ASC",
+        );
+        assert!(
+            search_user_only_plan.iter().any(|d| d
+                .contains("SEARCH transcript_items USING INDEX idx_transcript_items_thread_kind_seq")),
+            "search_thread_transcript(user_only=true) must hit idx_transcript_items_thread_kind_seq, got: {search_user_only_plan:?}"
+        );
+        assert!(
+            !search_user_only_plan
+                .iter()
+                .any(|d| d.contains("USE TEMP B-TREE")),
+            "search_thread_transcript(user_only=true) must not sort with temp B-tree, got: {search_user_only_plan:?}"
+        );
+
+        // In-memory DB exposes `path() == None`.
+        let mem_db = WorkbenchDb::open_in_memory().unwrap();
+        assert!(mem_db.path().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo186_prompt_anchors_300_turns_skips_huge_assistant_and_lru_holds_16() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_798_100_000_000_i64;
+        let ws = db.open_or_create_project("/tmp/wo186-300-turns", t0).unwrap();
+        let thr = db
+            .create_thread(&ws.id, "300轮超长会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+
+        let huge_assistant = "超大助手回复内容-".repeat(2_000); // ~48 KB per turn (~14 MB across 300 turns)
+        let huge_tool_output = "tool-output-line\n".repeat(800); // > 8 KiB -> spills into payload_blobs
+        let mut batch = Vec::with_capacity(720);
+        for turn in 1..=300usize {
+            batch.push(TranscriptItem::user(
+                format!("u-{turn:03}"),
+                format!("第 {turn} 轮超长会话提问：检查索引与首屏延迟"),
+                "10:00",
+            ));
+            batch.push(TranscriptItem::assistant(
+                format!("a-{turn:03}"),
+                format!("轮次 {turn}: {huge_assistant}"),
+                "10:01",
+                false,
+            ));
+            if turn % 30 == 0 {
+                batch.push(TranscriptItem::user(
+                    format!("wake-{turn:03}"),
+                    format!("[workbench thread watch] background {turn}"),
+                    "10:02",
+                ));
+            }
+        }
+        // Tail 80 tool calls with out-of-line payload_blobs after the 300th user turn.
+        for i in 1..=80usize {
+            batch.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("tail-tool-{i:03}"),
+                category: ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: format!("tool #{i} done"),
+                status: ToolStatus::Succeeded,
+                line_count: Some(800),
+                duration_ms: Some(12),
+                payload: ToolPayload::Command {
+                    command: format!("echo step-{i}"),
+                    output: huge_tool_output.clone(),
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            }));
+        }
+
+        let seqs = db
+            .append_transcript_items_batch(&thr.id, &batch, t0 + 1000)
+            .unwrap();
+        let expected_user_seqs: Vec<i64> = batch
+            .iter()
+            .zip(seqs.iter())
+            .filter(|(item, _)| item.id().starts_with("u-"))
+            .map(|(_, &seq)| seq)
+            .collect();
+        assert_eq!(expected_user_seqs.len(), 300);
+
+        // Corrupt an assistant row's payload_json to prove deterministically that
+        // `list_thread_user_prompt_anchors` never reads or deserializes assistant rows.
+        db.conn
+            .execute(
+                "UPDATE transcript_items SET payload_json = 'NOT_VALID_JSON'
+                 WHERE thread_id = ?1 AND item_id = 'a-150'",
+                params![&thr.id],
+            )
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let anchors = db.list_thread_user_prompt_anchors(&thr.id).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(anchors.len(), 300);
+        for (idx, anchor) in anchors.iter().enumerate() {
+            let turn = idx + 1;
+            assert_eq!(anchor.turn_index, turn);
+            assert_eq!(anchor.item_id, format!("u-{turn:03}"));
+            assert_eq!(anchor.item_seq, expected_user_seqs[idx]);
+            assert_eq!(
+                anchor.prompt_preview,
+                format!("第 {turn} 轮超长会话提问：检查索引与首屏延迟")
+            );
+            assert_eq!(anchor.reply_preview, None);
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "300-turn user-only anchor scan must return rapidly, took {elapsed:?}"
+        );
+
+        // Verify `prompt_cache` LRU capacity expanded from 4 to 16.
+        let mut extra_tids = Vec::new();
+        for idx in 1..=16usize {
+            let extra = db
+                .create_thread(
+                    &ws.id,
+                    &format!("lru-{idx}"),
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    t0 + 2000 + idx as i64,
+                )
+                .unwrap();
+            db.append_transcript_item(
+                &extra.id,
+                &TranscriptItem::user(format!("eu-{idx}"), format!("LRU prompt {idx}"), "10:10"),
+                t0 + 3000 + idx as i64,
+            )
+            .unwrap();
+            extra_tids.push(extra.id);
+        }
+        // `thr` + 15 extra threads = 16 entries all retained simultaneously.
+        for tid in &extra_tids[..15] {
+            let res = db.list_thread_user_prompt_anchors(tid).unwrap();
+            assert_eq!(res.len(), 1);
+        }
+        {
+            let cache = db.prompt_cache.borrow();
+            assert_eq!(cache.len(), 16, "prompt_cache must retain up to 16 threads");
+            assert!(
+                cache.iter().any(|e| e.thread_id == thr.id),
+                "oldest thread must still be cached at capacity 16"
+            );
+        }
+        // Querying a 17th thread evicts the LRU entry (`thr`) and caps len at 16.
+        let _ = db.list_thread_user_prompt_anchors(&extra_tids[15]).unwrap();
+        {
+            let cache = db.prompt_cache.borrow();
+            assert_eq!(cache.len(), 16, "prompt_cache must stay capped at 16");
+            assert!(
+                !cache.iter().any(|e| e.thread_id == thr.id),
+                "17th thread must evict the least-recently-used entry"
+            );
+        }
+    }
+
+    #[test]
+    fn wo186_tail_backfill_incremental_prefix_and_batch_payload_blobs_match_full_tail() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_798_200_000_000_i64;
+        let ws = db
+            .open_or_create_project("/tmp/wo186-backfill-blobs", t0)
+            .unwrap();
+
+        let make_blob_tool = |id: &str, idx: usize| {
+            TranscriptItem::tool_call(ToolCallRecord {
+                id: id.to_string(),
+                category: ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: format!("tool {idx}"),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1200),
+                duration_ms: Some(5),
+                payload: ToolPayload::Command {
+                    command: format!("cmd-{idx}"),
+                    output: format!("line-{idx}-").repeat(1200), // > 8 KiB -> payload_blobs
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            })
+        };
+
+        // Case 1: Latest user prompt is 81 items from the tail (41 in missing prefix + 40 in initial tail),
+        // with payload_blobs scattered across BOTH prefix and initial tail.
+        let thr = db
+            .create_thread(&ws.id, "回填与批量blob核验", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let mut items = Vec::new();
+        for i in 1..=10 {
+            items.push(TranscriptItem::user(
+                format!("early-u-{i}"),
+                format!("早期提问 {i}"),
+                "09:00",
+            ));
+            items.push(TranscriptItem::assistant(
+                format!("early-a-{i}"),
+                format!("早期回答 {i}"),
+                "09:01",
+                false,
+            ));
+        }
+        items.push(TranscriptItem::user(
+            "target-user",
+            "请执行完整诊断并输出所有命令结果",
+            "10:00",
+        ));
+        for i in 1..=80usize {
+            if i % 3 == 0 {
+                items.push(make_blob_tool(&format!("t-{i:03}"), i));
+            } else {
+                items.push(make_wo014_tool_item(&format!("t-{i:03}"), &format!("短工具 {i}")));
+            }
+        }
+        items.push(TranscriptItem::assistant(
+            "final-reply",
+            "诊断完成。",
+            "10:05",
+            false,
+        ));
+        db.append_transcript_items_batch(&thr.id, &items, t0 + 100)
+            .unwrap();
+
+        let backfilled = db
+            .load_transcript_tail_to_latest_user(
+                &thr.id,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+        let expected_full = db
+            .load_transcript_tail(&thr.id, backfilled.items.len())
+            .unwrap();
+
+        assert_eq!(backfilled.items.len(), 82);
+        assert_eq!(backfilled.earliest_seq, Some(21));
+        assert_eq!(backfilled.latest_seq, Some(102));
+        assert_eq!(backfilled.total_items, 102);
+        assert!(backfilled.has_more);
+        assert!(!backfilled.has_newer);
+        assert_eq!(backfilled.items.first().unwrap().item.id(), "target-user");
+        assert_eq!(backfilled.items, expected_full.items);
+        assert_eq!(backfilled.payload_blobs, expected_full.payload_blobs);
+        assert_eq!(
+            backfilled.payload_blobs.len(),
+            26,
+            "all 26 blob-backed tool items (80 / 3) across prefix and tail must be present"
+        );
+
+        // Case 2: Safety-cap truncation when target user prompt exceeds `max_backfill_items`
+        // must still return a strictly contiguous suffix identical to `load_transcript_tail(max_limit)`.
+        let capped = db
+            .load_transcript_tail_to_latest_user(&thr.id, 20, 50)
+            .unwrap();
+        let expected_capped = db.load_transcript_tail(&thr.id, 50).unwrap();
+        assert_eq!(capped.items.len(), 50);
+        assert_eq!(capped.items, expected_capped.items);
+        assert_eq!(capped.payload_blobs, expected_capped.payload_blobs);
+        assert_eq!(capped.earliest_seq, expected_capped.earliest_seq);
+        assert_eq!(capped.latest_seq, expected_capped.latest_seq);
+        assert_eq!(capped.total_items, expected_capped.total_items);
+        assert_eq!(capped.has_more, expected_capped.has_more);
+
+        // Case 3: `get_payload_blob_metas_batch` across >200 chunk boundary + duplicates + empty.
+        let big_thr = db
+            .create_thread(&ws.id, "多chunk批量blob测试", HarnessKind::Codex, None, None, None, t0 + 1)
+            .unwrap();
+        let mut big_items = Vec::with_capacity(260);
+        for i in 1..=260usize {
+            if i % 5 == 0 {
+                big_items.push(make_blob_tool(&format!("b-{i:03}"), i));
+            } else {
+                big_items.push(make_wo014_tool_item(&format!("b-{i:03}"), "small"));
+            }
+        }
+        db.append_transcript_items_batch(&big_thr.id, &big_items, t0 + 200)
+            .unwrap();
+
+        assert!(db.get_payload_blob_metas_batch(&big_thr.id, &[]).unwrap().is_empty());
+
+        let owned_ids: Vec<String> = (1..=260).map(|i| format!("b-{i:03}")).collect();
+        let mut query_refs: Vec<&str> = owned_ids.iter().map(String::as_str).collect();
+        // Inject duplicate IDs across chunk boundaries to confirm deduplication & order stability.
+        query_refs.push("b-005");
+        query_refs.push("b-255");
+        let batch_metas = db
+            .get_payload_blob_metas_batch(&big_thr.id, &query_refs)
+            .unwrap();
+        let expected_blob_ids: Vec<String> = (1..=260)
+            .filter(|i| i % 5 == 0)
+            .map(|i| format!("b-{i:03}"))
+            .collect();
+        let actual_blob_ids: Vec<String> = batch_metas.iter().map(|m| m.item_id.clone()).collect();
+        assert_eq!(actual_blob_ids, expected_blob_ids);
     }
 }
