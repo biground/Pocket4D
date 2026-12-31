@@ -2,12 +2,19 @@
 //! All actions operate on the live shell. The tray is a single row of summaries,
 //! with the full editing controls in a bounded popover above the editor.
 
+pub mod expanded_editor;
 pub mod handoff;
 pub mod mention;
 pub(crate) mod prediction;
 pub mod slash;
 pub mod usage_bar;
 
+pub use expanded_editor::{
+    COMPOSER_EXPAND_TOOLTIP, ExpandedComposerRenderProps, ExpandedComposerState,
+    ExpandedEditorMode, ExpandedEnterAction, MarkdownFormatAction, apply_markdown_format,
+    decide_expanded_enter_action, normalize_mode_on_expand_open, render_expanded_composer_overlay,
+    should_capture_expanded_ctrl_enter, should_suppress_composer_autocomplete,
+};
 pub use handoff::{
     ComposerHandoffState, ReturnDualChoiceState, StagedHandoffTarget,
     evaluate_switch_availability_gate,
@@ -17,6 +24,13 @@ pub use usage_bar::{
     ComposerLongSessionState, ComposerThreadTimersState, ComposerUsageMetricsState,
     ContextFactsPopoverTab, UsagePopoverKind,
 };
+
+/// Per-render marker indicating whether the desktop expanded Markdown composer overlay is open
+/// so the compact composer card suppresses duplicate floating popovers (`WO-189`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpandedComposerOpenGlobal(pub bool);
+
+impl gpui::Global for ExpandedComposerOpenGlobal {}
 
 /// Result of scanning clipboard text before letting it enter the composer `Textarea`,
 /// SQLite draft persistence, or FTS5 (`WO-160`, `T-15b`).
@@ -2213,8 +2227,11 @@ pub fn render_composer_card(
     let confirmed_slash = cx
         .try_global::<slash::ConfirmedSlashCommandState>()
         .and_then(|st| st.active.clone());
-    let mention_open = mention_overlay.open && props.open_menu.is_none();
-    let slash_open = slash_overlay.open && !mention_open && props.open_menu.is_none();
+    let expanded_open = cx
+        .try_global::<ExpandedComposerOpenGlobal>()
+        .is_some_and(|g| g.0);
+    let mention_open = !expanded_open && mention_overlay.open && props.open_menu.is_none();
+    let slash_open = !expanded_open && slash_overlay.open && !mention_open && props.open_menu.is_none();
     let model_label = if show_dock_harness_switcher
         && let Some(ref staged) = handoff_state.staged_target
     {
@@ -2269,9 +2286,12 @@ pub fn render_composer_card(
     let agy_mode_open = !readonly_review_locked
         && agy_mode_state.is_some()
         && props.open_menu == Some(ComposerPopupMenu::AgyMode);
-    let paste_guard_pending = cx
-        .try_global::<ComposerPasteGuardGlobal>()
-        .and_then(|g| g.pending.clone());
+    let paste_guard_pending = (!expanded_open)
+        .then(|| {
+            cx.try_global::<ComposerPasteGuardGlobal>()
+                .and_then(|g| g.pending.clone())
+        })
+        .flatten();
     let active_usage_popover = usage_bar::resolve_active_usage_popover_with_timers(
         props.open_menu,
         usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
@@ -2958,6 +2978,7 @@ pub fn render_composer_card(
                 // Scheme A Band 3 & Band 4: Multiline editor + unified toolbar
                 .child(
                     div()
+                        .relative()
                         .px(px(15.))
                         .py(px(3.))
                         .flex()
@@ -2966,6 +2987,7 @@ pub fn render_composer_card(
                         .child(
                             div()
                                 .id("composer-tray")
+                                .pr(px(30.))
                                 .when(!has_tray_content, |el| el.h(px(0.)))
                                 .when(has_tray_content, |el| {
                                     el.min_h(px(30.)).py(px(2.)).mb(px(2.))
@@ -3339,6 +3361,7 @@ pub fn render_composer_card(
                             div()
                                 .relative()
                                 .w_full()
+                                .pr(px(30.))
                                 .flex_shrink_0()
                                 .text_size(px(theme.typo.ui_size))
                                 .line_height(px(geom.line_h))
@@ -3925,6 +3948,46 @@ pub fn render_composer_card(
                                             ),
                                     )
                                 })
+                        })
+                        // WO-189: Restrained fine-line Maximize2 expand button in top-right of the
+                        // compact composer card (mounted after editor/toolbar so IME sibling indices stay stable).
+                        .child({
+                            let expand_btn_id = match props.placement {
+                                ComposerPlacement::CenteredEmpty => "btn-composer-expand-empty",
+                                ComposerPlacement::BottomDock => "btn-composer-expand-dock",
+                            };
+                            div()
+                                .id(expand_btn_id)
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(8.))
+                                .size(px(26.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme.hover)
+                                        .border_color(theme.line_strong)
+                                        .text_color(theme.brand)
+                                })
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(COMPOSER_EXPAND_TOOLTIP).build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_expanded_composer(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::Maximize2.path())
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint),
+                                )
                         })
                 )
                 // Scheme A Band 5: Integrated Dock Footer Telemetry Strip (3 core meters + offload switch)

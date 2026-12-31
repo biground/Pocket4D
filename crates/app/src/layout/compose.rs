@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, Context, Focusable as _, ImageFormat, KeyDownEvent, Window,
+    ClipboardEntry, ClipboardItem, Context, Focusable as _, ImageFormat, KeyDownEvent,
+    PathPromptOptions, Window,
 };
 use gpui_component::input::{
     Backspace, Enter, Escape, IndentInline, InlineToken, InlineTokenClickEvent,
@@ -1556,9 +1557,328 @@ impl WorkbenchShell {
         let active_key = self.store.active_composer_draft_key();
         if self.confirmed_slash_commands.remove(&active_key).is_some() {
             self.close_empty_tray_menu_if_needed();
-            self.composer_textarea
+            self.active_composer_textarea()
                 .update(cx, |textarea, cx| textarea.focus(window, cx));
             cx.notify();
+        }
+    }
+
+    /// Returns the currently active composer textarea (`expanded_composer.textarea` while the
+    /// Typora-class expanded canvas is open, otherwise the compact `composer_textarea`) (`WO-189`).
+    pub(super) fn active_composer_textarea(
+        &self,
+    ) -> &gpui::Entity<gpui_component::input::TextareaState> {
+        if self.expanded_composer.open {
+            &self.expanded_composer.textarea
+        } else {
+            &self.composer_textarea
+        }
+    }
+
+    /// Losslessly mirrors full `InputContent` (text + inline `/skill` tokens) and selections
+    /// between `composer_textarea` and `expanded_composer.textarea` without interrupting IME
+    /// composition or triggering recursive `InputEvent::Change` callbacks (`WO-189`).
+    fn mirror_composer_textareas(
+        &mut self,
+        from_expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_composer.syncing {
+            return;
+        }
+        let (src, dst) = if from_expanded {
+            (&self.expanded_composer.textarea, &self.composer_textarea)
+        } else {
+            (&self.composer_textarea, &self.expanded_composer.textarea)
+        };
+        let (src_content, src_selections, dst_composing, needs_update) = {
+            let s = src.read(cx);
+            let d = dst.read(cx);
+            let s_content = s.content();
+            let d_content = d.content();
+            let s_tokens = extract_draft_inline_tokens(&s_content);
+            let d_tokens = extract_draft_inline_tokens(&d_content);
+            let changed = s_content.text().as_ref() != d_content.text().as_ref()
+                || s_tokens != d_tokens;
+            (s_content, s.selections(), d.is_composing(), changed)
+        };
+        if dst_composing {
+            return;
+        }
+        if !needs_update {
+            // Still synchronize caret/selection when opening or closing so cursor position matches.
+            if !src_selections.is_empty() {
+                self.expanded_composer.syncing = true;
+                dst.update(cx, |ta, cx| {
+                    ta.set_selections(src_selections, cx);
+                });
+                self.expanded_composer.syncing = false;
+            }
+            return;
+        }
+        if needs_update {
+            self.expanded_composer.syncing = true;
+            dst.update(cx, |ta, cx| {
+                ta.set_value(src_content, window, cx);
+                if !src_selections.is_empty() {
+                    ta.set_selections(src_selections, cx);
+                }
+            });
+            self.expanded_composer.syncing = false;
+        }
+    }
+
+    /// Handles edits inside the expanded Markdown canvas, mirroring back to the compact composer
+    /// and persisting to the shared `WorkbenchStore` draft key in real time (`WO-189`).
+    pub(super) fn on_expanded_composer_textarea_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_composer.syncing {
+            return;
+        }
+        let text = self.expanded_composer.textarea.read(cx).value().to_string();
+        self.on_composer_draft_changed(text, cx);
+        self.mirror_composer_textareas(true, window, cx);
+    }
+
+    /// Opens the desktop Typora-class expanded composer canvas with lossless draft/token/caret sync (`WO-189`).
+    pub fn open_expanded_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_any_input_composing(cx) {
+            return;
+        }
+        if self.expanded_composer.open {
+            self.expanded_composer.mode =
+                crate::composer::normalize_mode_on_expand_open(self.expanded_composer.mode);
+            self.expanded_composer
+                .textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.hovered_inline_skill = None;
+        self.cold_start_ignition.interrupt();
+        self.composer_menu = None;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.return_dual_choice = None;
+        self.rate_limit_backup_dropdown_open = false;
+        self.slash_menu_manual_open = false;
+        self.mention_menu_manual_open = false;
+        self.pinned_capsule.list_open = false;
+
+        self.mirror_composer_textareas(false, window, cx);
+        self.expanded_composer.mode =
+            crate::composer::normalize_mode_on_expand_open(self.expanded_composer.mode);
+        self.expanded_composer.open = true;
+        if self.store.active_remote_thread.is_none() && self.slash_skills_scanned_key.is_none() {
+            self.ensure_slash_sources_loaded(cx);
+        }
+        self.expanded_composer
+            .textarea
+            .update(cx, |ta, cx| ta.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Collapses the expanded composer canvas, losslessly restoring text, inline `/skill` tokens,
+    /// caret/selection, and focus back to the compact composer (`WO-189`).
+    pub fn close_expanded_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.expanded_composer.open || self.expanded_composer.textarea.read(cx).is_composing() {
+            return;
+        }
+        self.mirror_composer_textareas(true, window, cx);
+        let (text, tokens) = {
+            let content = self.expanded_composer.textarea.read(cx).content();
+            (
+                content.text().to_string(),
+                extract_draft_inline_tokens(&content),
+            )
+        };
+        let active_key = self.store.active_composer_draft_key();
+        if self.store.draft_for(active_key.as_deref()) != text
+            || self.store.draft_inline_tokens_for(active_key.as_deref()) != tokens.as_slice()
+        {
+            let payload = self
+                .store
+                .set_draft_content(active_key.as_deref(), text, tokens);
+            if self.core_handle.is_some() {
+                self.schedule_draft_save(payload, cx);
+            }
+        }
+        self.expanded_composer.open = false;
+        self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
+        self.hovered_inline_skill = None;
+        self.composer_menu = None;
+        self.slash_menu_manual_open = false;
+        self.mention_menu_manual_open = false;
+        self.composer_textarea
+            .update(cx, |ta, cx| ta.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Toggles the desktop expanded Markdown composer (`Ctrl+Shift+E` / `Cmd+Shift+E`, `WO-189`).
+    pub fn toggle_expanded_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.expanded_composer.open {
+            self.close_expanded_composer(window, cx);
+        } else {
+            self.open_expanded_composer(window, cx);
+        }
+    }
+
+    /// Switches between `Write`, `Split`, and `Preview` modes inside the expanded canvas (`WO-189`).
+    pub fn set_expanded_composer_mode(
+        &mut self,
+        mode: crate::composer::ExpandedEditorMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_composer.mode == mode {
+            if mode.shows_editor() {
+                self.expanded_composer
+                    .textarea
+                    .update(cx, |ta, cx| ta.focus(window, cx));
+            }
+            return;
+        }
+        self.expanded_composer.mode = mode;
+        self.hovered_inline_skill = None;
+        if mode == crate::composer::ExpandedEditorMode::Preview {
+            self.slash_menu_manual_open = false;
+            self.mention_menu_manual_open = false;
+        } else {
+            self.expanded_composer
+                .textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Applies a Markdown toolbar smart wrap / insert action inside the expanded editor while
+    /// preserving existing inline `/skill` jade-cyan tokens and syncing the shared draft (`WO-189`).
+    pub fn apply_expanded_markdown_format(
+        &mut self,
+        action: crate::composer::MarkdownFormatAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_composer.open || self.expanded_composer.textarea.read(cx).is_composing() {
+            return;
+        }
+        if self.expanded_composer.mode == crate::composer::ExpandedEditorMode::Preview {
+            self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
+        }
+        let (current_text, current_tokens, selection) = {
+            let snapshot = self.expanded_composer.textarea.read(cx);
+            let content = snapshot.content();
+            (
+                content.text().to_string(),
+                extract_draft_inline_tokens(&content),
+                snapshot.selected_range(),
+            )
+        };
+        let edited = crate::composer::apply_markdown_format(&current_text, selection, action);
+        let shifted_tokens = shift_inline_tokens_for_edit(
+            &current_tokens,
+            edited.edit_range,
+            edited.replacement_len,
+            &edited.text,
+        );
+        let next_content = build_input_content_from_draft(&edited.text, &shifted_tokens);
+        let next_selection = edited.selection.clone();
+
+        self.hovered_inline_skill = None;
+        self.expanded_composer.syncing = true;
+        self.expanded_composer.textarea.update(cx, |ta, cx| {
+            ta.set_value(next_content.clone(), window, cx);
+            ta.set_selected_range(next_selection.clone(), cx);
+            ta.focus(window, cx);
+        });
+        if !self.composer_textarea.read(cx).is_composing() {
+            self.composer_textarea.update(cx, |ta, cx| {
+                ta.set_value(next_content, window, cx);
+                ta.set_selected_range(next_selection, cx);
+            });
+        }
+        self.expanded_composer.syncing = false;
+
+        let active_key = self.store.active_composer_draft_key();
+        let payload = self.store.set_draft_content(
+            active_key.as_deref(),
+            edited.text,
+            shifted_tokens,
+        );
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens the OS file picker from the expanded toolbar's "添加图片" button and attaches picked
+    /// images directly into the active shared composer draft (`WO-189`).
+    pub fn open_expanded_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_remote_composer_target() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "远端会话暂不支持添加图片附件",
+                cx,
+            );
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要添加到草稿的图片或文件".into()),
+        });
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.drop_external_paths_into_composer(&paths, cx);
+            });
+        });
+        self.expanded_composer.image_picker_task = Some(task);
+    }
+
+    /// Submits the current draft from the expanded composer (`Ctrl+Enter` / primary Send button),
+    /// collapsing back to the conversation stream once submission succeeds (`WO-189`).
+    pub fn submit_from_expanded_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_any_input_composing(cx) {
+            return;
+        }
+        if self.expanded_composer.open {
+            self.mirror_composer_textareas(true, window, cx);
+        }
+        self.submit_composer(window, cx);
+    }
+
+    /// Auto-collapses the expanded writing canvas after a successful send/queue dispatch and
+    /// returns focus cleanly to the main conversation composer (`WO-189`).
+    fn collapse_expanded_after_submit(
+        &mut self,
+        clear_expanded_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_expanded_editor && !self.expanded_composer.textarea.read(cx).is_composing() {
+            self.expanded_composer.syncing = true;
+            self.expanded_composer
+                .textarea
+                .update(cx, |ta, cx| ta.set_value("", window, cx));
+            self.expanded_composer.syncing = false;
+        }
+        if self.expanded_composer.open {
+            self.expanded_composer.open = false;
+            self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
+            self.composer_textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
         }
     }
 
@@ -1579,7 +1899,7 @@ impl WorkbenchShell {
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
         self.hovered_inline_skill = None;
         let inline_tokens = {
-            let snapshot = self.composer_textarea.read(cx);
+            let snapshot = self.active_composer_textarea().read(cx);
             extract_draft_inline_tokens(&snapshot.content())
         };
         if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
@@ -1638,7 +1958,7 @@ impl WorkbenchShell {
             self.mention_menu_dismissed_text = None;
         }
         let (cursor, token_ranges) = {
-            let snapshot = self.composer_textarea.read(cx);
+            let snapshot = self.active_composer_textarea().read(cx);
             (
                 snapshot.cursor(),
                 snapshot
@@ -1846,7 +2166,7 @@ impl WorkbenchShell {
         clip: &ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
-        let is_composing = self.composer_textarea.read(cx).is_composing();
+        let is_composing = self.active_composer_textarea().read(cx).is_composing();
         let outcome = ingest_clipboard_item_into_store(
             clip,
             is_composing,
@@ -2052,7 +2372,7 @@ impl WorkbenchShell {
             return false;
         }
         // Protect active IME composition: never call `set_value` while user is composing.
-        if self.composer_textarea.read(cx).is_composing() {
+        if self.active_composer_textarea().read(cx).is_composing() {
             return false;
         }
         if let Some(notice) = excerpt.unavailable_reason {
@@ -2064,7 +2384,7 @@ impl WorkbenchShell {
             &excerpt.excerpt,
             excerpt.truncated,
         );
-        let current_content = self.composer_textarea.read(cx).content();
+        let current_content = self.active_composer_textarea().read(cx).content();
         let current_text = current_content.text().to_string();
         let current_tokens = extract_draft_inline_tokens(&current_content);
         let merged = append_excerpt_to_draft_text(&current_text, &block);
@@ -2078,10 +2398,13 @@ impl WorkbenchShell {
         }
         let next_content = build_input_content_from_draft(&merged, &current_tokens);
         self.hovered_inline_skill = None;
-        self.composer_textarea.update(cx, |textarea, cx| {
+        self.active_composer_textarea().update(cx, |textarea, cx| {
             textarea.set_value(next_content, window, cx);
             textarea.set_selected_range(merged.len()..merged.len(), cx);
         });
+        if self.expanded_composer.open {
+            self.mirror_composer_textareas(true, window, cx);
+        }
         true
     }
 
@@ -2743,10 +3066,13 @@ impl WorkbenchShell {
         };
         match crate::composer::resolve_paste_guard_action(&pending, action) {
             Ok(Some(text_to_insert)) => {
-                let current = self.composer_textarea.read(cx).value().to_string();
+                let current = self.active_composer_textarea().read(cx).value().to_string();
                 let combined = format!("{current}{text_to_insert}");
-                self.composer_textarea
+                self.active_composer_textarea()
                     .update(cx, |ta, cx| ta.set_value(combined, window, cx));
+                if self.expanded_composer.open {
+                    self.mirror_composer_textareas(true, window, cx);
+                }
             }
             Ok(None) => {
                 if action == crate::composer::ComposerPasteGuardAction::OpenCredentialGuide {
@@ -3644,6 +3970,7 @@ impl WorkbenchShell {
             self.prune_unused_draft_thumbnails(cx);
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            self.collapse_expanded_after_submit(true, window, cx);
             self.sync_composer_placeholder(window, cx);
             cx.notify();
             return;
@@ -3695,6 +4022,7 @@ impl WorkbenchShell {
                             cx.reduce_motion(),
                         );
                         self.arm_submit_guard_timeout(guard_id, window, cx);
+                        self.collapse_expanded_after_submit(false, window, cx);
                     }
                     Err(err) => {
                         self.submit_guard.cancel_active();
@@ -3746,6 +4074,7 @@ impl WorkbenchShell {
                             cx.reduce_motion(),
                         );
                         self.arm_submit_guard_timeout(guard_id, window, cx);
+                        self.collapse_expanded_after_submit(false, window, cx);
                     }
                     Err(err) => {
                         self.submit_guard.cancel_active();
@@ -3849,6 +4178,7 @@ impl WorkbenchShell {
                 self.layout.set_sidebar_nav(self.store.nav_tab);
                 self.composer_textarea
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                self.collapse_expanded_after_submit(true, window, cx);
 
                 let origin_scope = contextual_error_scope_for(None, &workspace_id);
                 let stage_result = match harness {
@@ -4058,6 +4388,7 @@ impl WorkbenchShell {
                         cx.reduce_motion(),
                     );
                     self.arm_submit_guard_timeout(guard_id, window, cx);
+                    self.collapse_expanded_after_submit(false, window, cx);
                 }
                 Err(err) => {
                     self.submit_guard.cancel_active();
@@ -4127,6 +4458,7 @@ impl WorkbenchShell {
             self.layout.set_sidebar_nav(self.store.nav_tab);
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            self.collapse_expanded_after_submit(true, window, cx);
             self.sync_composer_placeholder(window, cx);
             cx.notify();
         }
@@ -4963,6 +5295,9 @@ impl WorkbenchShell {
             if has_inline_tokens && self.store.active_remote_thread.is_none() {
                 self.ensure_slash_sources_loaded(cx);
             }
+            if self.expanded_composer.open {
+                self.mirror_composer_textareas(false, window, cx);
+            }
         }
     }
 
@@ -4991,10 +5326,14 @@ impl WorkbenchShell {
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return SlashMenuOverlayState::default();
         }
-        let snapshot = self.composer_textarea.read(cx);
+        let snapshot = self.active_composer_textarea().read(cx);
         let text = snapshot.value().to_string();
         let cursor = snapshot.cursor();
         let trigger = detect_slash_trigger(&text, cursor).filter(|tr| {
@@ -5061,7 +5400,7 @@ impl WorkbenchShell {
 
     pub(super) fn dismiss_slash_menu(&mut self, cx: &mut Context<Self>) {
         self.slash_menu_manual_open = false;
-        let text = self.composer_textarea.read(cx).value().to_string();
+        let text = self.active_composer_textarea().read(cx).value().to_string();
         self.slash_menu_dismissed_text = Some(text);
         cx.notify();
     }
@@ -5083,7 +5422,12 @@ impl WorkbenchShell {
             self.slash_skills_scanned_key = None;
             self.slash_agy_cache_loaded_ws = None;
             self.ensure_slash_sources_loaded(cx);
-            self.composer_textarea
+            if self.expanded_composer.open
+                && self.expanded_composer.mode == crate::composer::ExpandedEditorMode::Preview
+            {
+                self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
+            }
+            self.active_composer_textarea()
                 .update(cx, |ta, cx| ta.focus(window, cx));
         }
         cx.notify();
@@ -5229,10 +5573,14 @@ impl WorkbenchShell {
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return MentionMenuOverlayState::default();
         }
-        let snapshot = self.composer_textarea.read(cx);
+        let snapshot = self.active_composer_textarea().read(cx);
         let text = snapshot.value().to_string();
         let cursor = snapshot.cursor();
         let trigger = detect_mention_trigger(&text, cursor);
@@ -5297,7 +5645,7 @@ impl WorkbenchShell {
 
     pub(super) fn dismiss_mention_menu(&mut self, cx: &mut Context<Self>) {
         self.mention_menu_manual_open = false;
-        let text = self.composer_textarea.read(cx).value().to_string();
+        let text = self.active_composer_textarea().read(cx).value().to_string();
         self.mention_menu_dismissed_text = Some(text);
         cx.notify();
     }
@@ -5315,7 +5663,7 @@ impl WorkbenchShell {
             self.mention_menu_manual_open = true;
             self.mention_menu_selected_index = 0;
             self.ensure_mention_sources_loaded(cx);
-            self.composer_textarea
+            self.active_composer_textarea()
                 .update(cx, |ta, cx| ta.focus(window, cx));
         }
         cx.notify();
@@ -5328,7 +5676,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         // Strict Microsoft Pinyin IME guard: NEVER mutate textarea while composing!
-        if self.composer_textarea.read(cx).is_composing() {
+        if self.active_composer_textarea().read(cx).is_composing() {
             return;
         }
         let overlay = self.compute_mention_overlay_state(cx);
@@ -5337,7 +5685,7 @@ impl WorkbenchShell {
             return;
         };
 
-        let snapshot = self.composer_textarea.read(cx);
+        let snapshot = self.active_composer_textarea().read(cx);
         let current_content = snapshot.content();
         let current_text = current_content.text().to_string();
         let current_tokens = extract_draft_inline_tokens(&current_content);
@@ -5436,13 +5784,16 @@ impl WorkbenchShell {
         if new_text != current_text || next_tokens != current_tokens {
             let next_content = build_input_content_from_draft(&new_text, &next_tokens);
             let next_len = new_text.len();
-            self.composer_textarea.update(cx, |textarea, cx| {
+            self.active_composer_textarea().update(cx, |textarea, cx| {
                 textarea.set_value(next_content, window, cx);
                 textarea.set_selected_range(next_len..next_len, cx);
                 textarea.focus(window, cx);
             });
+            if self.expanded_composer.open {
+                self.mirror_composer_textareas(true, window, cx);
+            }
         } else {
-            self.composer_textarea
+            self.active_composer_textarea()
                 .update(cx, |textarea, cx| textarea.focus(window, cx));
         }
         cx.notify();
@@ -5456,10 +5807,14 @@ impl WorkbenchShell {
         if self.slash_template_modal_open
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return false;
         }
-        let textarea_read = self.composer_textarea.read(cx);
+        let textarea_read = self.active_composer_textarea().read(cx);
         textarea_read.focus_handle(cx).is_focused(window) && !textarea_read.is_composing()
     }
 
@@ -5775,7 +6130,7 @@ impl WorkbenchShell {
             return;
         }
         if self.composer_menu.take().is_some() {
-            self.composer_textarea
+            self.active_composer_textarea()
                 .update(cx, |ta, cx| ta.focus(window, cx));
             cx.stop_propagation();
             cx.notify();
@@ -5806,6 +6161,17 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        if self.expanded_composer.open {
+            self.close_expanded_composer(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.pinned_capsule.list_open {
+            self.pinned_capsule.list_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.handle_find_and_prompt_nav_escape(window, cx) {
             cx.stop_propagation();
             return;
@@ -5831,7 +6197,7 @@ impl WorkbenchShell {
         if !self.can_intercept_composer_autocomplete(window, cx) {
             return;
         }
-        let snapshot = self.composer_textarea.read(cx);
+        let snapshot = self.active_composer_textarea().read(cx);
         if should_clear_confirmed_slash_on_backspace(
             snapshot.cursor(),
             snapshot.selected_range().is_empty(),
@@ -5913,7 +6279,72 @@ impl WorkbenchShell {
             import_sessions_open: self.import_sessions.open,
             editing_user_message: self.editing_user_message.is_some(),
             diff_editor_open,
+            expanded_composer_open: self.expanded_composer.open,
         };
+        // WO-189: Markdown formatting shortcuts (`Ctrl+B` / `Ctrl+I` / `Ctrl+K`) and pure-preview
+        // `Ctrl+Enter` submission while the expanded writing canvas is active.
+        if self.expanded_composer.open
+            && !self.palette.open
+            && !self.slash_template_modal_open
+            && self.scheduled_task_modal.is_none()
+            && !self.peer_manager_open
+            && self.pending_slash_template_delete_confirm.is_none()
+            && (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+        {
+            let k = event.keystroke.key.as_str();
+            if k.eq_ignore_ascii_case("b") {
+                self.apply_expanded_markdown_format(
+                    crate::composer::MarkdownFormatAction::Bold,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if k.eq_ignore_ascii_case("i") {
+                self.apply_expanded_markdown_format(
+                    crate::composer::MarkdownFormatAction::Italic,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if k.eq_ignore_ascii_case("k") {
+                self.apply_expanded_markdown_format(
+                    crate::composer::MarkdownFormatAction::Link,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if k.eq_ignore_ascii_case("enter") {
+                let expanded_focused = self
+                    .expanded_composer
+                    .textarea
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let autocomplete_open = !crate::composer::should_suppress_composer_autocomplete(
+                    self.expanded_composer.open,
+                    self.expanded_composer.mode,
+                ) && (self.is_mention_menu_open(cx) || self.is_slash_menu_open(cx));
+                if crate::composer::should_capture_expanded_ctrl_enter(
+                    self.expanded_composer.open,
+                    self.expanded_composer.mode,
+                    expanded_focused,
+                    self.composer_menu.is_some(),
+                    autocomplete_open,
+                ) {
+                    self.submit_from_expanded_composer(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
         // WO-026: Keyboard navigation for open ChildDropdown (`↑ / ↓ / Enter / Esc`).
         if matches!(
             self.session_tab_menu,
@@ -6068,6 +6499,9 @@ impl WorkbenchShell {
                     }
                     GlobalShellShortcut::OpenLocalWorkspace => {
                         self.prompt_open_local_workspace(window, cx);
+                    }
+                    GlobalShellShortcut::ToggleExpandedComposer => {
+                        self.toggle_expanded_composer(window, cx);
                     }
                 }
                 return;
@@ -6390,7 +6824,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composer_textarea
+        self.active_composer_textarea()
             .update(cx, |textarea, cx| textarea.focus(window, cx));
         cx.notify();
     }
@@ -6445,7 +6879,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         // Strict IME guard: never mutate textarea value while an IME marked range is active.
-        if self.composer_textarea.read(cx).is_composing() {
+        if self.active_composer_textarea().read(cx).is_composing() {
             return;
         }
         let overlay = self.compute_slash_overlay_state(cx);
@@ -6455,7 +6889,7 @@ impl WorkbenchShell {
         };
 
         let (current_text, current_tokens, cursor, selected_range, trigger) = {
-            let snapshot = self.composer_textarea.read(cx);
+            let snapshot = self.active_composer_textarea().read(cx);
             let content = snapshot.content();
             let text = content.text().to_string();
             let tokens = extract_draft_inline_tokens(&content);
@@ -6480,7 +6914,7 @@ impl WorkbenchShell {
                 format!("/{}", skill.name),
             );
             let mut replaced = false;
-            self.composer_textarea.update(cx, |ta, cx| {
+            self.active_composer_textarea().update(cx, |ta, cx| {
                 if ta
                     .replace_range_with_token(replace_range, token, window, cx)
                     .is_ok()
@@ -6506,7 +6940,10 @@ impl WorkbenchShell {
             self.hovered_inline_skill = None;
 
             if replaced {
-                let next_content = self.composer_textarea.read(cx).content();
+                if self.expanded_composer.open {
+                    self.mirror_composer_textareas(true, window, cx);
+                }
+                let next_content = self.active_composer_textarea().read(cx).content();
                 let next_text = next_content.text().to_string();
                 let next_tokens = extract_draft_inline_tokens(&next_content);
                 let active_key = self.store.active_composer_draft_key();
@@ -6634,13 +7071,16 @@ impl WorkbenchShell {
         if new_text != current_text || next_tokens != current_tokens {
             let next_content = build_input_content_from_draft(&new_text, &next_tokens);
             let next_len = new_text.len();
-            self.composer_textarea.update(cx, |textarea, cx| {
+            self.active_composer_textarea().update(cx, |textarea, cx| {
                 textarea.set_value(next_content, window, cx);
                 textarea.set_selected_range(next_len..next_len, cx);
                 textarea.focus(window, cx);
             });
+            if self.expanded_composer.open {
+                self.mirror_composer_textareas(true, window, cx);
+            }
         } else {
-            self.composer_textarea
+            self.active_composer_textarea()
                 .update(cx, |textarea, cx| textarea.focus(window, cx));
         }
         cx.notify();

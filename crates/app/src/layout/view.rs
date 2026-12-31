@@ -222,6 +222,7 @@ pub struct ShellShortcutGuard {
     pub import_sessions_open: bool,
     pub editing_user_message: bool,
     pub diff_editor_open: bool,
+    pub expanded_composer_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +233,7 @@ pub enum GlobalShellShortcut {
     NewThread,
     OpenNewThreadMenu,
     OpenLocalWorkspace,
+    ToggleExpandedComposer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +269,8 @@ pub fn decide_global_shell_shortcut(
         Some(GlobalShellShortcut::OpenNewThreadMenu)
     } else if !mods.shift && key.eq_ignore_ascii_case("o") {
         Some(GlobalShellShortcut::OpenLocalWorkspace)
+    } else if mods.shift && key.eq_ignore_ascii_case("e") {
+        Some(GlobalShellShortcut::ToggleExpandedComposer)
     } else {
         None
     };
@@ -287,6 +291,12 @@ pub fn decide_global_shell_shortcut(
         || guard.diff_editor_open;
 
     if modal_or_overlay_blocked {
+        return GlobalShortcutDecision::Blocked;
+    }
+
+    if guard.expanded_composer_open
+        && !matches!(shortcut, GlobalShellShortcut::ToggleExpandedComposer)
+    {
         return GlobalShortcutDecision::Blocked;
     }
 
@@ -324,6 +334,8 @@ pub enum MainWindowEscAction {
     CloseSlashTemplateModal,
     ClosePeerManagerModal,
     DismissAnnotationPopover,
+    CloseExpandedComposer,
+    ClosePinnedCapsuleList,
     CloseFindBar,
     CloseResponsiveDrawer,
     DismissToast,
@@ -376,6 +388,7 @@ pub fn decide_main_window_esc_action(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn decide_main_window_esc_action_with_find(
     is_composing: bool,
@@ -393,6 +406,103 @@ pub fn decide_main_window_esc_action_with_find(
     slash_template_modal_open: bool,
     peer_manager_open: bool,
     annotation_popover_open: bool,
+    find_bar_open: bool,
+    drawer_open: bool,
+    toast_visible: bool,
+    has_clearable_selection: bool,
+) -> MainWindowEscAction {
+    decide_main_window_esc_action_full(
+        is_composing,
+        palette_open,
+        mention_menu_open,
+        slash_menu_open,
+        header_more_menu_open,
+        workspace_quick_menu_open,
+        new_thread_menu_open,
+        add_workspace_menu_open,
+        workspace_context_menu_open,
+        thread_context_menu_open,
+        composer_menu_open,
+        dangerous_confirm_open,
+        slash_template_modal_open,
+        peer_manager_open,
+        annotation_popover_open,
+        false,
+        find_bar_open,
+        drawer_open,
+        toast_visible,
+        has_clearable_selection,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_main_window_esc_action_full(
+    is_composing: bool,
+    palette_open: bool,
+    mention_menu_open: bool,
+    slash_menu_open: bool,
+    header_more_menu_open: bool,
+    workspace_quick_menu_open: bool,
+    new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
+    workspace_context_menu_open: bool,
+    thread_context_menu_open: bool,
+    composer_menu_open: bool,
+    dangerous_confirm_open: bool,
+    slash_template_modal_open: bool,
+    peer_manager_open: bool,
+    annotation_popover_open: bool,
+    expanded_composer_open: bool,
+    find_bar_open: bool,
+    drawer_open: bool,
+    toast_visible: bool,
+    has_clearable_selection: bool,
+) -> MainWindowEscAction {
+    decide_main_window_esc_action_with_overlays(
+        is_composing,
+        palette_open,
+        mention_menu_open,
+        slash_menu_open,
+        header_more_menu_open,
+        workspace_quick_menu_open,
+        new_thread_menu_open,
+        add_workspace_menu_open,
+        workspace_context_menu_open,
+        thread_context_menu_open,
+        composer_menu_open,
+        dangerous_confirm_open,
+        slash_template_modal_open,
+        peer_manager_open,
+        annotation_popover_open,
+        expanded_composer_open,
+        false,
+        find_bar_open,
+        drawer_open,
+        toast_visible,
+        has_clearable_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_main_window_esc_action_with_overlays(
+    is_composing: bool,
+    palette_open: bool,
+    mention_menu_open: bool,
+    slash_menu_open: bool,
+    header_more_menu_open: bool,
+    workspace_quick_menu_open: bool,
+    new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
+    workspace_context_menu_open: bool,
+    thread_context_menu_open: bool,
+    composer_menu_open: bool,
+    dangerous_confirm_open: bool,
+    slash_template_modal_open: bool,
+    peer_manager_open: bool,
+    annotation_popover_open: bool,
+    expanded_composer_open: bool,
+    pinned_capsule_list_open: bool,
     find_bar_open: bool,
     drawer_open: bool,
     toast_visible: bool,
@@ -442,6 +552,12 @@ pub fn decide_main_window_esc_action_with_find(
     }
     if annotation_popover_open {
         return MainWindowEscAction::DismissAnnotationPopover;
+    }
+    if expanded_composer_open {
+        return MainWindowEscAction::CloseExpandedComposer;
+    }
+    if pinned_capsule_list_open {
+        return MainWindowEscAction::ClosePinnedCapsuleList;
     }
     if find_bar_open {
         return MainWindowEscAction::CloseFindBar;
@@ -706,6 +822,7 @@ impl WorkbenchShell {
             || self.pending_slash_template_delete_confirm.is_some()
             || self.scratchpad.send_conflict.is_some()
             || self.annotation_popover.is_some()
+            || self.expanded_composer.open
             || self.is_lightbox_open(cx)
     }
 
@@ -1157,6 +1274,12 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .expanded_composer
+                .textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .annotation_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1327,6 +1450,7 @@ impl WorkbenchShell {
             && self.thread_context_menu.is_none()
             && self.workspace_quick_menu.is_none()
             && !self.header_more_menu_open
+            && !self.expanded_composer.open
             && TextSelection::has_selection(window, cx)
         {
             let key = event.keystroke.key.as_str();
@@ -1483,12 +1607,6 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if self.pinned_capsule.list_open && !self.is_any_input_composing(cx) {
-                self.pinned_capsule.list_open = false;
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -1501,7 +1619,7 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
-            let esc_action = decide_main_window_esc_action_with_find(
+            let esc_action = decide_main_window_esc_action_with_overlays(
                 self.is_any_input_composing(cx),
                 self.palette.open,
                 self.is_mention_menu_open(cx),
@@ -1517,6 +1635,8 @@ impl WorkbenchShell {
                 self.slash_template_modal_open,
                 self.peer_manager_open,
                 self.annotation_popover.is_some(),
+                self.expanded_composer.open,
+                self.pinned_capsule.list_open,
                 self.find_bar.open,
                 drawer_open,
                 self.toast.is_visible(),
@@ -1600,6 +1720,15 @@ impl WorkbenchShell {
                 }
                 MainWindowEscAction::DismissAnnotationPopover => {
                     self.annotation_popover = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::CloseExpandedComposer => {
+                    self.close_expanded_composer(window, cx);
+                    cx.stop_propagation();
+                }
+                MainWindowEscAction::ClosePinnedCapsuleList => {
+                    self.pinned_capsule.list_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3725,6 +3854,9 @@ impl Render for WorkbenchShell {
         cx.set_global(crate::composer::ComposerPasteGuardGlobal {
             pending: self.pending_paste_guard.clone(),
         });
+        cx.set_global(crate::composer::ExpandedComposerOpenGlobal(
+            self.expanded_composer.open,
+        ));
         cx.set_global(crate::composer::ComposerCodexRateLimitsState {
             snapshot: self.codex_rate_limits.clone(),
         });
@@ -3768,6 +3900,7 @@ impl Render for WorkbenchShell {
             || self.runtime_monitor_open
             || self.rename_thread_modal.is_some()
             || self.archive_thread_confirm.is_some()
+            || self.expanded_composer.open
         {
             self.peer_modal_selection_scope
         } else {
@@ -3920,7 +4053,8 @@ impl Render for WorkbenchShell {
             && self.archive_thread_confirm.is_none()
             && self.thread_context_menu.is_none()
             && self.workspace_quick_menu.is_none()
-            && !self.header_more_menu_open;
+            && !self.header_more_menu_open
+            && !self.expanded_composer.open;
         let mut need_lazy_skill_scan = false;
         // O(1) steady-state cache check for in-thread Ctrl+F highlights (`WO-184`).
         self.find_bar.ensure_synced(&self.store, None);
@@ -4031,7 +4165,7 @@ impl Render for WorkbenchShell {
             .store
             .draft_files_for(active_draft_key_for_send.as_deref())
             .is_empty();
-        let composer_snapshot = self.composer_textarea.read(cx);
+        let composer_snapshot = self.active_composer_textarea().read(cx);
         let has_confirmed_slash = self.active_confirmed_slash_command().is_some();
         let can_send = !composer_snapshot.value().trim().is_empty()
             || has_draft_annotations
@@ -4041,6 +4175,25 @@ impl Render for WorkbenchShell {
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
+        if self.expanded_composer.open && self.expanded_composer.mode.shows_preview() {
+            let expanded_text = self.expanded_composer.textarea.read(cx).value().to_string();
+            let expanded_tokens = self
+                .store
+                .draft_inline_tokens_for(active_draft_key_for_send.as_deref())
+                .to_vec();
+            let known_skills: std::collections::BTreeSet<String> = self
+                .slash_discovered_skills
+                .iter()
+                .map(|s| s.name.to_ascii_lowercase())
+                .collect();
+            self.expanded_composer.sync_preview(
+                &expanded_text,
+                &expanded_tokens,
+                &known_skills,
+                &theme,
+                cx,
+            );
+        }
         let active_has_newer_history = self
             .store
             .active_display_thread()
@@ -4208,6 +4361,8 @@ impl Render for WorkbenchShell {
         let sidebar_scroll = &self.sidebar_scroll;
         let focus_rings = &self.focus_rings;
         let workspace_path_input = &self.workspace_path_input;
+        let expanded_composer_open = self.expanded_composer.open;
+        let expanded_composer_state = &self.expanded_composer;
         let composer_textarea = &self.composer_textarea;
         let annotation_input = &self.annotation_input;
         let annotation_popover = self.annotation_popover.as_ref();
@@ -4521,7 +4676,11 @@ impl Render for WorkbenchShell {
                     draft_image_thumbnails,
                     is_submitting,
                     is_composing,
-                    open_composer_menu,
+                    open_composer_menu: if expanded_composer_open {
+                        None
+                    } else {
+                        open_composer_menu
+                    },
                     workspace_quick_menu,
                     header_more_menu_open,
                     list_state,
@@ -4938,19 +5097,6 @@ impl Render for WorkbenchShell {
                     cx,
                 ))
             })
-            // Floating inline Skill inspector card (non-focus-stealing, unclipped by composer, `WO-173`)
-            .when_some(inline_skill_hover_card, |root, hovered| {
-                let resolved = self
-                    .slash_discovered_skills
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
-                let ws_root = store
-                    .active_thread_workspace()
-                    .map(|w| w.path.as_str());
-                root.child(crate::composer::slash::render_inline_skill_hover_card(
-                    &theme, &hovered, resolved, ws_root, vw, vh,
-                ))
-            })
             // Floating 3-action Selection Action Pill near active finalized-message selection (`WO-120A`)
             .when_some(floating_annotation_selection, |root, sel| {
                 root.child(render_selection_action_pill(&theme, &sel, vw, vh, cx))
@@ -4965,6 +5111,57 @@ impl Render for WorkbenchShell {
                     vw,
                     vh,
                     cx,
+                ))
+            })
+            // Root-level desktop Typora-class immersive expanded Markdown composer (`WO-189`)
+            .when(expanded_composer_open, |root| {
+                let draft_key = store.active_composer_draft_key();
+                let active_harness = store.active_harness();
+                let selected_model = store.active_selected_model();
+                let available_models = store.models_for_harness(active_harness);
+                let available_thinking_levels = store.available_thinking_levels_for_model(
+                    active_harness,
+                    selected_model.as_ref().map(|m| m.id.as_str()),
+                );
+                root.child(crate::composer::render_expanded_composer_overlay(
+                    &theme,
+                    crate::composer::ExpandedComposerRenderProps {
+                        state: expanded_composer_state,
+                        viewport_width: vw,
+                        viewport_height: vh,
+                        active_harness,
+                        selected_model: selected_model.as_ref(),
+                        available_models: &available_models,
+                        thinking_level: store.active_thinking_level(),
+                        available_thinking_levels: &available_thinking_levels,
+                        is_remote: store.is_remote_composer_target(),
+                        is_composing,
+                        is_submitting,
+                        can_send,
+                        open_menu: open_composer_menu,
+                        images: store.draft_images_for(draft_key.as_deref()),
+                        image_thumbnails: draft_image_thumbnails,
+                        files: store.draft_files_for(draft_key.as_deref()),
+                        references: store.draft_references_for(draft_key.as_deref()),
+                        annotations: store.draft_annotations_for(draft_key.as_deref()),
+                        inline_tokens: store.draft_inline_tokens_for(draft_key.as_deref()),
+                        shell: weak_shell.clone(),
+                    },
+                    window,
+                    cx,
+                ))
+            })
+            // Floating inline Skill inspector card (non-focus-stealing, unclipped by composer, `WO-173`)
+            .when_some(inline_skill_hover_card, |root, hovered| {
+                let resolved = self
+                    .slash_discovered_skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
+                let ws_root = store
+                    .active_thread_workspace()
+                    .map(|w| w.path.as_str());
+                root.child(crate::composer::slash::render_inline_skill_hover_card(
+                    &theme, &hovered, resolved, ws_root, vw, vh,
                 ))
             })
             // Root-level Codex-minimal adaptive scheduled-task create/edit modal (`WO-224`)
