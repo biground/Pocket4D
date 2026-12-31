@@ -2864,34 +2864,71 @@ impl CoreWorker {
         } else {
             None
         };
-        let (item_id, text, pending) = if let Some(turn) = self.active_agy_turns.get_mut(local_tid)
-        {
-            if !text.is_empty() {
-                let now_inst = Instant::now();
-                if turn.first_output_at.is_none() {
-                    turn.first_output_at = Some(now_inst);
+        let (item_id, native_message_id, first_visible, text, pending) =
+            if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
+                if !text.is_empty() {
+                    let now_inst = Instant::now();
+                    if turn.first_output_at.is_none() {
+                        turn.first_output_at = Some(now_inst);
+                    }
+                    turn.stream_meter.on_text_delta(now_inst);
                 }
-                turn.stream_meter.on_text_delta(now_inst);
-            }
-            let id = match turn.active_text_item_id {
-                Some(ref id) => id.clone(),
-                None => {
-                    let new_id = fallback_id.expect("allocated msg id");
-                    turn.active_text_item_id = Some(new_id.clone());
-                    new_id
+                let id = match turn.active_text_item_id {
+                    Some(ref id) => id.clone(),
+                    None => {
+                        let new_id = fallback_id.expect("allocated msg id");
+                        turn.active_text_item_id = Some(new_id.clone());
+                        new_id
+                    }
+                };
+                if let Some(msg_id) = message_id {
+                    turn.active_text_message_id = Some(msg_id);
                 }
+                let first_visible = turn
+                    .prediction
+                    .messages
+                    .get(&id)
+                    .is_none_or(|msg| msg.visible.trim_start().is_empty());
+                let (delta, pending) = turn.prediction.push(&id, &text);
+                (
+                    id,
+                    turn.active_text_message_id.clone(),
+                    first_visible,
+                    delta,
+                    pending,
+                )
+            } else {
+                return;
             };
-            if let Some(msg_id) = message_id {
-                turn.active_text_message_id = Some(msg_id);
-            }
-            let (delta, pending) = turn.prediction.push(&id, &text);
-            (id, delta, pending)
-        } else {
-            return;
-        };
         self.set_prediction_tail(local_tid, pending);
         if text.is_empty() {
             return;
+        }
+        // Peer appends deltas only to an existing item. Allocate its real sequence
+        // on the first visible body, never for an empty start or a hidden frame.
+        if first_visible {
+            let row = TranscriptItem::assistant(item_id.clone(), text.clone(), "刚刚", true);
+            if let Ok((mut item, blob)) = self.db.upsert_transcript_item(local_tid, &row, now) {
+                if let Some(msg_id) = native_message_id.as_deref() {
+                    let _ = self.db.set_transcript_item_native_message_id(
+                        local_tid,
+                        item.item.id(),
+                        msg_id,
+                    );
+                }
+                if let Some(meta) = blob {
+                    self.emit(CoreEvent::PayloadBlobStored { meta });
+                }
+                // SQLite already has the body. Stream subscribers get it once below.
+                if let TranscriptItem::AssistantMessage { content, .. } = &mut item.item {
+                    content.clear();
+                }
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_owned(),
+                    item,
+                });
+            }
+            self.update_agy_running_action_summary(local_tid, "正在生成回复…".to_string(), now);
         }
         self.emit(CoreEvent::StreamTextDelta {
             thread_id: local_tid.to_owned(),
@@ -3041,7 +3078,7 @@ impl CoreWorker {
                     } else {
                         None
                     };
-                    let (item_id, latest_summary, text) =
+                    let (item_id, first_visible, latest_summary, text) =
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                             if !text.is_empty() {
                                 let now_inst = Instant::now();
@@ -3058,6 +3095,7 @@ impl CoreWorker {
                                     new_id
                                 }
                             };
+                            let first_visible = turn.in_flight_thought.visible.trim_start().is_empty();
                             let text = turn.in_flight_thought.push(&text);
                             if text.is_empty() {
                                 return;
@@ -3069,10 +3107,45 @@ impl CoreWorker {
                                 .rev()
                                 .find(|l| !l.trim().is_empty())
                                 .map(|l| format!("思考：{}", l.trim()));
-                            (id, summary, text)
+                            (id, first_visible, summary, text)
                         } else {
                             return;
                         };
+                    if first_visible {
+                        let card_summary = latest_summary
+                            .clone()
+                            .unwrap_or_else(|| "正在思考…".to_string());
+                        let row = TranscriptItem::tool_call(ToolCallRecord {
+                            id: item_id.clone(),
+                            category: ToolCategory::Agent,
+                            tool_name: "reasoning".to_string(),
+                            summary: card_summary,
+                            status: ToolStatus::Running,
+                            line_count: None,
+                            duration_ms: None,
+                            payload: ToolPayload::Text {
+                                detail: text.clone(),
+                            },
+                            expanded: false,
+                        });
+                        if let Ok((mut item, blob)) =
+                            self.db.upsert_transcript_item(&local_tid, &row, now)
+                        {
+                            if let Some(meta) = blob {
+                                self.emit(CoreEvent::PayloadBlobStored { meta });
+                            }
+                            // SQLite already has the initial thought body. Stream subscribers get it once below.
+                            if let TranscriptItem::ToolCall(rec) = &mut item.item
+                                && let ToolPayload::Text { detail } = &mut rec.payload
+                            {
+                                detail.clear();
+                            }
+                            self.emit(CoreEvent::TranscriptItemUpserted {
+                                thread_id: local_tid.clone(),
+                                item,
+                            });
+                        }
+                    }
                     if let Some(summary) = latest_summary {
                         self.update_agy_running_action_summary(&local_tid, summary, now);
                     }

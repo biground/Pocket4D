@@ -711,6 +711,15 @@ impl Drop for ActiveRemoteStreamHandle {
     }
 }
 
+/// Computes the safe overlap `after_seq` cursor for `ThreadViewLagged` and reconnect resyncs
+/// (`WO-202`), subtracting 1 (clamped at 0) so an in-place-updated streaming item at the latest
+/// known `item_seq` is always re-fetched.
+pub(crate) fn compute_resync_after_seq(last_seen_seq: Option<i64>) -> Option<i64> {
+    last_seen_seq.map(|seq| seq.saturating_sub(1).max(0))
+}
+
+const MAX_LAGGED_RESYNC_PAGES: usize = 16;
+
 /// Spawns the live remote thread view streaming task for `(target.host_id, thread_id)`:
 /// - Connects via direct-first / automatic Relay fallback (`connect_peer_with_fallback`);
 /// - Subscribes via `subscribe_thread_view`;
@@ -837,7 +846,11 @@ where
             }
         }
 
-        if let Some(latest) = sub_resp.snapshot.latest_seq {
+        if let Some(latest) = sub_resp
+            .snapshot
+            .latest_seq
+            .or_else(|| sub_resp.snapshot.items.last().map(|i| i.item_seq))
+        {
             record_seq(latest);
         }
         let mut current_sub_id = sub_resp.subscription_id;
@@ -848,6 +861,7 @@ where
         });
 
         loop {
+            let mut needs_reconnect = false;
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -891,109 +905,152 @@ where
                             if subscription_id != current_sub_id {
                                 continue;
                             }
-                            let after_seq = read_after_seq();
-                            match client
-                                .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
-                                    shared_workspace_id: shared_workspace_id.clone(),
-                                    thread_id: thread_id.clone(),
-                                    after_seq,
-                                    before_seq: None,
-                                    limit: Some(REMOTE_RESYNC_SNAPSHOT_LIMIT),
-                                    ack_subscription_id: Some(current_sub_id),
-                                })
-                                .await
-                            {
-                                Ok(page) => {
-                                    if let Some(latest) = page.latest_seq {
-                                        record_seq(latest);
-                                    }
-                                    emit_signal(RemoteViewStreamSignal::Resynced {
-                                        generation,
-                                        host_id: host_id.clone(),
+                            let mut cursor_after_seq = compute_resync_after_seq(read_after_seq());
+                            let mut merged_page: Option<crate::model::TranscriptPage> = None;
+                            let mut caught_up = false;
+                            for _ in 0..MAX_LAGGED_RESYNC_PAGES {
+                                match client
+                                    .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                                        shared_workspace_id: shared_workspace_id.clone(),
                                         thread_id: thread_id.clone(),
-                                        transport: None,
-                                        new_subscription_id: None,
-                                        thread: None,
-                                        pending_interactions: None,
-                                        snapshot: page,
-                                        reason: RemoteResyncReason::Lagged { missed_from_seq },
-                                    });
+                                        after_seq: cursor_after_seq,
+                                        before_seq: None,
+                                        limit: Some(REMOTE_RESYNC_SNAPSHOT_LIMIT),
+                                        ack_subscription_id: Some(current_sub_id),
+                                    })
+                                    .await
+                                {
+                                    Ok(page) => {
+                                        let page_latest = page
+                                            .latest_seq
+                                            .or_else(|| page.items.last().map(|i| i.item_seq));
+                                        if let Some(latest) = page_latest {
+                                            record_seq(latest);
+                                        }
+                                        let has_newer = page.has_newer;
+                                        match merged_page.as_mut() {
+                                            Some(acc) => {
+                                                acc.items.extend(page.items);
+                                                acc.latest_seq = page.latest_seq.or(acc.latest_seq);
+                                                acc.total_items =
+                                                    acc.total_items.max(page.total_items);
+                                                acc.has_newer = page.has_newer;
+                                            }
+                                            None => {
+                                                merged_page = Some(page);
+                                            }
+                                        }
+                                        if !has_newer
+                                            || page_latest.is_none()
+                                            || page_latest == cursor_after_seq
+                                        {
+                                            caught_up = !has_newer;
+                                            break;
+                                        }
+                                        cursor_after_seq = page_latest;
+                                    }
+                                    Err(_) => {
+                                        needs_reconnect = true;
+                                        break;
+                                    }
                                 }
-                                Err(_) => {
-                                    // Fall through to reconnect loop if transport also broke.
-                                }
+                            }
+                            if let Some(page) = merged_page {
+                                emit_signal(RemoteViewStreamSignal::Resynced {
+                                    generation,
+                                    host_id: host_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    transport: None,
+                                    new_subscription_id: None,
+                                    thread: None,
+                                    pending_interactions: None,
+                                    snapshot: page,
+                                    reason: RemoteResyncReason::Lagged { missed_from_seq },
+                                });
+                            }
+                            if !caught_up && !needs_reconnect {
+                                // Exceeded multi-page catch-up budget: reconnect cleanly so no gap
+                                // or stale lagged flag can remain.
+                                needs_reconnect = true;
                             }
                         }
                         Some(PeerPushEvent::WatchTerminal { .. })
                         | Some(PeerPushEvent::ThreadIndexInvalidated { .. })
                         | Some(PeerPushEvent::ThreadIndexClosed { .. }) => {}
                         None => {
-                            // Transport disconnected unexpectedly: reconnect & resync by `after_seq`.
-                            let mut delay = REMOTE_STREAM_RECONNECT_INITIAL_DELAY;
-                            let mut reconnected = false;
-                            for _ in 0..REMOTE_STREAM_MAX_RECONNECT_ATTEMPTS {
-                                tokio::select! {
-                                    biased;
-                                    _ = &mut cancel_rx => return,
-                                    _ = tokio::time::sleep(delay) => {}
-                                }
-                                match connect_peer_with_fallback(&connector, &target).await {
-                                    Ok(reconn) => {
-                                        let after_seq = read_after_seq();
-                                        match reconn
-                                            .client
-                                            .subscribe_thread_view(&SubscribeThreadViewParams {
-                                                shared_workspace_id: shared_workspace_id.clone(),
-                                                thread_id: thread_id.clone(),
-                                                after_seq,
-                                                tail_limit: Some(tail_limit),
-                                                queue_capacity,
-                                            })
-                                            .await
-                                        {
-                                            Ok(resp) => {
-                                                if let Some(latest) = resp.snapshot.latest_seq {
-                                                    record_seq(latest);
-                                                }
-                                                current_sub_id = resp.subscription_id;
-                                                client = reconn.client;
-                                                emit_signal(RemoteViewStreamSignal::Resynced {
-                                                    generation,
-                                                    host_id: host_id.clone(),
-                                                    thread_id: thread_id.clone(),
-                                                    transport: Some(reconn.transport),
-                                                    new_subscription_id: Some(current_sub_id),
-                                                    thread: Some(resp.thread),
-                                                    pending_interactions: Some(
-                                                        resp.pending_interactions,
-                                                    ),
-                                                    snapshot: resp.snapshot,
-                                                    reason: RemoteResyncReason::Reconnected,
-                                                });
-                                                reconnected = true;
-                                                break;
-                                            }
-                                            Err(_) => {
-                                                delay = (delay * 2).min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        delay = (delay * 2).min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
-                                    }
-                                }
-                            }
-                            if !reconnected {
-                                emit_signal(RemoteViewStreamSignal::Error {
-                                    generation,
-                                    host_id,
-                                    thread_id,
-                                    message: "remote thread view stream disconnected and reconnect attempts exhausted".into(),
-                                });
-                                return;
-                            }
+                            needs_reconnect = true;
                         }
                     }
+                }
+            }
+
+            if needs_reconnect {
+                // Transport disconnected or lag snapshot failed: reconnect & resync with safe
+                // `after_seq - 1` overlap so in-place-updated streaming items are never missed.
+                let mut delay = REMOTE_STREAM_RECONNECT_INITIAL_DELAY;
+                let mut reconnected = false;
+                for _ in 0..REMOTE_STREAM_MAX_RECONNECT_ATTEMPTS {
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    match connect_peer_with_fallback(&connector, &target).await {
+                        Ok(reconn) => {
+                            let after_seq = compute_resync_after_seq(read_after_seq());
+                            match reconn
+                                .client
+                                .subscribe_thread_view(&SubscribeThreadViewParams {
+                                    shared_workspace_id: shared_workspace_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    after_seq,
+                                    tail_limit: Some(tail_limit),
+                                    queue_capacity,
+                                })
+                                .await
+                            {
+                                Ok(resp) => {
+                                    if let Some(latest) = resp
+                                        .snapshot
+                                        .latest_seq
+                                        .or_else(|| resp.snapshot.items.last().map(|i| i.item_seq))
+                                    {
+                                        record_seq(latest);
+                                    }
+                                    current_sub_id = resp.subscription_id;
+                                    client = reconn.client;
+                                    emit_signal(RemoteViewStreamSignal::Resynced {
+                                        generation,
+                                        host_id: host_id.clone(),
+                                        thread_id: thread_id.clone(),
+                                        transport: Some(reconn.transport),
+                                        new_subscription_id: Some(current_sub_id),
+                                        thread: Some(resp.thread),
+                                        pending_interactions: Some(resp.pending_interactions),
+                                        snapshot: resp.snapshot,
+                                        reason: RemoteResyncReason::Reconnected,
+                                    });
+                                    reconnected = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    delay = (delay * 2).min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            delay = (delay * 2).min(REMOTE_STREAM_RECONNECT_MAX_DELAY);
+                        }
+                    }
+                }
+                if !reconnected {
+                    emit_signal(RemoteViewStreamSignal::Error {
+                        generation,
+                        host_id,
+                        thread_id,
+                        message: "remote thread view stream disconnected and reconnect attempts exhausted".into(),
+                    });
+                    return;
                 }
             }
         }

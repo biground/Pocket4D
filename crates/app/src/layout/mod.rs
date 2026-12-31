@@ -1239,7 +1239,9 @@ pub(super) fn active_view_resync_command(store: &WorkbenchStore) -> Option<UiCom
             shared_workspace_id: (!remote.shared_workspace_id.trim().is_empty())
                 .then(|| remote.shared_workspace_id.clone()),
             tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            stream_queue_capacity: None,
+            stream_queue_capacity: Some(
+                workbench_core::peer::service::DEFAULT_VIEW_SUBSCRIPTION_CAPACITY,
+            ),
         })
     } else {
         store

@@ -100,7 +100,7 @@ const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ENROLLMENT_MAX_FRAME_BYTES: usize = 16 * 1024;
 const PAIR_ENROLLMENT_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 64;
+pub const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 256;
 const MAX_VIEW_SUBSCRIPTION_CAPACITY: usize = 1024;
 const STREAM_WRITE_QUEUE_CAPACITY: usize = 128;
 const CLIENT_PUSH_QUEUE_CAPACITY: usize = 256;
@@ -1796,7 +1796,7 @@ fn spawn_thread_view_forwarder(
         let mut coalescer = RemoteDeltaCoalescer::default();
         let mut current_active_watch_count = initial_active_watch_count;
 
-        loop {
+        'forward: loop {
             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
                 coalescer.clear();
                 break;
@@ -1903,7 +1903,7 @@ fn spawn_thread_view_forwarder(
                                 }
                                 _ => {}
                             }
-                            if let Some(update) = project_event_for_thread(
+                            for update in project_events_for_thread(
                                 &target_thread_id,
                                 seq_ev.event,
                                 current_active_watch_count,
@@ -1919,7 +1919,7 @@ fn spawn_thread_view_forwarder(
                                 )
                                 .await
                                 {
-                                    break;
+                                    break 'forward;
                                 }
                             }
                         }
@@ -1975,103 +1975,110 @@ fn spawn_thread_view_forwarder(
     })
 }
 
-fn project_event_for_thread(
+fn project_events_for_thread(
     target_thread_id: &str,
     event: CoreEvent,
     active_watch_count: u32,
-) -> Option<RemoteThreadViewUpdate> {
+) -> Vec<RemoteThreadViewUpdate> {
     match event {
         CoreEvent::TranscriptItemAppended { thread_id, item } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::TranscriptItemAppended {
+            vec![RemoteThreadViewUpdate::TranscriptItemAppended {
                 item: Box::new(item),
-            })
+            }]
         }
         CoreEvent::TranscriptItemUpserted { thread_id, item } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::TranscriptItemUpserted {
+            vec![RemoteThreadViewUpdate::TranscriptItemUpserted {
                 item: Box::new(item),
-            })
+            }]
         }
         CoreEvent::PromptSubmitted {
             thread, user_item, ..
         } if thread.id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::TranscriptItemAppended {
+            vec![RemoteThreadViewUpdate::TranscriptItemAppended {
                 item: Box::new(user_item),
-            })
+            }]
         }
         CoreEvent::TurnStopped {
             updated_thread,
             notice_item,
             ..
         } if updated_thread.id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::TranscriptItemAppended {
-                item: Box::new(notice_item),
-            })
+            vec![
+                RemoteThreadViewUpdate::TranscriptItemAppended {
+                    item: Box::new(notice_item),
+                },
+                RemoteThreadViewUpdate::ThreadStateUpdated {
+                    state: updated_thread.state,
+                    turn_metrics: updated_thread.turn_metrics,
+                    active_watch_count,
+                },
+            ]
         }
         CoreEvent::StreamTextDelta {
             thread_id,
             item_id,
             delta,
         } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::StreamTextDelta { item_id, delta })
+            vec![RemoteThreadViewUpdate::StreamTextDelta { item_id, delta }]
         }
         CoreEvent::ReasoningDelta {
             thread_id,
             item_id,
             delta,
             is_summary,
-        } if thread_id == target_thread_id => Some(RemoteThreadViewUpdate::ReasoningDelta {
+        } if thread_id == target_thread_id => vec![RemoteThreadViewUpdate::ReasoningDelta {
             item_id,
             delta,
             is_summary,
-        }),
+        }],
         CoreEvent::ToolOutputDelta {
             thread_id,
             item_id,
             delta,
         } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta })
+            vec![RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta }]
         }
         CoreEvent::ThreadStateUpdated {
             thread_id,
             state,
             turn_metrics,
-        } if thread_id == target_thread_id => Some(RemoteThreadViewUpdate::ThreadStateUpdated {
+        } if thread_id == target_thread_id => vec![RemoteThreadViewUpdate::ThreadStateUpdated {
             state,
             turn_metrics,
             active_watch_count,
-        }),
+        }],
         CoreEvent::ThreadTitleUpdated { thread_id, title } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::ThreadTitleUpdated { title })
+            vec![RemoteThreadViewUpdate::ThreadTitleUpdated { title }]
         }
         CoreEvent::TurnMetricsUpdated {
             thread_id,
             turn_metrics,
         } if thread_id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::TurnMetricsUpdated { turn_metrics })
+            vec![RemoteThreadViewUpdate::TurnMetricsUpdated { turn_metrics }]
         }
         CoreEvent::InteractionRequested {
             updated_thread,
             item,
         } if updated_thread.id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::InteractionRequested {
+            vec![RemoteThreadViewUpdate::InteractionRequested {
                 item: Box::new(item),
                 state: updated_thread.state,
                 pending_interactions: updated_thread.pending_interactions,
-            })
+            }]
         }
         CoreEvent::InteractionResolved {
             updated_thread,
             interaction_id,
             resolution,
         } if updated_thread.id == target_thread_id => {
-            Some(RemoteThreadViewUpdate::InteractionResolved {
+            vec![RemoteThreadViewUpdate::InteractionResolved {
                 interaction_id,
                 resolution,
                 state: updated_thread.state,
                 pending_interactions: updated_thread.pending_interactions,
-            })
+            }]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -2821,5 +2828,133 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wo202_turn_stopped_forwards_stop_notice_and_thread_state_updated() {
+        use crate::model::{
+            HarnessKind, SequencedTranscriptItem, StopTurnOutcome, ThreadRunState, ThreadSummary,
+            TranscriptItem, TurnMetrics,
+        };
+
+        assert_eq!(DEFAULT_VIEW_SUBSCRIPTION_CAPACITY, 256);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let registry = EventSubscriptionRegistry::<SequencedEvent>::new();
+            let sub = registry.subscribe_filtered(DEFAULT_VIEW_SUBSCRIPTION_CAPACITY, |ev| {
+                matches_remote_thread_view_filter("thr-stop", "wb-peer-1", ev)
+            });
+            let (_resync_tx, resync_rx) = mpsc::unbounded_channel::<()>();
+            let (out_tx, mut out_rx) = mpsc::channel::<PeerRpcFrame>(16);
+            let active_subs = Arc::new(Mutex::new(HashMap::new()));
+            let metrics = Arc::new(PeerRpcServerMetrics::default());
+
+            let forwarder = spawn_thread_view_forwarder(
+                7,
+                "wb-peer-1".into(),
+                "wb-host-1".into(),
+                "thr-stop".into(),
+                "sws-1".into(),
+                "proj-1".into(),
+                2,
+                None,
+                sub,
+                resync_rx,
+                out_tx,
+                Arc::downgrade(&active_subs),
+                metrics,
+            );
+
+            let stopped_thread = ThreadSummary {
+                id: "thr-stop".into(),
+                workspace_id: "proj-1".into(),
+                title: "Stopped Thread".into(),
+                harness: HarnessKind::Agy,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 1000,
+                turn_metrics: TurnMetrics::empty(),
+                pending_interactions: Vec::new(),
+                transcript: Vec::new(),
+                archived_history_pages: Vec::new(),
+                total_transcript_items: 2,
+                earliest_loaded_seq: Some(1),
+                latest_loaded_seq: Some(2),
+                has_older_history: false,
+                has_newer_history: false,
+                transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                permission_mode: None,
+            };
+            let notice_item = SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::system_notice("stop-1", "已手动停止当前回合", "刚刚"),
+            };
+
+            registry.publish(
+                1,
+                &SequencedEvent {
+                    seq: 1,
+                    event: CoreEvent::TurnStopped {
+                        updated_thread: stopped_thread,
+                        outcome: StopTurnOutcome {
+                            thread_id: "thr-stop".into(),
+                            notice_index: 1,
+                            notice_id: "stop-1".into(),
+                            stopped_streaming_items: 0,
+                            interrupted_tool_indices: Vec::new(),
+                        },
+                        notice_item: notice_item.clone(),
+                    },
+                },
+            );
+
+            let frame1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out waiting for stop notice frame")
+                .expect("expected stop notice frame");
+            let frame2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out waiting for ThreadStateUpdated frame")
+                .expect("expected ThreadStateUpdated frame");
+
+            assert!(matches!(
+                frame1,
+                PeerRpcFrame::Event {
+                    event: PeerPushEvent::ThreadViewUpdate {
+                        subscription_id: 7,
+                        update: RemoteThreadViewUpdate::TranscriptItemAppended { item },
+                        ..
+                    }
+                } if item.item_seq == 2 && item.item.id() == "stop-1"
+            ));
+            assert!(matches!(
+                frame2,
+                PeerRpcFrame::Event {
+                    event: PeerPushEvent::ThreadViewUpdate {
+                        subscription_id: 7,
+                        update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                            state: ThreadRunState::Idle,
+                            active_watch_count: 2,
+                            ..
+                        },
+                        ..
+                    }
+                }
+            ));
+
+            forwarder.abort();
+        });
     }
 }

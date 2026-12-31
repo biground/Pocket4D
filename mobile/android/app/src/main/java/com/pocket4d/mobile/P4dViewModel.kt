@@ -1662,7 +1662,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     !detail.isLoading &&
                     activeThreadSubscribeJob?.isActive != true
                 ) {
-                    val afterSeq = transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L)
+                    val afterSeq = transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L)
                     resubscribeActiveThread(
                         hostId = detail.hostId,
                         threadId = detail.threadId,
@@ -1715,7 +1715,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         is P4dRoute.ThreadDetail -> {
                             val detail = _threadState.value
                             if (detail.hostId == current.hostId && detail.threadId == current.threadId) {
-                                val afterSeq = transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L)
+                                val afterSeq = transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L)
                                 resubscribeActiveThread(
                                     hostId = detail.hostId,
                                     threadId = detail.threadId,
@@ -1850,7 +1850,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             // capability calibration (avoiding duplicate competing capability queries!).
             if (!alreadyLiveOnThisEpoch) {
                 val afterSeq = if (detailInitialInitPending) null
-                else transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L)
+                else transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L)
                 resubscribeActiveThread(
                     hostId = currentRoute.hostId,
                     threadId = currentRoute.threadId,
@@ -2249,51 +2249,29 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             "transcript_item_appended", "transcript_item_upserted" -> {
                 val itemObj = payload.optJSONObject("item") ?: return
                 val parsed = ModelParsers.parseSequencedTranscriptItem(itemObj)
-                transcriptBySeq[parsed.itemSeq] = parsed
+                transcriptBySeq.putRealTranscriptItem(parsed)
                 publishTranscript()
             }
             "stream_text_delta" -> {
                 val itemId = payload.optString("item_id")
                 val delta = payload.optString("delta")
-                if (itemId.isNotEmpty() && delta.isNotEmpty()) {
-                    val key = transcriptBySeq.entries.lastOrNull {
-                        val itItem = it.value.item
-                        itItem is TranscriptItem.AssistantMessage && itItem.id == itemId
-                    }?.key
-                    if (key != null) {
-                        val existing = transcriptBySeq[key]!!
-                        val msg = existing.item as TranscriptItem.AssistantMessage
-                        transcriptBySeq[key] = existing.copy(
-                            item = msg.copy(content = msg.content + delta, isStreaming = true)
-                        )
-                        publishTranscript()
-                    }
+                if (transcriptBySeq.applyStreamTextDelta(itemId, delta)) {
+                    publishTranscript()
                 }
             }
             "reasoning_delta" -> {
                 val itemId = payload.optString("item_id")
                 val delta = payload.optString("delta")
                 val isSummary = payload.optBoolean("is_summary", false)
-                updateToolItem(itemId) { record ->
-                    if (isSummary) {
-                        record.copy(summary = record.summary + delta)
-                    } else if (record.payload is ToolPayload.Text) {
-                        record.copy(payload = ToolPayload.Text(record.payload.detail + delta))
-                    } else {
-                        record
-                    }
+                if (transcriptBySeq.applyReasoningDelta(itemId, delta, isSummary)) {
+                    publishTranscript()
                 }
             }
             "tool_output_delta" -> {
                 val itemId = payload.optString("item_id")
                 val delta = payload.optString("delta")
-                updateToolItem(itemId) { record ->
-                    when (val p = record.payload) {
-                        is ToolPayload.Command -> record.copy(payload = p.copy(output = p.output + delta))
-                        is ToolPayload.Text -> record.copy(payload = p.copy(detail = p.detail + delta))
-                        is ToolPayload.ReadResult -> record.copy(payload = p.copy(preview = p.preview + delta))
-                        is ToolPayload.Diff -> record
-                    }
+                if (transcriptBySeq.applyToolOutputDelta(itemId, delta)) {
+                    publishTranscript()
                 }
             }
             "thread_state_updated" -> {
@@ -2328,7 +2306,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             "interaction_requested" -> {
                 payload.optJSONObject("item")?.let { itemObj ->
                     val parsed = ModelParsers.parseSequencedTranscriptItem(itemObj)
-                    transcriptBySeq[parsed.itemSeq] = parsed
+                    transcriptBySeq.putRealTranscriptItem(parsed)
                 }
                 val nextState = ModelParsers.parseThreadRunState(payload.opt("state"))
                 val pendingArr = payload.optJSONArray("pending_interactions")
@@ -2430,7 +2408,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         transcriptRecoveryJob?.cancel()
         transcriptRecoveryJob = viewModelScope.launch {
             try {
-                var cursorSeq = transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L)
+                var cursorSeq = transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L)
                 var caughtUp = false
                 for (step in 0 until MAX_CATCHUP_PAGES) {
                     if (!isStillTarget()) return@launch
@@ -2442,7 +2420,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         limit = 80,
                     )
                     if (!isStillTarget()) return@launch
-                    page.items.forEach { transcriptBySeq[it.itemSeq] = it }
+                    page.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
                     publishTranscript()
                     val latest = page.latestSeq ?: page.items.maxOfOrNull { it.itemSeq }
                     if (!page.hasNewer || latest == null || latest == cursorSeq) {
@@ -2454,7 +2432,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!isStillTarget()) return@launch
                 if (caughtUp) {
-                    val ackAfterSeq = transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L)
+                    val ackAfterSeq = transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L)
                     val ackPage = PeerClient.loadTranscriptSnapshot(
                         hostId = hostId,
                         threadId = threadId,
@@ -2465,13 +2443,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         connectionEpoch = epoch,
                     )
                     if (!isStillTarget()) return@launch
-                    ackPage.items.forEach { transcriptBySeq[it.itemSeq] = it }
+                    ackPage.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
                     publishTranscript()
                     resubscribeActiveThread(
                         hostId = hostId,
                         threadId = threadId,
                         sharedWorkspaceId = wsId,
-                        afterSeq = transcriptBySeq.lastKeyOrNull()?.minus(1L)?.coerceAtLeast(0L),
+                        afterSeq = transcriptBySeq.lastRealSeqOrNull()?.minus(1L)?.coerceAtLeast(0L),
                     )
                 } else {
                     resubscribeActiveThread(
@@ -2494,21 +2472,6 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-    }
-
-    private fun updateToolItem(
-        itemId: String,
-        transform: (ToolCallRecord) -> ToolCallRecord,
-    ) {
-        if (itemId.isEmpty()) return
-        val key = transcriptBySeq.entries.lastOrNull {
-            val item = it.value.item
-            item is TranscriptItem.ToolCall && item.record.id == itemId
-        }?.key ?: return
-        val existing = transcriptBySeq[key] ?: return
-        val tool = existing.item as TranscriptItem.ToolCall
-        transcriptBySeq[key] = existing.copy(item = TranscriptItem.ToolCall(transform(tool.record)))
-        publishTranscript()
     }
 
     private fun publishTranscript() {
@@ -2790,7 +2753,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val initialStack = listOf(ThreadRef(hostId, threadId, wsId, sub.thread.title))
 
         transcriptBySeq.clear()
-        sub.snapshot.items.forEach { transcriptBySeq[it.itemSeq] = it }
+        sub.snapshot.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
         isSnapshotReady = false
         pendingSubBuffer = reqGen to preBuffer
         detailInitialInitPending = true
@@ -2844,7 +2807,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         hostId = hostId,
                         threadId = threadId,
                         sharedWorkspaceId = wsId,
-                        startLatestSeq = sub.snapshot.latestSeq ?: transcriptBySeq.lastKeyOrNull(),
+                        startLatestSeq = sub.snapshot.latestSeq ?: transcriptBySeq.lastRealSeqOrNull(),
                         targetMap = transcriptBySeq,
                         isStillValid = ::isInstallStillValid,
                     )
@@ -5540,14 +5503,14 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 if (afterSeq != null) {
                     stagedMap.putAll(transcriptBySeq)
                 }
-                sub.snapshot.items.forEach { stagedMap[it.itemSeq] = it }
+                sub.snapshot.items.forEach { stagedMap.putRealTranscriptItem(it) }
 
                 if (sub.snapshot.hasNewer) {
                     val caughtUp = catchUpNewerPagesIntoMap(
                         hostId = hostId,
                         threadId = threadId,
                         sharedWorkspaceId = sub.thread.sharedWorkspaceId,
-                        startLatestSeq = sub.snapshot.latestSeq ?: stagedMap.lastKeyOrNull(),
+                        startLatestSeq = sub.snapshot.latestSeq ?: stagedMap.lastRealSeqOrNull(),
                         targetMap = stagedMap,
                         isStillValid = ::isCurrentRequest,
                     )
@@ -5903,7 +5866,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 return false
             }
             if (!isStillValid()) return false
-            newerPage.items.forEach { targetMap[it.itemSeq] = it }
+            newerPage.items.forEach { targetMap.putRealTranscriptItem(it) }
             val nextLatest = newerPage.latestSeq ?: newerPage.items.maxOfOrNull { it.itemSeq }
             if (!newerPage.hasNewer) return true
             if (nextLatest == null || nextLatest == latestSeq) return false
@@ -5981,7 +5944,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 if (openGenerationCounter.get() != expectedGen ||
                     RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
                 ) return
-                val earliest = transcriptBySeq.firstKeyOrNull() ?: break
+                val earliest = transcriptBySeq.firstRealSeqOrNull() ?: break
                 if (targetSeq >= earliest) break
                 val page = try {
                     PeerClient.loadTranscriptSnapshot(
@@ -6000,7 +5963,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
                 ) return
                 if (page.items.isEmpty()) break
-                page.items.forEach { transcriptBySeq[it.itemSeq] = it }
+                page.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
                 hasMore = page.hasMore
                 _threadState.update {
                     it.copy(
@@ -6014,7 +5977,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
             ) return
             val reached = transcriptBySeq.containsKey(targetSeq) ||
-                (transcriptBySeq.firstKeyOrNull() ?: Long.MAX_VALUE) <= targetSeq
+                (transcriptBySeq.firstRealSeqOrNull() ?: Long.MAX_VALUE) <= targetSeq
             if (reached) {
                 _threadState.update {
                     it.copy(
@@ -6124,7 +6087,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 if (openGenerationCounter.get() != expectedGen ||
                     RemoteFileTransfer.currentHostAuthGeneration(current.hostId) != startAuthGen
                 ) return
-                val earliest = transcriptBySeq.firstKeyOrNull() ?: break
+                val earliest = transcriptBySeq.firstRealSeqOrNull() ?: break
                 val page = try {
                     PeerClient.loadTranscriptSnapshot(
                         hostId = current.hostId,
@@ -6143,7 +6106,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) return
                 if (page.items.isEmpty()) break
                 page.items.forEach { seqItem ->
-                    transcriptBySeq[seqItem.itemSeq] = seqItem
+                    transcriptBySeq.putRealTranscriptItem(seqItem)
                     val item = seqItem.item
                     if (item is TranscriptItem.Interaction) {
                         missingIds.remove(item.card.id)
@@ -7340,7 +7303,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     fun loadOlderHistory() {
         val current = _threadState.value
         if (current.isLoadingOlder || !current.hasMoreHistory) return
-        val earliest = transcriptBySeq.firstKeyOrNull() ?: return
+        val earliest = transcriptBySeq.firstRealSeqOrNull() ?: return
         val gen = openGenerationCounter.get()
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(current.hostId)
         _threadState.update { it.copy(isLoadingOlder = true) }
@@ -7362,7 +7325,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     return@launch
                 }
-                page.items.forEach { transcriptBySeq[it.itemSeq] = it }
+                page.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
                 _threadState.update {
                     it.copy(
                         items = transcriptBySeq.values.toList(),
@@ -9168,5 +9131,157 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
-private fun <K, V> TreeMap<K, V>.firstKeyOrNull(): K? = if (isEmpty()) null else firstKey()
-private fun <K, V> TreeMap<K, V>.lastKeyOrNull(): K? = if (isEmpty()) null else lastKey()
+internal const val PROVISIONAL_REMOTE_ITEM_SEQ_BASE: Long = 1L shl 60
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.firstRealSeqOrNull(): Long? {
+    val realHead = headMap(PROVISIONAL_REMOTE_ITEM_SEQ_BASE, false)
+    return if (realHead.isEmpty()) null else realHead.firstKey()
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.lastRealSeqOrNull(): Long? {
+    val realHead = headMap(PROVISIONAL_REMOTE_ITEM_SEQ_BASE, false)
+    return if (realHead.isEmpty()) null else realHead.lastKey()
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.nextProvisionalTranscriptSeq(): Long {
+    val lastKey = if (isEmpty()) null else lastKey()
+    return if (lastKey != null && lastKey >= PROVISIONAL_REMOTE_ITEM_SEQ_BASE) {
+        lastKey + 1L
+    } else {
+        PROVISIONAL_REMOTE_ITEM_SEQ_BASE
+    }
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.putRealTranscriptItem(
+    item: SequencedTranscriptItem,
+) {
+    val provisionalTail = tailMap(PROVISIONAL_REMOTE_ITEM_SEQ_BASE, true)
+    if (provisionalTail.isNotEmpty()) {
+        val staleKeys = provisionalTail.entries
+            .filter { it.value.item.id == item.item.id }
+            .map { it.key }
+        staleKeys.forEach { remove(it) }
+    }
+    this[item.itemSeq] = item
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.applyStreamTextDelta(
+    itemId: String,
+    delta: String,
+): Boolean {
+    if (itemId.isEmpty() || delta.isEmpty()) return false
+    val key = entries.lastOrNull {
+        val itItem = it.value.item
+        itItem is TranscriptItem.AssistantMessage && itItem.id == itemId
+    }?.key
+    if (key != null) {
+        val existing = this[key] ?: return false
+        val msg = existing.item as TranscriptItem.AssistantMessage
+        this[key] = existing.copy(
+            item = msg.copy(content = msg.content + delta, isStreaming = true),
+        )
+        return true
+    }
+    val seq = nextProvisionalTranscriptSeq()
+    this[seq] = SequencedTranscriptItem(
+        itemSeq = seq,
+        item = TranscriptItem.AssistantMessage(
+            id = itemId,
+            content = delta,
+            timestamp = "刚刚",
+            isStreaming = true,
+        ),
+    )
+    return true
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.applyReasoningDelta(
+    itemId: String,
+    delta: String,
+    isSummary: Boolean,
+): Boolean {
+    if (itemId.isEmpty() || delta.isEmpty()) return false
+    val key = entries.lastOrNull {
+        val itItem = it.value.item
+        itItem is TranscriptItem.ToolCall && itItem.record.id == itemId
+    }?.key
+    if (key != null) {
+        val existing = this[key] ?: return false
+        val tool = existing.item as TranscriptItem.ToolCall
+        val record = tool.record
+        val updated = if (isSummary) {
+            record.copy(summary = record.summary + delta)
+        } else if (record.payload is ToolPayload.Text) {
+            record.copy(payload = ToolPayload.Text(record.payload.detail + delta))
+        } else {
+            record
+        }
+        this[key] = existing.copy(item = TranscriptItem.ToolCall(updated))
+        return true
+    }
+    val seq = nextProvisionalTranscriptSeq()
+    val summary = if (isSummary && delta.isNotBlank()) {
+        "思考：${delta.trim()}"
+    } else {
+        "正在思考…"
+    }
+    this[seq] = SequencedTranscriptItem(
+        itemSeq = seq,
+        item = TranscriptItem.ToolCall(
+            ToolCallRecord(
+                id = itemId,
+                category = "Agent",
+                toolName = "reasoning",
+                summary = summary,
+                status = "Running",
+                lineCount = null,
+                durationMs = null,
+                payload = ToolPayload.Text(delta),
+                expanded = false,
+            ),
+        ),
+    )
+    return true
+}
+
+internal fun TreeMap<Long, SequencedTranscriptItem>.applyToolOutputDelta(
+    itemId: String,
+    delta: String,
+): Boolean {
+    if (itemId.isEmpty() || delta.isEmpty()) return false
+    val key = entries.lastOrNull {
+        val itItem = it.value.item
+        itItem is TranscriptItem.ToolCall && itItem.record.id == itemId
+    }?.key
+    if (key != null) {
+        val existing = this[key] ?: return false
+        val tool = existing.item as TranscriptItem.ToolCall
+        val record = tool.record
+        val updated = when (val p = record.payload) {
+            is ToolPayload.Command -> record.copy(payload = p.copy(output = p.output + delta))
+            is ToolPayload.Text -> record.copy(payload = p.copy(detail = p.detail + delta))
+            is ToolPayload.ReadResult -> record.copy(payload = p.copy(preview = p.preview + delta))
+            is ToolPayload.Diff -> record
+        }
+        this[key] = existing.copy(item = TranscriptItem.ToolCall(updated))
+        return true
+    }
+    val seq = nextProvisionalTranscriptSeq()
+    this[seq] = SequencedTranscriptItem(
+        itemSeq = seq,
+        item = TranscriptItem.ToolCall(
+            ToolCallRecord(
+                id = itemId,
+                category = "Exec",
+                toolName = "tool",
+                summary = "工具输出…",
+                status = "Running",
+                lineCount = null,
+                durationMs = null,
+                payload = ToolPayload.Text(delta),
+                expanded = false,
+            ),
+        ),
+    )
+    return true
+}
