@@ -379,6 +379,21 @@ impl PromptAnchorsCache {
         self.anchor_raw_indices.get(anchor_index).copied().flatten()
     }
 
+    pub(crate) fn active_anchor_index(
+        &self,
+        top_transcript_index: Option<usize>,
+        is_at_bottom: bool,
+    ) -> Option<usize> {
+        crate::thread::prompt_rail::compute_active_prompt_anchor_index_indexed(
+            &self.anchors,
+            &self.loaded_positions,
+            self.loaded_positions_monotonic,
+            top_transcript_index,
+            is_at_bottom,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_anchor_id(
         &self,
         top_transcript_index: Option<usize>,
@@ -2812,6 +2827,7 @@ impl WorkbenchShell {
 
     pub fn toggle_prompt_nav_pinned(&mut self, cx: &mut Context<Self>) {
         self.prompt_nav_close_task = None;
+        let _ = self.prompt_nav.cancel_pending_hover_close();
         let _ = self.prompt_nav.toggle_pinned();
         cx.notify();
     }
@@ -2941,6 +2957,7 @@ impl WorkbenchShell {
             );
         });
         self.prompt_nav_close_task = None;
+        let _ = self.prompt_nav.cancel_pending_hover_close();
         cx.notify();
     }
 
@@ -2990,6 +3007,18 @@ impl WorkbenchShell {
                         .timer(Duration::from_millis(PROMPT_NAV_HOVER_CLOSE_DELAY_MS))
                         .await;
                     let _ = weak.update_in(cx, |this, window, cx| {
+                        let vp = this.prompt_nav_viewport_rect();
+                        let mouse_pos = window.mouse_position();
+                        let mx = f32::from(mouse_pos.x);
+                        let my = f32::from(mouse_pos.y);
+                        if let Some(geom) = this.prompt_nav.geometry_for_viewport(vp)
+                            && geom.contains_expanded_point(mx, my)
+                        {
+                            this.prompt_nav.pointer_in_expanded_zone = true;
+                            let _ = this.prompt_nav.cancel_pending_hover_close();
+                            this.prompt_nav_close_task = None;
+                            return;
+                        }
                         let hold_open = this.is_prompt_nav_hold_open(Some(window), cx);
                         if this.prompt_nav.on_hover_close_timer_fired(token, hold_open) {
                             this.prompt_nav_close_task = None;
@@ -3127,14 +3156,21 @@ impl WorkbenchShell {
         }
     }
 
-    /// Arms the ~180ms leave hysteresis timer (or cancels hover-open) when pointer exits viewport.
+    /// Arms the ~180ms leave hysteresis timer (or cancels hover-open) when pointer exits viewport,
+    /// guarding against false leave signals while the pointer is still inside the expanded hot zone
+    /// (`WO-185` R-1 P1-1).
     pub fn on_transcript_viewport_leave(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let vp = self.prompt_nav_viewport_rect();
+        let mouse_pos = window.mouse_position();
+        let current_pointer = Some((f32::from(mouse_pos.x), f32::from(mouse_pos.y)));
         let hold_open = self.is_prompt_nav_hold_open(Some(window), cx);
-        let action = self.prompt_nav.on_viewport_leave(hold_open);
+        let action = self
+            .prompt_nav
+            .on_viewport_leave(vp, current_pointer, hold_open);
         self.apply_prompt_nav_pointer_action(action, window, cx);
     }
 

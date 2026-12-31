@@ -2467,7 +2467,7 @@ pub struct ThreadSheetProps<'a> {
     pub core_error: Option<&'a str>,
     pub prompt_anchors: &'a [ThreadPromptAnchor],
     pub prompt_anchor_raw_indices: Option<&'a [Option<usize>]>,
-    pub active_prompt_anchor_id: Option<&'a str>,
+    pub active_prompt_anchor_index: Option<usize>,
     pub prompt_nav: &'a prompt_rail::PromptNavigatorState,
     pub prompt_nav_search_input: &'a Entity<InputState>,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
@@ -2748,7 +2748,7 @@ pub fn render_thread_sheet(
                     props.focus_rings,
                     props.prompt_anchors,
                     props.prompt_anchor_raw_indices,
-                    props.active_prompt_anchor_id,
+                    props.active_prompt_anchor_index,
                     window,
                     props.prompt_nav,
                     props.prompt_nav_search_input,
@@ -4833,7 +4833,7 @@ fn render_thread_transcript_body(
     focus_rings: &crate::theme::FocusRingRegistry,
     prompt_anchors: &[ThreadPromptAnchor],
     prompt_anchor_raw_indices: Option<&[Option<usize>]>,
-    active_prompt_anchor_id: Option<&str>,
+    active_prompt_anchor_index: Option<usize>,
     window: &mut Window,
     prompt_nav: &prompt_rail::PromptNavigatorState,
     prompt_nav_search_input: &Entity<InputState>,
@@ -4901,7 +4901,7 @@ fn render_thread_transcript_body(
             thread,
             anchors: prompt_anchors,
             anchor_raw_indices: prompt_anchor_raw_indices,
-            active_anchor_id: active_prompt_anchor_id,
+            active_anchor_index: active_prompt_anchor_index,
             nav_state: prompt_nav,
             search_input: prompt_nav_search_input,
             transcript_vp,
@@ -5023,9 +5023,21 @@ fn render_thread_transcript_body(
                 )
             })
         })
-        // Virtualized variable-height list: only builds elements around the visible viewport
+        // Dedicated viewport container shared by the virtualized `list` and floating overlays
+        // (strictly excluding `completed_label` footer) so `prompt_nav_overlays` coordinates and
+        // `list_state.viewport_bounds()` coincide 100% with zero bottom offset (`WO-185` R-1 P1-2).
         .child(
-            list(list_state, move |ix, _window, cx| {
+            div()
+                .id("workbench-thread-transcript-viewport")
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    list(list_state, move |ix, _window, cx| {
                 let Some(shell_entity) = list_shell.upgrade() else {
                     return div().into_any_element();
                 };
@@ -6098,9 +6110,129 @@ fn render_thread_transcript_body(
             .min_h(px(0.))
             .min_w(px(0.))
             .w_full(),
+                )
+                // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
+                .when(show_load_earlier, |container| {
+                    container.child(
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("btn-load-earlier-history")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.floating)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .shadow(theme.sh_floating.clone())
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_earlier_history(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(12.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(format!(
+                                                "加载更早历史（还有 {archived_pages_remaining} 页）"
+                                            )),
+                                    ),
+                            ),
+                    )
+                })
+                // Bottom-center floating tail bubble: watchdog alert strictly supersedes "回到底部" when scrolled away (`WO-121`).
+                .when_some(
+                    match watchdog::resolve_floating_tail_bubble(
+                        watchdog_alerts,
+                        show_jump_to_bottom,
+                        &jump_to_bottom_label,
+                    ) {
+                        watchdog::FloatingTailBubble::None => None,
+                        watchdog::FloatingTailBubble::WatchdogAlert { tone, label, count } => Some(
+                            watchdog::render_floating_watchdog_bubble(
+                                theme,
+                                tone,
+                                label,
+                                count,
+                                shell_weak.clone(),
+                            ),
+                        ),
+                        watchdog::FloatingTailBubble::JumpToBottom { label } => Some(
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("btn-jump-to-bottom")
+                                        .h(px(32.))
+                                        .px(px(13.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .shadow(theme.sh_floating.clone())
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_transcript_to_bottom(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::ArrowDown.path())
+                                                .size(px(13.))
+                                                .text_color(theme.text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(label),
+                                        ),
+                                )
+                                .into_any_element(),
+                        ),
+                    },
+                    |container, bubble| container.child(bubble),
+                )
+                .children(main_content_resizers)
+                .when_some(prompt_nav_overlays, |container, overlays| {
+                    container
+                        .when_some(overlays.preview_card, |el, preview| el.child(preview))
+                        .child(overlays.main_element)
+                }),
         )
-        // Completed-turn caption strip above the composer dock. Active running/waiting states
-        // are rendered inside the Scheme A Unified Dock top cap (`WO-104`) to avoid duplication.
+        // Completed-turn caption strip strictly BELOW `workbench-thread-transcript-viewport` so it
+        // never shifts overlay bounds relative to `list_state.viewport_bounds()` (`WO-185` R-1 P1-2).
         .when_some(completed_label.clone(), |col, label| {
             col.child(
                 div()
@@ -6117,125 +6249,6 @@ fn render_thread_transcript_body(
                             .child(render_completed_footer(theme, &label)),
                     ),
             )
-        })
-        // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
-        .when(show_load_earlier, |container| {
-            container.child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("btn-load-earlier-history")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(theme.r_control)
-                            .bg(theme.floating)
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .shadow(theme.sh_floating.clone())
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_earlier_history(cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::RotateCcw.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(format!(
-                                        "加载更早历史（还有 {archived_pages_remaining} 页）"
-                                    )),
-                            ),
-                    ),
-            )
-        })
-        // Bottom-center floating tail bubble: watchdog alert strictly supersedes "回到底部" when scrolled away (`WO-121`).
-        .when_some(
-            match watchdog::resolve_floating_tail_bubble(
-                watchdog_alerts,
-                show_jump_to_bottom,
-                &jump_to_bottom_label,
-            ) {
-                watchdog::FloatingTailBubble::None => None,
-                watchdog::FloatingTailBubble::WatchdogAlert { tone, label, count } => Some(
-                    watchdog::render_floating_watchdog_bubble(
-                        theme,
-                        tone,
-                        label,
-                        count,
-                        shell_weak.clone(),
-                    ),
-                ),
-                watchdog::FloatingTailBubble::JumpToBottom { label } => Some(
-                    div()
-                        .absolute()
-                        .bottom(px(12.))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .id("btn-jump-to-bottom")
-                                .h(px(32.))
-                                .px(px(13.))
-                                .rounded(theme.r_control)
-                                .bg(theme.floating)
-                                .border_1()
-                                .border_color(theme.line_strong)
-                                .shadow(theme.sh_floating.clone())
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_transcript_to_bottom(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::ArrowDown.path())
-                                        .size(px(13.))
-                                        .text_color(theme.text),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child(label),
-                                ),
-                        )
-                        .into_any_element(),
-                ),
-            },
-            |container, bubble| container.child(bubble),
-        )
-        .children(main_content_resizers)
-        .when_some(prompt_nav_overlays, |container, overlays| {
-            container
-                .when_some(overlays.preview_card, |el, preview| el.child(preview))
-                .child(overlays.main_element)
         })
         .child(viewer)
 }

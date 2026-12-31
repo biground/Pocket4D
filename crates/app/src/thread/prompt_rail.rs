@@ -577,21 +577,21 @@ pub fn compute_active_prompt_anchor_id(
         .map(str::to_string)
 }
 
-/// O(1) (at bottom) / O(log A) (scrolled) active prompt anchor lookup backed by pre-indexed
-/// `(raw_ix, anchor_ix)` positions built lazily when the prompt anchor cache rebuilds (`WO-183`).
-pub fn compute_active_prompt_anchor_id_indexed(
+/// O(1) (at bottom) / O(log A) (scrolled) active prompt anchor index lookup backed by pre-indexed
+/// `(raw_ix, anchor_ix)` positions built lazily when the prompt anchor cache rebuilds (`WO-183` / `WO-185`).
+pub fn compute_active_prompt_anchor_index_indexed(
     anchors: &[ThreadPromptAnchor],
     loaded_positions: &[(usize, usize)],
     loaded_positions_monotonic: bool,
     top_transcript_index: Option<usize>,
     is_at_bottom: bool,
-) -> Option<String> {
+) -> Option<usize> {
     if anchors.is_empty() || loaded_positions.is_empty() {
         return None;
     }
     if is_at_bottom {
         let &(_, last_anchor_ix) = loaded_positions.last()?;
-        return anchors.get(last_anchor_ix).map(|a| a.item_id.clone());
+        return (last_anchor_ix < anchors.len()).then_some(last_anchor_ix);
     }
     let top_ix = top_transcript_index.unwrap_or(0);
     if loaded_positions_monotonic {
@@ -601,7 +601,7 @@ pub fn compute_active_prompt_anchor_id_indexed(
         } else {
             &loaded_positions[0]
         };
-        return anchors.get(chosen_anchor_ix).map(|a| a.item_id.clone());
+        return (chosen_anchor_ix < anchors.len()).then_some(chosen_anchor_ix);
     }
     let mut latest: Option<usize> = None;
     for &(raw_ix, anchor_ix) in loaded_positions {
@@ -610,6 +610,26 @@ pub fn compute_active_prompt_anchor_id_indexed(
         }
     }
     let chosen = latest.unwrap_or(loaded_positions[0].1);
+    (chosen < anchors.len()).then_some(chosen)
+}
+
+/// O(1) (at bottom) / O(log A) (scrolled) active prompt anchor ID lookup backed by pre-indexed
+/// `(raw_ix, anchor_ix)` positions (`WO-183`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compute_active_prompt_anchor_id_indexed(
+    anchors: &[ThreadPromptAnchor],
+    loaded_positions: &[(usize, usize)],
+    loaded_positions_monotonic: bool,
+    top_transcript_index: Option<usize>,
+    is_at_bottom: bool,
+) -> Option<String> {
+    let chosen = compute_active_prompt_anchor_index_indexed(
+        anchors,
+        loaded_positions,
+        loaded_positions_monotonic,
+        top_transcript_index,
+        is_at_bottom,
+    )?;
     anchors.get(chosen).map(|a| a.item_id.clone())
 }
 
@@ -846,6 +866,10 @@ impl PromptCollectionFilterCache {
         true
     }
 
+    pub fn is_unfiltered(&self) -> bool {
+        self.unfiltered
+    }
+
     pub fn filtered_len(&self) -> usize {
         if self.unfiltered {
             self.entries.len()
@@ -905,6 +929,7 @@ pub struct PromptNavigatorState {
     pub pinned: bool,
     pub handle_hovered: bool,
     pub pointer_in_expanded_zone: bool,
+    pub last_pointer_pos: Option<(f32, f32)>,
     pub hover_open_gen: u64,
     pub hover_close_gen: u64,
     pub hover_open_pending: bool,
@@ -932,6 +957,7 @@ impl Default for PromptNavigatorState {
             pinned: false,
             handle_hovered: false,
             pointer_in_expanded_zone: false,
+            last_pointer_pos: None,
             hover_open_gen: 0,
             hover_close_gen: 0,
             hover_open_pending: false,
@@ -989,6 +1015,7 @@ impl PromptNavigatorState {
         self.pinned = false;
         self.handle_hovered = false;
         self.pointer_in_expanded_zone = false;
+        self.last_pointer_pos = None;
         self.hover_open_pending = false;
         self.hover_close_pending = false;
         self.hover_open_gen = self.hover_open_gen.wrapping_add(1);
@@ -1042,15 +1069,21 @@ impl PromptNavigatorState {
         changed
     }
 
-    /// Toggles pin lock. Pinning opens the panel if closed and cancels any leave timer.
+    /// Cancels any pending hover-close timer and advances `hover_close_gen` so stale tasks
+    /// cannot fire and future pointer exits cleanly re-arm (`WO-185` R-1 P2-1).
+    pub fn cancel_pending_hover_close(&mut self) -> bool {
+        let had = self.hover_close_pending;
+        self.hover_close_pending = false;
+        self.hover_close_gen = self.hover_close_gen.wrapping_add(1);
+        had
+    }
+
+    /// Toggles pin lock. Always clears any pending hover-close flag and opens when pinning.
     pub fn toggle_pinned(&mut self) -> bool {
         self.pinned = !self.pinned;
-        if self.pinned {
-            self.hover_close_pending = false;
-            self.hover_close_gen = self.hover_close_gen.wrapping_add(1);
-            if !self.open {
-                self.open = true;
-            }
+        let _ = self.cancel_pending_hover_close();
+        if self.pinned && !self.open {
+            self.open = true;
         }
         self.pinned
     }
@@ -1117,6 +1150,9 @@ impl PromptNavigatorState {
         pointer_y: f32,
         hold_open: bool,
     ) -> PromptNavPointerAction {
+        if pointer_x.is_finite() && pointer_y.is_finite() {
+            self.last_pointer_pos = Some((pointer_x, pointer_y));
+        }
         let Some(geom) = self.geometry_for_viewport(vp) else {
             return PromptNavPointerAction::Noop;
         };
@@ -1185,8 +1221,17 @@ impl PromptNavigatorState {
         PromptNavPointerAction::Noop
     }
 
-    /// Called when the pointer leaves the transcript viewport entirely.
-    pub fn on_viewport_leave(&mut self, hold_open: bool) -> PromptNavPointerAction {
+    /// Called when the pointer leaves the transcript viewport.
+    ///
+    /// Guards against false hover-leave signals (`WO-185` R-1 P1-1): if the current (or most
+    /// recently recorded) pointer coordinate still lies inside `geometry.contains_expanded_point`,
+    /// never arms `ArmHoverClose`.
+    pub fn on_viewport_leave(
+        &mut self,
+        vp: ViewportRect,
+        current_pointer: Option<(f32, f32)>,
+        hold_open: bool,
+    ) -> PromptNavPointerAction {
         if !self.open {
             let had_hover = self.handle_hovered || self.hover_open_pending;
             self.handle_hovered = false;
@@ -1198,9 +1243,27 @@ impl PromptNavigatorState {
                 PromptNavPointerAction::Noop
             };
         }
+        let probe = current_pointer
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .or(self.last_pointer_pos);
+        if let Some((px_x, px_y)) = probe
+            && let Some(geom) = self.geometry_for_viewport(vp)
+            && geom.contains_expanded_point(px_x, px_y)
+        {
+            self.pointer_in_expanded_zone = true;
+            return if self.cancel_pending_hover_close() {
+                PromptNavPointerAction::CancelHoverClose
+            } else {
+                PromptNavPointerAction::Noop
+            };
+        }
         self.pointer_in_expanded_zone = false;
         if self.pinned || hold_open {
-            return PromptNavPointerAction::Noop;
+            return if self.cancel_pending_hover_close() {
+                PromptNavPointerAction::CancelHoverClose
+            } else {
+                PromptNavPointerAction::Noop
+            };
         }
         if !self.hover_close_pending {
             self.hover_close_pending = true;
@@ -1390,18 +1453,44 @@ impl PromptNavigatorState {
         let needs_initial_bottom =
             self.initialized_bottom_for_thread.as_deref() != Some(thread_id);
         let prev_count = self.list_state.item_count();
+        let prev_scroll_top = self.list_state.logical_scroll_top();
         let was_near_bottom = !self.show_scroll_to_bottom
-            || self.list_state.logical_scroll_top().item_ix >= prev_count;
+            || prev_scroll_top.item_ix >= prev_count;
 
         let next_count = self.filter_cache.filtered_len();
-        self.list_state
-            .reset_with_uniform_height(next_count, px(PROMPT_NAV_ROW_UNIFORM_HINT));
+        let can_tail_splice = !thread_changed
+            && !query_changed
+            && !needs_initial_bottom
+            && self.filter_cache.is_unfiltered()
+            && prev_count > 0
+            && next_count > prev_count;
 
-        if next_count > 0 && (needs_initial_bottom || query_changed || was_near_bottom) {
-            self.list_state.scroll_to_end();
-            self.show_scroll_to_bottom = false;
+        if can_tail_splice {
+            // Preserve measured rows and non-bottom scroll anchor cleanly on live turn append (`WO-185` R-1 P2-2).
+            self.list_state
+                .splice(prev_count..prev_count, next_count - prev_count);
+            if was_near_bottom {
+                self.list_state.scroll_to_end();
+                self.show_scroll_to_bottom = false;
+            } else {
+                self.update_scroll_to_bottom_flag();
+            }
         } else {
-            self.update_scroll_to_bottom_flag();
+            self.list_state
+                .reset_with_uniform_height(next_count, px(PROMPT_NAV_ROW_UNIFORM_HINT));
+            if next_count > 0 && (needs_initial_bottom || query_changed || was_near_bottom) {
+                self.list_state.scroll_to_end();
+                self.show_scroll_to_bottom = false;
+            } else if next_count > 0 && !thread_changed && !query_changed {
+                let restored_ix = prev_scroll_top.item_ix.min(next_count - 1);
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: restored_ix,
+                    offset_in_item: prev_scroll_top.offset_in_item,
+                });
+                self.update_scroll_to_bottom_flag();
+            } else {
+                self.update_scroll_to_bottom_flag();
+            }
         }
 
         self.initialized_bottom_for_thread = Some(thread_id.to_string());
@@ -1431,7 +1520,8 @@ pub struct PromptNavigatorProps<'a> {
     pub thread: &'a ThreadSummary,
     pub anchors: &'a [ThreadPromptAnchor],
     pub anchor_raw_indices: Option<&'a [Option<usize>]>,
-    pub active_anchor_id: Option<&'a str>,
+    /// Pre-computed O(1)/O(log A) active anchor index into `anchors` (`WO-185` R-1 P2-3).
+    pub active_anchor_index: Option<usize>,
     pub nav_state: &'a PromptNavigatorState,
     pub search_input: &'a Entity<InputState>,
     pub transcript_vp: ViewportRect,
@@ -1440,7 +1530,7 @@ pub struct PromptNavigatorProps<'a> {
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
-/// Overlay bundle mounted inside `workbench-thread-transcript-shell` (`WO-185`).
+/// Overlay bundle mounted inside `workbench-thread-transcript-viewport` (`WO-185` R-1 P1-2).
 pub struct PromptNavigatorOverlays {
     pub preview_card: Option<AnyElement>,
     pub main_element: AnyElement,
@@ -1516,15 +1606,11 @@ pub fn render_prompt_navigator_overlays(
         }
     };
 
-    let active_turn_num = props
-        .active_anchor_id
-        .and_then(|id| {
-            props
-                .anchors
-                .iter()
-                .find(|a| a.item_id == id)
-                .map(|a| a.turn_index)
-        })
+    // Strictly O(1) active turn resolution directly from pre-indexed anchor position (`WO-185` R-1 P2-3).
+    let active_anchor_index = props.active_anchor_index;
+    let active_turn_num = active_anchor_index
+        .and_then(|ix| props.anchors.get(ix))
+        .map(|a| a.turn_index)
         .unwrap_or_else(|| props.anchors.last().map_or(total_turns, |a| a.turn_index));
 
     // O(1) pending-attention gate honoring both `has_pending_interactions()` and
@@ -1842,7 +1928,6 @@ pub fn render_prompt_navigator_overlays(
     // 2c. Strictly Virtualized Continuous List Body (`gpui::list`, zero off-screen rendering).
     let list_shell = props.shell.clone();
     let list_state = props.nav_state.list_state.clone();
-    let active_anchor_id_owned = props.active_anchor_id.map(str::to_string);
     let vp_top = vp.top;
     let to_bottom_shell = props.shell.clone();
 
@@ -1906,7 +1991,7 @@ pub fn render_prompt_navigator_overlays(
                         return div().into_any_element();
                     };
 
-                    let is_current = active_anchor_id_owned.as_deref() == Some(anchor.item_id.as_str());
+                    let is_current = active_anchor_index == Some(anchor_ix);
                     let row_h = if entry.has_media_row {
                         PROMPT_NAV_ROW_HEIGHT_MEDIA
                     } else {
@@ -2112,7 +2197,6 @@ pub fn render_prompt_navigator_overlays(
         .child(
             div()
                 .id("prompt-nav-drawer")
-                .occlude()
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
@@ -2129,6 +2213,9 @@ pub fn render_prompt_navigator_overlays(
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(top_bar)
@@ -2659,7 +2746,6 @@ fn render_free_preview_card(
 
     div()
         .id("prompt-nav-preview-card")
-        .occlude()
         .absolute()
         .top(px(top_local))
         .right(px(right_offset))
@@ -2674,6 +2760,9 @@ fn render_free_preview_card(
         .flex()
         .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
         .child(bounds_tracker)
@@ -3450,6 +3539,233 @@ mod tests {
         );
         assert_eq!(nav.list_state.item_count(), 320);
         assert_eq!(nav.list_state.logical_scroll_top().item_ix, 320);
+    }
+
+    #[test]
+    fn wo185_r1_p1_no_occlude_scroll_guard_and_viewport_leave_inside_expanded_zone() {
+        // 1. Source invariants: zero `.occlude()` on drawer/preview card, both keep click + scroll
+        //    stop_propagation, and active_turn_num uses O(1) index lookup (zero `.iter().find`).
+        let src = include_str!("prompt_rail.rs").replace("\r\n", "\n");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("prompt_rail prod source");
+
+        let drawer_start = prod
+            .find(".id(\"prompt-nav-drawer\")")
+            .expect("prompt-nav-drawer exists");
+        let drawer_end = prod[drawer_start..]
+            .find(".child(top_bar)")
+            .map(|off| drawer_start + off)
+            .expect("prompt-nav-drawer children");
+        let drawer_src = &prod[drawer_start..drawer_end];
+        assert!(
+            !drawer_src.contains(".occlude()"),
+            "prompt-nav-drawer must NOT use .occlude() (blocks ancestor hover & root on_mouse_move)"
+        );
+        assert!(drawer_src.contains(".on_mouse_down("));
+        assert!(drawer_src.contains(".on_scroll("));
+        assert!(drawer_src.contains("cx.stop_propagation()"));
+
+        let pv_start = prod
+            .find(".id(\"prompt-nav-preview-card\")")
+            .expect("prompt-nav-preview-card exists");
+        let pv_end = prod[pv_start..]
+            .find(".child(bounds_tracker)")
+            .map(|off| pv_start + off)
+            .expect("prompt-nav-preview-card children");
+        let pv_src = &prod[pv_start..pv_end];
+        assert!(
+            !pv_src.contains(".occlude()"),
+            "prompt-nav-preview-card must NOT use .occlude()"
+        );
+        assert!(pv_src.contains(".on_mouse_down("));
+        assert!(pv_src.contains(".on_scroll("));
+        assert!(pv_src.contains("cx.stop_propagation()"));
+
+        let render_fn_start = prod
+            .find("pub fn render_prompt_navigator_overlays(")
+            .expect("render_prompt_navigator_overlays exists");
+        let render_fn_src = &prod[render_fn_start..];
+        assert!(
+            !render_fn_src.contains("props.anchors.iter().find("),
+            "render_prompt_navigator_overlays must resolve active_turn_num in O(1), never linear scan"
+        );
+
+        // 2. Runtime guard: on_viewport_leave NEVER arms close while current or last pointer
+        //    coordinate lies inside drawer / right-edge / bridge / preview card.
+        let vp = ViewportRect {
+            left: 220.0,
+            top: 44.0,
+            width: 1180.0,
+            height: 700.0,
+        };
+        let mut nav = PromptNavigatorState::default();
+        nav.open_panel();
+        nav.set_preview(0, 0, Some(320.0), 240.0);
+        let geom = nav
+            .geometry_for_viewport(vp)
+            .expect("geometry valid");
+        let pv = geom.preview_rect.expect("preview rect present");
+
+        let drawer_pt = (geom.drawer_visual_rect.left + 40.0, geom.drawer_hot_rect.bottom - 6.0);
+        let edge_pt = (vp.right(), geom.handle_rect.top + 20.0);
+        let preview_pt = (pv.left + 30.0, pv.top + 40.0);
+
+        for pt in [drawer_pt, edge_pt, preview_pt] {
+            assert_eq!(
+                nav.on_pointer_move(vp, pt.0, pt.1, false),
+                PromptNavPointerAction::Noop
+            );
+            assert_eq!(
+                nav.on_viewport_leave(vp, Some(pt), false),
+                PromptNavPointerAction::Noop,
+                "on_viewport_leave must NOT arm close for in-zone point {pt:?}"
+            );
+            assert_eq!(
+                nav.on_viewport_leave(vp, None, false),
+                PromptNavPointerAction::Noop,
+                "on_viewport_leave fallback to last_pointer_pos must NOT arm close for {pt:?}"
+            );
+            assert!(!nav.hover_close_pending);
+            assert!(nav.is_open());
+        }
+
+        // Genuine exit outside expanded zone cleanly arms 180ms hover-close.
+        let outside_pt = (vp.left + 24.0, vp.top + 120.0);
+        assert!(matches!(
+            nav.on_viewport_leave(vp, Some(outside_pt), false),
+            PromptNavPointerAction::ArmHoverClose { .. }
+        ));
+    }
+
+    #[test]
+    fn wo185_r1_p1_completed_footer_unified_viewport_bottom_edge_alignment() {
+        // 1. Structural invariant: `thread/mod.rs` places both `list(list_state` and
+        //    `prompt_nav_overlays` inside `workbench-thread-transcript-viewport`, strictly
+        //    before `completed_label` footer so overlay height == list_state.viewport_bounds().
+        let thread_src = include_str!("mod.rs").replace("\r\n", "\n");
+        let thread_prod = thread_src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("thread/mod.rs prod source");
+        let vp_pos = thread_prod
+            .find(".id(\"workbench-thread-transcript-viewport\")")
+            .expect("dedicated transcript viewport container must exist");
+        let list_pos = thread_prod[vp_pos..]
+            .find("list(list_state,")
+            .map(|o| vp_pos + o)
+            .expect("virtualized list inside viewport container");
+        let overlay_pos = thread_prod[vp_pos..]
+            .find(".when_some(prompt_nav_overlays,")
+            .map(|o| vp_pos + o)
+            .expect("prompt_nav_overlays inside viewport container");
+        let footer_pos = thread_prod[vp_pos..]
+            .find(".when_some(completed_label.clone(),")
+            .map(|o| vp_pos + o)
+            .expect("completed_label footer after viewport container");
+        assert!(
+            vp_pos < list_pos && list_pos < overlay_pos && overlay_pos < footer_pos,
+            "list and prompt_nav_overlays must share workbench-thread-transcript-viewport strictly before completed_label footer"
+        );
+
+        // 2. Geometric invariant with Completed footer (~24px below viewport):
+        //    Shell height = 700px (top 44..744), completed footer = 24px (720..744),
+        //    so shared viewport (and list_state.viewport_bounds()) is top 44..720 (height = 676).
+        let completed_footer_h = 24.0_f32;
+        let shell_h = 700.0_f32;
+        let vp = ViewportRect {
+            left: 220.0,
+            top: 44.0,
+            width: 1100.0,
+            height: shell_h - completed_footer_h,
+        };
+        let geom = PromptNavigatorGeometry::compute(vp, None, None).expect("valid geometry");
+        let rendered_drawer_bottom = vp.bottom() - PROMPT_DRAWER_VERTICAL_INSET;
+        assert_eq!(geom.drawer_hot_rect.bottom, rendered_drawer_bottom);
+
+        // Bottom-most row pixel and lower half of the `↓` button (bottom: 12px inside drawer)
+        // must ALL remain 100% inside the expanded hot zone (zero 24px bottom dead band).
+        let bottom_row_y = rendered_drawer_bottom - 1.0;
+        let to_bottom_btn_lower_y = rendered_drawer_bottom - 14.0;
+        let drawer_mid_x = (geom.drawer_visual_rect.left + geom.drawer_visual_rect.right) * 0.5;
+        let to_bottom_btn_x = geom.drawer_visual_rect.right - 20.0;
+        assert!(geom.contains_expanded_point(drawer_mid_x, bottom_row_y));
+        assert!(geom.contains_expanded_point(to_bottom_btn_x, to_bottom_btn_lower_y));
+        assert!(geom.contains_expanded_point(vp.right(), rendered_drawer_bottom));
+    }
+
+    #[test]
+    fn wo185_r1_p2_cancel_pending_hover_close_scroll_preserve_and_o1_active_index() {
+        // 1. P2-1: cancel_pending_hover_close clears pending flag + invalidates stale token so
+        //    after Lightbox/pin interactions, future exits cleanly re-arm and collapse.
+        let vp = ViewportRect {
+            left: 100.0,
+            top: 44.0,
+            width: 1100.0,
+            height: 700.0,
+        };
+        let mut nav = PromptNavigatorState::default();
+        nav.open_panel();
+        let stale_token = match nav.on_pointer_move(vp, vp.left + 40.0, vp.top + 200.0, false) {
+            PromptNavPointerAction::ArmHoverClose { token } => token,
+            other => panic!("expected ArmHoverClose, got {other:?}"),
+        };
+        assert!(nav.hover_close_pending);
+        assert!(nav.cancel_pending_hover_close());
+        assert!(!nav.hover_close_pending);
+        assert!(!nav.on_hover_close_timer_fired(stale_token, false));
+        assert!(nav.is_open());
+
+        // Subsequent pointer exit outside hot zone MUST re-arm fresh token and collapse cleanly.
+        let fresh_token = match nav.on_pointer_move(vp, vp.left + 35.0, vp.top + 200.0, false) {
+            PromptNavPointerAction::ArmHoverClose { token } => token,
+            other => panic!("expected fresh ArmHoverClose after cancel, got {other:?}"),
+        };
+        assert_ne!(fresh_token, stale_token);
+        assert!(nav.on_hover_close_timer_fired(fresh_token, false));
+        assert!(!nav.is_open());
+
+        // 2. P2-2: Appending a new prompt while scrolled up away from bottom MUST preserve
+        //    `logical_scroll_top` instead of jumping back to index 0!
+        let mut anchors: Vec<ThreadPromptAnchor> = (1..=320usize)
+            .map(|n| make_anchor((n * 2 - 1) as i64, &format!("u-{n}"), n))
+            .collect();
+        let mut transcript: Vec<TranscriptItem> = (1..=320usize)
+            .map(|n| TranscriptItem::user(format!("u-{n}"), format!("第 #{n} 轮提问"), "10:00"))
+            .collect();
+        let mut raw_indices: Vec<Option<usize>> = (0..320).map(Some).collect();
+
+        nav.sync_with_anchors("thr-p2", 1, &anchors, &raw_indices, &transcript);
+        assert_eq!(nav.list_state.item_count(), 320);
+        nav.list_state.scroll_to(gpui::ListOffset {
+            item_ix: 42,
+            offset_in_item: px(14.),
+        });
+        assert!(nav.update_scroll_to_bottom_flag());
+        assert!(nav.show_scroll_to_bottom);
+
+        // Append turn #321 -> list grows via splice, scroll stays pinned at item #42 (NOT 0!).
+        anchors.push(make_anchor(641, "u-321", 321));
+        transcript.push(TranscriptItem::user("u-321", "第 #321 轮新增提问", "10:05"));
+        raw_indices.push(Some(320));
+        nav.sync_with_anchors("thr-p2", 2, &anchors, &raw_indices, &transcript);
+        assert_eq!(nav.list_state.item_count(), 321);
+        assert_eq!(nav.list_state.logical_scroll_top().item_ix, 42);
+        assert_eq!(nav.list_state.logical_scroll_top().offset_in_item, px(14.));
+        assert!(nav.show_scroll_to_bottom);
+
+        // 3. P2-3: O(1)/O(log A) `compute_active_prompt_anchor_index_indexed` matches exact IDs.
+        let loaded_positions: Vec<(usize, usize)> = (0..321).map(|i| (i, i)).collect();
+        assert_eq!(
+            compute_active_prompt_anchor_index_indexed(&anchors, &loaded_positions, true, Some(10), true),
+            Some(320)
+        );
+        assert_eq!(
+            compute_active_prompt_anchor_index_indexed(&anchors, &loaded_positions, true, Some(42), false),
+            Some(42)
+        );
+        assert_eq!(anchors[42].turn_index, 43);
     }
 
     // ========================================================================

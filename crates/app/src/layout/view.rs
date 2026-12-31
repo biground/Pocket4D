@@ -4137,11 +4137,11 @@ impl Render for WorkbenchShell {
         let transcript_focus = self.transcript.focus_handle.clone();
         let prompt_anchors = self.cached_prompt_anchors.anchors();
         let prompt_anchor_raw_indices = self.cached_prompt_anchors.anchor_raw_indices();
-        let active_prompt_anchor_id = self.store.active_display_thread().and_then(|thread| {
+        let active_prompt_anchor_index = self.store.active_display_thread().and_then(|thread| {
             let top_ix = self.transcript.top_visible_transcript_index(thread);
             let is_at_bottom = self.transcript.scroll_anchor.is_at_bottom();
             self.cached_prompt_anchors
-                .active_anchor_id(top_ix, is_at_bottom)
+                .active_anchor_index(top_ix, is_at_bottom)
         });
         let prompt_nav = &self.prompt_nav;
         let prompt_nav_search_input = &self.prompt_nav_search_input;
@@ -4429,7 +4429,7 @@ impl Render for WorkbenchShell {
                     focus_rings,
                     prompt_anchors,
                     prompt_anchor_raw_indices: Some(prompt_anchor_raw_indices),
-                    active_prompt_anchor_id: active_prompt_anchor_id.as_deref(),
+                    active_prompt_anchor_index,
                     prompt_nav,
                     prompt_nav_search_input,
                     main_content_resizing_side,
