@@ -24,6 +24,10 @@ use crate::delegation::{
 };
 use crate::model::HarnessKind;
 use crate::peer::PeerInviteRedeemResponse;
+use crate::store::{
+    RegisterThreadTimerOutcome, RegisterThreadTimerRequest, StoreError, ThreadTimerListFilter,
+    ThreadTimerRecord,
+};
 use crate::watch::{
     RegisterWatchOutcome, RegisterWatchRequest, WatchError, WatchListFilter, WatchRecord,
 };
@@ -78,6 +82,9 @@ pub enum SessionControlCommand {
     ScheduleList,
     ScheduleStatus,
     ScheduleSync,
+    ScheduleWake,
+    ScheduleWakeList,
+    ScheduleCancel,
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::ExecuteSessionTool`].
@@ -156,6 +163,18 @@ pub enum ControlRequest {
     /// Immediately cancels all undelivered watches bound to `target_thread_id` (`M5-03`).
     CancelWatchesForTarget {
         target_thread_id: String,
+        reason: Option<String>,
+    },
+    /// Registers an asynchronous non-blocking in-session wake timer (`WO-192`).
+    RegisterThreadTimer(RegisterThreadTimerRequest),
+    /// Lists persisted in-session wake timers matching `filter` (`WO-192`).
+    ListThreadTimers {
+        filter: ThreadTimerListFilter,
+    },
+    /// Cancels a single non-terminal in-session wake timer (`WO-192`).
+    CancelThreadTimer {
+        timer_id: String,
+        thread_id: Option<String>,
         reason: Option<String>,
     },
     /// Verified Pi / agy CLI Named Pipe control call (caller identity resolved solely from token).
@@ -257,6 +276,9 @@ pub enum ControlResponse {
     Watch(Option<WatchRecord>),
     Watches(Vec<WatchRecord>),
     WatchesUpdated(Vec<WatchRecord>),
+    ThreadTimerRegistered(RegisterThreadTimerOutcome),
+    ThreadTimers(Vec<ThreadTimerRecord>),
+    ThreadTimerCancelled(Option<ThreadTimerRecord>),
     SessionToolResult(SessionToolReply),
     PeerRpcResult(PeerRpcControlReply),
     HasActivePeerInvite(bool),
@@ -269,6 +291,7 @@ pub enum ControlResponse {
 pub enum ControlError {
     Delegation(DelegationError),
     Watch(WatchError),
+    Store { status_code: u16, message: String },
     Backpressure,
     Disconnected,
     Timeout,
@@ -281,6 +304,7 @@ impl ControlError {
         match self {
             Self::Delegation(err) => err.status_code(),
             Self::Watch(err) => err.status_code(),
+            Self::Store { status_code, .. } => *status_code,
             Self::Backpressure => 429,
             Self::Disconnected => 503,
             Self::Timeout => 504,
@@ -294,6 +318,7 @@ impl fmt::Display for ControlError {
         match self {
             Self::Delegation(err) => write!(f, "{err}"),
             Self::Watch(err) => write!(f, "{err}"),
+            Self::Store { message, .. } => f.write_str(message),
             Self::Backpressure => write!(f, "control channel full (backpressure)"),
             Self::Disconnected => write!(f, "core runtime control channel disconnected"),
             Self::Timeout => write!(f, "control request timed out"),
@@ -315,6 +340,21 @@ impl From<DelegationError> for ControlError {
 impl From<WatchError> for ControlError {
     fn from(value: WatchError) -> Self {
         Self::Watch(value)
+    }
+}
+
+impl From<StoreError> for ControlError {
+    fn from(value: StoreError) -> Self {
+        let status_code = match &value {
+            StoreError::NotFound(_) => 404,
+            StoreError::InvalidInput(_) => 400,
+            StoreError::AlreadyExists(_) => 409,
+            _ => 500,
+        };
+        Self::Store {
+            status_code,
+            message: value.to_string(),
+        }
     }
 }
 
@@ -594,6 +634,51 @@ impl ControlClient {
         )? {
             ControlResponse::WatchesUpdated(list) => Ok(list),
             _ => Err(ControlError::UnexpectedResponse("WatchesUpdated")),
+        }
+    }
+
+    pub fn register_thread_timer(
+        &self,
+        req: RegisterThreadTimerRequest,
+    ) -> Result<RegisterThreadTimerOutcome, ControlError> {
+        match self.call(
+            ControlRequest::RegisterThreadTimer(req),
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::ThreadTimerRegistered(outcome) => Ok(outcome),
+            _ => Err(ControlError::UnexpectedResponse("ThreadTimerRegistered")),
+        }
+    }
+
+    pub fn list_thread_timers(
+        &self,
+        filter: ThreadTimerListFilter,
+    ) -> Result<Vec<ThreadTimerRecord>, ControlError> {
+        match self.call(
+            ControlRequest::ListThreadTimers { filter },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::ThreadTimers(list) => Ok(list),
+            _ => Err(ControlError::UnexpectedResponse("ThreadTimers")),
+        }
+    }
+
+    pub fn cancel_thread_timer(
+        &self,
+        timer_id: impl Into<String>,
+        thread_id: Option<String>,
+        reason: Option<String>,
+    ) -> Result<Option<ThreadTimerRecord>, ControlError> {
+        match self.call(
+            ControlRequest::CancelThreadTimer {
+                timer_id: timer_id.into(),
+                thread_id,
+                reason,
+            },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::ThreadTimerCancelled(rec) => Ok(rec),
+            _ => Err(ControlError::UnexpectedResponse("ThreadTimerCancelled")),
         }
     }
 }

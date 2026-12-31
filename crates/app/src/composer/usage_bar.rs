@@ -30,7 +30,9 @@ use workbench_core::model::{
     format_compact_tokens, format_cost_micros, format_duration_ms, format_permille_percent,
     format_speed_x10,
 };
-use workbench_core::store::{AgyBillingProvenance, ContextDeliveryStatus};
+use workbench_core::store::{
+    AgyBillingProvenance, ContextDeliveryStatus, ThreadTimerRecord, ThreadTimerState,
+};
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::composer::ComposerPopupMenu;
@@ -54,6 +56,8 @@ pub enum UsagePopoverKind {
     LongSessionHelp,
     /// Per-thread pinned facts manager + read-only turn context inspector (`WO-160`).
     ContextFacts,
+    /// Per-thread active async wake timers compact cancel list (`WO-192`).
+    ThreadTimers,
 }
 
 /// Active tab inside the `UsagePopoverKind::ContextFacts` popover (`WO-160`).
@@ -131,6 +135,78 @@ impl ComposerContextFactsState {
 }
 
 impl gpui::Global for ComposerContextFactsState {}
+
+/// Formats a timer's `next_fire_at_ms` as local `HH:MM` (or fixed UTC offset for deterministic tests).
+pub fn format_thread_timer_hh_mm_with_offset(
+    fire_at_ms: i64,
+    fixed_offset_minutes: Option<i32>,
+) -> String {
+    let secs = fire_at_ms.div_euclid(1000);
+    let display_secs = match fixed_offset_minutes {
+        Some(mins) => secs.saturating_add(i64::from(mins) * 60),
+        None => secs,
+    };
+    match reset_calendar_parts(display_secs, fixed_offset_minutes.is_none()) {
+        Some((_, _, hour, minute)) => format!("{hour:02}:{minute:02}"),
+        None => "待触发".to_string(),
+    }
+}
+
+/// Formats a timer's `next_fire_at_ms` as compact `MM-DD HH:MM` for the popover list.
+pub fn format_thread_timer_detail_time(fire_at_ms: i64) -> String {
+    let secs = fire_at_ms.div_euclid(1000);
+    match reset_calendar_parts(secs, true) {
+        Some((month, day, hour, minute)) => format!("{month:02}-{day:02} {hour:02}:{minute:02}"),
+        None => "待触发".to_string(),
+    }
+}
+
+/// Per-render active in-session wake timers state synchronized via `cx.set_global`
+/// from `WorkbenchShell::render` (`WO-192`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerThreadTimersState {
+    pub thread_id: Option<String>,
+    pub timers: Vec<ThreadTimerRecord>,
+}
+
+impl ComposerThreadTimersState {
+    /// Active badge timers strictly limited to `Armed` / `PendingDelivery` for the current local thread.
+    pub fn active_timers(&self) -> Vec<&ThreadTimerRecord> {
+        let mut list: Vec<&ThreadTimerRecord> = self
+            .timers
+            .iter()
+            .filter(|t| t.state.is_active_badge())
+            .collect();
+        list.sort_by_key(|t| (t.next_fire_at_ms, t.created_at_ms));
+        list
+    }
+
+    /// Completely hidden (`0px` footprint) on remote views, drafts, or when no active timer exists.
+    pub fn is_visible(&self, is_remote: bool) -> bool {
+        !is_remote
+            && self
+                .thread_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && !self.active_timers().is_empty()
+    }
+
+    /// Compact badge label (e.g. `定时唤醒 1 · 14:30`) using the system local timezone.
+    pub fn badge_label(&self) -> Option<String> {
+        self.badge_label_with_offset(None)
+    }
+
+    /// Deterministic variant of [`Self::badge_label`] accepting an explicit UTC offset in minutes.
+    pub fn badge_label_with_offset(&self, fixed_offset_minutes: Option<i32>) -> Option<String> {
+        let active = self.active_timers();
+        let earliest = active.first()?;
+        let hh_mm =
+            format_thread_timer_hh_mm_with_offset(earliest.next_fire_at_ms, fixed_offset_minutes);
+        Some(format!("定时唤醒 {} · {hh_mm}", active.len()))
+    }
+}
+
+impl gpui::Global for ComposerThreadTimersState {}
 
 /// Per-render snapshot synchronized via `cx.set_global` from `WorkbenchShell::render` for the
 /// session-bottom metrics strip and its detail popovers.
@@ -900,10 +976,27 @@ pub fn resolve_active_usage_popover(
 
 /// Resolves the currently visible usage popover kind, additionally suppressing
 /// `LongSessionHelp` when the active composer target is not an existing local thread (`WO-127`).
+#[allow(dead_code)]
 pub fn resolve_active_usage_popover_with_long_session(
     open_menu: Option<ComposerPopupMenu>,
     supports_quota: bool,
     supports_long_session: bool,
+) -> Option<UsagePopoverKind> {
+    resolve_active_usage_popover_with_timers(
+        open_menu,
+        supports_quota,
+        supports_long_session,
+        false,
+    )
+}
+
+/// Resolves the currently visible usage popover kind, additionally gating `ThreadTimers` on
+/// whether the active local thread currently has at least one pending wake timer (`WO-192`).
+pub fn resolve_active_usage_popover_with_timers(
+    open_menu: Option<ComposerPopupMenu>,
+    supports_quota: bool,
+    supports_long_session: bool,
+    has_active_timers: bool,
 ) -> Option<UsagePopoverKind> {
     match open_menu {
         Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)) if supports_quota => {
@@ -921,6 +1014,9 @@ pub fn resolve_active_usage_popover_with_long_session(
             if supports_long_session =>
         {
             Some(UsagePopoverKind::ContextFacts)
+        }
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::ThreadTimers)) if has_active_timers => {
+            Some(UsagePopoverKind::ThreadTimers)
         }
         _ => None,
     }
@@ -941,11 +1037,30 @@ pub fn next_menu_after_usage_trigger(
 
 /// Pure state transition for clicking any session-bottom usage popover trigger (`Quota`,
 /// `Context`, or `LongSessionHelp`), enforcing local-thread gating on `LongSessionHelp` (`WO-127`).
+#[allow(dead_code)]
 pub fn next_menu_after_usage_trigger_with_long_session(
     current: Option<ComposerPopupMenu>,
     target: UsagePopoverKind,
     supports_quota: bool,
     supports_long_session: bool,
+) -> Option<ComposerPopupMenu> {
+    next_menu_after_usage_trigger_with_timers(
+        current,
+        target,
+        supports_quota,
+        supports_long_session,
+        false,
+    )
+}
+
+/// Pure state transition for clicking any session-bottom usage popover trigger including
+/// `ThreadTimers` (`WO-192`).
+pub fn next_menu_after_usage_trigger_with_timers(
+    current: Option<ComposerPopupMenu>,
+    target: UsagePopoverKind,
+    supports_quota: bool,
+    supports_long_session: bool,
+    has_active_timers: bool,
 ) -> Option<ComposerPopupMenu> {
     if target == UsagePopoverKind::Quota && !supports_quota {
         return None;
@@ -953,6 +1068,9 @@ pub fn next_menu_after_usage_trigger_with_long_session(
     if (target == UsagePopoverKind::LongSessionHelp || target == UsagePopoverKind::ContextFacts)
         && !supports_long_session
     {
+        return None;
+    }
+    if target == UsagePopoverKind::ThreadTimers && !has_active_timers {
         return None;
     }
     let desired = ComposerPopupMenu::Usage(target);
@@ -991,6 +1109,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
         (UsagePopoverKind::LongSessionHelp, _) => "超长会话优化（仅当前会话）",
         (UsagePopoverKind::ContextFacts, _) => "固定事实与本轮上下文",
+        (UsagePopoverKind::ThreadTimers, _) => "定时唤醒队列",
     }
 }
 
@@ -1006,6 +1125,7 @@ pub fn compute_usage_popover_bounds(
         UsagePopoverKind::Context => 440.0,
         UsagePopoverKind::LongSessionHelp => 440.0,
         UsagePopoverKind::ContextFacts => 460.0,
+        UsagePopoverKind::ThreadTimers => 380.0,
     };
     let w = host_width.min(max_width).max(0.0);
     let h = max_height.max(0.0);
@@ -1750,6 +1870,10 @@ pub fn render_usage_metrics_bar(
         .try_global::<ComposerContextFactsState>()
         .cloned()
         .unwrap_or_default();
+    let thread_timers = cx
+        .try_global::<ComposerThreadTimersState>()
+        .cloned()
+        .unwrap_or_default();
     let external_window = crate::theme::quota_external_window_preference(cx);
     let summary = build_usage_strip_summary_for_window(
         state,
@@ -1760,8 +1884,10 @@ pub fn render_usage_metrics_bar(
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let long_session_help_open = open_popover == Some(UsagePopoverKind::LongSessionHelp);
     let context_facts_open = open_popover == Some(UsagePopoverKind::ContextFacts);
+    let thread_timers_open = open_popover == Some(UsagePopoverKind::ThreadTimers);
     let show_long_session_controls = long_session.is_visible(state.is_remote);
     let show_context_facts_capsule = ctx_facts.is_visible(state.is_remote);
+    let show_thread_timers_badge = thread_timers.is_visible(state.is_remote);
     let show_mini_bars = host_width >= if show_long_session_controls { 600.0 } else { 520.0 };
     let show_cost_meter = host_width >= if show_long_session_controls { 430.0 } else { 360.0 };
     let show_chevron = host_width >= 420.0;
@@ -2020,6 +2146,68 @@ pub fn render_usage_metrics_bar(
                     )
                 }),
         )
+        .when(show_thread_timers_badge, |bar| {
+            let label = thread_timers
+                .badge_label()
+                .unwrap_or_else(|| "定时唤醒".to_string());
+            let tip = format!(
+                "{label} · 点击查看并管理待触发的异步定时唤醒（等待期间不锁定会话运行态）"
+            );
+            bar.child(
+                div()
+                    .id("btn-composer-usage-thread-timers")
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .rounded(theme.r_chip)
+                    .bg(if thread_timers_open {
+                        theme.active
+                    } else {
+                        theme.panel
+                    })
+                    .border_1()
+                    .border_color(if thread_timers_open {
+                        theme.brand.opacity(0.55)
+                    } else {
+                        theme.signal_pending.opacity(0.45)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button == MouseButton::Left && !window.has_active_prompt() {
+                                this.toggle_usage_popover(UsagePopoverKind::ThreadTimers, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        svg()
+                            .path(IconName::Clock.path())
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(if thread_timers_open {
+                                theme.brand
+                            } else {
+                                theme.signal_pending_ink
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("usage-strip-thread-timers-label")
+                            .flex_shrink_0()
+                            .font_features(theme.tabular_nums())
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            )
+        })
         .when(show_context_facts_capsule, |bar| {
             let label = ctx_facts.capsule_label();
             let status = ctx_facts.inspector.delivery_status;
@@ -2905,11 +3093,14 @@ pub fn render_usage_metrics_popover(
         UsagePopoverKind::Context => "composer-usage-context-popover",
         UsagePopoverKind::LongSessionHelp => "composer-usage-long-session-help-popover",
         UsagePopoverKind::ContextFacts => "composer-usage-context-facts-popover",
+        UsagePopoverKind::ThreadTimers => "composer-usage-thread-timers-popover",
     };
 
     let right_aligned = matches!(
         kind,
-        UsagePopoverKind::LongSessionHelp | UsagePopoverKind::ContextFacts
+        UsagePopoverKind::LongSessionHelp
+            | UsagePopoverKind::ContextFacts
+            | UsagePopoverKind::ThreadTimers
     );
     let mut card = div()
         .id(popover_id)
@@ -2980,9 +3171,167 @@ pub fn render_usage_metrics_popover(
                 .unwrap_or_default();
             card.child(render_context_facts_popover_body(theme, &ctx_facts, cx))
         }
+        UsagePopoverKind::ThreadTimers => {
+            let thread_timers = cx
+                .try_global::<ComposerThreadTimersState>()
+                .cloned()
+                .unwrap_or_default();
+            card.child(render_thread_timers_popover_body(
+                theme,
+                &thread_timers,
+                cx,
+            ))
+        }
     };
 
     card
+}
+
+fn render_thread_timers_popover_body(
+    theme: &GpuiTheme,
+    state: &ComposerThreadTimersState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let active = state.active_timers();
+    let count = active.len();
+    let mut rows = div().flex().flex_col().gap(px(6.));
+    for (idx, timer) in active.into_iter().enumerate() {
+        let timer_id = timer.id.clone();
+        let thread_id = timer.thread_id.clone();
+        let time_str = format_thread_timer_detail_time(timer.next_fire_at_ms);
+        let status_label = match timer.state {
+            ThreadTimerState::Armed => "等待中",
+            ThreadTimerState::PendingDelivery => "待空闲投递",
+            _ => timer.state.code(),
+        };
+        let status_color = match timer.state {
+            ThreadTimerState::PendingDelivery => theme.signal_pending_ink,
+            _ => theme.text_muted,
+        };
+        let msg_full = timer.message.trim().to_string();
+        let msg_preview = msg_full.clone();
+        let cancel_tip = format!("取消定时唤醒（{time_str}）");
+        rows = rows.child(
+            div()
+                .id(("thread-timer-row", idx))
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .bg(theme.panel)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .whitespace_nowrap()
+                                        .child(time_str),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size - 1.0))
+                                        .text_color(status_color)
+                                        .whitespace_nowrap()
+                                        .child(status_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("thread-timer-msg", idx))
+                                .min_w(px(0.))
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(msg_full.clone()).build(window, cx)
+                                })
+                                .child(msg_preview),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("btn-cancel-thread-timer", idx))
+                        .size(px(22.))
+                        .flex_shrink_0()
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.signal_error.opacity(0.16)))
+                        .active(|s| s.bg(theme.signal_error.opacity(0.24)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(cancel_tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_thread_timer(thread_id.clone(), timer_id.clone(), cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::X.path())
+                                .size(px(12.))
+                                .text_color(theme.text_muted),
+                        ),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::Clock.path())
+                                .size(px(13.))
+                                .text_color(theme.signal_pending_ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(format!("定时唤醒（{count}）")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size - 1.0))
+                        .text_color(theme.text_faint)
+                        .child("用户消息优先 · 不阻塞对话"),
+                ),
+        )
+        .child(rows)
 }
 
 fn render_context_facts_popover_body(
@@ -6885,5 +7234,188 @@ mod tests {
         assert!(prod.contains("btn-quota-ext-window-7d"));
         assert!(prod.contains("paint_wo191_quota_particles("));
         assert!(prod.contains("set_quota_external_window("));
+    }
+
+    #[test]
+    fn wo192_thread_timers_badge_visibility_formatting_and_cancel_state_machine() {
+        use workbench_core::model::{
+            SubmitOrigin, ThreadRunState, TranscriptItem, WorkbenchStore,
+        };
+        use workbench_core::store::{ThreadTimerRecord, ThreadTimerState};
+
+        // 2026-12-31T14:30:00+08:00 == 2026-12-31T06:30:00Z
+        let fire_1430_ms = workbench_core::store::parse_wake_at_to_epoch_ms(
+            "2026-12-31T14:30:00+08:00",
+            0,
+            480,
+        )
+        .unwrap();
+        let fire_1545_ms = fire_1430_ms + 75 * 60_000;
+
+        let mk_timer = |id: &str, fire_at_ms: i64, state: ThreadTimerState| ThreadTimerRecord {
+            id: id.into(),
+            thread_id: "thr-1".into(),
+            request_id: None,
+            message: format!("任务 {id}"),
+            next_fire_at_ms: fire_at_ms,
+            state,
+            retry_count: 0,
+            retry_after_ms: None,
+            last_error: None,
+            created_at_ms: fire_at_ms - 60_000,
+            updated_at_ms: fire_at_ms - 60_000,
+        };
+
+        // 1. Empty / remote / terminal-only states stay completely hidden (0px placeholder).
+        let empty_state = ComposerThreadTimersState {
+            thread_id: Some("thr-1".into()),
+            timers: Vec::new(),
+        };
+        assert!(!empty_state.is_visible(false));
+        assert_eq!(empty_state.badge_label_with_offset(Some(480)), None);
+
+        let terminal_only = ComposerThreadTimersState {
+            thread_id: Some("thr-1".into()),
+            timers: vec![
+                mk_timer("t-done", fire_1430_ms, ThreadTimerState::Delivered),
+                mk_timer("t-cancel", fire_1545_ms, ThreadTimerState::Cancelled),
+            ],
+        };
+        assert!(!terminal_only.is_visible(false));
+
+        // 2. Active armed / pending_delivery timers format as `定时唤醒 N · HH:MM` (earliest first).
+        let one_active = ComposerThreadTimersState {
+            thread_id: Some("thr-1".into()),
+            timers: vec![mk_timer("t-1", fire_1430_ms, ThreadTimerState::Armed)],
+        };
+        assert!(one_active.is_visible(false));
+        assert!(!one_active.is_visible(true), "remote sessions must hide local timer badge");
+        assert_eq!(
+            one_active.badge_label_with_offset(Some(480)).as_deref(),
+            Some("定时唤醒 1 · 14:30")
+        );
+
+        let two_active = ComposerThreadTimersState {
+            thread_id: Some("thr-1".into()),
+            timers: vec![
+                mk_timer("t-late", fire_1545_ms, ThreadTimerState::PendingDelivery),
+                mk_timer("t-early", fire_1430_ms, ThreadTimerState::Armed),
+                mk_timer("t-done", fire_1430_ms - 60_000, ThreadTimerState::Delivered),
+            ],
+        };
+        assert_eq!(
+            two_active.badge_label_with_offset(Some(480)).as_deref(),
+            Some("定时唤醒 2 · 14:30")
+        );
+
+        // 3. Popover toggle & auto-close state machine when last timer is cancelled.
+        let opened = next_menu_after_usage_trigger_with_timers(
+            None,
+            UsagePopoverKind::ThreadTimers,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            opened,
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::ThreadTimers))
+        );
+        assert_eq!(
+            resolve_active_usage_popover_with_timers(opened, false, true, true),
+            Some(UsagePopoverKind::ThreadTimers)
+        );
+        // Once last timer is cancelled (has_active_timers = false), popover auto-suppresses.
+        assert_eq!(
+            resolve_active_usage_popover_with_timers(opened, false, true, false),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_trigger_with_timers(
+                None,
+                UsagePopoverKind::ThreadTimers,
+                false,
+                true,
+                false,
+            ),
+            None
+        );
+        // Clicking badge again toggles closed.
+        assert_eq!(
+            next_menu_after_usage_trigger_with_timers(
+                opened,
+                UsagePopoverKind::ThreadTimers,
+                false,
+                true,
+                true,
+            ),
+            None
+        );
+
+        // 4. WorkbenchStore preserves user draft & active thread on TimerWake and keeps Idle state
+        //    untouched when timers update.
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_id = store.active_thread_id.clone().expect("active thread");
+        let initial_state = store
+            .threads
+            .iter()
+            .find(|t| t.id == active_id)
+            .expect("active thread summary")
+            .state
+            .clone();
+        store.set_draft_text(Some(&active_id), "用户正在输入的草稿".into());
+        let mut armed_timer = mk_timer("t-1", fire_1430_ms, ThreadTimerState::Armed);
+        armed_timer.thread_id = active_id.clone();
+        store.apply_thread_timers_updated(active_id.clone(), vec![armed_timer]);
+        assert_eq!(store.active_timers_for(&active_id).len(), 1);
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == active_id)
+                .unwrap()
+                .state,
+            initial_state,
+            "registering/updating wake timers must never alter ThreadRunState"
+        );
+
+        let wake_origin = SubmitOrigin::TimerWake {
+            timer_ids: vec!["t-1".into()],
+        };
+        let mut wake_thread = store
+            .threads
+            .iter()
+            .find(|t| t.id == active_id)
+            .unwrap()
+            .clone();
+        wake_thread.state = ThreadRunState::Running {
+            action_summary: "处理定时唤醒".into(),
+        };
+        let outcome = store.apply_prompt_submitted(
+            wake_thread,
+            workbench_core::model::SequencedTranscriptItem {
+                item_seq: 5,
+                item: TranscriptItem::user(
+                    "wake-1",
+                    "[workbench timer wake] Scheduled wake timer(s) fired for this thread:\n- timer_id=t-1",
+                    "刚刚",
+                ),
+            },
+            false,
+            &wake_origin,
+        );
+        assert!(!outcome.cleared_matching_draft);
+        assert_eq!(
+            store.draft_for(Some(&active_id)),
+            "用户正在输入的草稿",
+            "TimerWake must never clear the user's draft"
+        );
+
+        // Static wiring check: badge & cancel button exist in production render paths.
+        let raw = include_str!("usage_bar.rs");
+        let prod = raw.split("#[cfg(test)]").next().expect("prod section");
+        assert!(prod.contains("btn-composer-usage-thread-timers"));
+        assert!(prod.contains("composer-usage-thread-timers-popover"));
+        assert!(prod.contains("btn-cancel-thread-timer"));
+        assert!(prod.contains("this.cancel_thread_timer("));
     }
 }

@@ -1946,6 +1946,9 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         session_credentials: SessionCredentialRegistry::new(),
         active_delegations_by_child: HashMap::new(),
         in_flight_watch_wakes: HashMap::new(),
+        in_flight_timer_wakes: HashMap::new(),
+        last_posted_timer_wake_digests: HashMap::new(),
+        ui_queued_message_counts: HashMap::new(),
         watchdog: Watchdog::from_runtime(
             &CoreRuntimeConfig::default()
                 .with_child_stall_check_timeout(Some(Duration::from_secs(60)))

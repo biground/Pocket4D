@@ -149,6 +149,7 @@ impl CoreWorker {
         self.tick_agy_background_and_wake_observers(now);
         self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
+        self.tick_thread_timers(now);
         self.drain_all_pending_stall_notices(now);
         self.check_stalled_child_threads(now);
         self.check_pi_auto_idle_reclaim(now);
@@ -1678,6 +1679,21 @@ pub(super) fn run_worker_loop(
         );
     }
     let _ = db.reconcile_stale_running_scheduled_runs_on_startup(boot_now);
+    let startup_timer_reconcile = match db.reconcile_thread_timers_on_startup(boot_now) {
+        Ok(report) => Some(report),
+        Err(err) => {
+            emit_event(
+                &seq_gen,
+                &subscriptions,
+                &shared,
+                CoreEvent::Error {
+                    operation: "ReconcileThreadTimersOnStartup".into(),
+                    message: err.to_string(),
+                },
+            );
+            None
+        }
+    };
 
     let schedule_endpoint_path = if publish_schedule_endpoint
         && let (Some(db_path), Some(pipe_name)) =
@@ -1843,6 +1859,9 @@ pub(super) fn run_worker_loop(
         session_credentials,
         active_delegations_by_child: HashMap::new(),
         in_flight_watch_wakes: HashMap::new(),
+        in_flight_timer_wakes: HashMap::new(),
+        last_posted_timer_wake_digests: HashMap::new(),
+        ui_queued_message_counts: HashMap::new(),
         watchdog,
         child_turn_last_activity_at: HashMap::new(),
         host_identity,
@@ -1934,12 +1953,23 @@ pub(super) fn run_worker_loop(
         }
     }
 
+    if let Some(reconcile) = startup_timer_reconcile {
+        let drain_now = unix_epoch_ms();
+        for tid in reconcile.affected_thread_ids {
+            worker.emit_thread_timers_updated(&tid);
+        }
+        for tid in reconcile.pending_thread_ids {
+            worker.drain_pending_timers_for_thread(&tid, drain_now);
+        }
+    }
+
     if !startup_unknown_receipts.is_empty() {
         worker.reconcile_startup_unknown_receipts(startup_unknown_receipts, unix_epoch_ms());
     }
 
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
+        let nearest_timer_wait = worker.nearest_timer_wait_duration(unix_epoch_ms());
         let has_stall_monitoring = (worker.watchdog.timeout.is_some()
             && !worker.child_turn_last_activity_at.is_empty())
             || worker.watchdog.has_pending_stall_notices();
@@ -1958,14 +1988,19 @@ pub(super) fn run_worker_loop(
             && !has_watches
             && !has_stall_monitoring
         {
-            // Zero-polling idle wait when no Harness process has been lazily started.
+            // Zero-polling idle wait when no Harness process has been lazily started; when a
+            // future thread timer exists, sleep precisely until `nearest_timer_wait` instead of
+            // polling on a fixed interval (`WO-192`).
             let mut selector = Selector::new()
                 .recv(&cmd_rx, WorkerInput::Command)
                 .recv(&control_rx, WorkerInput::Control);
             if let Some(ref async_rx) = worker.async_result_rx {
                 selector = selector.recv(async_rx, |res| WorkerInput::Async(Box::new(res)));
             }
-            Some(selector.wait())
+            match nearest_timer_wait {
+                None => Some(selector.wait()),
+                Some(wait) => selector.wait_timeout(wait).ok(),
+            }
         } else {
             let codex_rx = worker
                 .codex_client
@@ -2043,6 +2078,9 @@ pub(super) fn run_worker_loop(
                 let half = stall_limit.min(worker.watchdog.window) / 2;
                 let adaptive = half.clamp(Duration::from_millis(20), Duration::from_millis(200));
                 timeout = timeout.min(adaptive);
+            }
+            if let Some(timer_wait) = nearest_timer_wait {
+                timeout = timeout.min(timer_wait);
             }
 
             let mut selector = Selector::new()

@@ -1436,18 +1436,48 @@ fn run_schedule_action(
             )
         }
         ScheduleCliAction::List { db_path } => {
-            if db_path.is_none()
-                && let Some(code) = try_send_online_schedule_command(
+            if db_path.is_none() {
+                // Inside an interactive agent session (`P4D_SESSION_TOKEN` / `--token` distinct
+                // from the system scheduler endpoint token), `p4d-cli schedule list` lists
+                // in-session wake timers (`WO-192`); otherwise it preserves system scheduled tasks.
+                let explicit_or_env_token = token_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        non_empty_env_with_fallbacks(
+                            ENV_SESSION_TOKEN,
+                            LEGACY_SB_ENV_SESSION_TOKEN,
+                            LEGACY_ENV_SESSION_TOKEN,
+                        )
+                    });
+                let is_agent_session_token = if let Some(ref tok) = explicit_or_env_token {
+                    let ep_path = workbench_core::schedule::schedule_endpoint_path_for_db(
+                        &default_workbench_db_path(),
+                    );
+                    let live_ep =
+                        workbench_core::schedule::read_live_schedule_endpoint_file(&ep_path);
+                    live_ep.as_ref().is_none_or(|ep| ep.token != *tok)
+                } else {
+                    false
+                };
+                let cmd_name = if is_agent_session_token {
+                    "schedule_wake_list"
+                } else {
+                    "schedule_list"
+                };
+                if let Some(code) = try_send_online_schedule_command(
                     pipe_override.as_deref(),
                     token_override.as_deref(),
                     None,
-                    "schedule_list",
+                    cmd_name,
                     json!({}),
                     format,
                     connect_timeout_ms,
-                )?
-            {
-                return Ok(code);
+                )? {
+                    return Ok(code);
+                }
             }
             let db_path = db_path.unwrap_or_else(default_workbench_db_path);
             let db = WorkbenchDb::open(&db_path).map_err(|err| {
@@ -1816,7 +1846,7 @@ fn parse_args_with_stdin(
         ("brief", "read")
     } else if positional.len() < 2 {
         return Err(CliError::usage(
-            "expected subcommand: delegate start | brief | review verdict | context propose | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
+            "expected subcommand: delegate start | brief | review verdict | context propose | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule wake | schedule cancel | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync",
         ));
     } else {
         (positional[0].as_str(), positional[1].as_str())
@@ -3087,8 +3117,177 @@ fn parse_args_with_stdin(
                 }),
             })
         }
+        ("schedule", "wake") => {
+            let mut after_seconds: Option<i64> = None;
+            let mut at_raw: Option<String> = None;
+            let mut message: Option<String> = None;
+            let mut thread_id: Option<String> = None;
+            let mut request_id: Option<String> = None;
+
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--after-seconds" | "--after" => {
+                        let secs = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid {k} '{val}': {err}"))
+                        })?;
+                        if secs <= 0 || secs > workbench_core::store::MAX_TIMER_DELAY_SECS {
+                            return Err(CliError::usage(format!(
+                                "invalid {k} '{val}': must be between 1 and {} seconds",
+                                workbench_core::store::MAX_TIMER_DELAY_SECS
+                            )));
+                        }
+                        after_seconds = Some(secs);
+                    }
+                    "--at" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--at' requires a non-empty RFC3339 or local timestamp",
+                            ));
+                        }
+                        let now_ms = workbench_core::store::unix_epoch_ms();
+                        let _ = workbench_core::store::parse_wake_at_local_to_epoch_ms(
+                            trimmed, now_ms,
+                        )
+                        .map_err(CliError::usage)?;
+                        at_raw = Some(trimmed.to_string());
+                    }
+                    "--message" | "--prompt" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires non-empty wake message text"
+                            )));
+                        }
+                        message = Some(trimmed.to_string());
+                    }
+                    "--thread-id" | "--uri" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty thread ID"
+                            )));
+                        }
+                        thread_id = Some(trimmed.to_string());
+                    }
+                    "--request-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--request-id' requires a non-empty ID",
+                            ));
+                        }
+                        request_id = Some(trimmed.to_string());
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule wake'"
+                        )));
+                    }
+                }
+            }
+
+            if after_seconds.is_some() && at_raw.is_some() {
+                return Err(CliError::usage(
+                    "'schedule wake' accepts either --after-seconds <N> or --at <time>, not both",
+                ));
+            }
+            if after_seconds.is_none() && at_raw.is_none() {
+                return Err(CliError::usage(
+                    "'schedule wake' requires --after-seconds <N> or --at <RFC3339_OR_LOCAL_TIME>",
+                ));
+            }
+            let message = message.ok_or_else(|| {
+                CliError::usage("'schedule wake' requires --message <text>")
+            })?;
+
+            args_map.insert("message".into(), Value::String(message));
+            if let Some(secs) = after_seconds {
+                args_map.insert("after_seconds".into(), Value::Number(secs.into()));
+            }
+            if let Some(at) = at_raw {
+                args_map.insert("at".into(), Value::String(at));
+            }
+            if let Some(tid) = thread_id {
+                args_map.insert("thread_id".into(), Value::String(tid));
+            }
+            if let Some(rid) = request_id {
+                top_request_id = Some(rid.clone());
+                args_map.insert("request_id".into(), Value::String(rid));
+            }
+
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "schedule_wake",
+                    request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        ("schedule", "cancel") => {
+            let mut timer_id: Option<String> = None;
+            let mut reason: Option<String> = None;
+
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--timer-id" | "--id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty timer ID"
+                            )));
+                        }
+                        timer_id = Some(trimmed.to_string());
+                    }
+                    "--reason" => {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            reason = Some(trimmed.to_string());
+                        }
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'schedule cancel'"
+                        )));
+                    }
+                }
+            }
+
+            let timer_id = timer_id.ok_or_else(|| {
+                CliError::usage("'schedule cancel' requires --timer-id <id>")
+            })?;
+            args_map.insert("timer_id".into(), Value::String(timer_id));
+            if let Some(r) = reason {
+                args_map.insert("reason".into(), Value::String(r));
+            }
+
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                warnings,
+                action: CliAction::Command {
+                    command_name: "schedule_cancel",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
         ("schedule", "list") => {
             let mut db_path: Option<PathBuf> = None;
+            let mut thread_id: Option<String> = None;
+            let mut include_terminal: Option<bool> = None;
+            let mut limit: Option<u64> = None;
             for (k, v) in flags {
                 let val = v.unwrap_or_default();
                 match k.as_str() {
@@ -3099,12 +3298,59 @@ fn parse_args_with_stdin(
                         }
                         db_path = Some(PathBuf::from(trimmed));
                     }
+                    "--thread-id" | "--uri" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty thread ID"
+                            )));
+                        }
+                        thread_id = Some(trimmed.to_string());
+                    }
+                    "--include-terminal" => {
+                        include_terminal = Some(parse_bool_flag(&val, "--include-terminal")?);
+                    }
+                    "--limit" => {
+                        let n = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --limit '{val}': {err}"))
+                        })?;
+                        limit = Some(n);
+                    }
                     other => {
                         return Err(CliError::usage(format!(
                             "unknown flag '{other}' for 'schedule list'"
                         )));
                     }
                 }
+            }
+            if thread_id.is_some() || include_terminal.is_some() || limit.is_some() {
+                if db_path.is_some() {
+                    return Err(CliError::usage(
+                        "'schedule list' cannot combine '--db-path' with in-session timer flags (--thread-id / --include-terminal / --limit)",
+                    ));
+                }
+                if let Some(tid) = thread_id {
+                    args_map.insert("thread_id".into(), Value::String(tid));
+                }
+                if let Some(inc) = include_terminal {
+                    args_map.insert("include_terminal".into(), Value::Bool(inc));
+                }
+                if let Some(lim) = limit {
+                    args_map.insert("limit".into(), Value::Number(lim.into()));
+                }
+                return Ok(ParsedInvocation {
+                    pipe,
+                    token,
+                    format,
+                    watch_parent_pid,
+                    timeout_ms,
+                    warnings,
+                    action: CliAction::Command {
+                        command_name: "schedule_wake_list",
+                        request_id: None,
+                        args: args_map,
+                    },
+                });
             }
             Ok(ParsedInvocation {
                 pipe,
@@ -3190,7 +3436,7 @@ fn parse_args_with_stdin(
             })
         }
         (g, v) => Err(CliError::usage(format!(
-            "unknown subcommand '{g} {v}' (expected delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
+            "unknown subcommand '{g} {v}' (expected delegate start | brief | review verdict | thread read | thread send | thread status | thread cancel | thread watch | thread watches | schedule wake | schedule cancel | schedule create | schedule update | schedule enable | schedule disable | schedule delete | schedule run | schedule trigger | schedule list | schedule status | schedule sync)"
         ))),
     }
 }
@@ -3492,10 +3738,24 @@ const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
     },
     CliCommandHelpSpec {
         group: "schedule",
+        verb: "wake",
+        summary: "Register an asynchronous non-blocking in-session wake timer",
+        usage_line: "schedule wake (--after-seconds <N> | --at <RFC3339_OR_LOCAL_TIME>) --message <text> [--thread-id <id>] [--request-id <id>]",
+        details: "Persists a one-shot wake timer in SQLite and returns timer_id + next_fire_at_ms immediately without locking ThreadRunState. Always prefer this and finish your turn immediately instead of calling any blocking native schedule tool.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
+        verb: "cancel",
+        summary: "Cancel a pending in-session wake timer",
+        usage_line: "schedule cancel --timer-id <id> [--reason <text>]",
+        details: "Cancels an armed or pending_delivery in-session wake timer owned by the caller or an authorized thread.",
+    },
+    CliCommandHelpSpec {
+        group: "schedule",
         verb: "list",
-        summary: "List all scheduled tasks",
-        usage_line: "schedule list [--db-path <path>]",
-        details: "Returns all configured local scheduled tasks.",
+        summary: "List in-session wake timers (or system scheduled tasks)",
+        usage_line: "schedule list [--thread-id <id>] [--include-terminal] [--db-path <path>]",
+        details: "Inside an active agent session (or with --thread-id / --include-terminal), lists in-session wake timers. With system scheduler credentials or --db-path, lists configured local scheduled tasks.",
     },
     CliCommandHelpSpec {
         group: "schedule",
@@ -5629,6 +5889,190 @@ mod tests {
         assert!(
             workbench_core::context::MANAGED_DELEGATION_SKILL_MD
                 .contains("p4d-cli context propose --json -")
+        );
+    }
+
+    #[test]
+    fn wo192_cli_parses_schedule_wake_list_and_cancel() {
+        // 1. `schedule wake --after-seconds` with optional `--thread-id` & `--request-id`.
+        let parsed_after = parse_args(&to_args(&[
+            "schedule",
+            "wake",
+            "--after-seconds",
+            "180",
+            "--message",
+            "检查 CI 构建结果",
+            "--thread-id",
+            "thr-42",
+            "--request-id",
+            "req-wake-1",
+        ]))
+        .expect("parse schedule wake --after-seconds");
+        match parsed_after.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "schedule_wake");
+                assert_eq!(request_id.as_deref(), Some("req-wake-1"));
+                assert_eq!(args["after_seconds"], json!(180));
+                assert_eq!(args["message"], json!("检查 CI 构建结果"));
+                assert_eq!(args["thread_id"], json!("thr-42"));
+                assert_eq!(args["request_id"], json!("req-wake-1"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // 2. `schedule wake --at` supports RFC3339 & local HH:MM / datetime formats.
+        for at_val in [
+            "2026-12-31T14:30:00+08:00",
+            "2026-12-31T06:30:00Z",
+            "2026-12-31 14:30",
+            "14:30",
+        ] {
+            let parsed_at = parse_args(&to_args(&[
+                "schedule",
+                "wake",
+                "--at",
+                at_val,
+                "--message",
+                "定点复查",
+            ]))
+            .unwrap_or_else(|e| panic!("failed to parse --at '{at_val}': {e}"));
+            match parsed_at.action {
+                CliAction::Command {
+                    command_name, args, ..
+                } => {
+                    assert_eq!(command_name, "schedule_wake");
+                    assert_eq!(args["at"], json!(at_val));
+                    assert_eq!(args["message"], json!("定点复查"));
+                    assert!(!args.contains_key("after_seconds"));
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+
+        // 3. Invalid `schedule wake` flag combinations rejected with EXIT_USAGE.
+        for bad_args in [
+            &["schedule", "wake", "--message", "missing time"][..],
+            &[
+                "schedule",
+                "wake",
+                "--after-seconds",
+                "60",
+                "--at",
+                "14:30",
+                "--message",
+                "both modes",
+            ][..],
+            &["schedule", "wake", "--after-seconds", "0", "--message", "zero"][..],
+            &["schedule", "wake", "--at", "not-a-timestamp", "--message", "bad"][..],
+            &["schedule", "wake", "--after-seconds", "30"][..],
+        ] {
+            let err = parse_args(&to_args(bad_args)).unwrap_err();
+            assert_eq!(
+                err.exit_code, EXIT_USAGE,
+                "expected EXIT_USAGE for {bad_args:?}"
+            );
+        }
+
+        // 4. `schedule list` with `--thread-id` / `--include-terminal` routes to `schedule_wake_list`;
+        //    plain `schedule list` preserves WO-159 `ScheduleCliAction::List`.
+        let list_timers = parse_args(&to_args(&[
+            "schedule",
+            "list",
+            "--thread-id",
+            "thr-42",
+            "--include-terminal",
+        ]))
+        .expect("parse schedule list --thread-id --include-terminal");
+        match list_timers.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "schedule_wake_list");
+                assert_eq!(args["thread_id"], json!("thr-42"));
+                assert_eq!(args["include_terminal"], json!(true));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert_eq!(
+            parse_args(&to_args(&[
+                "schedule",
+                "list",
+                "--thread-id",
+                "thr-42",
+                "--db-path",
+                "x.db",
+            ]))
+            .unwrap_err()
+            .exit_code,
+            EXIT_USAGE
+        );
+        let plain_list = parse_args(&to_args(&["schedule", "list"])).unwrap();
+        assert_eq!(
+            plain_list.action,
+            CliAction::Schedule(ScheduleCliAction::List { db_path: None })
+        );
+
+        // 5. `schedule cancel --timer-id`.
+        let parsed_cancel = parse_args(&to_args(&[
+            "schedule",
+            "cancel",
+            "--timer-id",
+            "tmr-99",
+            "--reason",
+            "任务已完成",
+        ]))
+        .expect("parse schedule cancel");
+        match parsed_cancel.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "schedule_cancel");
+                assert_eq!(args["timer_id"], json!("tmr-99"));
+                assert_eq!(args["reason"], json!("任务已完成"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert_eq!(
+            parse_args(&to_args(&["schedule", "cancel"]))
+                .unwrap_err()
+                .exit_code,
+            EXIT_USAGE
+        );
+
+        // 6. Help specs, managed skill, and 3-engine prompts all advertise `schedule wake`
+        //    and respect strict byte budgets.
+        let top = usage_text();
+        assert!(top.contains("schedule wake"));
+        assert!(top.contains("schedule cancel"));
+        assert!(
+            workbench_core::context::MANAGED_DELEGATION_SKILL_MD
+                .contains("p4d-cli schedule wake")
+        );
+        assert!(
+            workbench_core::context::STATIC_SOFTWARE_PREFIX.len()
+                <= workbench_core::context::MAX_STATIC_SOFTWARE_BYTES
+        );
+        assert!(
+            workbench_core::context::STATIC_SOFTWARE_PREFIX.contains("p4d-cli schedule wake")
+        );
+        assert!(
+            workbench_core::context::AGY_FIRST_TURN_BOOTSTRAP_WITH_SKILL.len()
+                <= workbench_core::context::MAX_AGY_BOOTSTRAP_BYTES
+        );
+        assert!(
+            workbench_core::context::AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL.len()
+                <= workbench_core::context::MAX_AGY_BOOTSTRAP_BYTES
+        );
+        assert!(
+            workbench_core::context::AGY_FIRST_TURN_BOOTSTRAP_WITH_SKILL
+                .contains("p4d-cli schedule wake")
+        );
+        assert!(
+            workbench_core::harness::workbench_cli_system_instructions().contains("schedule wake")
         );
     }
 }

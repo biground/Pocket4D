@@ -356,6 +356,35 @@ impl CoreWorker {
                     CodexDynamicToolCallResponse::err_json(&reply.body)
                 }
             }
+        } else if matches!(
+            req.tool.trim(),
+            "schedule_wake" | "schedule_list" | "schedule_cancel"
+        ) {
+            let reply = match req.tool.trim() {
+                "schedule_wake" => self.handle_schedule_wake_tool(
+                    &caller.thread_id,
+                    &caller.caller_principal,
+                    &req.arguments,
+                    now,
+                ),
+                "schedule_list" => self.handle_schedule_wake_list_tool(
+                    &caller.thread_id,
+                    &caller.caller_principal,
+                    &req.arguments,
+                    now,
+                ),
+                _ => self.handle_schedule_cancel_tool(
+                    &caller.thread_id,
+                    &caller.caller_principal,
+                    &req.arguments,
+                    now,
+                ),
+            };
+            if reply.ok {
+                CodexDynamicToolCallResponse::ok_json(&reply.body)
+            } else {
+                CodexDynamicToolCallResponse::err_json(&reply.body)
+            }
         } else {
             let base = crate::delegation::tools::execute_dynamic_tool_call_with_review_binding(
                 &mut self.db,

@@ -125,6 +125,32 @@ impl CoreWorker {
                 res.map(ControlResponse::WatchesUpdated)
                     .map_err(ControlError::from)
             }
+            ControlRequest::RegisterThreadTimer(req) => self
+                .register_thread_timer_and_notify(&req, now)
+                .map(ControlResponse::ThreadTimerRegistered)
+                .map_err(ControlError::from),
+            ControlRequest::ListThreadTimers { filter } => self
+                .db
+                .list_thread_timers(&filter)
+                .map(ControlResponse::ThreadTimers)
+                .map_err(ControlError::from),
+            ControlRequest::CancelThreadTimer {
+                timer_id,
+                thread_id,
+                reason,
+            } => {
+                let res = self.db.cancel_thread_timer(
+                    &timer_id,
+                    thread_id.as_deref(),
+                    reason.as_deref(),
+                    now,
+                );
+                if let Ok(Some(ref cancelled)) = res {
+                    self.emit_thread_timers_updated(&cancelled.thread_id);
+                }
+                res.map(ControlResponse::ThreadTimerCancelled)
+                    .map_err(ControlError::from)
+            }
             ControlRequest::ExecuteSessionTool {
                 caller_thread_id,
                 harness,
@@ -2345,6 +2371,24 @@ impl CoreWorker {
                     }))
                 }
             }
+            SessionControlCommand::ScheduleWake => self.handle_schedule_wake_tool(
+                caller_thread_id,
+                caller_principal,
+                arguments,
+                now,
+            ),
+            SessionControlCommand::ScheduleWakeList => self.handle_schedule_wake_list_tool(
+                caller_thread_id,
+                caller_principal,
+                arguments,
+                now,
+            ),
+            SessionControlCommand::ScheduleCancel => self.handle_schedule_cancel_tool(
+                caller_thread_id,
+                caller_principal,
+                arguments,
+                now,
+            ),
             SessionControlCommand::ScheduleTrigger
             | SessionControlCommand::ScheduleCreate
             | SessionControlCommand::ScheduleUpdate

@@ -16,6 +16,15 @@ pub mod scheduled_tasks;
 pub mod schema;
 pub mod scratchpad;
 pub mod search;
+pub mod thread_timers;
+
+pub use thread_timers::{
+    MAX_TIMER_DELAY_SECS, MAX_TIMER_DELIVERY_RETRIES, MAX_TIMER_MESSAGE_BYTES,
+    MAX_TIMER_OVERDUE_MS, RegisterThreadTimerOutcome, RegisterThreadTimerRequest,
+    ThreadTimerListFilter, ThreadTimerRecord, ThreadTimerState, TimerDeliveryFailureReport,
+    TimerStartupReconcileReport, format_timer_fire_timestamp, parse_wake_at_local_to_epoch_ms,
+    parse_wake_at_to_epoch_ms, timer_delivery_retry_backoff_ms,
+};
 
 pub use context::{
     AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
@@ -267,7 +276,9 @@ impl ThreadCreationMeta {
                     ThreadCreationOrigin::Unknown
                 }
             }
-            SubmitOrigin::WatchWake { .. } => ThreadCreationOrigin::Unknown,
+            SubmitOrigin::WatchWake { .. } | SubmitOrigin::TimerWake { .. } => {
+                ThreadCreationOrigin::Unknown
+            }
             SubmitOrigin::ScheduledTask { .. } => ThreadCreationOrigin::ScheduledRepeat,
         };
         Self::from_origin(creation_origin)
@@ -3201,6 +3212,12 @@ impl WorkbenchDb {
                      updated_at_ms = MAX(updated_at_ms, ?1)
                  WHERE id = ?2",
                 params![now_ms, tid],
+            )?;
+            thread_timers::cancel_thread_timers_for_thread_in_tx(
+                &tx,
+                tid,
+                "会话已归档，定时唤醒已自动取消",
+                now_ms,
             )?;
         }
         tx.execute(
@@ -8553,6 +8570,9 @@ impl WorkbenchDb {
         let quota_backcalc_samples = self.load_quota_backcalc_samples()?;
         let active_watch_counts =
             crate::watch::list_active_watch_counts_by_notify_thread(self).unwrap_or_default();
+        let thread_timers = self
+            .list_all_active_thread_timers_by_thread()
+            .unwrap_or_default();
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -8574,6 +8594,7 @@ impl WorkbenchDb {
             long_session_policy,
             long_session_enabled_threads,
             active_watch_counts,
+            thread_timers,
             mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot::default(),
             scheduled_tasks,
             scheduled_task_runs,
@@ -15595,11 +15616,11 @@ mod tests {
         let db_path = dir.join("workbench.db");
         let t0 = 1_799_000_000_000_i64;
 
-        // 1. Open fresh DB -> migrates to Schema v28 with `thread_pinned_outputs` table & index.
+        // 1. Open fresh DB -> migrates to Schema v28+ with `thread_pinned_outputs` table & index.
         let (thr_a_id, thr_b_id) = {
             let mut db = WorkbenchDb::open(&db_path).unwrap();
             assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 28);
+            assert!(schema::CURRENT_SCHEMA_VERSION >= 28);
 
             let has_table: bool = db
                 .conn()

@@ -646,6 +646,9 @@ impl CoreWorker {
         if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
             wake.codex_launch_id = Some(launch.launch_id);
         }
+        if let Some(wake) = self.in_flight_timer_wakes.get_mut(&thread.id) {
+            wake.codex_launch_id = Some(launch.launch_id);
+        }
 
         // WO-160 (R3-P1-02): If the thread's frozen native Codex prefix was invalidated (e.g.
         // project deleted), refuse resuming the stale native thread and force a clean rotation
@@ -1043,6 +1046,11 @@ impl CoreWorker {
         {
             wake.dispatch_attempted = true;
         }
+        if let Some(wake) = self.in_flight_timer_wakes.get_mut(&thread.id)
+            && wake.codex_launch_id.is_none_or(|lid| lid == launch.launch_id)
+        {
+            wake.dispatch_attempted = true;
+        }
         let policy = self.resolve_codex_permission_policy(&thread);
         let req = TurnStartRequest {
             thread_id: native_tid.clone(),
@@ -1391,7 +1399,7 @@ impl CoreWorker {
                 affected_threads.insert(pending.local_thread_id);
             }
         }
-        let codex_watch_parents: Vec<String> = self
+        let mut codex_watch_parents: Vec<String> = self
             .in_flight_watch_wakes
             .iter()
             .filter(|(tid, w)| {
@@ -1399,6 +1407,14 @@ impl CoreWorker {
             })
             .map(|(tid, _)| tid.clone())
             .collect();
+        for (tid, w) in &self.in_flight_timer_wakes {
+            if w.harness == HarnessKind::Codex
+                && self.codex_role_for_thread(tid) == role
+                && !codex_watch_parents.contains(tid)
+            {
+                codex_watch_parents.push(tid.clone());
+            }
+        }
         for tid in codex_watch_parents {
             self.handle_in_flight_watch_wake_on_disconnect(&tid, "Codex", &reason, now);
         }

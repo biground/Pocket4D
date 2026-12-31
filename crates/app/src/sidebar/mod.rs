@@ -14935,6 +14935,7 @@ mod tests {
             codex_rate_limits: None,
             quota_backcalc_samples: BTreeMap::new(),
             thread_pinned_outputs: BTreeMap::new(),
+            thread_timers: BTreeMap::new(),
         });
 
         // 2. Hydration delivers `thr-old-55` + active child `thr-old-56` (and ignores archived `thr-archived-99`).
