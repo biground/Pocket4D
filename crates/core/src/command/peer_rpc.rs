@@ -708,6 +708,9 @@ impl CoreWorker {
                 {
                     features.push(FEATURE_FILE_BYTES_V1.to_string());
                 }
+                if grant.has_capability(PeerCapabilityKind::Send) {
+                    features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
+                }
                 PeerRpcControlReply::ok(
                     serde_json::to_value(RemoteCapabilitiesResponse {
                         host_id: local_host_id,
@@ -2138,6 +2141,141 @@ impl CoreWorker {
                     }
                 }
             }
+            METHOD_UPLOAD_ATTACHMENT_BEGIN => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteUploadAttachmentBeginParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                match self.remote_uploads.begin(
+                    self.db.attachments_dir(),
+                    caller_host_id,
+                    &workspace.shared_workspace_id,
+                    req.purpose,
+                    &req.file_name,
+                    req.mime_type,
+                    req.total_bytes,
+                    now,
+                ) {
+                    Ok((upload_id, safe_file_name)) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteUploadAttachmentBeginResponse {
+                            host_id: local_host_id,
+                            shared_workspace_id: workspace.shared_workspace_id,
+                            upload_id,
+                            safe_file_name,
+                            max_chunk_bytes: MAX_REMOTE_UPLOAD_CHUNK_BYTES,
+                            max_total_bytes: req.purpose.max_total_bytes(),
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(err.status_code, err.code, err.message),
+                }
+            }
+            METHOD_UPLOAD_ATTACHMENT_CHUNK => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteUploadAttachmentChunkParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let upload_id = match validate_opaque_remote_id("upload_id", &req.upload_id) {
+                    Ok(id) => id,
+                    Err(rej) => {
+                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                    }
+                };
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                match self.remote_uploads.append_chunk(
+                    caller_host_id,
+                    &workspace.shared_workspace_id,
+                    &upload_id,
+                    req.offset,
+                    &req.data_base64,
+                    now,
+                ) {
+                    Ok((received_bytes, total_bytes)) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteUploadAttachmentChunkResponse {
+                            host_id: local_host_id,
+                            upload_id,
+                            received_bytes,
+                            total_bytes,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(err.status_code, err.code, err.message),
+                }
+            }
+            METHOD_UPLOAD_ATTACHMENT_COMMIT => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteUploadAttachmentCommitParams = match parse_strict_rpc_params(params)
+                {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let upload_id = match validate_opaque_remote_id("upload_id", &req.upload_id) {
+                    Ok(id) => id,
+                    Err(rej) => {
+                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                    }
+                };
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                match self.remote_uploads.commit(
+                    self.db.attachments_dir(),
+                    caller_host_id,
+                    &workspace.shared_workspace_id,
+                    &upload_id,
+                    &req.expected_sha256,
+                    now,
+                ) {
+                    Ok(committed) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteUploadAttachmentCommitResponse {
+                            host_id: local_host_id,
+                            shared_workspace_id: committed.shared_workspace_id,
+                            upload_id: committed.upload_id,
+                            purpose: committed.purpose,
+                            sha256: committed.sha256,
+                            byte_len: committed.byte_len,
+                            image_attachment: committed.image_attachment,
+                            file_attachment: committed.file_attachment,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(err.status_code, err.code, err.message),
+                }
+            }
             METHOD_THREAD_SEND => {
                 let grant = match self.authorize_peer_request(
                     ctx,
@@ -2151,7 +2289,11 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                if req.message.trim().is_empty() && req.annotations.is_empty() {
+                if req.message.trim().is_empty()
+                    && req.annotations.is_empty()
+                    && req.image_attachments.is_empty()
+                    && req.file_attachments.is_empty()
+                {
                     return PeerRpcControlReply::err(
                         400,
                         "invalid_payload",
@@ -2167,6 +2309,26 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
+                let validated_images = match validate_remote_send_image_attachments(
+                    self.db.attachments_dir(),
+                    &req.image_attachments,
+                ) {
+                    Ok(imgs) => imgs,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+                let validated_files = match validate_remote_send_file_attachments(
+                    self.db.attachments_dir(),
+                    &req.file_attachments,
+                ) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+                let composed_content =
+                    crate::model::compose_prompt_with_file_paths(&req.message, &validated_files);
                 let origin = SubmitOrigin::Delegation {
                     request_id: meta
                         .delegation_request_id
@@ -2174,30 +2336,61 @@ impl CoreWorker {
                         .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
                     parent_thread_id: caller_principal,
                 };
-                if req.annotations.is_empty() {
-                    self.handle_command(UiCommand::SubmitPrompt {
-                        request_next_prompts: false,
-                        workspace_id: meta.workspace_id.clone(),
-                        thread_id: Some(meta.id.clone()),
-                        content: req.message.clone(),
-                        harness: meta.harness,
-                        model_id: meta.model_id.clone(),
-                        thinking_level: meta.thinking_level,
+                let submitted = if !validated_images.is_empty() {
+                    self.handle_submit_prompt_inner(
+                        "SubmitMediaPrompt",
+                        meta.workspace_id.clone(),
+                        Some(meta.id.clone()),
+                        composed_content,
+                        meta.harness,
+                        meta.model_id.clone(),
+                        meta.thinking_level,
                         origin,
-                        references: Vec::new(),
-                    });
+                        Vec::new(),
+                        req.annotations,
+                        validated_images,
+                        false,
+                        now,
+                    )
+                } else if req.annotations.is_empty() {
+                    self.handle_submit_prompt_inner(
+                        "SubmitPrompt",
+                        meta.workspace_id.clone(),
+                        Some(meta.id.clone()),
+                        composed_content,
+                        meta.harness,
+                        meta.model_id.clone(),
+                        meta.thinking_level,
+                        origin,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        now,
+                    )
                 } else {
-                    self.handle_command(UiCommand::SubmitAnnotatedPrompt {
-                        workspace_id: meta.workspace_id.clone(),
-                        thread_id: Some(meta.id.clone()),
-                        content: req.message.clone(),
-                        harness: meta.harness,
-                        model_id: meta.model_id.clone(),
-                        thinking_level: meta.thinking_level,
+                    self.handle_submit_prompt_inner(
+                        "SubmitAnnotatedPrompt",
+                        meta.workspace_id.clone(),
+                        Some(meta.id.clone()),
+                        composed_content,
+                        meta.harness,
+                        meta.model_id.clone(),
+                        meta.thinking_level,
                         origin,
-                        references: Vec::new(),
-                        annotations: req.annotations,
-                    });
+                        Vec::new(),
+                        req.annotations,
+                        Vec::new(),
+                        false,
+                        now,
+                    )
+                };
+                if !submitted {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "submit_rejected",
+                        "host rejected message submission (check model vision support or thread state)",
+                    );
                 }
                 let latest_seq = self
                     .db

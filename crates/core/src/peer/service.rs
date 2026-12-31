@@ -50,7 +50,8 @@ use super::rpc::{
     METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
     METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_TOGGLE_SCHEDULED_TASK,
     METHOD_UNARCHIVE_THREAD, METHOD_UNSUBSCRIBE_THREAD_INDEX, METHOD_UNSUBSCRIBE_THREAD_VIEW,
-    METHOD_UPDATE_THREAD_CONFIG, METHOD_VERIFY_FILE_BYTES_GRANT, METHOD_WATCH_REGISTER,
+    METHOD_UPDATE_THREAD_CONFIG, METHOD_UPLOAD_ATTACHMENT_BEGIN, METHOD_UPLOAD_ATTACHMENT_CHUNK,
+    METHOD_UPLOAD_ATTACHMENT_COMMIT, METHOD_VERIFY_FILE_BYTES_GRANT, METHOD_WATCH_REGISTER,
     METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
     ReadRemoteThreadParams, RemoteArchiveThreadParams, RemoteArchiveThreadResponse,
     RemoteCapabilitiesResponse, RemoteCreateThreadParams, RemoteCreateThreadResponse,
@@ -65,7 +66,11 @@ use super::rpc::{
     RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteThreadCancelParams,
     RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteToggleScheduledTaskParams,
     RemoteToggleScheduledTaskResponse, RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse,
-    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
+    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteUploadAttachmentBeginParams, RemoteUploadAttachmentBeginResponse,
+    RemoteUploadAttachmentChunkParams, RemoteUploadAttachmentChunkResponse,
+    RemoteUploadAttachmentCommitParams, RemoteUploadAttachmentCommitResponse,
+    RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, SubscribeThreadIndexParams, SubscribeThreadIndexResponse,
     SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadIndexVisibilityCheckParams,
     ThreadIndexVisibilityCheckResponse, ThreadTranscriptSnapshotParams,
@@ -2604,6 +2609,30 @@ impl PeerRpcClient {
         params: &RemoteToggleScheduledTaskParams,
     ) -> Result<RemoteToggleScheduledTaskResponse, PeerRpcError> {
         self.call_typed(METHOD_TOGGLE_SCHEDULED_TASK, params).await
+    }
+
+    /// Begins a chunked remote attachment upload session (`WO-195`).
+    pub async fn upload_attachment_begin(
+        &self,
+        params: &RemoteUploadAttachmentBeginParams,
+    ) -> Result<RemoteUploadAttachmentBeginResponse, PeerRpcError> {
+        self.call_typed(METHOD_UPLOAD_ATTACHMENT_BEGIN, params).await
+    }
+
+    /// Uploads one sequential bounded chunk (<= 192 KiB raw) to an active upload session (`WO-195`).
+    pub async fn upload_attachment_chunk(
+        &self,
+        params: &RemoteUploadAttachmentChunkParams,
+    ) -> Result<RemoteUploadAttachmentChunkResponse, PeerRpcError> {
+        self.call_typed(METHOD_UPLOAD_ATTACHMENT_CHUNK, params).await
+    }
+
+    /// Verifies SHA-256 and commits an uploaded image or general file (`WO-195`).
+    pub async fn upload_attachment_commit(
+        &self,
+        params: &RemoteUploadAttachmentCommitParams,
+    ) -> Result<RemoteUploadAttachmentCommitResponse, PeerRpcError> {
+        self.call_typed(METHOD_UPLOAD_ATTACHMENT_COMMIT, params).await
     }
 }
 

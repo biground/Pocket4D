@@ -944,6 +944,7 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         remote_index_subscriptions: HashMap::new(),
         remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),
+        remote_uploads: crate::peer::RemoteUploadStore::new(),
         peer_relay_url: None,
         peer_relay_token: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,

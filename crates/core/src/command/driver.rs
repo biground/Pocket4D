@@ -1878,6 +1878,7 @@ pub(super) fn run_worker_loop(
         remote_index_subscriptions: HashMap::new(),
         remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),
+        remote_uploads: RemoteUploadStore::new(),
         peer_relay_url: initial_peer_relay_url,
         peer_relay_token: initial_peer_relay_token,
         peer_relay_tls,

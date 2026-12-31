@@ -5,6 +5,9 @@ package com.pocket4d.mobile.ui
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -74,6 +77,8 @@ import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.P4dViewModel
 import com.pocket4d.mobile.ThreadDetailUiState
 import com.pocket4d.mobile.data.InteractionPayload
+import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.SequencedTranscriptItem
 import com.pocket4d.mobile.data.ThreadKey
 import com.pocket4d.mobile.data.ThreadRunState
@@ -92,7 +97,11 @@ private sealed interface DisplayTranscriptEntry {
     val key: String
     val anchorSeq: Long
 
-    data class User(val seq: Long, val content: String) : DisplayTranscriptEntry {
+    data class User(
+        val seq: Long,
+        val content: String,
+        val images: List<RemoteImageAttachment> = emptyList(),
+    ) : DisplayTranscriptEntry {
         override val key: String get() = "u-$seq"
         override val anchorSeq: Long get() = seq
     }
@@ -139,7 +148,7 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
             }
             is TranscriptItem.UserMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.content))
+                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.content, item.images))
             }
             is TranscriptItem.AssistantMessage -> {
                 flushTools()
@@ -181,6 +190,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
     val homeState by viewModel.homeState.collectAsState()
     val hosts by viewModel.hosts.collectAsState()
     val draftsByThread by viewModel.draftsByThread.collectAsState()
+    val pendingAttachmentsByThread by viewModel.pendingAttachmentsByThread.collectAsState()
+    val composerAttachmentErrorByThread by viewModel.composerAttachmentErrorByThread.collectAsState()
 
     val p4d = p4dColors()
 
@@ -199,6 +210,22 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val density = LocalDensity.current
 
         val draft = draftsByThread[threadKey].orEmpty()
+        val pendingAttachments = pendingAttachmentsByThread[threadKey].orEmpty()
+        val attachmentError = composerAttachmentErrorByThread[threadKey]
+        val imagePickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia(),
+        ) { uri ->
+            if (uri != null) {
+                viewModel.uploadLocalAttachment(uri, RemoteUploadPurpose.IMAGE)
+            }
+        }
+        val filePickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri != null) {
+                viewModel.uploadLocalAttachment(uri, RemoteUploadPurpose.FILE)
+            }
+        }
         var attachedSkills by remember(state.hostId, state.threadId) { mutableStateOf(emptyList<String>()) }
         var showModelSheet by remember { mutableStateOf(false) }
         var showControlsSheet by remember { mutableStateOf(false) }
@@ -503,7 +530,13 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             val body = draft.trim()
             val skillsPrefix = attachedSkills.joinToString(" ")
             val composed = listOf(skillsPrefix, body).filter { it.isNotBlank() }.joinToString(" ")
-            if (composed.isNotEmpty()) {
+            val hasUploading = pendingAttachments.any { it.isUploading }
+            val hasReadyAttachments = pendingAttachments.any { it.isUploaded }
+            if (hasUploading) {
+                viewModel.showToast("附件正在上传，请稍候完成后发送", P4dToastKind.Warning)
+                return
+            }
+            if (composed.isNotEmpty() || hasReadyAttachments) {
                 following = true
                 attachedSkills = emptyList()
                 viewModel.sendMessage(composed)
@@ -879,6 +912,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                     when (entry) {
                                         is DisplayTranscriptEntry.User -> UserMessageBubble(
                                             content = entry.content,
+                                            images = entry.images,
                                             searchHighlight = entryHighlight,
                                             onOpenFile = if (canReadFiles || canFetchOriginal) {
                                                 { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
@@ -1004,6 +1038,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     OpusComposerDock(
                         text = draft,
                         attachedSkills = attachedSkills,
+                        pendingAttachments = pendingAttachments,
+                        attachmentError = attachmentError,
                         pendingStripState = pendingStripState,
                         enabled = canSendMessage,
                         canStop = canStop,
@@ -1021,6 +1057,20 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             else viewModel.showToast("$sk 已添加")
                         },
                         onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                        onPickImage = {
+                            imagePickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onPickFile = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onRemoveAttachment = { localId ->
+                            viewModel.removePendingAttachment(state.hostId, state.threadId, localId)
+                        },
+                        onDismissAttachmentError = {
+                            viewModel.dismissComposerAttachmentError(state.hostId, state.threadId)
+                        },
                         onOpenPendingSheet = {
                             if (pendingCards.isNotEmpty()) pendingSheetOpen = true
                             else viewModel.continueLocatingPendingInteractions()
@@ -1043,6 +1093,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 visible = writerOpen,
                 draftText = draft,
                 attachedSkills = attachedSkills,
+                pendingAttachments = pendingAttachments,
                 harness = currentHarness,
                 modelDisplayLabel = writerModelLabel,
                 canSend = canSendMessage && !state.isSending,
@@ -1052,6 +1103,9 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     else viewModel.showToast("$sk 已添加")
                 },
                 onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                onRemoveAttachment = { localId ->
+                    viewModel.removePendingAttachment(state.hostId, state.threadId, localId)
+                },
                 onOpenModelPicker = { showModelSheet = true },
                 onSend = ::sendCurrentMessage,
                 onCollapse = { writerOpen = false },

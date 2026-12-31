@@ -1,12 +1,16 @@
 package com.pocket4d.mobile.data
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
+import android.util.Base64
 import com.pocket4d.mobile.bridge.NativePeerBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -15,6 +19,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
@@ -25,6 +33,8 @@ import kotlin.coroutines.coroutineContext
  * non-main-thread blocking contract.
  */
 object PeerClient {
+    const val UPLOAD_CHUNK_SIZE_BYTES = 192 * 1024 // 196,608 bytes
+    private const val UPLOAD_TEMP_DIR_NAME = "peer-upload-tmp"
     private val initMutex = Mutex()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
@@ -367,6 +377,8 @@ object PeerClient {
         threadId: String,
         message: String,
         sharedWorkspaceId: String? = null,
+        imageAttachments: List<RemoteImageAttachment> = emptyList(),
+        fileAttachments: List<RemoteFilePathAttachment> = emptyList(),
     ): JSONObject {
         val cmd = JSONObject()
             .put("cmd", "send_message")
@@ -374,7 +386,219 @@ object PeerClient {
             .put("thread_id", threadId)
             .put("message", message)
         if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        if (imageAttachments.isNotEmpty()) {
+            val arr = JSONArray()
+            imageAttachments.forEach { arr.put(it.toJson()) }
+            cmd.put("image_attachments", arr)
+        }
+        if (fileAttachments.isNotEmpty()) {
+            val arr = JSONArray()
+            fileAttachments.forEach { arr.put(it.toJson()) }
+            cmd.put("file_attachments", arr)
+        }
         return invoke(cmd)
+    }
+
+    suspend fun uploadAttachmentBegin(
+        hostId: String,
+        sharedWorkspaceId: String,
+        purpose: RemoteUploadPurpose,
+        fileName: String,
+        mimeType: String? = null,
+        totalBytes: Long,
+    ): UploadAttachmentBeginResult {
+        val cmd = JSONObject()
+            .put("cmd", "upload_attachment_begin")
+            .put("host_id", hostId)
+            .put("shared_workspace_id", sharedWorkspaceId)
+            .put("purpose", purpose.wire)
+            .put("file_name", fileName)
+            .put("total_bytes", totalBytes)
+        if (!mimeType.isNullOrBlank()) cmd.put("mime_type", mimeType)
+        return ModelParsers.parseUploadAttachmentBegin(invoke(cmd))
+    }
+
+    suspend fun uploadAttachmentChunk(
+        hostId: String,
+        sharedWorkspaceId: String,
+        uploadId: String,
+        offset: Long,
+        dataBase64: String,
+    ): UploadAttachmentChunkResult {
+        val cmd = JSONObject()
+            .put("cmd", "upload_attachment_chunk")
+            .put("host_id", hostId)
+            .put("shared_workspace_id", sharedWorkspaceId)
+            .put("upload_id", uploadId)
+            .put("offset", offset)
+            .put("data_base64", dataBase64)
+        return ModelParsers.parseUploadAttachmentChunk(invoke(cmd))
+    }
+
+    suspend fun uploadAttachmentCommit(
+        hostId: String,
+        sharedWorkspaceId: String,
+        uploadId: String,
+        expectedSha256: String,
+    ): UploadAttachmentCommitResult {
+        val cmd = JSONObject()
+            .put("cmd", "upload_attachment_commit")
+            .put("host_id", hostId)
+            .put("shared_workspace_id", sharedWorkspaceId)
+            .put("upload_id", uploadId)
+            .put("expected_sha256", expectedSha256)
+        return ModelParsers.parseUploadAttachmentCommit(invoke(cmd))
+    }
+
+    /**
+     * Reads a local Android [Uri] via [android.content.ContentResolver] in bounded 192 KiB chunks,
+     * validates the 8 MiB (image) / 16 MiB (file) cap upfront, streams chunks over Peer RPC,
+     * computes SHA-256, and commits on the remote desktop host (`WO-195`).
+     */
+    suspend fun uploadAttachment(
+        context: Context,
+        hostId: String,
+        sharedWorkspaceId: String,
+        uri: Uri,
+        purpose: RemoteUploadPurpose,
+        onMetadata: (displayName: String, mimeType: String?, byteLen: Long) -> Unit = { _, _, _ -> },
+        onProgress: (uploadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): UploadAttachmentCommitResult = withContext(Dispatchers.IO) {
+        val resolver = context.applicationContext.contentResolver
+        var displayName: String? = null
+        var queriedSize: Long? = null
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val sz = cursor.getLong(sizeIdx)
+                        if (sz >= 0L) queriedSize = sz
+                    }
+                }
+            }
+        }
+        val mimeType = runCatching { resolver.getType(uri) }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val fallbackName = if (purpose == RemoteUploadPurpose.IMAGE) "image.jpg" else "upload.bin"
+        val resolvedName = displayName
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackName
+
+        if (queriedSize != null) {
+            onMetadata(resolvedName, mimeType, queriedSize!!)
+            validateUploadByteSize(purpose, queriedSize!!, resolvedName)?.let { errMsg ->
+                throw PeerBridgeException(
+                    if (queriedSize!! > purpose.maxBytes) "file_too_large" else "invalid_payload",
+                    errMsg,
+                )
+            }
+        } else {
+            onMetadata(resolvedName, mimeType, 0L)
+        }
+
+        // Stage locally into a bounded temporary file so we never hold 16 MiB in JVM heap and
+        // always know the exact stream byte count even when SAF providers omit OpenableColumns.SIZE.
+        val tempDir = File(context.applicationContext.cacheDir, UPLOAD_TEMP_DIR_NAME).apply { mkdirs() }
+        val stagedFile = File(tempDir, "${UUID.randomUUID()}.upload")
+        try {
+            var totalBytes = 0L
+            val copyBuf = ByteArray(64 * 1024)
+            val input = resolver.openInputStream(uri)
+                ?: throw PeerBridgeException("io_error", "无法读取所选${purpose.label}「$resolvedName」")
+            input.use { src ->
+                FileOutputStream(stagedFile).use { dst ->
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = src.read(copyBuf)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        totalBytes += read.toLong()
+                        if (totalBytes > purpose.maxBytes) {
+                            val capLabel = if (purpose == RemoteUploadPurpose.IMAGE) "8 MiB" else "16 MiB"
+                            throw PeerBridgeException(
+                                "file_too_large",
+                                "${purpose.label}「$resolvedName」超过 $capLabel 上限",
+                            )
+                        }
+                        dst.write(copyBuf, 0, read)
+                    }
+                    dst.flush()
+                }
+            }
+
+            validateUploadByteSize(purpose, totalBytes, resolvedName)?.let { errMsg ->
+                throw PeerBridgeException(
+                    if (totalBytes > purpose.maxBytes) "file_too_large" else "invalid_payload",
+                    errMsg,
+                )
+            }
+            onMetadata(resolvedName, mimeType, totalBytes)
+            onProgress(0L, totalBytes)
+
+            coroutineContext.ensureActive()
+            val begin = uploadAttachmentBegin(
+                hostId = hostId,
+                sharedWorkspaceId = sharedWorkspaceId,
+                purpose = purpose,
+                fileName = resolvedName,
+                mimeType = mimeType,
+                totalBytes = totalBytes,
+            )
+
+            val effectiveChunkSize = minOf(UPLOAD_CHUNK_SIZE_BYTES, begin.maxChunkBytes)
+                .coerceIn(1, UPLOAD_CHUNK_SIZE_BYTES)
+            val chunkBuf = ByteArray(effectiveChunkSize)
+            val digest = MessageDigest.getInstance("SHA-256")
+            var offset = 0L
+
+            FileInputStream(stagedFile).use { fis ->
+                while (offset < totalBytes) {
+                    coroutineContext.ensureActive()
+                    var filled = 0
+                    while (filled < chunkBuf.size) {
+                        val r = fis.read(chunkBuf, filled, chunkBuf.size - filled)
+                        if (r <= 0) break
+                        filled += r
+                    }
+                    if (filled <= 0) break
+                    digest.update(chunkBuf, 0, filled)
+                    val encoded = Base64.encodeToString(chunkBuf, 0, filled, Base64.NO_WRAP)
+                    val chunkResp = uploadAttachmentChunk(
+                        hostId = hostId,
+                        sharedWorkspaceId = sharedWorkspaceId,
+                        uploadId = begin.uploadId,
+                        offset = offset,
+                        dataBase64 = encoded,
+                    )
+                    coroutineContext.ensureActive()
+                    offset += filled.toLong()
+                    onProgress(chunkResp.receivedBytes.coerceAtMost(totalBytes), totalBytes)
+                }
+            }
+
+            coroutineContext.ensureActive()
+            val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val committed = uploadAttachmentCommit(
+                hostId = hostId,
+                sharedWorkspaceId = sharedWorkspaceId,
+                uploadId = begin.uploadId,
+                expectedSha256 = sha256Hex,
+            )
+            onProgress(totalBytes, totalBytes)
+            committed
+        } finally {
+            runCatching { stagedFile.delete() }
+        }
     }
 
     suspend fun stopThread(

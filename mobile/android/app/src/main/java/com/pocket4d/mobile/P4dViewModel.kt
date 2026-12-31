@@ -14,18 +14,23 @@ import com.pocket4d.mobile.data.ModelParsers
 import com.pocket4d.mobile.data.PairedHostRecord
 import com.pocket4d.mobile.data.PeerBridgeException
 import com.pocket4d.mobile.data.PeerClient
+import com.pocket4d.mobile.data.PendingAttachmentUploadState
 import com.pocket4d.mobile.data.PendingInteractionRef
+import com.pocket4d.mobile.data.PendingLocalAttachment
 import com.pocket4d.mobile.data.RemoteCapabilities
 import com.pocket4d.mobile.data.RemoteChangeSummary
 import com.pocket4d.mobile.data.RemoteDirEntry
 import com.pocket4d.mobile.data.RemoteFileErrorKind
 import com.pocket4d.mobile.data.RemoteFileException
 import com.pocket4d.mobile.data.RemoteFileFormat
+import com.pocket4d.mobile.data.RemoteFilePathAttachment
 import com.pocket4d.mobile.data.RemoteFileTransfer
+import com.pocket4d.mobile.data.RemoteImageAttachment
 import com.pocket4d.mobile.data.RemoteReadFileResult
 import com.pocket4d.mobile.data.RemoteSharedWorkspaceInfo
 import com.pocket4d.mobile.data.RemoteThreadIndexRow
 import com.pocket4d.mobile.data.RemoteThreadSummary
+import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.SavedDownloadResult
 import com.pocket4d.mobile.data.P4dThemePreference
 import com.pocket4d.mobile.data.SequencedTranscriptItem
@@ -62,6 +67,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TreeMap
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -362,6 +368,17 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _draftsByThread = MutableStateFlow<Map<ThreadKey, String>>(emptyMap())
     val draftsByThread: StateFlow<Map<ThreadKey, String>> = _draftsByThread.asStateFlow()
     private val draftVersionByThread = HashMap<ThreadKey, Long>()
+
+    private val _pendingAttachmentsByThread =
+        MutableStateFlow<Map<ThreadKey, List<PendingLocalAttachment>>>(emptyMap())
+    val pendingAttachmentsByThread: StateFlow<Map<ThreadKey, List<PendingLocalAttachment>>> =
+        _pendingAttachmentsByThread.asStateFlow()
+
+    private val _composerAttachmentErrorByThread = MutableStateFlow<Map<ThreadKey, String>>(emptyMap())
+    val composerAttachmentErrorByThread: StateFlow<Map<ThreadKey, String>> =
+        _composerAttachmentErrorByThread.asStateFlow()
+
+    private val attachmentUploadJobs = HashMap<String, Pair<ThreadKey, Job>>()
 
     private val scrollAnchorsByThread = LinkedHashMap<ThreadKey, ThreadScrollAnchor>().apply {
         putAll(restorePersistedScrollAnchors())
@@ -1897,6 +1914,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun invalidateHostSensitiveStateOnRevocation(hostId: String, reason: String) {
         lastConnectedHostEpoch.remove(hostId)
+        cancelAttachmentUploadsForHost(hostId)
         RemoteFileTransfer.clearHostCache(app, hostId)
         clearHostCapabilities(hostId)
         navigationGen.incrementAndGet()
@@ -3117,6 +3135,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 persistActiveDetailRoute(null, null, null)
             }
             lastConnectedHostEpoch.remove(hostId)
+            cancelAttachmentUploadsForHost(hostId)
             clearHostCapabilities(hostId)
             RemoteFileTransfer.clearHostCache(app, hostId)
             runCatching { PeerClient.disconnectHost(hostId) }
@@ -7235,6 +7254,179 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun cancelAttachmentUploadsForHost(hostId: String) {
+        val toCancel = attachmentUploadJobs.entries.filter { it.value.first.hostId == hostId }
+        toCancel.forEach { (localId, entry) ->
+            entry.second.cancel()
+            attachmentUploadJobs.remove(localId)
+        }
+        _pendingAttachmentsByThread.update { map ->
+            map.filterKeys { it.hostId != hostId }
+        }
+        _composerAttachmentErrorByThread.update { map ->
+            map.filterKeys { it.hostId != hostId }
+        }
+    }
+
+    fun dismissComposerAttachmentError(hostId: String, threadId: String) {
+        val key = ThreadKey(hostId, threadId)
+        _composerAttachmentErrorByThread.update { it - key }
+    }
+
+    fun removePendingAttachment(hostId: String, threadId: String, localId: String) {
+        attachmentUploadJobs.remove(localId)?.second?.cancel()
+        val key = ThreadKey(hostId, threadId)
+        _pendingAttachmentsByThread.update { map ->
+            val currentList = map[key] ?: return@update map
+            val nextList = currentList.filterNot { it.localId == localId }
+            if (nextList.isEmpty()) map - key else map + (key to nextList)
+        }
+    }
+
+    fun uploadLocalAttachment(uri: Uri, purpose: RemoteUploadPurpose) {
+        val current = _threadState.value
+        if (current.capabilities?.canSendMessage != true) {
+            showToast("当前授权不允许发送消息或上传附件", P4dToastKind.Warning)
+            return
+        }
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val sharedWorkspaceId = current.sharedWorkspaceId
+            ?.takeIf { it.isNotBlank() }
+            ?: current.summary?.sharedWorkspaceId?.takeIf { it.isNotBlank() }
+        if (hostId.isBlank() || threadId.isBlank() || sharedWorkspaceId.isNullOrBlank()) {
+            showToast("当前会话缺少工作区信息，暂无法上传附件", P4dToastKind.Warning)
+            return
+        }
+
+        val key = ThreadKey(hostId, threadId)
+        val existingList = _pendingAttachmentsByThread.value[key].orEmpty()
+        if (purpose == RemoteUploadPurpose.IMAGE &&
+            existingList.count { it.purpose == RemoteUploadPurpose.IMAGE } >= MAX_PENDING_IMAGES_PER_MESSAGE
+        ) {
+            val msg = "单条消息最多附加 $MAX_PENDING_IMAGES_PER_MESSAGE 张图片"
+            _composerAttachmentErrorByThread.update { it + (key to msg) }
+            showToast(msg, P4dToastKind.Warning)
+            return
+        }
+        if (purpose == RemoteUploadPurpose.FILE &&
+            existingList.count { it.purpose == RemoteUploadPurpose.FILE } >= MAX_PENDING_FILES_PER_MESSAGE
+        ) {
+            val msg = "单条消息最多附加 $MAX_PENDING_FILES_PER_MESSAGE 个文件"
+            _composerAttachmentErrorByThread.update { it + (key to msg) }
+            showToast(msg, P4dToastKind.Warning)
+            return
+        }
+
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        val localId = "att-${UUID.randomUUID()}"
+        val placeholder = PendingLocalAttachment(
+            localId = localId,
+            purpose = purpose,
+            displayName = if (purpose == RemoteUploadPurpose.IMAGE) "正在读取图片…" else "正在读取文件…",
+            state = PendingAttachmentUploadState.UPLOADING,
+        )
+        _composerAttachmentErrorByThread.update { it - key }
+        _pendingAttachmentsByThread.update { map ->
+            map + (key to (map[key].orEmpty() + placeholder))
+        }
+
+        val job = viewModelScope.launch {
+            try {
+                val committed = PeerClient.uploadAttachment(
+                    context = app,
+                    hostId = hostId,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                    uri = uri,
+                    purpose = purpose,
+                    onMetadata = { name, mime, size ->
+                        if (RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen) return@uploadAttachment
+                        _pendingAttachmentsByThread.update { map ->
+                            val list = map[key] ?: return@update map
+                            if (list.none { it.localId == localId }) return@update map
+                            map + (key to list.map { item ->
+                                if (item.localId == localId) {
+                                    item.copy(
+                                        displayName = name,
+                                        mimeType = mime,
+                                        byteLen = size.coerceAtLeast(item.byteLen),
+                                    )
+                                } else item
+                            })
+                        }
+                    },
+                    onProgress = { uploaded, total ->
+                        if (RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen) return@uploadAttachment
+                        _pendingAttachmentsByThread.update { map ->
+                            val list = map[key] ?: return@update map
+                            if (list.none { it.localId == localId }) return@update map
+                            map + (key to list.map { item ->
+                                if (item.localId == localId) {
+                                    item.copy(
+                                        uploadedBytes = uploaded,
+                                        byteLen = total.coerceAtLeast(item.byteLen),
+                                    )
+                                } else item
+                            })
+                        }
+                    },
+                )
+                if (RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen) return@launch
+                _pendingAttachmentsByThread.update { map ->
+                    val list = map[key] ?: return@update map
+                    if (list.none { it.localId == localId }) return@update map
+                    map + (key to list.map { item ->
+                        if (item.localId == localId) {
+                            item.copy(
+                                displayName = committed.imageAttachment?.displayName
+                                    ?: item.displayName,
+                                byteLen = committed.byteLen.coerceAtLeast(item.byteLen),
+                                uploadedBytes = committed.byteLen.coerceAtLeast(item.byteLen),
+                                state = PendingAttachmentUploadState.UPLOADED,
+                                errorMessage = null,
+                                imageAttachment = committed.imageAttachment,
+                                fileAttachment = committed.fileAttachment,
+                            )
+                        } else item
+                    })
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                if (RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen) return@launch
+                val friendly = formatAttachmentUploadError(purpose, err)
+                _pendingAttachmentsByThread.update { map ->
+                    val list = map[key] ?: return@update map
+                    val nextList = list.filterNot { it.localId == localId }
+                    if (nextList.isEmpty()) map - key else map + (key to nextList)
+                }
+                _composerAttachmentErrorByThread.update { it + (key to friendly) }
+                showToast(friendly, P4dToastKind.Error)
+            } finally {
+                attachmentUploadJobs.remove(localId)
+            }
+        }
+        attachmentUploadJobs[localId] = key to job
+    }
+
+    private fun formatAttachmentUploadError(purpose: RemoteUploadPurpose, err: Throwable): String {
+        val capLabel = if (purpose == RemoteUploadPurpose.IMAGE) "8 MiB" else "16 MiB"
+        if (err is PeerBridgeException) {
+            return when (err.code) {
+                "file_too_large" -> err.message.ifBlank { "${purpose.label}超过 $capLabel 上限" }
+                "sha256_mismatch" -> "附件完整性校验（SHA-256）失败，请重试"
+                "invalid_image" -> err.message.ifBlank { "图片格式不支持或分辨率超限" }
+                "permission_denied" -> "当前主机授权不允许向该工作区上传附件"
+                "unknown_method", "method_not_found", "unimplemented" ->
+                    "桌面端版本过旧，暂不支持附件上传，请升级桌面端"
+                "busy" -> "主机上传队列繁忙，请稍后重试"
+                "invalid_payload" -> err.message.ifBlank { "附件内容无效，无法上传" }
+                else -> err.message.ifBlank { "${purpose.label}上传失败" }
+            }
+        }
+        return err.message?.takeIf { it.isNotBlank() } ?: "${purpose.label}上传失败"
+    }
+
     /**
      * P1-R2-12: Captures `(sentText, sentDraftVersion)` so a delayed send response NEVER clears
      * a brand-new draft typed by the user after switching away and returning!
@@ -7245,14 +7437,25 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             showToast("当前授权不允许发送消息", P4dToastKind.Warning)
             return
         }
-        val trimmed = text.trim()
-        if (trimmed.isEmpty() || current.isSending) return
-        val gen = openGenerationCounter.get()
         val hostId = current.hostId
         val threadId = current.threadId
-        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
         val key = ThreadKey(hostId, threadId)
+        val pendingList = _pendingAttachmentsByThread.value[key].orEmpty()
+        if (pendingList.any { it.isUploading }) {
+            showToast("附件正在上传，请稍候完成后发送", P4dToastKind.Warning)
+            return
+        }
+        val readyAttachments = pendingList.filter { it.isUploaded }
+        val imageAttachments = readyAttachments.mapNotNull { it.imageAttachment }
+        val fileAttachments = readyAttachments.mapNotNull { it.fileAttachment }
+        val sentAttachmentIds = readyAttachments.map { it.localId }.toSet()
+
+        val trimmed = text.trim()
+        if ((trimmed.isEmpty() && imageAttachments.isEmpty() && fileAttachments.isEmpty()) || current.isSending) return
+        val gen = openGenerationCounter.get()
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
         val sentDraftVersion = draftVersionByThread[key] ?: 0L
+        _composerAttachmentErrorByThread.update { it - key }
         _threadState.update { it.copy(isSending = true, errorMessage = null) }
         viewModelScope.launch {
             runCatching {
@@ -7261,6 +7464,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     threadId = threadId,
                     message = trimmed,
                     sharedWorkspaceId = current.sharedWorkspaceId,
+                    imageAttachments = imageAttachments,
+                    fileAttachments = fileAttachments,
                 )
             }.onSuccess {
                 // Only clear draft if it STILL matches the exact version & text we submitted!
@@ -7268,6 +7473,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     _draftsByThread.value[key]?.trim() == trimmed
                 ) {
                     _draftsByThread.update { it - key }
+                }
+                if (sentAttachmentIds.isNotEmpty()) {
+                    _pendingAttachmentsByThread.update { map ->
+                        val list = map[key] ?: return@update map
+                        val remaining = list.filterNot { it.localId in sentAttachmentIds }
+                        if (remaining.isEmpty()) map - key else map + (key to remaining)
+                    }
                 }
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
@@ -8327,6 +8539,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         cancelSubSessionsJobs()
         indexInvalidationJobs.values.forEach { it.cancel() }
         indexInvalidationJobs.clear()
+        attachmentUploadJobs.values.forEach { it.second.cancel() }
+        attachmentUploadJobs.clear()
         unsubscribeActiveIfAny()
         unsubscribeIndexIfAny()
         super.onCleared()
@@ -8361,6 +8575,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_PRESERVE_REFRESH_PAGES = 25
         private const val MAX_DEEP_REFRESH_PAGES = 100
         private const val LEGACY_TARGET_PAGE_FILL = 20
+        private const val MAX_PENDING_IMAGES_PER_MESSAGE = 4
+        private const val MAX_PENDING_FILES_PER_MESSAGE = 8
     }
 }
 
