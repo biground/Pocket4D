@@ -335,6 +335,7 @@ pub enum MainWindowEscAction {
     ClosePeerManagerModal,
     DismissAnnotationPopover,
     CloseExpandedComposer,
+    ClosePinnedCapsuleList,
     CloseFindBar,
     CloseResponsiveDrawer,
     DismissToast,
@@ -434,6 +435,7 @@ pub fn decide_main_window_esc_action_with_find(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn decide_main_window_esc_action_full(
     is_composing: bool,
@@ -452,6 +454,55 @@ pub fn decide_main_window_esc_action_full(
     peer_manager_open: bool,
     annotation_popover_open: bool,
     expanded_composer_open: bool,
+    find_bar_open: bool,
+    drawer_open: bool,
+    toast_visible: bool,
+    has_clearable_selection: bool,
+) -> MainWindowEscAction {
+    decide_main_window_esc_action_with_overlays(
+        is_composing,
+        palette_open,
+        mention_menu_open,
+        slash_menu_open,
+        header_more_menu_open,
+        workspace_quick_menu_open,
+        new_thread_menu_open,
+        add_workspace_menu_open,
+        workspace_context_menu_open,
+        thread_context_menu_open,
+        composer_menu_open,
+        dangerous_confirm_open,
+        slash_template_modal_open,
+        peer_manager_open,
+        annotation_popover_open,
+        expanded_composer_open,
+        false,
+        find_bar_open,
+        drawer_open,
+        toast_visible,
+        has_clearable_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_main_window_esc_action_with_overlays(
+    is_composing: bool,
+    palette_open: bool,
+    mention_menu_open: bool,
+    slash_menu_open: bool,
+    header_more_menu_open: bool,
+    workspace_quick_menu_open: bool,
+    new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
+    workspace_context_menu_open: bool,
+    thread_context_menu_open: bool,
+    composer_menu_open: bool,
+    dangerous_confirm_open: bool,
+    slash_template_modal_open: bool,
+    peer_manager_open: bool,
+    annotation_popover_open: bool,
+    expanded_composer_open: bool,
+    pinned_capsule_list_open: bool,
     find_bar_open: bool,
     drawer_open: bool,
     toast_visible: bool,
@@ -504,6 +555,9 @@ pub fn decide_main_window_esc_action_full(
     }
     if expanded_composer_open {
         return MainWindowEscAction::CloseExpandedComposer;
+    }
+    if pinned_capsule_list_open {
+        return MainWindowEscAction::ClosePinnedCapsuleList;
     }
     if find_bar_open {
         return MainWindowEscAction::CloseFindBar;
@@ -1539,12 +1593,6 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if self.pinned_capsule.list_open && !self.is_any_input_composing(cx) {
-                self.pinned_capsule.list_open = false;
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -1557,7 +1605,7 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
-            let esc_action = decide_main_window_esc_action_full(
+            let esc_action = decide_main_window_esc_action_with_overlays(
                 self.is_any_input_composing(cx),
                 self.palette.open,
                 self.is_mention_menu_open(cx),
@@ -1574,6 +1622,7 @@ impl WorkbenchShell {
                 self.peer_manager_open,
                 self.annotation_popover.is_some(),
                 self.expanded_composer.open,
+                self.pinned_capsule.list_open,
                 self.find_bar.open,
                 drawer_open,
                 self.toast.is_visible(),
@@ -1663,6 +1712,11 @@ impl WorkbenchShell {
                 MainWindowEscAction::CloseExpandedComposer => {
                     self.close_expanded_composer(window, cx);
                     cx.stop_propagation();
+                }
+                MainWindowEscAction::ClosePinnedCapsuleList => {
+                    self.pinned_capsule.list_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
                 }
                 MainWindowEscAction::CloseFindBar => {
                     self.close_find_bar(true, window, cx);

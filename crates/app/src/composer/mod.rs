@@ -12,7 +12,8 @@ pub mod usage_bar;
 pub use expanded_editor::{
     COMPOSER_EXPAND_TOOLTIP, ExpandedComposerRenderProps, ExpandedComposerState,
     ExpandedEditorMode, ExpandedEnterAction, MarkdownFormatAction, apply_markdown_format,
-    decide_expanded_enter_action, render_expanded_composer_overlay,
+    decide_expanded_enter_action, normalize_mode_on_expand_open, render_expanded_composer_overlay,
+    should_capture_expanded_ctrl_enter, should_suppress_composer_autocomplete,
 };
 pub use handoff::{
     ComposerHandoffState, ReturnDualChoiceState, StagedHandoffTarget,

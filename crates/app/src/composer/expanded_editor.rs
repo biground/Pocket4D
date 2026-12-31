@@ -162,6 +162,49 @@ pub enum ExpandedEnterAction {
     Noop,
 }
 
+/// Returns `true` when composer `/` and `@` autocomplete menus must be short-circuited
+/// because the expanded composer is open in read-only [`ExpandedEditorMode::Preview`] (`WO-189` R-1 P2-1).
+pub const fn should_suppress_composer_autocomplete(
+    expanded_open: bool,
+    mode: ExpandedEditorMode,
+) -> bool {
+    expanded_open && matches!(mode, ExpandedEditorMode::Preview)
+}
+
+/// Decides whether shell capture-phase `Ctrl+Enter` (`Cmd+Enter` on macOS) should directly submit
+/// from the expanded composer (`WO-189` R-1 P1-2):
+/// - In [`ExpandedEditorMode::Preview`], the textarea element is unmounted (its `FocusHandle` may
+///   still report `is_focused(window) == true`), so `Ctrl+Enter` MUST submit unconditionally once
+///   no composer picker menu is open.
+/// - In `Write` / `Split`, capture-phase submission only handles the fallback case where focus is
+///   outside the expanded textarea (avoiding double submission with `InputEvent::PressEnter`).
+pub const fn should_capture_expanded_ctrl_enter(
+    expanded_open: bool,
+    mode: ExpandedEditorMode,
+    expanded_textarea_focused: bool,
+    composer_menu_open: bool,
+    autocomplete_open: bool,
+) -> bool {
+    if !expanded_open || composer_menu_open {
+        return false;
+    }
+    if matches!(mode, ExpandedEditorMode::Preview) {
+        true
+    } else {
+        !expanded_textarea_focused && !autocomplete_open
+    }
+}
+
+/// Resolves the mode that should be active when opening the expanded composer (`WO-189` R-1 P1-1):
+/// opening always ensures an editable mode (`Preview` resets back to `Write`) so focus is never
+/// stranded on the hidden compact composer textarea.
+pub const fn normalize_mode_on_expand_open(mode: ExpandedEditorMode) -> ExpandedEditorMode {
+    match mode {
+        ExpandedEditorMode::Preview => ExpandedEditorMode::Write,
+        other => other,
+    }
+}
+
 /// Decides how `Enter` / `Shift+Enter` / `Ctrl+Enter` behaves inside the expanded composer (`WO-189`).
 ///
 /// Key guarantee: plain `Enter` ALWAYS inserts a newline in expanded mode; only `Ctrl+Enter`

@@ -2046,13 +2046,20 @@ impl WorkbenchShell {
                 window,
                 |this, state, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
-                        if this.expanded_composer.syncing {
+                        // WO-189 R-1 P1-1: Never let the hidden compact composer mutate or
+                        // overwrite the draft while the expanded writing canvas owns editing.
+                        if this.expanded_composer.syncing || this.expanded_composer.open {
                             return;
                         }
                         let text = state.read(cx).value().to_string();
                         this.on_composer_draft_changed(text, cx);
                     }
                     InputEvent::PressEnter { secondary, shift } => {
+                        // WO-189 R-1 P1-1: Guard against stale focus on the hidden compact
+                        // composer misfiring submission while the expanded canvas is open.
+                        if this.expanded_composer.open {
+                            return;
+                        }
                         let (is_composing, textarea_text) = {
                             let snapshot = state.read(cx);
                             (snapshot.is_composing(), snapshot.value().to_string())
@@ -2139,6 +2146,12 @@ impl WorkbenchShell {
                         this.on_expanded_composer_textarea_changed(window, cx);
                     }
                     InputEvent::PressEnter { secondary, shift } => {
+                        if !this.expanded_composer.open
+                            || this.expanded_composer.mode
+                                == crate::composer::ExpandedEditorMode::Preview
+                        {
+                            return;
+                        }
                         let (is_composing, textarea_text) = {
                             let snapshot = state.read(cx);
                             (snapshot.is_composing(), snapshot.value().to_string())

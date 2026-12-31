@@ -10155,3 +10155,149 @@ fn wo189_expand_collapse_zero_loss_roundtrip_modes_stats_and_canvas_geometry() {
     assert_eq!(rx.try_recv(), Ok(true));
     assert!(*verified.lock().unwrap());
 }
+
+#[test]
+fn wo189_r1_preview_reopen_resets_write_compact_guard_preview_ctrl_enter_and_esc_over_pinned() {
+    use crate::composer::{
+        ExpandedEditorMode, normalize_mode_on_expand_open, should_capture_expanded_ctrl_enter,
+        should_suppress_composer_autocomplete,
+    };
+    use super::view::{MainWindowEscAction, decide_main_window_esc_action_with_overlays};
+
+    // 1. P1-1: Preview mode resets back to Write on reopen; Write & Split stay editable.
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Preview),
+        ExpandedEditorMode::Write
+    );
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Write),
+        ExpandedEditorMode::Write
+    );
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Split),
+        ExpandedEditorMode::Split
+    );
+
+    // P1-1 source guards: compact composer subscription short-circuits both Change & PressEnter
+    // while `expanded_composer.open` is true, and close/collapse resets mode to Write.
+    let layout_mod_src = include_str!("mod.rs");
+    assert!(
+        layout_mod_src.contains("if this.expanded_composer.syncing || this.expanded_composer.open {"),
+        "compact composer Change subscription must ignore edits while expanded composer is open"
+    );
+    assert!(
+        layout_mod_src.contains("if this.expanded_composer.open {\r\n                            return;\r\n                        }")
+            || layout_mod_src.contains("if this.expanded_composer.open {\n                            return;\n                        }"),
+        "compact composer PressEnter subscription must guard against expanded_composer.open"
+    );
+    let compose_src = include_str!("compose.rs");
+    assert!(
+        compose_src.contains("self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;"),
+        "closing expanded composer must reset mode back to Write"
+    );
+
+    // 2. P2-1: Autocomplete menus are strictly suppressed in expanded Preview mode only.
+    assert!(should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Preview
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Write
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Split
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        false,
+        ExpandedEditorMode::Preview
+    ));
+
+    // 3. P1-2: Pure Preview unconditionally captures Ctrl+Enter even when the unmounted
+    //    expanded textarea's FocusHandle still reports `is_focused(window) == true`, and even
+    //    if raw draft text ends with a `/` or `@` trigger (suppressed autocomplete).
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        true,  // stale focus handle after textarea unmount in Preview!
+        false, // composer_menu_open
+        true,  // ignored in Preview
+    ));
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        false,
+        false,
+        false,
+    ));
+    // Open Model/Thinking picker popover still pauses Ctrl+Enter submission.
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        true,
+        true,
+        false,
+    ));
+    // In Write / Split mode, focused textarea handles Ctrl+Enter via InputEvent::PressEnter
+    // (capture phase returns false to avoid double submit), while unfocused toolbar falls back.
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        true,
+        false,
+        false,
+    ));
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        false,
+        false,
+        true, // visible autocomplete open in Write mode must not submit
+    ));
+    assert!(!should_capture_expanded_ctrl_enter(
+        false,
+        ExpandedEditorMode::Preview,
+        false,
+        false,
+        false,
+    ));
+
+    // 4. Merged WO-190 Esc layering: ExpandedComposer > PinnedCapsuleList > FindBar > Drawer > Toast.
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseExpandedComposer
+    );
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::ClosePinnedCapsuleList
+    );
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseFindBar
+    );
+    // IME composition still overrides both ExpandedComposer and PinnedCapsuleList.
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            true, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true, true,
+        ),
+        MainWindowEscAction::PassThroughIme
+    );
+}

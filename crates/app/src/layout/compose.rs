@@ -1641,11 +1641,11 @@ impl WorkbenchShell {
             return;
         }
         if self.expanded_composer.open {
-            if self.expanded_composer.mode.shows_editor() {
-                self.expanded_composer
-                    .textarea
-                    .update(cx, |ta, cx| ta.focus(window, cx));
-            }
+            self.expanded_composer.mode =
+                crate::composer::normalize_mode_on_expand_open(self.expanded_composer.mode);
+            self.expanded_composer
+                .textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
             cx.notify();
             return;
         }
@@ -1662,17 +1662,18 @@ impl WorkbenchShell {
         self.rate_limit_backup_dropdown_open = false;
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
+        self.pinned_capsule.list_open = false;
 
         self.mirror_composer_textareas(false, window, cx);
+        self.expanded_composer.mode =
+            crate::composer::normalize_mode_on_expand_open(self.expanded_composer.mode);
         self.expanded_composer.open = true;
         if self.store.active_remote_thread.is_none() && self.slash_skills_scanned_key.is_none() {
             self.ensure_slash_sources_loaded(cx);
         }
-        if self.expanded_composer.mode.shows_editor() {
-            self.expanded_composer
-                .textarea
-                .update(cx, |ta, cx| ta.focus(window, cx));
-        }
+        self.expanded_composer
+            .textarea
+            .update(cx, |ta, cx| ta.focus(window, cx));
         cx.notify();
     }
 
@@ -1702,6 +1703,7 @@ impl WorkbenchShell {
             }
         }
         self.expanded_composer.open = false;
+        self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
         self.hovered_inline_skill = None;
         self.composer_menu = None;
         self.slash_menu_manual_open = false;
@@ -1865,6 +1867,7 @@ impl WorkbenchShell {
         }
         if self.expanded_composer.open {
             self.expanded_composer.open = false;
+            self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;
             self.composer_textarea
                 .update(cx, |ta, cx| ta.focus(window, cx));
         }
@@ -5270,6 +5273,10 @@ impl WorkbenchShell {
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return SlashMenuOverlayState::default();
         }
@@ -5513,6 +5520,10 @@ impl WorkbenchShell {
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
             || self.composer_menu.is_some()
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return MentionMenuOverlayState::default();
         }
@@ -5743,6 +5754,10 @@ impl WorkbenchShell {
         if self.slash_template_modal_open
             || self.scheduled_task_modal.is_some()
             || self.peer_manager_open
+            || crate::composer::should_suppress_composer_autocomplete(
+                self.expanded_composer.open,
+                self.expanded_composer.mode,
+            )
         {
             return false;
         }
@@ -6098,6 +6113,12 @@ impl WorkbenchShell {
             cx.stop_propagation();
             return;
         }
+        if self.pinned_capsule.list_open {
+            self.pinned_capsule.list_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.handle_find_and_prompt_nav_escape(window, cx) {
             cx.stop_propagation();
             return;
@@ -6247,20 +6268,28 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
-            if k.eq_ignore_ascii_case("enter")
-                && !self
+            if k.eq_ignore_ascii_case("enter") {
+                let expanded_focused = self
                     .expanded_composer
                     .textarea
                     .read(cx)
                     .focus_handle(cx)
-                    .is_focused(window)
-                && self.composer_menu.is_none()
-                && !self.is_mention_menu_open(cx)
-                && !self.is_slash_menu_open(cx)
-            {
-                self.submit_from_expanded_composer(window, cx);
-                cx.stop_propagation();
-                return;
+                    .is_focused(window);
+                let autocomplete_open = !crate::composer::should_suppress_composer_autocomplete(
+                    self.expanded_composer.open,
+                    self.expanded_composer.mode,
+                ) && (self.is_mention_menu_open(cx) || self.is_slash_menu_open(cx));
+                if crate::composer::should_capture_expanded_ctrl_enter(
+                    self.expanded_composer.open,
+                    self.expanded_composer.mode,
+                    expanded_focused,
+                    self.composer_menu.is_some(),
+                    autocomplete_open,
+                ) {
+                    self.submit_from_expanded_composer(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
         }
         // WO-026: Keyboard navigation for open ChildDropdown (`↑ / ↓ / Enter / Esc`).
