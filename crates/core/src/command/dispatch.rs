@@ -197,60 +197,63 @@ impl CoreWorker {
                     );
                 }
             }
-        } else if effective_harness == HarnessKind::Agy && self.agy_factory.is_some() {
-            let queued_prompt = QueuedAgyPrompt {
-                thread: submitted_thread.clone(),
-                content: harness_prompt,
-                prediction,
-                images,
-                model_id: effective_model_id,
-                thinking_level: effective_thinking_level,
-                submitted_at: Instant::now(),
-            };
-            let enqueue_action = self
-                .agy_lifecycles
-                .entry(submitted_thread.id.clone())
-                .or_default()
-                .enqueue_prompt(queued_prompt);
-            match enqueue_action {
-                PromptEnqueueAction::DispatchNow(prompt) => {
-                    self.dispatch_agy_prompt(
-                        &prompt.thread,
-                        &prompt.content,
-                        prompt.images,
-                        prompt.model_id,
-                        prompt.thinking_level,
-                        prompt.submitted_at,
-                        prompt.prediction,
-                    );
-                }
-                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                    let waiting_state = ThreadRunState::Running {
-                        action_summary:
-                            "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
-                                .to_string(),
-                    };
-                    let metrics = submitted_thread.turn_metrics.clone();
-                    let _ = self.db.update_thread_state_and_metrics(
-                        &submitted_thread.id,
-                        &waiting_state,
-                        &metrics,
-                        now,
-                    );
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: submitted_thread.id.clone(),
-                        state: waiting_state,
-                        turn_metrics: metrics,
-                    });
-                    self.emit_agy_reclaim_report(
-                        Some(&submitted_thread.id),
-                        ReclaimPhase::Reclaiming,
-                        Vec::new(),
-                        format!(
-                            "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
-                        ),
-                        false,
-                    );
+        } else if effective_harness == HarnessKind::Agy {
+            self.advance_agy_wake_baseline(&submitted_thread.id);
+            if self.agy_factory.is_some() {
+                let queued_prompt = QueuedAgyPrompt {
+                    thread: submitted_thread.clone(),
+                    content: harness_prompt,
+                    prediction,
+                    images,
+                    model_id: effective_model_id,
+                    thinking_level: effective_thinking_level,
+                    submitted_at: Instant::now(),
+                };
+                let enqueue_action = self
+                    .agy_lifecycles
+                    .entry(submitted_thread.id.clone())
+                    .or_default()
+                    .enqueue_prompt(queued_prompt);
+                match enqueue_action {
+                    PromptEnqueueAction::DispatchNow(prompt) => {
+                        self.dispatch_agy_prompt(
+                            &prompt.thread,
+                            &prompt.content,
+                            prompt.images,
+                            prompt.model_id,
+                            prompt.thinking_level,
+                            prompt.submitted_at,
+                            prompt.prediction,
+                        );
+                    }
+                    PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                        let waiting_state = ThreadRunState::Running {
+                            action_summary:
+                                "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
+                                    .to_string(),
+                        };
+                        let metrics = submitted_thread.turn_metrics.clone();
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &submitted_thread.id,
+                            &waiting_state,
+                            &metrics,
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: submitted_thread.id.clone(),
+                            state: waiting_state,
+                            turn_metrics: metrics,
+                        });
+                        self.emit_agy_reclaim_report(
+                            Some(&submitted_thread.id),
+                            ReclaimPhase::Reclaiming,
+                            Vec::new(),
+                            format!(
+                                "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -4067,6 +4070,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(thread_id, now);
         self.flush_agy_text_block(thread_id, now);
         let active_agy_turn = self.active_agy_turns.remove(thread_id);
+        self.advance_agy_wake_baseline(thread_id);
         if let Some(tracker) = self.agy_background_trackers.get_mut(thread_id) {
             tracker.clear_pending_idle_confirm();
         }

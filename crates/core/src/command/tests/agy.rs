@@ -13637,3 +13637,472 @@ fn wo193_wake_reply_dedup_skips_duplicate_of_latest_turn_assistant_and_allows_di
 
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[test]
+fn wo201_poll_agy_observers_never_replays_historical_turns_and_emits_genuine_post_turn_wake() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    worker.agy_factory = Some(Arc::new(|_| panic!("should reuse live ACP client")));
+    let home = std::env::temp_dir().join(format!(
+        "wo201-no-history-replay-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::from_secs(30);
+    worker.init_agy_background(&tid, sid, false);
+
+    // Turn 1: background task spawned at s100, with a mid-turn SYSTEM_MESSAGE + streamed reply
+    // at s101-s102 (smoking-gun pattern where a foreground turn had a mid-turn SYSTEM_MESSAGE).
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 100,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "启动后台长任务"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 101,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-1 content=Background command is still running after 300s: long-task")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 102,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "thinking": "Turn 1 mid-turn thought",
+            "content": "第 1 轮已通过 ACP 流式输出的旧回复 s102"
+        }),
+    );
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-t1", "第 1 轮已通过 ACP 流式输出的旧回复 s102", "21:38", false),
+            now,
+        )
+        .unwrap();
+    // Poll during active foreground Turn 1 (repro of observer reading fingerprint while fg active).
+    worker.tick_agy_background_and_wake_observers(now + 1);
+    complete_agy_prompt(&mut worker, &tid);
+
+    // Turn 2: SubmitPrompt (`USER_INPUT` at s105, `PLANNER_RESPONSE` at s106 already streamed via ACP).
+    worker.handle_command(UiCommand::SubmitPrompt {
+        request_next_prompts: false,
+        workspace_id: thread.workspace_id.clone(),
+        thread_id: Some(tid.clone()),
+        content: "第 2 轮正常提问".into(),
+        harness: HarnessKind::Agy,
+        model_id: None,
+        thinking_level: None,
+        origin: SubmitOrigin::user(Some(&tid), 1),
+        references: Vec::new(),
+    });
+    assert!(worker.active_agy_turns.contains_key(&tid));
+    let turn2_req_id = *worker.active_agy_turns[&tid]
+        .in_flight_prompt_ids
+        .iter()
+        .next()
+        .unwrap();
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 105,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "第 2 轮正常提问"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 106,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "第 2 轮已通过 ACP 流式输出的回复 s106"
+        }),
+    );
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-t2", "第 2 轮已通过 ACP 流式输出的回复 s106", "22:03", false),
+            now + 10,
+        )
+        .unwrap();
+    worker.handle_agy_event(
+        tid.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: turn2_req_id,
+            session_id: sid.into(),
+            stop_reason: "end_turn".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    assert!(!worker.active_agy_turns.contains_key(&tid));
+
+    // Turn 3: SubmitPrompt (`USER_INPUT` at s110, mid-turn SYSTEM_MESSAGE + `PLANNER_RESPONSE` at s111 already streamed).
+    worker.handle_command(UiCommand::SubmitPrompt {
+        request_next_prompts: false,
+        workspace_id: thread.workspace_id.clone(),
+        thread_id: Some(tid.clone()),
+        content: "第 3 轮正常提问".into(),
+        harness: HarnessKind::Agy,
+        model_id: None,
+        thinking_level: None,
+        origin: SubmitOrigin::user(Some(&tid), 2),
+        references: Vec::new(),
+    });
+    assert!(worker.active_agy_turns.contains_key(&tid));
+    let turn3_req_id = *worker.active_agy_turns[&tid]
+        .in_flight_prompt_ids
+        .iter()
+        .next()
+        .unwrap();
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 110,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "第 3 轮正常提问"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 111,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "第 3 轮已通过 ACP 流式输出的回复 s111"
+        }),
+    );
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-t3", "第 3 轮已通过 ACP 流式输出的回复 s111", "23:04", false),
+            now + 20,
+        )
+        .unwrap();
+    worker.handle_agy_event(
+        tid.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: turn3_req_id,
+            session_id: sid.into(),
+            stop_reason: "end_turn".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    assert!(!worker.active_agy_turns.contains_key(&tid));
+
+    // Background task settles at s112 -> poll_agy_observers MUST emit ZERO historical s102/s106/s111 wake replies!
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 112,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-1\nTask id \"{sid}/task-1\" finished with result: Command exited with code 0\ndone\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.tick_agy_background_and_wake_observers(now + 30);
+
+    let emitted_at_settle = events.drain_ready();
+    let leaked_wake_ids: Vec<String> = emitted_at_settle
+        .iter()
+        .filter_map(|e| match &e.event {
+            CoreEvent::TranscriptItemUpserted { thread_id, item }
+                if thread_id == &tid
+                    && (item.item.id().starts_with("agy-wake-reply-")
+                        || item.item.id().starts_with("agy-wake-thought-")) =>
+            {
+                Some(item.item.id().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        leaked_wake_ids.is_empty(),
+        "poll_agy_observers must emit ZERO historical wake replies at s112 settlement, got: {leaked_wake_ids:?}"
+    );
+    let tail_at_settle = worker.db.load_transcript_tail(&tid, 100).unwrap();
+    let wake_ids_in_db: Vec<&str> = tail_at_settle
+        .items
+        .iter()
+        .filter_map(|s| {
+            let id = s.item.id();
+            id.starts_with("agy-wake-reply-").then_some(id)
+        })
+        .collect();
+    assert!(
+        wake_ids_in_db.is_empty(),
+        "SQLite must contain ZERO historical agy-wake-reply items after s112 settlement, got: {wake_ids_in_db:?}"
+    );
+
+    // Genuine autonomous wake reply arrives AFTER latest USER_INPUT (s110) and settlement (s112) at s113
+    // with NO live ACP stream -> MUST be emitted cleanly!
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 113,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "后台任务 task-1 已结清，这是真正的自主唤醒总结。"
+        }),
+    );
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    worker.tick_agy_background_and_wake_observers(now + 40);
+
+    let expected_s113_id = wake_reply_item_id(sid, 113);
+    let tail_after_wake = worker.db.load_transcript_tail(&tid, 100).unwrap();
+    let final_wake_ids: Vec<&str> = tail_after_wake
+        .items
+        .iter()
+        .filter_map(|s| {
+            let id = s.item.id();
+            id.starts_with("agy-wake-reply-").then_some(id)
+        })
+        .collect();
+    assert_eq!(
+        final_wake_ids,
+        vec![expected_s113_id.as_str()],
+        "genuine post-turn autonomous wake reply at s113 MUST be emitted cleanly"
+    );
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn wo201_poll_agy_observers_dedups_earlier_turn_assistant_and_preserves_batch_distinct_steps() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let home = std::env::temp_dir().join(format!(
+        "wo201-turn-dedup-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+
+    // Current turn already persisted TWO streamed assistant messages before ending:
+    // an earlier intermediate message (`agy-msg-1`) AND a different final message (`agy-msg-2`).
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-1", "阶段一：正在排查日志。", "10:01", false),
+            now,
+        )
+        .unwrap();
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-2", "阶段二：前台检查结束。", "10:02", false),
+            now + 1,
+        )
+        .unwrap();
+    complete_agy_prompt(&mut worker, &tid);
+
+    // One wake poll batch delivers:
+    // - s20 matching EARLIER persisted assistant message `agy-msg-1` (must be skipped!)
+    // - s21 & s22 as two distinct new wake steps sharing the same short text (neither already
+    //   persisted -> snapshot-before-loop must NOT let s21 swallow s22!).
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 19,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-9\nTask id \"{sid}/task-9\" finished with result: Command exited with code 0\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 20,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "  阶段一：正在排查日志。\n"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 21,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "后台巡检通过。"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 22,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "后台巡检通过。"
+        }),
+    );
+    worker
+        .agy_wake_observers
+        .entry(tid.clone())
+        .or_default()
+        .observe_activity(Duration::from_secs(30), Instant::now());
+    worker.tick_agy_background_and_wake_observers(now + 10);
+
+    let expected_s21 = wake_reply_item_id(sid, 21);
+    let expected_s22 = wake_reply_item_id(sid, 22);
+    let tail = worker.db.load_transcript_tail(&tid, 50).unwrap();
+    let assistant_ids: Vec<&str> = tail
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::AssistantMessage { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_ids,
+        vec![
+            "agy-msg-1",
+            "agy-msg-2",
+            expected_s21.as_str(),
+            expected_s22.as_str(),
+        ],
+        "earlier-turn duplicate s20 must be skipped while distinct batch steps s21 & s22 are both preserved"
+    );
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn wo201_same_turn_mid_turn_system_message_and_prompt_completed_advance_watermark() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let home = std::env::temp_dir().join(format!(
+        "wo201-same-turn-watermark-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::from_secs(30);
+    worker.init_agy_background(&tid, sid, false);
+    wo149_spawn_task(&mut worker, &tid, 1, false);
+
+    // Same foreground turn receives a mid-turn SYSTEM_MESSAGE at s51 and streams a foreground
+    // PLANNER_RESPONSE at s52 (even with content not yet matching any single text or after
+    // formatting normalization), then finishes cleanly via PromptCompleted.
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 50,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "启动任务并汇报"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 51,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-1 content=Background command is still running after 300s: build")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 52,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "前台已通过 ACP 流式输出的阶段总结 s52"
+        }),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    assert_eq!(
+        worker.agy_wake_observers[&tid].wake_baseline_step(),
+        Some(52),
+        "PromptCompleted must advance wake_baseline_step past completed foreground turn tail s52"
+    );
+
+    // Background task is later cancelled at s53 (no new USER_INPUT in between!).
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 53,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-1\nTask id \"{sid}/task-1\" was cancelled with result: Cancelled by user\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    worker.tick_agy_background_and_wake_observers(now + 10);
+
+    let tail = worker.db.load_transcript_tail(&tid, 50).unwrap();
+    let wake_ids: Vec<&str> = tail
+        .items
+        .iter()
+        .filter_map(|s| {
+            let id = s.item.id();
+            id.starts_with("agy-wake-reply-").then_some(id)
+        })
+        .collect();
+    assert!(
+        wake_ids.is_empty(),
+        "watermark advanced at PromptCompleted must block same-turn s52 from being replayed on cancellation: {wake_ids:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(home);
+}

@@ -1601,10 +1601,25 @@ impl CoreWorker {
             }
         } else {
             observer.set_last_native_status(self.agy_native_reader.read_conversation_status(sid));
+            observer.advance_wake_baseline(self.agy_native_reader.as_ref(), sid);
         }
         self.agy_wake_observers
             .insert(local_tid.to_string(), observer);
         self.emit_agy_background_status(local_tid, None);
+    }
+
+    /// Advances the thread's `AgyWakeObserver` wake-reply step watermark past the current
+    /// `transcript.jsonl` tail (`WO-201`) so previously-streamed foreground ACP turns can never
+    /// be retroactively harvested as autonomous wake replies.
+    pub(super) fn advance_agy_wake_baseline(&mut self, local_tid: &str) {
+        let Some(sid) = self.agy_session_ids.get(local_tid).cloned() else {
+            return;
+        };
+        let observer = self
+            .agy_wake_observers
+            .entry(local_tid.to_string())
+            .or_default();
+        observer.advance_wake_baseline(self.agy_native_reader.as_ref(), &sid);
     }
 
     pub(super) fn apply_agy_config_overrides(
@@ -1746,6 +1761,7 @@ impl CoreWorker {
         if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
             observer.cancel_expected_wake();
         }
+        self.advance_agy_wake_baseline(&thread.id);
         if !self.active_agy_turns.contains_key(&thread.id)
             && let Some(tracker) = self.agy_background_trackers.get_mut(&thread.id)
         {
@@ -4031,6 +4047,7 @@ impl CoreWorker {
                             now,
                         );
                     }
+                    self.advance_agy_wake_baseline(&local_tid);
                     return;
                 }
 
@@ -4221,6 +4238,7 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let mut finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.advance_agy_wake_baseline(&local_tid);
                 self.clear_child_turn_activity(&local_tid);
                 if let (Some(msg_id), Some(item_id)) = (
                     message_id.as_deref(),
@@ -4851,14 +4869,22 @@ impl CoreWorker {
             }
 
             // 4. Persist & emit autonomous wake replies idempotently via deterministic item IDs.
+            // Snapshot all already-persisted assistant messages in the current turn ONCE before
+            // the loop (`WO-201` / `WO-193` R-1 P2) so:
+            // - Any wake reply matching an earlier streamed assistant message in this turn is
+            //   skipped even when a newer assistant message followed it;
+            // - Two distinct new wake-reply steps in the same poll batch with identical short
+            //   text do not swallow each other unless that text was already persisted.
+            let persisted_turn_assistants: Vec<String> = if outcome.wake_replies.is_empty() {
+                Vec::new()
+            } else {
+                self.db
+                    .current_turn_assistant_message_contents(&local_tid)
+                    .unwrap_or_default()
+            };
             for reply in outcome.wake_replies {
                 let body = sanitize_complete(&reply.content, None).visible_text;
-                let latest_turn_assistant = self
-                    .db
-                    .latest_turn_assistant_message_content(&local_tid)
-                    .ok()
-                    .flatten();
-                if is_duplicate_wake_reply_content(latest_turn_assistant.as_deref(), &body) {
+                if is_duplicate_wake_reply_in_turn(&persisted_turn_assistants, &body) {
                     continue;
                 }
                 had_meaningful_activity = true;
