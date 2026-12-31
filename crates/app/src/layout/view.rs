@@ -1469,6 +1469,12 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if self.pinned_capsule.list_open && !self.is_any_input_composing(cx) {
+                self.pinned_capsule.list_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -4094,6 +4100,9 @@ impl Render for WorkbenchShell {
         if let Some(display_thread) = self.store.active_display_thread() {
             self.transcript.sync_with_thread(display_thread);
         }
+        // Sync scroll-viewport-aware pinned capsule strictly AFTER `sync_with_thread` so the
+        // display projection cache is fresh and non-dirty (`WO-190` R-1 P2-1).
+        Self::sync_pinned_capsule_fields(&mut self.pinned_capsule, &self.store, &self.transcript);
         if self.right_panel_tab == RightPanelViewTab::Session
             && self.session_sub == SessionSubTab::Btw
         {
@@ -4526,6 +4535,7 @@ impl Render for WorkbenchShell {
                             metrics.main_width,
                             prompt_anchors.len(),
                         ),
+                    pinned_capsule_state: &self.pinned_capsule,
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },

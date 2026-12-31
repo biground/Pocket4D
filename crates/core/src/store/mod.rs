@@ -57,13 +57,13 @@ use crate::model::{
     QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaWindowUsageSample, SequencedTranscriptItem,
     SessionUsageSnapshot, SlashPromptTemplate,
     StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadCreationOrigin, ThreadForkInfo,
-    ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo,
-    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    ThreadPinnedOutput, ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary,
+    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
     UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME, UnifiedDiffFile, WorkspaceProject,
     WorktreePolicy, append_prompt_anchor_item, attachments_dir_for_db_path,
     compact_pinned_message_preview, decode_draft_attachments_full_json,
     default_uncategorized_workspace_dir, detect_unity_project,
-    encode_draft_attachments_full_json, format_fork_thread_title,
+    encode_draft_attachments_full_json, extract_pinned_output_preview, format_fork_thread_title,
     is_draft_attachments_json_empty, is_uncategorized_workspace_id, is_user_or_parent_prompt_item,
     normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
     validate_image_attachments_batch,
@@ -8377,6 +8377,138 @@ impl WorkbenchDb {
         })
     }
 
+    /// Upserts one pinned AI output reading bookmark in `thread_pinned_outputs` and returns the
+    /// thread's updated list sorted by `item_seq ASC` (`Schema v28`, `WO-190`).
+    pub fn pin_thread_output(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        item_seq: i64,
+        preview_text: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ThreadPinnedOutput>, StoreError> {
+        let tid = thread_id.trim();
+        let mid = item_id.trim();
+        if tid.is_empty() || mid.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "thread_id and item_id must be non-empty".to_string(),
+            ));
+        }
+        let cleaned_preview = extract_pinned_output_preview(preview_text);
+        self.conn.execute(
+            "INSERT INTO thread_pinned_outputs (
+                thread_id, item_id, item_seq, preview_text, pinned_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id, item_id) DO UPDATE SET
+                item_seq = excluded.item_seq,
+                preview_text = excluded.preview_text,
+                pinned_at_ms = excluded.pinned_at_ms",
+            params![tid, mid, item_seq, cleaned_preview, now_ms],
+        )?;
+        self.list_thread_pinned_outputs(tid)
+    }
+
+    /// Removes a single pinned AI output bookmark for `(thread_id, item_id)` and returns the
+    /// thread's remaining list sorted by `item_seq ASC` (`Schema v28`, `WO-190`).
+    pub fn unpin_thread_output(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<ThreadPinnedOutput>, StoreError> {
+        let tid = thread_id.trim();
+        let mid = item_id.trim();
+        if tid.is_empty() || mid.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.conn.execute(
+            "DELETE FROM thread_pinned_outputs WHERE thread_id = ?1 AND item_id = ?2",
+            params![tid, mid],
+        )?;
+        self.list_thread_pinned_outputs(tid)
+    }
+
+    /// Removes all pinned AI output bookmarks belonging to `thread_id` (`Schema v28`, `WO-190`).
+    pub fn clear_thread_pinned_outputs(&mut self, thread_id: &str) -> Result<usize, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(0);
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM thread_pinned_outputs WHERE thread_id = ?1",
+            params![tid],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Lists all pinned AI outputs for `thread_id` ordered ascending by `item_seq ASC`
+    /// (`[#1 oldest, #2 middle, #3 newest]`, `Schema v28`, `WO-190`).
+    pub fn list_thread_pinned_outputs(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadPinnedOutput>, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, item_id, item_seq, preview_text, pinned_at_ms
+             FROM thread_pinned_outputs
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC, pinned_at_ms ASC, item_id ASC",
+        )?;
+        let rows = stmt.query_map(params![tid], |row| {
+            Ok(ThreadPinnedOutput {
+                thread_id: row.get(0)?,
+                item_id: row.get(1)?,
+                item_seq: row.get(2)?,
+                preview_text: row.get(3)?,
+                pinned_at_ms: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Batch-loads persisted pinned AI outputs grouped by `thread_id` for initial snapshot
+    /// hydration (`Schema v28`, `WO-190`).
+    pub fn list_thread_pinned_outputs_for_ids(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<ThreadPinnedOutput>>, StoreError> {
+        let mut out: BTreeMap<String, Vec<ThreadPinnedOutput>> = BTreeMap::new();
+        if thread_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, item_id, item_seq, preview_text, pinned_at_ms
+             FROM thread_pinned_outputs
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC, pinned_at_ms ASC, item_id ASC",
+        )?;
+        for tid in thread_ids {
+            let rows = stmt.query_map(params![tid], |row| {
+                Ok(ThreadPinnedOutput {
+                    thread_id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    item_seq: row.get(2)?,
+                    preview_text: row.get(3)?,
+                    pinned_at_ms: row.get(4)?,
+                })
+            })?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            if !list.is_empty() {
+                out.insert(tid.clone(), list);
+            }
+        }
+        Ok(out)
+    }
+
     /// Loads cold-start metadata snapshot: projects, first page of lightweight thread summaries,
     /// saved drafts, persisted preferences, paired peers, and shared workspace whitelist
     /// (zero transcript rows loaded).
@@ -8415,6 +8547,7 @@ impl WorkbenchDb {
             .map(|t| t.id.clone())
             .collect();
         let thread_usage = self.load_thread_usage_metrics_for_ids(&page_thread_ids)?;
+        let thread_pinned_outputs = self.list_thread_pinned_outputs_for_ids(&page_thread_ids)?;
         let agy_quota = self.load_last_agy_quota()?;
         let codex_rate_limits = self.load_last_codex_rate_limits()?;
         let quota_backcalc_samples = self.load_quota_backcalc_samples()?;
@@ -8449,6 +8582,7 @@ impl WorkbenchDb {
             agy_quota,
             codex_rate_limits,
             quota_backcalc_samples,
+            thread_pinned_outputs,
         })
     }
 
@@ -15058,7 +15192,7 @@ mod tests {
         {
             let mut db = WorkbenchDb::open(&db_path).expect("open fresh db");
             assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 27);
+            assert!(schema::CURRENT_SCHEMA_VERSION >= 27);
             assert_eq!(db.path(), Some(db_path.as_path()));
 
             let ws = db.open_or_create_project("/tmp/wo186-v27", t0).unwrap();
@@ -15079,9 +15213,10 @@ mod tests {
                 .unwrap();
         }
 
-        // 2. Re-open upgrades v26 -> v27 safely and restores the composite index.
-        let db = WorkbenchDb::open(&db_path).expect("upgrade v26 -> v27");
-        assert_eq!(db.schema_version(), 27);
+        // 2. Re-open upgrades pre-v27 (v26) safely to current schema and restores the v27 composite index.
+        let db = WorkbenchDb::open(&db_path).expect("upgrade v26 -> current");
+        assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+        assert!(db.schema_version() >= 27);
         let idx_exists: bool = db
             .conn
             .query_row(
@@ -15447,5 +15582,206 @@ mod tests {
             .collect();
         let actual_blob_ids: Vec<String> = batch_metas.iter().map(|m| m.item_id.clone()).collect();
         assert_eq!(actual_blob_ids, expected_blob_ids);
+    }
+
+    #[test]
+    fn wo190_schema_v28_migration_pin_unpin_clear_list_and_fk_cascade() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-wo190-v28-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_799_000_000_000_i64;
+
+        // 1. Open fresh DB -> migrates to Schema v28 with `thread_pinned_outputs` table & index.
+        let (thr_a_id, thr_b_id) = {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 28);
+
+            let has_table: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_pinned_outputs')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_table, "thread_pinned_outputs table must exist after v28 migration");
+
+            let has_idx: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_thread_pinned_outputs_thread_seq')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                has_idx,
+                "idx_thread_pinned_outputs_thread_seq index must exist after v28 migration"
+            );
+
+            let ws = db
+                .open_or_create_project("/tmp/wo190-pin-store", t0)
+                .unwrap();
+            let thr_a = db
+                .create_thread(&ws.id, "线程A", HarnessKind::Codex, None, None, None, t0 + 1)
+                .unwrap();
+            let thr_b = db
+                .create_thread(&ws.id, "线程B", HarnessKind::Codex, None, None, None, t0 + 2)
+                .unwrap();
+
+            // Pin out-of-order (`seq 216`, then `14`, then `112`) -> list must return `item_seq ASC`.
+            let after_1 = db
+                .pin_thread_output(
+                    &thr_a.id,
+                    "a-216",
+                    216,
+                    "### 增量索引与**局部虚拟化**渲染管线方案\n正文补充",
+                    t0 + 100,
+                )
+                .unwrap();
+            assert_eq!(after_1.len(), 1);
+            assert_eq!(after_1[0].preview_text, "增量索引与局部虚拟化渲染管线方案");
+
+            let after_2 = db
+                .pin_thread_output(
+                    &thr_a.id,
+                    "a-14",
+                    14,
+                    "## 零停机迁移架构决策：`双写校验`与回滚阈值",
+                    t0 + 200,
+                )
+                .unwrap();
+            assert_eq!(
+                after_2.iter().map(|p| p.item_seq).collect::<Vec<_>>(),
+                vec![14, 216]
+            );
+
+            let after_3 = db
+                .pin_thread_output(
+                    &thr_a.id,
+                    "a-112",
+                    112,
+                    "依据昨晚压测曲线，主库事务池收紧至 40。第二句不进入首句摘要。",
+                    t0 + 300,
+                )
+                .unwrap();
+            assert_eq!(
+                after_3.iter().map(|p| p.item_seq).collect::<Vec<_>>(),
+                vec![14, 112, 216]
+            );
+            assert_eq!(
+                after_3[1].preview_text,
+                "依据昨晚压测曲线，主库事务池收紧至 40。"
+            );
+
+            // Re-pinning same `(thread_id, item_id)` updates in place without duplicates.
+            let after_upsert = db
+                .pin_thread_output(
+                    &thr_a.id,
+                    "a-112",
+                    112,
+                    "### PostgreSQL 读写分离连接池参数核定",
+                    t0 + 400,
+                )
+                .unwrap();
+            assert_eq!(after_upsert.len(), 3);
+            assert_eq!(
+                after_upsert[1].preview_text,
+                "PostgreSQL 读写分离连接池参数核定"
+            );
+
+            // Pin one entry on thread B to test isolation & FK cascade.
+            db.pin_thread_output(&thr_b.id, "b-1", 5, "线程B置顶结论", t0 + 500)
+                .unwrap();
+
+            (thr_a.id, thr_b.id)
+        };
+
+        // 2. Reopen DB -> verify persistence across restart + unpin + clear + ON DELETE CASCADE.
+        {
+            let mut db = WorkbenchDb::open(&db_path).unwrap();
+            let listed = db.list_thread_pinned_outputs(&thr_a_id).unwrap();
+            assert_eq!(listed.len(), 3);
+            assert_eq!(
+                listed.iter().map(|p| p.item_id.as_str()).collect::<Vec<_>>(),
+                vec!["a-14", "a-112", "a-216"]
+            );
+
+            // Initial snapshot includes persisted pinned outputs.
+            let snap = db.load_initial_snapshot(50, t0 + 1000).unwrap();
+            assert_eq!(
+                snap.thread_pinned_outputs
+                    .get(&thr_a_id)
+                    .map(|v| v.len()),
+                Some(3)
+            );
+            assert_eq!(
+                snap.thread_pinned_outputs
+                    .get(&thr_b_id)
+                    .map(|v| v.len()),
+                Some(1)
+            );
+
+            // Unpin middle item `#2` (`a-112`).
+            let after_unpin = db.unpin_thread_output(&thr_a_id, "a-112").unwrap();
+            assert_eq!(
+                after_unpin
+                    .iter()
+                    .map(|p| p.item_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["a-14", "a-216"]
+            );
+
+            // Clear remaining pins on thread A.
+            let cleared = db.clear_thread_pinned_outputs(&thr_a_id).unwrap();
+            assert_eq!(cleared, 2);
+            assert!(db.list_thread_pinned_outputs(&thr_a_id).unwrap().is_empty());
+
+            // Thread B's pin must still exist until thread B is deleted (ON DELETE CASCADE).
+            assert_eq!(db.list_thread_pinned_outputs(&thr_b_id).unwrap().len(), 1);
+            db.conn()
+                .execute("DELETE FROM threads WHERE id = ?1", params![&thr_b_id])
+                .unwrap();
+            let remaining_rows: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM thread_pinned_outputs WHERE thread_id = ?1",
+                    params![&thr_b_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                remaining_rows, 0,
+                "thread_pinned_outputs must cascade delete when parent thread is deleted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo190_extract_pinned_output_preview_strips_markdown_and_caps_120_chars() {
+        let heading_md = "\n---\n### **架构决策**：`WAL` 与 [连接池](https://example.com) 配置\n正文略";
+        assert_eq!(
+            extract_pinned_output_preview(heading_md),
+            "架构决策：WAL 与 连接池 配置"
+        );
+
+        let long_prose = format!("**重点结论**：{}", "数据分片优化方案".repeat(30));
+        let cleaned = extract_pinned_output_preview(&long_prose);
+        assert!(
+            cleaned.chars().count() <= crate::model::MAX_PINNED_OUTPUT_PREVIEW_CHARS,
+            "preview length {} must not exceed 120 chars",
+            cleaned.chars().count()
+        );
+        assert!(!cleaned.contains("**"));
+        assert!(cleaned.ends_with('…'));
+
+        assert_eq!(extract_pinned_output_preview("   \n```\n```\n  "), "AI 回复");
     }
 }

@@ -1296,6 +1296,9 @@ pub struct WorkbenchShell {
     pending_library_asset_jump: Option<PendingLibraryAssetJump>,
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
+    pinned_capsule: crate::thread::pinned_capsule::PinnedCapsuleState,
+    pinned_jump_highlight: Option<(String, String)>,
+    pinned_jump_highlight_task: Option<Task<()>>,
     last_core_error: Option<String>,
     contextual_error: Option<crate::theme::ContextualError>,
     initial_state_loaded: bool,
@@ -2788,6 +2791,9 @@ impl WorkbenchShell {
             pending_library_asset_jump: None,
             anchor_jump_highlight: None,
             anchor_jump_highlight_task: None,
+            pinned_capsule: crate::thread::pinned_capsule::PinnedCapsuleState::default(),
+            pinned_jump_highlight: None,
+            pinned_jump_highlight_task: None,
             last_core_error: None,
             contextual_error: None,
             initial_state_loaded: false,
@@ -3176,6 +3182,14 @@ impl WorkbenchShell {
     /// jump target (`WO-028`).
     pub fn is_anchor_jump_highlighted(&self, thread_id: &str, item_id: &str) -> bool {
         self.anchor_jump_highlight
+            .as_ref()
+            .is_some_and(|(tid, iid)| tid == thread_id && iid == item_id)
+    }
+
+    /// Returns `true` when `(thread_id, item_id)` is the currently flashing pinned-output jump
+    /// target (`WO-190`).
+    pub fn is_pinned_jump_highlighted(&self, thread_id: &str, item_id: &str) -> bool {
+        self.pinned_jump_highlight
             .as_ref()
             .is_some_and(|(tid, iid)| tid == thread_id && iid == item_id)
     }
