@@ -38,7 +38,8 @@ pub const MAX_REMOTE_FILE_CHUNK_BYTES: usize = 192 * 1024;
 
 const CHUNK_HASH_STREAM_BUF_BYTES: usize = 64 * 1024;
 const MIME_HEAD_PROBE_BYTES: usize = 8192;
-const MAX_HTML_PREVIEW_BYTES: u64 = 512 * 1024;
+const MAX_HTML_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SVG_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Validated, workspace-confined path returned by [`resolve_scoped_workspace_path`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1331,8 +1332,8 @@ fn verify_scoped_dir_handles(workspace_root: &Path, segments: &[String]) -> Resu
 }
 
 /// Sniffs a conservative `mime_hint` using strict magic-byte validation for renderable binary
-/// formats (`image/png`, `image/jpeg`, `image/webp`, `application/pdf`, `image/gif`) and safe
-/// text/HTML/Markdown checks (`WO-142A`, Section 5.2 #5).
+/// formats (`image/png`, `image/jpeg`, `image/webp`, `application/pdf`, `image/gif`, `image/bmp`)
+/// and safe UTF-8 text/HTML/SVG/Markdown checks (`WO-142A`, `WO-196`).
 pub fn sniff_mime_hint(relative_path: &str, head_bytes: &[u8], total_bytes: u64) -> &'static str {
     // 1. Magic-byte verification for supported binary formats.
     if head_bytes.len() >= 8 && head_bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
@@ -1351,13 +1352,24 @@ pub fn sniff_mime_hint(relative_path: &str, head_bytes: &[u8], total_bytes: u64)
     if head_bytes.len() >= 6 && (&head_bytes[..6] == b"GIF87a" || &head_bytes[..6] == b"GIF89a") {
         return "image/gif";
     }
+    if head_bytes.len() >= 18 && &head_bytes[..2] == b"BM" {
+        let dib_size = u32::from_le_bytes([
+            head_bytes[14],
+            head_bytes[15],
+            head_bytes[16],
+            head_bytes[17],
+        ]);
+        if matches!(dib_size, 12 | 40 | 52 | 56 | 64 | 108 | 124) {
+            return "image/bmp";
+        }
+    }
 
     let ext = Path::new(relative_path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
 
-    // 2. Reject spoofed binary extensions whose magic bytes failed, as well as SVG / archives /
+    // 2. Reject spoofed binary extensions whose magic bytes failed, as well as archives /
     //    executables (Section 5.2 #5 -> default to `application/octet-stream`).
     if let Some(ref e) = ext
         && matches!(
@@ -1368,7 +1380,7 @@ pub fn sniff_mime_hint(relative_path: &str, head_bytes: &[u8], total_bytes: u64)
                 | "webp"
                 | "pdf"
                 | "gif"
-                | "svg"
+                | "bmp"
                 | "svgz"
                 | "zip"
                 | "tar"
@@ -1405,8 +1417,19 @@ pub fn sniff_mime_hint(relative_path: &str, head_bytes: &[u8], total_bytes: u64)
         return "application/octet-stream";
     }
 
-    // 3. HTML requires `.html`/`.htm` extension, <= 512 KiB size, valid UTF-8, and recognizable
-    //    HTML document markers (Section 5.2 #5).
+    // 2b. SVG requires `.svg` extension, <= 2 MiB size, valid UTF-8, and `<svg` root/element tag.
+    if matches!(ext.as_deref(), Some("svg")) {
+        if total_bytes <= MAX_SVG_PREVIEW_BYTES
+            && let Ok(head_str) = decode_utf8_prefix_str(head_bytes)
+            && head_str.to_ascii_lowercase().contains("<svg")
+        {
+            return "image/svg+xml";
+        }
+        return "application/octet-stream";
+    }
+
+    // 3. HTML requires `.html`/`.htm` extension, <= 2 MiB size, valid UTF-8, and recognizable
+    //    HTML document markers (`WO-142A` / `WO-196`).
     if matches!(ext.as_deref(), Some("html" | "htm")) {
         if total_bytes <= MAX_HTML_PREVIEW_BYTES
             && let Ok(head_str) = decode_utf8_prefix_str(head_bytes)
@@ -2137,5 +2160,36 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wo_196_sniff_mime_hint_supports_bmp_svg_html_md_and_rejects_spoofs() {
+        let mut valid_bmp = vec![0u8; 54];
+        valid_bmp[0] = b'B';
+        valid_bmp[1] = b'M';
+        valid_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(sniff_mime_hint("assets/pic.bmp", &valid_bmp, 54), "image/bmp");
+        assert_eq!(
+            sniff_mime_hint("assets/fake.bmp", b"BM not a real bmp header", 24),
+            "application/octet-stream"
+        );
+
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"></svg>";
+        assert_eq!(
+            sniff_mime_hint("assets/icon.svg", svg, svg.len() as u64),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            sniff_mime_hint("assets/fake.svg", b"not xml at all", 14),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniff_mime_hint("docs/demo.html", b"<!DOCTYPE html><html></html>", 28),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_mime_hint("docs/readme.md", b"# Hello", 7),
+            "text/markdown"
+        );
     }
 }

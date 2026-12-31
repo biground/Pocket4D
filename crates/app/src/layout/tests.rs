@@ -180,6 +180,7 @@ fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cro
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
     let remote_ref = remote_summary.to_reference();
     let local_draft = store
@@ -473,6 +474,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         }
     };
 
@@ -1024,6 +1026,7 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
 
     store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
@@ -1784,6 +1787,7 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         }],
         next_cursor: None,
         has_more: false,
@@ -2243,6 +2247,7 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         },
         TranscriptPage {
             thread_id: "remote-thr-1".into(),
@@ -3222,6 +3227,7 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         }],
         next_cursor: None,
         has_more: false,
@@ -7124,6 +7130,7 @@ fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_ta
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     });
     store
         .remote_host_states
@@ -7567,6 +7574,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
     let remote_page = TranscriptPage {
         thread_id: shared_tid.clone(),
@@ -7891,6 +7899,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
     let mut models_by_harness = BTreeMap::new();
     models_by_harness.insert(
@@ -8241,6 +8250,7 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
     store.apply_remote_thread_opened(
         "host-a".into(),
@@ -9084,6 +9094,7 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
         scheduled_task_id: None,
         scheduled_task_name: None,
         archived_at_ms: None,
+        active_watch_count: 0,
     };
     store.remote_host_states.insert(
         "ubuntu-lab".into(),
@@ -10549,6 +10560,7 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         },
         TranscriptPage {
             thread_id: "remote-thr-wo194".into(),

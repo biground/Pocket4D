@@ -7096,6 +7096,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let remote_ref = remote_summary.to_reference();
         assert!(remote_ref.is_remote());
@@ -7308,6 +7309,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         store.apply_remote_thread_opened(
             "wb-remote-01".into(),

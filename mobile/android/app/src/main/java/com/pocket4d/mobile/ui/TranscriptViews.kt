@@ -70,8 +70,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.data.InteractionCard
 import com.pocket4d.mobile.data.RemoteFileTransfer
+import com.pocket4d.mobile.data.RemoteImageAttachment
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
+import com.pocket4d.mobile.data.formatUploadByteSize
 import com.pocket4d.mobile.ui.theme.P4dSpace
 import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
@@ -80,20 +82,46 @@ import java.util.Locale
 import kotlin.math.sin
 
 private val REFERENCED_FILE_REGEX = Regex(
-    """(?:`|\(|@)([A-Za-z0-9_.\-/]+?\.(?:png|jpe?g|webp|gif|pdf|html?|md|markdown|json|kt|kts|java|rs|ts|tsx|js|jsx|py|go|toml|yaml|yml|xml|css|sh|sql|txt|csv|log))(?:#L\d+(?:-L?\d+)?)?(?:`|\)|\s|$)""",
+    """(?:`|\(|@)([A-Za-z0-9_.\-/]+?\.(?:png|jpe?g|webp|gif|bmp|svg|pdf|html?|md|markdown|json|kt|kts|java|rs|ts|tsx|js|jsx|py|go|toml|yaml|yml|xml|css|sh|sql|txt|csv|log))(?:#L\d+(?:-L?\d+)?)?(?:`|\)|\s|$)""",
     RegexOption.IGNORE_CASE,
 )
+
+private val MARKDOWN_LINK_DEST_REGEX = Regex("""!?\[[^\]]*]\(([^)]+)\)""")
 
 private val CITE_REF_REGEX = Regex(
     """([A-Za-z0-9_.\-/]+?\.(?:kt|kts|java|rs|ts|tsx|js|jsx|py|go|md|json|xml)#L\d+(?:-L?\d+)?)""",
     RegexOption.IGNORE_CASE,
 )
 
-private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif")
+private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg")
 
-private fun extractReferencedRelativePaths(content: String): List<String> {
+private fun extractReferencedRelativePaths(
+    content: String,
+    workspaceRootPath: String? = null,
+    workspaceName: String? = null,
+): List<String> {
     if (content.isBlank()) return emptyList()
     val out = linkedSetOf<String>()
+    MARKDOWN_LINK_DEST_REGEX.findAll(content).forEach { match ->
+        val rawUrl = match.groupValues[1].trim()
+        val resolved = resolveRemoteFileLink(
+            rawUrl = rawUrl,
+            workspaceRootPath = workspaceRootPath,
+            workspaceName = workspaceName,
+        ) ?: if (!workspaceRootPath.isNullOrBlank() && !workspaceName.isNullOrBlank()) {
+            resolveRemoteFileLink(
+                rawUrl = rawUrl,
+                workspaceRootPath = null,
+                workspaceName = workspaceName,
+            )
+        } else {
+            null
+        }
+        if (resolved != null) {
+            out.add(resolved)
+            if (out.size >= 6) return out.toList()
+        }
+    }
     REFERENCED_FILE_REGEX.findAll(content).forEach { match ->
         val raw = match.groupValues[1].trim()
         if (raw.isEmpty() || raw.length > 260) return@forEach
@@ -119,16 +147,23 @@ private fun extractCitations(content: String): List<String> {
 @Composable
 internal fun UserMessageBubble(
     content: String,
+    images: List<RemoteImageAttachment> = emptyList(),
     searchHighlight: EntrySearchHighlight? = null,
+    workspaceRootPath: String? = null,
+    workspaceName: String? = null,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
+    onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     val clipboard = LocalClipboardManager.current
     var menuOpen by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
 
-    val imagePaths = remember(content) {
-        extractReferencedRelativePaths(content).filter {
+    val referencedPaths = remember(content, workspaceRootPath, workspaceName) {
+        extractReferencedRelativePaths(content, workspaceRootPath, workspaceName)
+    }
+    val imagePaths = remember(referencedPaths) {
+        referencedPaths.filter {
             it.substringAfterLast('.', "").lowercase(Locale.ROOT) in IMAGE_EXTS
         }
     }
@@ -160,17 +195,60 @@ internal fun UserMessageBubble(
                         .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 11.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = buildInlineMarkdownString(
-                            text = content,
-                            p4d = p4d,
-                            highlightSkills = true,
-                            searchHighlight = searchHighlight,
-                        ),
-                        fontSize = P4dTypeScale.primary,
-                        lineHeight = 24.sp,
-                        color = p4d.t1,
-                    )
+                    if (content.isNotBlank()) {
+                        Text(
+                            text = buildInlineMarkdownString(
+                                text = content,
+                                p4d = p4d,
+                                highlightSkills = true,
+                                searchHighlight = searchHighlight,
+                                onOpenRemoteFile = onOpenRemoteFile?.let { cb ->
+                                    { url -> cb(url, referencedPaths) }
+                                },
+                            ),
+                            fontSize = P4dTypeScale.primary,
+                            lineHeight = 24.sp,
+                            color = p4d.t1,
+                        )
+                    }
+
+                    if (images.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            images.forEach { img ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(p4d.fill)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = P4dIcons.Image,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = p4d.accent,
+                                    )
+                                    Text(
+                                        text = img.displayName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = p4d.t1,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (img.byteLen > 0L) {
+                                        Text(
+                                            text = formatUploadByteSize(img.byteLen),
+                                            fontSize = 11.sp,
+                                            color = p4d.t3,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     if (imagePaths.isNotEmpty() && onOpenFile != null) {
                         Row(
@@ -276,17 +354,20 @@ internal fun AssistantMessageRow(
     modelLabel: String? = null,
     timestamp: String = "",
     searchHighlight: EntrySearchHighlight? = null,
+    workspaceRootPath: String? = null,
+    workspaceName: String? = null,
     canOpenFiles: Boolean = true,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
+    onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     val clipboard = LocalClipboardManager.current
     var menuOpen by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
 
-    val referencedFiles = remember(content, isStreaming, canOpenFiles) {
+    val referencedFiles = remember(content, isStreaming, canOpenFiles, workspaceRootPath, workspaceName) {
         if (isStreaming || !canOpenFiles || onOpenFile == null) emptyList()
-        else extractReferencedRelativePaths(content)
+        else extractReferencedRelativePaths(content, workspaceRootPath, workspaceName)
     }
 
     Box(
@@ -338,6 +419,11 @@ internal fun AssistantMessageRow(
                     selectable = false,
                     searchHighlight = searchHighlight,
                     onOpenImagePath = { path -> onOpenFile?.invoke(path, referencedFiles) },
+                    onOpenRemoteFile = if (canOpenFiles) {
+                        onOpenRemoteFile?.let { cb ->
+                            { rawUrl -> cb(rawUrl, referencedFiles) }
+                        }
+                    } else null,
                 )
             }
             if (isStreaming && content.isBlank()) {

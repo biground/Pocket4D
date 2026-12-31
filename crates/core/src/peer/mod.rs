@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod scoped_fs;
 pub mod service;
 pub mod tailnet;
+pub mod upload;
 pub mod view_stream;
 
 use std::fmt;
@@ -90,9 +91,9 @@ pub use remote_view::{
     merge_transcript_items_by_seq,
 };
 pub use rpc::{
-    FEATURE_CREATION_INTENT_V1, FEATURE_DELEGATION_ROUTES_V1, FEATURE_FILE_BYTES_V1,
-    FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, GetThreadPathParams,
-    GetThreadPathResponse, ListRemoteThreadsParams, ListRemoteThreadsResponse,
+    FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CREATION_INTENT_V1, FEATURE_DELEGATION_ROUTES_V1,
+    FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1,
+    GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, ListThreadIndexParams, ListThreadIndexResponse,
     MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_ARCHIVE_THREAD,
     METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START,
@@ -104,7 +105,8 @@ pub use rpc::{
     METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
     METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_TOGGLE_SCHEDULED_TASK,
     METHOD_UNARCHIVE_THREAD, METHOD_UNSUBSCRIBE_THREAD_INDEX, METHOD_UNSUBSCRIBE_THREAD_VIEW,
-    METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK,
+    METHOD_UPDATE_THREAD_CONFIG, METHOD_UPLOAD_ATTACHMENT_BEGIN, METHOD_UPLOAD_ATTACHMENT_CHUNK,
+    METHOD_UPLOAD_ATTACHMENT_COMMIT, METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK,
     PeerPushEvent, PeerRpcError, PeerRpcFrame, ReadRemoteThreadParams, RemoteArchiveThreadParams,
     RemoteArchiveThreadResponse, RemoteCapabilitiesResponse, RemoteChangeSummary,
     RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteDelegateReconcileParams,
@@ -122,12 +124,23 @@ pub use rpc::{
     RemoteThreadSendParams, RemoteThreadSummary, RemoteThreadViewUpdate,
     RemoteToggleScheduledTaskParams, RemoteToggleScheduledTaskResponse,
     RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse, RemoteUpdateThreadConfigParams,
-    RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
-    SubscribeThreadIndexParams, SubscribeThreadIndexResponse, SubscribeThreadViewParams,
-    SubscribeThreadViewResponse, ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter,
-    ThreadTranscriptSnapshotParams, UnsubscribeThreadIndexParams, UnsubscribeThreadViewParams,
-    WatchTerminalCallbackParams, canonical_remote_delegate_payload_hash, read_rpc_frame,
-    write_rpc_frame,
+    RemoteUpdateThreadConfigResponse, RemoteUploadAttachmentBeginParams,
+    RemoteUploadAttachmentBeginResponse, RemoteUploadAttachmentChunkParams,
+    RemoteUploadAttachmentChunkResponse, RemoteUploadAttachmentCommitParams,
+    RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose, RemoteWatchRegisterParams,
+    RemoteWatchRegisterResponse, SubscribeThreadIndexParams, SubscribeThreadIndexResponse,
+    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadIndexView, ThreadOriginGroup,
+    ThreadStatusFilter, ThreadTranscriptSnapshotParams, UnsubscribeThreadIndexParams,
+    UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
+    canonical_remote_delegate_payload_hash, read_rpc_frame, write_rpc_frame,
+};
+pub use upload::{
+    CommittedRemoteUpload, MAX_ACTIVE_UPLOADS_GLOBAL, MAX_ACTIVE_UPLOADS_PER_CALLER,
+    MAX_REMOTE_FILE_ATTACHMENTS_PER_MESSAGE, MAX_REMOTE_UPLOAD_CHUNK_BASE64_LEN,
+    MAX_REMOTE_UPLOAD_CHUNK_BYTES, MAX_REMOTE_UPLOAD_FILE_BYTES, MAX_REMOTE_UPLOAD_IMAGE_BYTES,
+    REMOTE_UPLOAD_SESSION_TTL_MS, REMOTE_UPLOAD_STAGING_SUBDIR, REMOTE_UPLOADS_SUBDIR,
+    RemoteUploadError, RemoteUploadStore, sanitize_remote_upload_filename,
+    validate_remote_send_file_attachments, validate_remote_send_image_attachments,
 };
 pub use runtime::{
     ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget,

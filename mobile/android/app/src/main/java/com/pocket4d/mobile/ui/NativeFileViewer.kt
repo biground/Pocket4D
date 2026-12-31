@@ -88,6 +88,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -174,6 +175,7 @@ internal fun NativeFileViewerOverlay(
     state: FileViewerUiState,
     canFetchOriginal: Boolean,
     onSwitchFile: (String) -> Unit,
+    onOpenRemoteFile: ((rawUrl: String, baseFilePath: String) -> Unit)? = null,
     onRetryOriginal: () -> Unit,
     onFetchFullOriginal: () -> Unit,
     onExpandTextPreview: () -> Unit,
@@ -362,7 +364,16 @@ internal fun NativeFileViewerOverlay(
                     state.cachedFile != null -> {
                         val cached = state.cachedFile
                         when (cached.format) {
-                            RemoteFileFormat.IMAGE -> ImageViewerStage(cached = cached)
+                            RemoteFileFormat.IMAGE -> if (cached.mimeType == "image/svg+xml") {
+                                SvgImageViewerStage(
+                                    cached = cached,
+                                    rawTextOverride = null,
+                                    truncated = false,
+                                    onCopy = { text -> safeCopyToClipboard(text, "已复制 SVG 源码到剪贴板") },
+                                )
+                            } else {
+                                ImageViewerStage(cached = cached)
+                            }
                             RemoteFileFormat.PDF -> PdfViewerStage(
                                 cached = cached,
                                 onOpenExternal = { showShareSheet = true },
@@ -387,6 +398,9 @@ internal fun NativeFileViewerOverlay(
                                     cached.totalBytes > state.textPreviewLimitBytes.toLong(),
                                 onExpandPreview = onExpandTextPreview,
                                 onFetchOriginal = null,
+                                onOpenRemoteFile = onOpenRemoteFile?.let { cb ->
+                                    { rawUrl -> cb(rawUrl, cached.relativePath) }
+                                },
                                 onCopy = { text -> safeCopyToClipboard(text, "已复制文本到剪贴板") },
                             )
                             RemoteFileFormat.BINARY -> BinaryFileFallbackStage(
@@ -435,6 +449,12 @@ internal fun NativeFileViewerOverlay(
                                     }
                                 }
                             }
+                            legacyFmt == RemoteFileFormat.IMAGE -> SvgImageViewerStage(
+                                cached = null,
+                                rawTextOverride = legacy.content,
+                                truncated = legacy.truncated,
+                                onCopy = { text -> safeCopyToClipboard(text, "已复制 SVG 源码到剪贴板") },
+                            )
                             legacyFmt == RemoteFileFormat.HTML -> HtmlViewerStage(
                                 cached = null,
                                 rawTextOverride = legacy.content,
@@ -453,6 +473,9 @@ internal fun NativeFileViewerOverlay(
                                     state.textPreviewLimitBytes < RemoteFileTransfer.EXPANDED_TEXT_PREVIEW_BYTES,
                                 onExpandPreview = onExpandTextPreview,
                                 onFetchOriginal = if (canFetchOriginal) onFetchFullOriginal else null,
+                                onOpenRemoteFile = onOpenRemoteFile?.let { cb ->
+                                    { rawUrl -> cb(rawUrl, state.relativePath) }
+                                },
                                 onCopy = { text -> safeCopyToClipboard(text, "已复制预览内容到剪贴板") },
                             )
                         }
@@ -728,7 +751,7 @@ internal fun NativeFileViewerOverlay(
             title = { Text("在沙箱外打开 HTML 文件？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Text(
-                    text = "应用内预览默认禁止 JavaScript 与外部网络请求。交由系统浏览器或其他应用打开后，该 HTML 中的脚本、跳转链接和外链资源将脱离本应用的离线沙箱限制，请确认来源可信后再继续。",
+                    text = "应用内预览严格隔离在离线沙箱中，禁止一切外部网络与本地文件访问。交由系统浏览器或其他应用打开后，该 HTML 中的外链请求、跳转链接和外部资源将脱离离线沙箱限制，请确认来源可信后再继续。",
                     fontSize = 13.5.sp,
                     lineHeight = 20.sp,
                 )
@@ -1807,6 +1830,7 @@ private fun TextCodeViewerStage(
     canExpandPreview: Boolean,
     onExpandPreview: () -> Unit,
     onFetchOriginal: (() -> Unit)?,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
     onCopy: (String) -> Unit,
 ) {
     val p4d = p4dColors()
@@ -1819,6 +1843,8 @@ private fun TextCodeViewerStage(
     val supportsRenderedView = format == RemoteFileFormat.MARKDOWN || format == RemoteFileFormat.JSON
     var renderMode by remember(fileIdentityKey, format) { mutableStateOf(supportsRenderedView) }
     var softWrap by remember(fileIdentityKey) { mutableStateOf(false) }
+    var lightboxTable by remember(fileIdentityKey) { mutableStateOf<List<List<String>>?>(null) }
+    var lightboxFigure by remember(fileIdentityKey) { mutableStateOf<Pair<String, String>?>(null) }
 
     // Background IO bounded UTF-8 prefix read (`P1-R1-05` — NEVER `readBytes()` on 16 MiB!)
     LaunchedEffect(fileIdentityKey, rawTextOverride, previewLimitBytes) {
@@ -1886,8 +1912,8 @@ private fun TextCodeViewerStage(
         ViewerToolbarStrip {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (format == RemoteFileFormat.MARKDOWN) {
-                    ViewerToolPill(label = "排版渲染", active = renderMode, onClick = { renderMode = true })
-                    ViewerToolPill(label = "等宽源码", active = !renderMode, onClick = { renderMode = false })
+                    ViewerToolPill(label = "预览", active = renderMode, onClick = { renderMode = true })
+                    ViewerToolPill(label = "源码", active = !renderMode, onClick = { renderMode = false })
                 } else if (format == RemoteFileFormat.JSON) {
                     ViewerToolPill(
                         label = "格式化",
@@ -1895,7 +1921,7 @@ private fun TextCodeViewerStage(
                         enabled = (text?.length ?: 0) <= MAX_JSON_PRETTY_PRINT_CHARS,
                         onClick = { renderMode = true },
                     )
-                    ViewerToolPill(label = "原始源码", active = !renderMode, onClick = { renderMode = false })
+                    ViewerToolPill(label = "源码", active = !renderMode, onClick = { renderMode = false })
                 } else {
                     Text(
                         text = "等宽源码 · 行号",
@@ -1971,7 +1997,8 @@ private fun TextCodeViewerStage(
                             DeliveryLoadingMark(20)
                         }
                     } else {
-                        // P1-R1-05: Virtualized LazyColumn rendering for Markdown documents
+                        // P1-R1-05 + WO-196: Virtualized LazyColumn rendering for Markdown documents
+                        // with clickable remote file links, table fullscreen lightbox, and figure preview!
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1980,7 +2007,20 @@ private fun TextCodeViewerStage(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(blocks) { block ->
-                                MarkdownBlockItem(block = block, compact = false, selectable = true)
+                                MarkdownBlockItem(
+                                    block = block,
+                                    compact = false,
+                                    selectable = false,
+                                    onExpandTable = { rows -> lightboxTable = rows },
+                                    onExpandFigure = { caption, src ->
+                                        if (onOpenRemoteFile != null && isRemoteFileLinkCandidate(src)) {
+                                            onOpenRemoteFile(src)
+                                        } else {
+                                            lightboxFigure = caption to src
+                                        }
+                                    },
+                                    onOpenRemoteFile = onOpenRemoteFile,
+                                )
                             }
                         }
                     }
@@ -1993,6 +2033,22 @@ private fun TextCodeViewerStage(
                 }
             }
         }
+    }
+
+    lightboxTable?.let { rows ->
+        TableLightboxDialog(
+            rows = rows,
+            onOpenRemoteFile = onOpenRemoteFile,
+            onDismiss = { lightboxTable = null },
+        )
+    }
+
+    lightboxFigure?.let { (caption, src) ->
+        FigureLightboxDialog(
+            title = caption.ifBlank { extractFileNameFromLink(src).ifBlank { src.substringAfterLast('/') } },
+            sourcePath = src,
+            onDismiss = { lightboxFigure = null },
+        )
     }
 }
 
@@ -2105,8 +2161,134 @@ private fun LineNumberedCodeView(
 }
 
 // ---------------------------------------------------------------------------
-// Format 4: HTML (Strictly Sandboxed WebView <-> HTML Source, `P1-R1-01`)
+// Format 4: HTML & SVG (Offline Sandboxed WebView <-> Source, `P1-R1-01` / `WO-196`)
 // ---------------------------------------------------------------------------
+
+@Composable
+private fun SvgImageViewerStage(
+    cached: CachedRemoteFile?,
+    rawTextOverride: String?,
+    truncated: Boolean,
+    onCopy: (String) -> Unit,
+) {
+    val p4d = p4dColors()
+    val stateKey = cached?.identity?.toString() ?: rawTextOverride.hashCode().toString()
+    var svgText by remember(stateKey) { mutableStateOf(rawTextOverride) }
+    var loadError by remember(stateKey) { mutableStateOf<String?>(null) }
+    var previewMode by remember(stateKey) { mutableStateOf(true) }
+    var showCheckerboard by remember(stateKey) { mutableStateOf(false) }
+    var softWrap by remember(stateKey) { mutableStateOf(false) }
+    var sandboxNotice by remember(stateKey) { mutableStateOf<String?>(null) }
+
+    val fileSize = cached?.totalBytes ?: rawTextOverride?.toByteArray()?.size?.toLong() ?: 0L
+    val tooLargeForSandbox = fileSize > RemoteFileTransfer.MAX_HTML_PREVIEW_BYTES
+
+    LaunchedEffect(stateKey) {
+        if (rawTextOverride != null) {
+            svgText = rawTextOverride
+            return@LaunchedEffect
+        }
+        val file = cached?.file
+        if (file != null) {
+            val decoded = withContext(Dispatchers.IO) {
+                RemoteFileTransfer.readVerifiedUtf8Prefix(file, RemoteFileTransfer.MAX_HTML_PREVIEW_BYTES.toInt())
+            }
+            if (decoded == null) {
+                loadError = "SVG 文件包含无效的 UTF-8 编码，无法渲染。"
+            } else {
+                svgText = decoded.first
+            }
+        }
+    }
+
+    val canPreview = !svgText.isNullOrBlank() &&
+        !truncated &&
+        !tooLargeForSandbox &&
+        loadError == null &&
+        svgText!!.contains("<svg", ignoreCase = true)
+
+    Column(Modifier.fillMaxSize()) {
+        ViewerToolbarStrip {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                ViewerToolPill(
+                    label = "预览",
+                    active = previewMode && canPreview,
+                    enabled = canPreview,
+                    onClick = {
+                        sandboxNotice = null
+                        previewMode = true
+                    },
+                )
+                ViewerToolPill(
+                    label = "源码",
+                    active = !previewMode || !canPreview,
+                    onClick = { previewMode = false },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (previewMode && canPreview) {
+                    ViewerToolPill(
+                        label = "棋盘底",
+                        active = showCheckerboard,
+                        onClick = { showCheckerboard = !showCheckerboard },
+                    )
+                } else {
+                    ViewerToolPill(label = "换行", active = softWrap, onClick = { softWrap = !softWrap })
+                }
+                if (!svgText.isNullOrEmpty()) {
+                    ViewerToolPill(label = "复制源码", onClick = { onCopy(svgText!!) })
+                }
+            }
+        }
+
+        val bannerText = when {
+            sandboxNotice != null -> sandboxNotice
+            truncated -> "SVG 文件被截断，当前仅展示源码。"
+            tooLargeForSandbox -> "SVG 体积超过 2 MiB 沙箱限制，仅展示源码。"
+            else -> null
+        }
+        if (bannerText != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p4d.beacon)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(bannerText, fontSize = 11.5.sp, color = p4d.accentInk)
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(p4d.wishBorder))
+        }
+
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            when {
+                loadError != null -> Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                    Text(loadError!!, fontSize = 13.5.sp, color = p4d.bad)
+                }
+                svgText == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    DeliveryLoadingMark(20)
+                }
+                previewMode && canPreview -> {
+                    val doc = remember(svgText, showCheckerboard) {
+                        buildSandboxedSvgDocument(svgText!!, checkerboard = showCheckerboard)
+                    }
+                    OfflineSandboxedWebView(
+                        htmlDocument = doc,
+                        allowInlineJs = false,
+                        statusBanner = "SVG 矢量渲染（离线无脚本沙箱 · 支持双指缩放）",
+                        onFallbackToSource = { reason ->
+                            previewMode = false
+                            sandboxNotice = reason
+                        },
+                    )
+                }
+                else -> LineNumberedCodeView(
+                    code = svgText!!,
+                    softWrap = softWrap,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun HtmlViewerStage(
@@ -2119,14 +2301,13 @@ private fun HtmlViewerStage(
     val stateKey = cached?.identity?.toString() ?: rawTextOverride.hashCode().toString()
     var htmlText by remember(stateKey) { mutableStateOf(rawTextOverride) }
     var loadError by remember(stateKey) { mutableStateOf<String?>(null) }
-    // Security default (Architecture Section 6.2): start in HTML Source mode; user toggles into Sandboxed Preview.
-    var previewMode by remember(stateKey) { mutableStateOf(false) }
+    // WO-196: Default directly to offline sandboxed HTML Preview with quick Source toggle.
+    var previewMode by remember(stateKey) { mutableStateOf(true) }
     var softWrap by remember(stateKey) { mutableStateOf(false) }
     var sandboxNotice by remember(stateKey) { mutableStateOf<String?>(null) }
 
     val fileSize = cached?.totalBytes ?: rawTextOverride?.toByteArray()?.size?.toLong() ?: 0L
     val tooLargeForSandbox = fileSize > RemoteFileTransfer.MAX_HTML_PREVIEW_BYTES
-    val isVerifiedEligibleOriginal = cached != null && cached.htmlPreviewEligible && !cached.fromLegacyPreview
 
     LaunchedEffect(stateKey) {
         if (rawTextOverride != null) {
@@ -2146,34 +2327,41 @@ private fun HtmlViewerStage(
         }
     }
 
-    // P1-R1-01: Sandbox preview ONLY for complete, strictly UTF-8, verified HTML originals <= 512 KiB!
-    // Legacy `read_file` previews stay strictly Source-only.
-    val canPreview = isVerifiedEligibleOriginal &&
-        !htmlText.isNullOrBlank() &&
+    val isEligibleMarkup = remember(cached, htmlText) {
+        val text = htmlText.orEmpty()
+        when {
+            text.isBlank() -> false
+            cached != null && !cached.fromLegacyPreview -> cached.htmlPreviewEligible || RemoteFileTransfer.looksLikeHtmlContent(text)
+            else -> RemoteFileTransfer.looksLikeHtmlContent(text)
+        }
+    }
+
+    val canPreview = !htmlText.isNullOrBlank() &&
         !truncated &&
         !tooLargeForSandbox &&
-        loadError == null
+        loadError == null &&
+        isEligibleMarkup
 
     Column(Modifier.fillMaxSize()) {
         ViewerToolbarStrip {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 ViewerToolPill(
-                    label = "HTML 源码",
-                    active = !previewMode,
-                    onClick = { previewMode = false },
-                )
-                ViewerToolPill(
-                    label = "隔离预览",
-                    active = previewMode,
+                    label = "预览",
+                    active = previewMode && canPreview,
                     enabled = canPreview,
                     onClick = {
                         sandboxNotice = null
                         previewMode = true
                     },
                 )
+                ViewerToolPill(
+                    label = "源码",
+                    active = !previewMode || !canPreview,
+                    onClick = { previewMode = false },
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!previewMode) {
+                if (!previewMode || !canPreview) {
                     ViewerToolPill(label = "换行", active = softWrap, onClick = { softWrap = !softWrap })
                 } else {
                     Row(
@@ -2181,7 +2369,7 @@ private fun HtmlViewerStage(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         P4dStatusDot(color = p4d.good, size = 5.5.dp)
-                        Text("无 JS · 禁网沙箱", fontSize = 10.5.sp, color = p4d.good)
+                        Text("离线沙箱 · 禁外网", fontSize = 10.5.sp, color = p4d.good)
                     }
                 }
                 if (!htmlText.isNullOrEmpty()) {
@@ -2192,10 +2380,9 @@ private fun HtmlViewerStage(
 
         val bannerText = when {
             sandboxNotice != null -> sandboxNotice
-            cached == null -> "文本预览模式仅展示 HTML 源码；拉取完整校验原件（≤ 512 KiB）后可启用静态沙箱预览。"
             truncated -> "截断的 HTML 片段仅展示源码，请拉取完整原件后再启用沙箱预览。"
-            tooLargeForSandbox -> "HTML 体积超过 512 KiB 沙箱限制，仅展示源码（可保存到本地查看）。"
-            !cached.htmlPreviewEligible -> "未检测到可安全静态渲染的 HTML 文档结构，仅展示源码。"
+            tooLargeForSandbox -> "HTML 体积超过 2 MiB 沙箱限制，仅展示源码（可保存到本地查看）。"
+            htmlText != null && !isEligibleMarkup -> "未检测到可安全渲染的 HTML 文档结构，仅展示源码。"
             else -> null
         }
 
@@ -2219,13 +2406,18 @@ private fun HtmlViewerStage(
                 htmlText == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     DeliveryLoadingMark(20)
                 }
-                previewMode && canPreview -> SandboxedHtmlWebView(
-                    rawHtml = htmlText!!,
-                    onFallbackToSource = { reason ->
-                        previewMode = false
-                        sandboxNotice = reason
-                    },
-                )
+                previewMode && canPreview -> {
+                    val wrappedDoc = remember(htmlText) { buildSandboxedHtmlDocument(htmlText!!) }
+                    OfflineSandboxedWebView(
+                        htmlDocument = wrappedDoc,
+                        allowInlineJs = true,
+                        statusBanner = "离线交互沙箱（允许本地内联样式与脚本 · 严格禁止外部网络与本地文件）",
+                        onFallbackToSource = { reason ->
+                            previewMode = false
+                            sandboxNotice = reason
+                        },
+                    )
+                }
                 else -> LineNumberedCodeView(
                     code = htmlText!!,
                     softWrap = softWrap,
@@ -2237,22 +2429,15 @@ private fun HtmlViewerStage(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun SandboxedHtmlWebView(
-    rawHtml: String,
+private fun OfflineSandboxedWebView(
+    htmlDocument: String,
+    allowInlineJs: Boolean,
+    statusBanner: String,
     onFallbackToSource: (String) -> Unit,
 ) {
     val p4d = p4dColors()
-    val ephemeralBaseUrl = remember(rawHtml) {
+    val ephemeralBaseUrl = remember(htmlDocument) {
         "https://p4d-preview-${UUID.randomUUID()}.invalid/"
-    }
-
-    // P1-R1-01: ALWAYS wrap in a client-controlled document head placing CSP BEFORE EVERY byte of
-    // untrusted HTML. Never regex-hunt `<head>` (which comments, `<header>`, attributes, or early
-    // `<base>`/`<meta http-equiv="refresh">` could bypass).
-    val wrappedHtml = remember(rawHtml) {
-        val cspMeta = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">"""
-        val cleanPayload = rawHtml.removePrefix("\uFEFF")
-        "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">$cspMeta</head><body>$cleanPayload</body></html>"
     }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -2285,11 +2470,19 @@ private fun SandboxedHtmlWebView(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "离线静态沙箱（禁脚本 / 禁外链 / 禁本地文件与网络加载）",
+                text = statusBanner,
+                modifier = Modifier.weight(1f),
                 fontSize = 11.sp,
                 color = p4d.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text("CSP: strict", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = p4d.textFaint)
+            Text(
+                text = if (allowInlineJs) "Offline · Inline JS" else "Offline · No JS",
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = p4d.textFaint,
+            )
         }
 
         Surface(
@@ -2300,124 +2493,128 @@ private fun SandboxedHtmlWebView(
             border = BorderStroke(1.dp, p4d.lineStrong),
             color = p4d.panel,
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    try {
-                        WebView(ctx).apply {
-                            webViewRef = this
-                            setBackgroundColor(AndroidColor.TRANSPARENT)
+            key(ephemeralBaseUrl) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        try {
+                            WebView(ctx).apply {
+                                webViewRef = this
+                                setBackgroundColor(AndroidColor.TRANSPARENT)
 
-                            // Strict Sandbox Settings (ALL required locks applied before loading)
-                            settings.javaScriptEnabled = false
-                            settings.javaScriptCanOpenWindowsAutomatically = false
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            @Suppress("DEPRECATION")
-                            settings.allowFileAccessFromFileURLs = false
-                            @Suppress("DEPRECATION")
-                            settings.allowUniversalAccessFromFileURLs = false
-                            settings.blockNetworkLoads = true
-                            settings.blockNetworkImage = true
-                            settings.domStorageEnabled = false
-                            settings.databaseEnabled = false
-                            settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            settings.setSupportMultipleWindows(false)
-                            settings.setGeolocationEnabled(false)
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            runCatching {
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-                            }
-
-                            var initialLoadConsumed = false
-
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): Boolean = true
-
+                                // Strict Offline Sandbox Settings (ALL network & local file locks applied before loading)
+                                settings.javaScriptEnabled = allowInlineJs
+                                settings.javaScriptCanOpenWindowsAutomatically = false
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
                                 @Suppress("DEPRECATION")
-                                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+                                settings.allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                settings.allowUniversalAccessFromFileURLs = false
+                                settings.blockNetworkLoads = true
+                                settings.blockNetworkImage = true
+                                settings.domStorageEnabled = false
+                                settings.databaseEnabled = false
+                                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.setSupportMultipleWindows(false)
+                                settings.setGeolocationEnabled(false)
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                runCatching {
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                                }
 
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): WebResourceResponse = WebResourceResponse(
-                                    "text/plain",
-                                    "utf-8",
-                                    403,
-                                    "Blocked by Sandbox",
-                                    emptyMap(),
-                                    ByteArrayInputStream(ByteArray(0)),
+                                var initialLoadConsumed = false
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean = true
+
+                                    @Suppress("DEPRECATION")
+                                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): WebResourceResponse = WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        403,
+                                        "Blocked by Sandbox",
+                                        emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0)),
+                                    )
+
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        // P1-R1-01: Allow ONLY the single initial synthetic load of `ephemeralBaseUrl`!
+                                        if (!initialLoadConsumed && url == ephemeralBaseUrl) {
+                                            initialLoadConsumed = true
+                                        } else {
+                                            view?.stopLoading()
+                                        }
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?,
+                                    ): Boolean {
+                                        Handler(Looper.getMainLooper()).post {
+                                            onFallbackToSource("渲染进程异常退出，已安全回退至源码视图。")
+                                        }
+                                        return true
+                                    }
+                                }
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onPermissionRequest(request: PermissionRequest?) {
+                                        request?.deny()
+                                    }
+
+                                    override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                                        result?.cancel()
+                                        return true
+                                    }
+
+                                    override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                                        result?.cancel()
+                                        return true
+                                    }
+
+                                    override fun onJsPrompt(
+                                        view: WebView?,
+                                        url: String?,
+                                        message: String?,
+                                        defaultValue: String?,
+                                        result: JsPromptResult?,
+                                    ): Boolean {
+                                        result?.cancel()
+                                        return true
+                                    }
+                                }
+
+                                loadDataWithBaseURL(
+                                    ephemeralBaseUrl,
+                                    htmlDocument,
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
                                 )
-
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    // P1-R1-01: Allow ONLY the single initial synthetic load of `ephemeralBaseUrl`!
-                                    if (!initialLoadConsumed && url == ephemeralBaseUrl) {
-                                        initialLoadConsumed = true
-                                    } else {
-                                        view?.stopLoading()
-                                    }
-                                }
-
-                                override fun onRenderProcessGone(
-                                    view: WebView?,
-                                    detail: RenderProcessGoneDetail?,
-                                ): Boolean {
-                                    Handler(Looper.getMainLooper()).post {
-                                        onFallbackToSource("渲染进程异常退出，已安全回退至 HTML 源码视图。")
-                                    }
-                                    return true
-                                }
                             }
-
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onPermissionRequest(request: PermissionRequest?) {
-                                    request?.deny()
-                                }
-
-                                override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                                    result?.cancel()
-                                    return true
-                                }
-
-                                override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                                    result?.cancel()
-                                    return true
-                                }
-
-                                override fun onJsPrompt(
-                                    view: WebView?,
-                                    url: String?,
-                                    message: String?,
-                                    defaultValue: String?,
-                                    result: JsPromptResult?,
-                                ): Boolean {
-                                    result?.cancel()
-                                    return true
-                                }
+                        } catch (err: Throwable) {
+                            // P1-R1-01: Graceful fallback if system WebView provider is missing/updating
+                            Handler(Looper.getMainLooper()).post {
+                                onFallbackToSource("当前设备系统 WebView 暂不可用，已回退至源码视图（${err.message ?: "初始化失败"}）。")
                             }
-
-                            loadDataWithBaseURL(
-                                ephemeralBaseUrl,
-                                wrappedHtml,
-                                "text/html",
-                                "UTF-8",
-                                null,
-                            )
+                            View(ctx)
                         }
-                    } catch (err: Throwable) {
-                        // P1-R1-01: Graceful fallback if system WebView provider is missing/updating
-                        Handler(Looper.getMainLooper()).post {
-                            onFallbackToSource("当前设备系统 WebView 暂不可用，已回退至 HTML 源码视图（${err.message ?: "初始化失败"}）。")
-                        }
-                        View(ctx)
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
     }
 }

@@ -230,8 +230,13 @@ impl ActiveRemoteThreadView {
                     }
                 }
             }
-            RemoteThreadViewUpdate::ThreadStateUpdated { state, .. } => {
+            RemoteThreadViewUpdate::ThreadStateUpdated {
+                state,
+                active_watch_count,
+                ..
+            } => {
                 self.summary.state = state.clone();
+                self.summary.active_watch_count = *active_watch_count;
             }
             RemoteThreadViewUpdate::ThreadTitleUpdated { title } => {
                 self.summary.title = title.clone();
@@ -611,6 +616,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             },
             snapshot: TranscriptPage {
                 thread_id: thread_id.to_string(),

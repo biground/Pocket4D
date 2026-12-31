@@ -1,5 +1,10 @@
 package com.pocket4d.mobile.ui
 
+import com.pocket4d.mobile.data.PendingAttachmentUploadState
+import com.pocket4d.mobile.data.PendingLocalAttachment
+import com.pocket4d.mobile.data.RemoteFilePathAttachment
+import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.ThreadRunState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -137,5 +142,67 @@ class MobileMessageQueueTest {
         assertEquals("only", removed.popped?.id)
         assertTrue(removed.state.queueFor(key).isEmpty())
         assertFalse(removed.state.isAutoDequeuePaused(key))
+    }
+
+    @Test
+    fun `enqueue and steer preserve WO-195 uploaded attachments including attachment-only messages`() {
+        val key = threadQueueKey("host-1", "thr-att")
+        val uploadedImage = PendingLocalAttachment(
+            localId = "att-img-1",
+            purpose = RemoteUploadPurpose.IMAGE,
+            displayName = "error.png",
+            byteLen = 2048L,
+            uploadedBytes = 2048L,
+            state = PendingAttachmentUploadState.UPLOADED,
+            imageAttachment = RemoteImageAttachment(
+                id = "img-1",
+                relPath = "img-1.png",
+                mimeType = "image/png",
+                byteLen = 2048L,
+                width = 100,
+                height = 100,
+                sha256 = "a".repeat(64),
+                fileName = "error.png",
+            ),
+        )
+        val uploadedFile = PendingLocalAttachment(
+            localId = "att-file-1",
+            purpose = RemoteUploadPurpose.FILE,
+            displayName = "crash.log",
+            byteLen = 1024L,
+            uploadedBytes = 1024L,
+            state = PendingAttachmentUploadState.UPLOADED,
+            fileAttachment = RemoteFilePathAttachment(
+                path = "/host/attachments/remote-uploads/u1-crash.log",
+                isDir = false,
+            ),
+        )
+        val stillUploading = uploadedImage.copy(
+            localId = "att-uploading",
+            state = PendingAttachmentUploadState.UPLOADING,
+        )
+
+        var state = MobileMessageQueueState()
+            .enqueue(key, "", emptyList(), attachments = listOf(stillUploading), id = "ignored")
+        assertTrue(state.queueFor(key).isEmpty())
+
+        state = state
+            .enqueue(key, "", emptyList(), attachments = listOf(uploadedImage), id = "img-only")
+            .enqueue(key, "请分析日志", emptyList(), attachments = listOf(uploadedImage, uploadedFile), id = "mixed")
+
+        val queued = state.queueFor(key)
+        assertEquals(listOf("img-only", "mixed"), queued.map { it.id })
+        assertEquals("[图片] error.png", queued[0].previewText())
+        assertEquals(1, queued[0].imageAttachments.size)
+        assertTrue(queued[0].fileAttachments.isEmpty())
+        assertEquals("请分析日志 · 2个附件", queued[1].previewText())
+        assertEquals(1, queued[1].imageAttachments.size)
+        assertEquals(1, queued[1].fileAttachments.size)
+
+        val steerRes = state.popForSteer(key, "mixed")
+        assertNotNull(steerRes.popped)
+        assertEquals(2, steerRes.popped!!.attachments.size)
+        val restored = steerRes.state.reinsert(key, steerRes.popped!!, index = steerRes.originalIndex)
+        assertEquals(2, restored.queueFor(key)[1].attachments.size)
     }
 }

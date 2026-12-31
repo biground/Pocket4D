@@ -5,6 +5,9 @@ package com.pocket4d.mobile.ui
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -74,6 +77,8 @@ import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.P4dViewModel
 import com.pocket4d.mobile.ThreadDetailUiState
 import com.pocket4d.mobile.data.InteractionPayload
+import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.SequencedTranscriptItem
 import com.pocket4d.mobile.data.ThreadKey
 import com.pocket4d.mobile.data.ThreadRunState
@@ -92,7 +97,11 @@ private sealed interface DisplayTranscriptEntry {
     val key: String
     val anchorSeq: Long
 
-    data class User(val seq: Long, val content: String) : DisplayTranscriptEntry {
+    data class User(
+        val seq: Long,
+        val content: String,
+        val images: List<RemoteImageAttachment> = emptyList(),
+    ) : DisplayTranscriptEntry {
         override val key: String get() = "u-$seq"
         override val anchorSeq: Long get() = seq
     }
@@ -139,7 +148,7 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
             }
             is TranscriptItem.UserMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.content))
+                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.content, item.images))
             }
             is TranscriptItem.AssistantMessage -> {
                 flushTools()
@@ -182,6 +191,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
     val hosts by viewModel.hosts.collectAsState()
     val draftsByThread by viewModel.draftsByThread.collectAsState()
     val messageQueueState by viewModel.messageQueueState.collectAsState()
+    val pendingAttachmentsByThread by viewModel.pendingAttachmentsByThread.collectAsState()
+    val composerAttachmentErrorByThread by viewModel.composerAttachmentErrorByThread.collectAsState()
 
     val p4d = p4dColors()
 
@@ -203,6 +214,22 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val queueKey = remember(state.hostId, state.threadId) { threadQueueKey(state.hostId, state.threadId) }
         val queuedMessages = messageQueueState.queueFor(queueKey)
         val autoDequeuePaused = messageQueueState.isAutoDequeuePaused(queueKey)
+        val pendingAttachments = pendingAttachmentsByThread[threadKey].orEmpty()
+        val attachmentError = composerAttachmentErrorByThread[threadKey]
+        val imagePickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia(),
+        ) { uri ->
+            if (uri != null) {
+                viewModel.uploadLocalAttachment(uri, RemoteUploadPurpose.IMAGE)
+            }
+        }
+        val filePickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri != null) {
+                viewModel.uploadLocalAttachment(uri, RemoteUploadPurpose.FILE)
+            }
+        }
         var attachedSkills by remember(state.hostId, state.threadId) { mutableStateOf(emptyList<String>()) }
         var showModelSheet by remember { mutableStateOf(false) }
         var showControlsSheet by remember { mutableStateOf(false) }
@@ -231,6 +258,36 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val workspaceName = remember(homeState.workspaces, state.sharedWorkspaceId, summary?.sharedWorkspaceId) {
             val wsId = state.sharedWorkspaceId ?: summary?.sharedWorkspaceId
             homeState.workspaces.firstOrNull { it.sharedWorkspaceId == wsId }?.name
+        }
+        val workspaceRootPath = remember(state.items, workspaceName) {
+            inferWorkspaceRootPathFromTranscript(state.items, workspaceName)
+        }
+
+        fun openRemoteFileLink(
+            rawUrl: String,
+            siblings: List<String> = emptyList(),
+            baseFilePath: String? = null,
+        ) {
+            val resolved = resolveRemoteFileLink(
+                rawUrl = rawUrl,
+                workspaceRootPath = workspaceRootPath,
+                workspaceName = workspaceName,
+                baseFilePath = baseFilePath,
+            ) ?: if (!workspaceRootPath.isNullOrBlank() && !workspaceName.isNullOrBlank()) {
+                resolveRemoteFileLink(
+                    rawUrl = rawUrl,
+                    workspaceRootPath = null,
+                    workspaceName = workspaceName,
+                    baseFilePath = baseFilePath,
+                )
+            } else {
+                null
+            }
+            if (resolved != null) {
+                viewModel.openNativeFileViewer(resolved, siblingPaths = siblings)
+            } else {
+                viewModel.showToast("无法解析或访问当前工作区之外的文件链接", P4dToastKind.Warning)
+            }
         }
 
         // Collect all live pending Approval & Question cards from transcript
@@ -889,7 +946,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             val systemNotice = remember(entry.content) {
                                                 parseWorkbenchSystemNotice(entry.content)
                                             }
-                                            if (systemNotice != null) {
+                                            if (systemNotice != null && entry.images.isEmpty()) {
                                                 WorkbenchSystemNoticeCard(
                                                     notice = systemNotice,
                                                     onOpenChild = { targetHostId, childThreadId, childTitle ->
@@ -903,9 +960,15 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             } else {
                                                 UserMessageBubble(
                                                     content = entry.content,
+                                                    images = entry.images,
                                                     searchHighlight = entryHighlight,
+                                                    workspaceRootPath = workspaceRootPath,
+                                                    workspaceName = workspaceName,
                                                     onOpenFile = if (canReadFiles || canFetchOriginal) {
                                                         { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
+                                                    } else null,
+                                                    onOpenRemoteFile = if (canReadFiles || canFetchOriginal) {
+                                                        { rawUrl, siblings -> openRemoteFileLink(rawUrl, siblings = siblings) }
                                                     } else null,
                                                 )
                                             }
@@ -917,9 +980,14 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             modelLabel = summary?.modelId?.takeIf { it.isNotBlank() },
                                             timestamp = entry.timestamp,
                                             searchHighlight = entryHighlight,
+                                            workspaceRootPath = workspaceRootPath,
+                                            workspaceName = workspaceName,
                                             canOpenFiles = canReadFiles || canFetchOriginal,
                                             onOpenFile = { path, siblings ->
                                                 viewModel.openNativeFileViewer(path, siblingPaths = siblings)
+                                            },
+                                            onOpenRemoteFile = { rawUrl, siblings ->
+                                                openRemoteFileLink(rawUrl, siblings = siblings)
                                             },
                                         )
                                         is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
@@ -1030,6 +1098,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     OpusComposerDock(
                         text = draft,
                         attachedSkills = attachedSkills,
+                        pendingAttachments = pendingAttachments,
+                        attachmentError = attachmentError,
                         pendingStripState = pendingStripState,
                         queuedMessages = queuedMessages,
                         autoDequeuePaused = autoDequeuePaused,
@@ -1062,6 +1132,20 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                 attachedSkills = (attachedSkills + popped.skills).distinct()
                             }
                         },
+                        onPickImage = {
+                            imagePickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onPickFile = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onRemoveAttachment = { localId ->
+                            viewModel.removePendingAttachment(state.hostId, state.threadId, localId)
+                        },
+                        onDismissAttachmentError = {
+                            viewModel.dismissComposerAttachmentError(state.hostId, state.threadId)
+                        },
                         onOpenPendingSheet = {
                             if (pendingCards.isNotEmpty()) pendingSheetOpen = true
                             else viewModel.continueLocatingPendingInteractions()
@@ -1084,6 +1168,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 visible = writerOpen,
                 draftText = draft,
                 attachedSkills = attachedSkills,
+                pendingAttachments = pendingAttachments,
                 harness = currentHarness,
                 modelDisplayLabel = writerModelLabel,
                 isRunning = isRunning,
@@ -1094,6 +1179,9 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     else viewModel.showToast("$sk 已添加")
                 },
                 onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                onRemoveAttachment = { localId ->
+                    viewModel.removePendingAttachment(state.hostId, state.threadId, localId)
+                },
                 onOpenModelPicker = { showModelSheet = true },
                 onSend = ::sendCurrentMessage,
                 onCollapse = { writerOpen = false },
@@ -1231,6 +1319,13 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 canFetchOriginal = canFetchOriginal,
                 onSwitchFile = { path ->
                     viewModel.openNativeFileViewer(path, siblingPaths = fileViewerState.siblingPaths)
+                },
+                onOpenRemoteFile = { rawUrl, baseFilePath ->
+                    openRemoteFileLink(
+                        rawUrl = rawUrl,
+                        siblings = fileViewerState.siblingPaths,
+                        baseFilePath = baseFilePath,
+                    )
                 },
                 onRetryOriginal = {
                     viewModel.openNativeFileViewer(

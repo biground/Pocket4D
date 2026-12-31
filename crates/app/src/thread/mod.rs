@@ -42,12 +42,12 @@ use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, DraftAnnotation, FORK_DISK_DISCLAIMER,
     FilePathAttachment, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
     StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState,
-    ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
+    ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, ToolPayload, TranscriptItem, WorkbenchStore,
     format_fork_origin_summary, is_child_stall_check_user_message, is_system_watch_wake_message,
     is_watch_wake_user_message, split_trailing_file_paths,
 };
 use workbench_core::peer::PairedPeerRecord;
-use workbench_core::theme::{SignalPriority, ThemeMode};
+use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
 use crate::cards::{
     TurnProcessSummary, render_interaction_card, render_tool_call_card,
@@ -366,12 +366,62 @@ pub fn is_hidden_background_task_settlement_notice(item: &TranscriptItem) -> boo
         && (trimmed.contains("已结清") || trimmed.contains("已取消"))
 }
 
-/// Identifies the final assistant reply index for a single turn body `body_start..turn_end`
-/// when that turn also has at least one preceding process item ready to fold (`WO-006`).
+/// Returns `true` when `item` is a pure checklist / plan-update tool call (e.g. `update_steps`,
+/// `todo_write`, `update_plan`) that tracks task status without reading/editing files or running
+/// commands (`WO-193`).
+fn is_checklist_or_plan_update_tool(item: &TranscriptItem) -> bool {
+    let TranscriptItem::ToolCall(record) = item else {
+        return false;
+    };
+    if matches!(
+        record.category,
+        ToolCategory::Exec | ToolCategory::Read | ToolCategory::Web
+    ) || !matches!(record.payload, ToolPayload::Text { .. })
+    {
+        return false;
+    }
+    let trimmed = record.tool_name.trim();
+    let stripped = trimmed
+        .strip_prefix("Run ")
+        .or_else(|| trimmed.strip_prefix("run "))
+        .unwrap_or(trimmed);
+    let base = stripped
+        .rsplit_once(':')
+        .map(|(_, r)| r)
+        .or_else(|| stripped.rsplit_once('.').map(|(_, r)| r))
+        .unwrap_or(stripped);
+    let compact: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "updatesteps"
+            | "todowrite"
+            | "writetodos"
+            | "todoupdate"
+            | "updatetodo"
+            | "updatetodos"
+            | "updateplan"
+            | "planupdate"
+            | "taskupdate"
+            | "taskcreate"
+    )
+}
+
+/// Identifies the start index of the trailing final-reply block for a single turn body
+/// `body_start..turn_end` when that turn also has at least one preceding process item ready to
+/// fold (`WO-006` / `WO-193`).
+///
+/// Starting from the last non-`SystemNotice` item (which must be an `AssistantMessage`), walks
+/// backwards so contiguous trailing `AssistantMessage`s (skipping `SystemNotice` / hidden
+/// background-task settlement notices and pure checklist/plan-update `ToolCall`s between them)
+/// are never split or swallowed into `TurnProcess`.
 ///
 /// Returns `None` when:
 /// - the turn has not produced a trailing assistant reply yet (still thinking/running tools),
-/// - the turn is a pure-text reply with no preceding process items, or
+/// - there are no visible process items preceding the trailing final-reply block, or
 /// - an unresolved pending interaction card sits inside the process region (never hide approvals).
 fn find_turn_final_reply_with_process(
     items: &[TranscriptItem],
@@ -393,29 +443,52 @@ fn find_turn_final_reply_with_process(
     if effective_end <= body_start {
         return None;
     }
-    let final_reply_idx = effective_end - 1;
+    let mut final_reply_start = effective_end - 1;
     if !matches!(
-        items[final_reply_idx],
+        items[final_reply_start],
         TranscriptItem::AssistantMessage { .. }
     ) {
         return None;
     }
-    if final_reply_idx <= body_start {
+
+    // Walk backwards to preserve the entire trailing final-reply block. Only advance
+    // `final_reply_start` when another `AssistantMessage` is found before any skipped
+    // `SystemNotice` or pure checklist/plan-update `ToolCall`, keeping pre-reply notices and
+    // checklist calls inside `TurnProcess` when no earlier report precedes them.
+    let mut cursor = final_reply_start;
+    while cursor > body_start {
+        let prev = cursor - 1;
+        match &items[prev] {
+            TranscriptItem::AssistantMessage { .. } => {
+                final_reply_start = prev;
+                cursor = prev;
+            }
+            TranscriptItem::SystemNotice { .. } => {
+                cursor = prev;
+            }
+            item if is_checklist_or_plan_update_tool(item) => {
+                cursor = prev;
+            }
+            _ => break,
+        }
+    }
+
+    if final_reply_start <= body_start {
         return None;
     }
-    let has_visible_process_item = items[body_start..final_reply_idx]
+    let has_visible_process_item = items[body_start..final_reply_start]
         .iter()
         .any(|item| !is_hidden_background_task_settlement_notice(item));
     if !has_visible_process_item {
         return None;
     }
-    let has_pending_interaction = items[body_start..final_reply_idx]
+    let has_pending_interaction = items[body_start..final_reply_start]
         .iter()
         .any(|item| matches!(item, TranscriptItem::Interaction { card, .. } if card.is_pending()));
     if has_pending_interaction {
         return None;
     }
-    Some(final_reply_idx)
+    Some(final_reply_start)
 }
 
 fn build_process_sub_items(
@@ -10440,9 +10513,10 @@ mod tests {
             // Turn 2: pure text Q&A -> NO empty process row
             TranscriptItem::user("u2", "纯文本闲聊", "10:02"),
             TranscriptItem::assistant("a2", "好的，没问题。", "10:02", false),
-            // Turn 3: intermediate assistant text + newer final reply -> folded TurnProcess("turn:u3") + Single(a3-final)
+            // Turn 3: intermediate assistant text + tool + final reply -> folded TurnProcess("turn:u3") + Single(a3-final)
             TranscriptItem::user("u3", "再确认一下方案", "10:03"),
             TranscriptItem::assistant("a3-mid", "先核对一下细节…", "10:03", false),
+            make_tool("t3a", ToolCategory::Read, "read_file"),
             TranscriptItem::assistant("a3-final", "最终确认方案如下。", "10:04", false),
             // Turn 4: currently executing tools -> stays live (not folded)
             TranscriptItem::user("u4", "开始第四轮", "10:05"),
@@ -10482,21 +10556,26 @@ mod tests {
                 },
                 TranscriptDisplayRow::TurnProcess {
                     turn_key: "turn:u3".to_string(),
-                    range: 7..8,
-                    items: vec![ProcessDisplayItem::Single {
-                        transcript_index: 7,
-                    }],
+                    range: 7..9,
+                    items: vec![
+                        ProcessDisplayItem::Single {
+                            transcript_index: 7,
+                        },
+                        ProcessDisplayItem::Single {
+                            transcript_index: 8,
+                        },
+                    ],
                 },
-                TranscriptDisplayRow::Single {
-                    transcript_index: 8,
-                },
-                // Turn 4 (live)
                 TranscriptDisplayRow::Single {
                     transcript_index: 9,
                 },
+                // Turn 4 (live)
+                TranscriptDisplayRow::Single {
+                    transcript_index: 10,
+                },
                 TranscriptDisplayRow::ToolGroup {
                     group_key: "t4a".to_string(),
-                    range: 10..12,
+                    range: 11..13,
                 },
             ]
         );
@@ -10529,6 +10608,7 @@ mod tests {
                 make_tool("t1", ToolCategory::Agent, "reasoning"),
                 make_tool("t2", ToolCategory::Read, "read_file"),
                 TranscriptItem::assistant("mid-note", "中间排查记录：命中关键词", "10:01", false),
+                make_tool("t3", ToolCategory::Exec, "run_command"),
                 TranscriptItem::assistant("final-reply", "最终结论", "10:02", false),
             ],
         );
@@ -10635,6 +10715,7 @@ mod tests {
             "10:02",
             false,
         ));
+        folded_items.push(make_tool("ft-verify", ToolCategory::Exec, "run_command"));
         folded_items.push(TranscriptItem::assistant(
             "final-reply",
             "全部完成",
@@ -10683,7 +10764,7 @@ mod tests {
                 &folded_list,
                 &mut folded_anchor,
                 &folded_thread,
-                18,
+                19,
                 true
             ),
             Some(2)
@@ -12172,5 +12253,356 @@ mod tests {
             ),
             "prompt_rail pending marker gate must include ThreadRunState::NeedsAttention (P2-3)"
         );
+    }
+
+    #[test]
+    fn wo193_contiguous_trailing_assistant_messages_and_notices_stay_exposed_outside_turn_process() {
+        // 1. Exact `thr-1a2c16098b3-736` repro: 4KB full report immediately followed by a 1-line
+        //    closing note must keep BOTH assistant messages exposed below TurnProcess.
+        let items = vec![
+            TranscriptItem::user("u1", "汇报执行结果", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant(
+                "agy-wake-reply-s397",
+                "完整 4KB 主报告正文……",
+                "10:01",
+                false,
+            ),
+            TranscriptItem::assistant("agy-wake-reply-s399", "已完成，请查阅。", "10:01", false),
+        ];
+        let proj = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..3,
+                    items: vec![ProcessDisplayItem::ToolGroup {
+                        group_key: "t1".to_string(),
+                        range: 1..3,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+            ]
+        );
+        assert_eq!(proj.item_to_row, vec![0, 1, 1, 2, 3]);
+        assert!(projection_matches_transcript(&proj, &items));
+
+        // 2. Hidden `agy-bg-settled-` notices and visible SystemNotices between contiguous
+        //    trailing assistant messages never split the trailing final-reply block.
+        let with_notices = vec![
+            TranscriptItem::user("u2", "跑后台任务并汇总", "10:02"),
+            make_tool("t3", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("a-main", "主报告第一段", "10:03", false),
+            TranscriptItem::system_notice(
+                "agy-bg-settled-sess-t1-s10",
+                "后台任务 sess/task-1 已结清（finished，exit_code=0）",
+                "10:03",
+            ),
+            TranscriptItem::assistant("a-mid", "补充说明", "10:03", false),
+            TranscriptItem::system_notice("notice-1", "上下文已同步", "10:04"),
+            TranscriptItem::assistant("a-close", "收尾提示", "10:04", false),
+        ];
+        let proj_notices = build_transcript_display_projection(&with_notices);
+        assert_eq!(
+            proj_notices.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u2".to_string(),
+                    range: 1..2,
+                    items: vec![ProcessDisplayItem::Single {
+                        transcript_index: 1,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 5,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 6,
+                },
+            ]
+        );
+        assert_eq!(proj_notices.display_row_for_transcript_index(3), None);
+        assert!(projection_matches_transcript(&proj_notices, &with_notices));
+
+        // 3. No visible process items before contiguous trailing assistant messages -> NO TurnProcess.
+        let no_process = vec![
+            TranscriptItem::user("u3", "直接回复两段", "10:05"),
+            TranscriptItem::system_notice(
+                "agy-bg-settled-sess-t2-s11",
+                "后台任务 sess/task-2 已结清（finished）",
+                "10:05",
+            ),
+            TranscriptItem::assistant("a-p1", "主报告", "10:05", false),
+            TranscriptItem::assistant("a-p2", "简短收尾", "10:05", false),
+        ];
+        let proj_no_proc = build_transcript_display_projection(&no_process);
+        assert!(
+            proj_no_proc
+                .rows
+                .iter()
+                .all(|r| !matches!(r, TranscriptDisplayRow::TurnProcess { .. })),
+            "must not create an empty TurnProcess when only hidden notices precede trailing replies"
+        );
+        assert_eq!(
+            proj_no_proc.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj_no_proc, &no_process));
+    }
+
+    #[test]
+    fn wo193_checklist_tool_between_report_and_closing_line_preserves_main_report() {
+        // 1. `update_steps` sitting between the main report and a closing line must NOT swallow
+        //    the main report into TurnProcess.
+        let items = vec![
+            TranscriptItem::user("u1", "完成任务并勾选步骤", "10:10"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Edit, "edit_file"),
+            TranscriptItem::assistant("a-report", "完整修复报告如下……", "10:11", false),
+            make_tool("step-1", ToolCategory::Agent, "update_steps"),
+            TranscriptItem::assistant("a-close", "全部步骤已标记完成。", "10:11", false),
+        ];
+        let proj = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..3,
+                    items: vec![ProcessDisplayItem::ToolGroup {
+                        group_key: "t1".to_string(),
+                        range: 1..3,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 5,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj, &items));
+
+        // 2. Also covers `todo_write` (even when classified as `ToolCategory::Edit` with Text payload)
+        //    and `update_plan` / `Run update_steps`.
+        for (cat, name) in [
+            (ToolCategory::Edit, "todo_write"),
+            (ToolCategory::Agent, "TodoWrite"),
+            (ToolCategory::Agent, "update_plan"),
+            (ToolCategory::Agent, "Run update_steps"),
+        ] {
+            let turn = vec![
+                TranscriptItem::user("u-chk", "执行", "10:12"),
+                make_tool("t-real", ToolCategory::Exec, "run_command"),
+                TranscriptItem::assistant("a-main", "主报告", "10:12", false),
+                make_tool("t-chk", cat, name),
+                TranscriptItem::assistant("a-tail", "收尾", "10:12", false),
+            ];
+            let p = build_transcript_display_projection(&turn);
+            assert_eq!(
+                p.rows[1],
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u-chk".to_string(),
+                    range: 1..2,
+                    items: vec![ProcessDisplayItem::Single {
+                        transcript_index: 1,
+                    }],
+                },
+                "checklist tool `{name}` must not fold preceding report into TurnProcess"
+            );
+            assert_eq!(
+                p.rows[2],
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+                "main report before `{name}` must stay exposed"
+            );
+            assert!(projection_matches_transcript(&p, &turn));
+        }
+
+        // 3. Checklist tool with NO preceding assistant message stays inside TurnProcess.
+        let pre_reply_checklist = vec![
+            TranscriptItem::user("u-pre", "执行", "10:13"),
+            make_tool("t-read", ToolCategory::Read, "read_file"),
+            make_tool("t-steps", ToolCategory::Agent, "update_steps"),
+            TranscriptItem::assistant("a-only", "唯一最终回复", "10:13", false),
+        ];
+        let proj_pre = build_transcript_display_projection(&pre_reply_checklist);
+        assert_eq!(
+            proj_pre.rows[1],
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:u-pre".to_string(),
+                range: 1..3,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "t-read".to_string(),
+                    range: 1..3,
+                }],
+            }
+        );
+        assert!(projection_matches_transcript(
+            &proj_pre,
+            &pre_reply_checklist
+        ));
+
+        // 4. Report + checklist + closing with NO earlier process items -> no empty TurnProcess.
+        let checklist_only_turn = vec![
+            TranscriptItem::user("u-empty", "直接总结", "10:14"),
+            TranscriptItem::assistant("a-main", "主总结", "10:14", false),
+            make_tool("t-steps", ToolCategory::Agent, "update_steps"),
+            TranscriptItem::assistant("a-end", "完毕", "10:14", false),
+        ];
+        let proj_empty = build_transcript_display_projection(&checklist_only_turn);
+        assert!(
+            proj_empty
+                .rows
+                .iter()
+                .all(|r| !matches!(r, TranscriptDisplayRow::TurnProcess { .. }))
+        );
+        assert!(projection_matches_transcript(
+            &proj_empty,
+            &checklist_only_turn
+        ));
+    }
+
+    #[test]
+    fn wo193_intermediate_commentary_pending_interaction_and_handoff_invariants_preserved() {
+        use workbench_core::model::stitched_prior_item_id;
+
+        // 1. Genuine intermediate commentary BEFORE real tools (`run_command` / `edit_file`)
+        //    MUST still fold into TurnProcess, while trailing contiguous replies stay exposed.
+        let items = vec![
+            TranscriptItem::user("u1", "修复并验证", "10:20"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            TranscriptItem::assistant("a-mid", "已定位问题，马上修改代码。", "10:20", false),
+            make_tool("t2", ToolCategory::Edit, "edit_file"),
+            make_tool("t3", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("a-report", "修改与验证结果如下……", "10:21", false),
+            TranscriptItem::assistant("a-close", "如需进一步优化请告诉我。", "10:21", false),
+        ];
+        let proj = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..5,
+                    items: vec![
+                        ProcessDisplayItem::Single {
+                            transcript_index: 1,
+                        },
+                        ProcessDisplayItem::Single {
+                            transcript_index: 2,
+                        },
+                        ProcessDisplayItem::ToolGroup {
+                            group_key: "t2".to_string(),
+                            range: 3..5,
+                        },
+                    ],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 5,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 6,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj, &items));
+
+        // 2. Pending interaction in the process region STILL blocks TurnProcess folding even
+        //    when multiple trailing assistant messages are present.
+        let pending_turn = vec![
+            TranscriptItem::user("u2", "执行敏感操作", "10:22"),
+            make_tool("t4", ToolCategory::Read, "read_file"),
+            make_approval("int-pending", false),
+            TranscriptItem::assistant("a-wait-1", "说明原因", "10:22", false),
+            TranscriptItem::assistant("a-wait-2", "请确认审批", "10:22", false),
+        ];
+        let proj_pending = build_transcript_display_projection(&pending_turn);
+        assert!(
+            proj_pending
+                .rows
+                .iter()
+                .all(|r| !matches!(r, TranscriptDisplayRow::TurnProcess { .. }))
+        );
+        assert!(projection_matches_transcript(&proj_pending, &pending_turn));
+
+        // 3. Handoff episode boundaries stay strictly intact when trailing replies span an episode.
+        let ep0_u = stitched_prior_item_id(0, "thr-ep0", "u-1");
+        let ep0_a = stitched_prior_item_id(0, "thr-ep0", "a-partial");
+        let handoff_items = vec![
+            TranscriptItem::user(&ep0_u, "跨引擎续接", "10:25"),
+            TranscriptItem::assistant(&ep0_a, "前半段部分回复", "10:25", false),
+            make_tool("t-ep1", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("a-ep1-main", "续接主报告", "10:26", false),
+            TranscriptItem::assistant("a-ep1-close", "续接收尾", "10:26", false),
+        ];
+        let proj_handoff = build_transcript_display_projection(&handoff_items);
+        assert_eq!(proj_handoff.rows[proj_handoff.item_to_row[2]].first_transcript_index(), 2);
+        assert_eq!(
+            proj_handoff.rows[2],
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:t-ep1".to_string(),
+                range: 2..3,
+                items: vec![ProcessDisplayItem::Single {
+                    transcript_index: 2,
+                }],
+            }
+        );
+        assert_eq!(
+            proj_handoff.rows[3],
+            TranscriptDisplayRow::Single {
+                transcript_index: 3,
+            }
+        );
+        assert_eq!(
+            proj_handoff.rows[4],
+            TranscriptDisplayRow::Single {
+                transcript_index: 4,
+            }
+        );
+        assert!(projection_matches_transcript(
+            &proj_handoff,
+            &handoff_items
+        ));
     }
 }

@@ -18,6 +18,10 @@ pub use client::{
     MobileSubscribeThreadViewResponse, PairedHostRecord, ResolutionPayloadInput,
     validate_read_file_bytes_response,
 };
+pub use workbench_core::peer::{
+    RemoteUploadAttachmentBeginResponse, RemoteUploadAttachmentChunkResponse,
+    RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
+};
 pub use events::{
     DEFAULT_EVENT_QUEUE_CAPACITY, EventQueue, MobileBridgeEvent, MobileNotificationEvent,
     MobileNotificationKind, NotificationTracker, current_unix_ms,

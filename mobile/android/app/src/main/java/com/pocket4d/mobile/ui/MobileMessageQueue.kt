@@ -1,5 +1,9 @@
 package com.pocket4d.mobile.ui
 
+import com.pocket4d.mobile.data.PendingLocalAttachment
+import com.pocket4d.mobile.data.RemoteFilePathAttachment
+import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.ThreadRunState
 import java.util.UUID
 
@@ -8,8 +12,18 @@ data class QueuedMobileMessage(
     val id: String,
     val text: String,
     val skills: List<String> = emptyList(),
+    val attachments: List<PendingLocalAttachment> = emptyList(),
     val createdAtMs: Long = System.currentTimeMillis(),
 ) {
+    val imageAttachments: List<RemoteImageAttachment>
+        get() = attachments.mapNotNull { it.imageAttachment }
+
+    val fileAttachments: List<RemoteFilePathAttachment>
+        get() = attachments.mapNotNull { it.fileAttachment }
+
+    val hasAttachments: Boolean
+        get() = imageAttachments.isNotEmpty() || fileAttachments.isNotEmpty()
+
     /** Full composed payload sent over Peer RPC (`skills` prefix + trimmed body). */
     fun composedPayload(): String =
         listOf(skills.joinToString(" "), text.trim())
@@ -17,12 +31,29 @@ data class QueuedMobileMessage(
             .joinToString(" ")
 
     /** Compact single-line preview displayed inside the composer queue tray. */
-    fun previewText(): String =
-        composedPayload()
+    fun previewText(): String {
+        val base = composedPayload()
             .replace('\r', ' ')
             .replace('\n', ' ')
             .replace(Regex("\\s+"), " ")
             .trim()
+        if (attachments.isEmpty()) return base
+        val imageCount = attachments.count { it.purpose == RemoteUploadPurpose.IMAGE }
+        val fileCount = attachments.size - imageCount
+        val summaryTag = when {
+            imageCount > 0 && fileCount == 0 -> "${imageCount}张图片"
+            fileCount > 0 && imageCount == 0 -> "${fileCount}个文件"
+            else -> "${attachments.size}个附件"
+        }
+        if (base.isNotEmpty()) return "$base · $summaryTag"
+        val first = attachments.first()
+        val kindLabel = if (first.purpose == RemoteUploadPurpose.IMAGE) "图片" else "文件"
+        return if (attachments.size == 1) {
+            "[$kindLabel] ${first.displayName}"
+        } else {
+            "[$kindLabel] ${first.displayName} 等${attachments.size}项"
+        }
+    }
 }
 
 fun threadQueueKey(hostId: String, threadId: String): String = "$hostId:$threadId"
@@ -43,16 +74,21 @@ data class MobileMessageQueueState(
         threadKey: String,
         text: String,
         skills: List<String> = emptyList(),
+        attachments: List<PendingLocalAttachment> = emptyList(),
         id: String = UUID.randomUUID().toString(),
         createdAtMs: Long = System.currentTimeMillis(),
     ): MobileMessageQueueState {
         val cleanText = text.trim()
         val cleanSkills = skills.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        if (cleanText.isEmpty() && cleanSkills.isEmpty()) return this
+        val readyAttachments = attachments.filter {
+            it.isUploaded && (it.imageAttachment != null || it.fileAttachment != null)
+        }
+        if (cleanText.isEmpty() && cleanSkills.isEmpty() && readyAttachments.isEmpty()) return this
         val item = QueuedMobileMessage(
             id = id,
             text = cleanText,
             skills = cleanSkills,
+            attachments = readyAttachments,
             createdAtMs = createdAtMs,
         )
         val updated = queueFor(threadKey) + item

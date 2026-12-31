@@ -13,9 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::PeerError;
 use crate::delegation::{DelegationPhase, DelegationRecord, compute_payload_hash};
 use crate::model::{
-    DraftAnnotation, HarnessKind, InteractionResolution, PendingInteractionKind,
-    PendingInteractionRef, SequencedTranscriptItem, ThinkingLevel, ThreadCreationOrigin,
-    ThreadReference, ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
+    DraftAnnotation, FilePathAttachment, HarnessKind, ImageAttachment, InteractionResolution,
+    PendingInteractionKind, PendingInteractionRef, SequencedTranscriptItem, ThinkingLevel,
+    ThreadCreationOrigin, ThreadReference, ThreadRunState, ThreadSummary, TranscriptPage,
+    TurnMetrics,
 };
 use crate::watch::WatchTerminalOutcome;
 
@@ -74,6 +75,12 @@ pub const METHOD_LIST_SCHEDULED_TASKS: &str = "list_scheduled_tasks";
 pub const METHOD_RUN_SCHEDULED_TASK: &str = "run_scheduled_task";
 /// Enables or disables an authorized remote scheduled task (`WO-181`).
 pub const METHOD_TOGGLE_SCHEDULED_TASK: &str = "toggle_scheduled_task";
+/// Begins a chunked remote attachment upload (`image` <= 8 MiB, `file` <= 16 MiB, `WO-195`).
+pub const METHOD_UPLOAD_ATTACHMENT_BEGIN: &str = "upload_attachment_begin";
+/// Appends one bounded sequential chunk (<= 192 KiB raw) to an active remote upload (`WO-195`).
+pub const METHOD_UPLOAD_ATTACHMENT_CHUNK: &str = "upload_attachment_chunk";
+/// Verifies SHA-256 and atomically commits an uploaded image or general file (`WO-195`).
+pub const METHOD_UPLOAD_ATTACHMENT_COMMIT: &str = "upload_attachment_commit";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
@@ -95,6 +102,7 @@ pub const FEATURE_CREATION_INTENT_V1: &str = "creation_intent_v1";
 pub const FEATURE_THREAD_INDEX_EVENTS_V1: &str = "thread_index_events_v1";
 pub const FEATURE_FILE_BYTES_V1: &str = "file_bytes_v1";
 pub const FEATURE_DELEGATION_ROUTES_V1: &str = "delegation_routes_v1";
+pub const FEATURE_ATTACHMENT_UPLOAD_V1: &str = "attachment_upload_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -306,6 +314,10 @@ pub enum RemoteThreadViewUpdate {
     ThreadStateUpdated {
         state: ThreadRunState,
         turn_metrics: TurnMetrics,
+        /// Authoritative count of active (`armed` / `pending_delivery`) child watches waiting to
+        /// notify this thread (`WO-197`, matching desktop sidebar "监听中" source of truth).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        active_watch_count: u32,
     },
     ThreadTitleUpdated {
         title: String,
@@ -425,6 +437,10 @@ pub struct RemoteThreadSummary {
     /// Archive timestamp in Unix ms when archived (`None` for active threads, `WO-181`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<i64>,
+    /// Authoritative count of active (`armed` / `pending_delivery`) child watches waiting to
+    /// notify this thread (`WO-197`, matching desktop sidebar "监听中" source of truth).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub active_watch_count: u32,
 }
 
 impl RemoteThreadSummary {
@@ -453,6 +469,7 @@ impl RemoteThreadSummary {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         }
     }
 
@@ -1091,6 +1108,10 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// One authorized row returned by Peer RPC `list_thread_index` (`WO-142A`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteThreadIndexRow {
@@ -1269,6 +1290,142 @@ pub struct RemoteDelegateStatusParams {
     pub limit: Option<usize>,
 }
 
+/// Target purpose for chunked remote attachment upload (`WO-195`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteUploadPurpose {
+    Image,
+    File,
+}
+
+impl RemoteUploadPurpose {
+    pub const fn max_total_bytes(self) -> u64 {
+        match self {
+            Self::Image => super::upload::MAX_REMOTE_UPLOAD_IMAGE_BYTES,
+            Self::File => super::upload::MAX_REMOTE_UPLOAD_FILE_BYTES,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Request payload for Peer RPC `upload_attachment_begin` (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUploadAttachmentBeginParams {
+    pub shared_workspace_id: String,
+    pub purpose: RemoteUploadPurpose,
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub total_bytes: u64,
+}
+
+/// Response returned by Peer RPC `upload_attachment_begin` (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUploadAttachmentBeginResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub upload_id: String,
+    pub safe_file_name: String,
+    pub max_chunk_bytes: usize,
+    pub max_total_bytes: u64,
+}
+
+/// Request payload for Peer RPC `upload_attachment_chunk` (`WO-195`, <= 192 KiB raw per chunk).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUploadAttachmentChunkParams {
+    pub shared_workspace_id: String,
+    pub upload_id: String,
+    pub offset: u64,
+    /// Standard RFC 4648 base64 (padded, no newlines) encoding of the chunk bytes.
+    pub data_base64: String,
+}
+
+/// Response returned by Peer RPC `upload_attachment_chunk` (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUploadAttachmentChunkResponse {
+    pub host_id: String,
+    pub upload_id: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Request payload for Peer RPC `upload_attachment_commit` (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUploadAttachmentCommitParams {
+    pub shared_workspace_id: String,
+    pub upload_id: String,
+    /// Lowercase 64-char hex SHA-256 of the complete uploaded byte payload.
+    pub expected_sha256: String,
+}
+
+/// Response returned by Peer RPC `upload_attachment_commit` (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUploadAttachmentCommitResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub upload_id: String,
+    pub purpose: RemoteUploadPurpose,
+    pub sha256: String,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_attachment: Option<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_attachment: Option<FilePathAttachment>,
+}
+
+/// Wire helper encoding [`FilePathAttachment::path`] under `file_path` so `policy::FORBIDDEN_REMOTE_FIELDS`
+/// (`"path"`) remains strictly enforced across every remote RPC without any exception (`WO-195`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRemoteFileAttachment {
+    #[serde(rename = "file_path", alias = "path")]
+    path: String,
+    #[serde(default)]
+    is_dir: bool,
+}
+
+fn serialize_remote_file_attachments<S>(
+    files: &[FilePathAttachment],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let wire: Vec<WireRemoteFileAttachment> = files
+        .iter()
+        .map(|f| WireRemoteFileAttachment {
+            path: f.path.clone(),
+            is_dir: f.is_dir,
+        })
+        .collect();
+    wire.serialize(serializer)
+}
+
+fn deserialize_remote_file_attachments<'de, D>(
+    deserializer: D,
+) -> Result<Vec<FilePathAttachment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wire = Vec::<WireRemoteFileAttachment>::deserialize(deserializer)?;
+    Ok(wire
+        .into_iter()
+        .map(|w| FilePathAttachment {
+            path: w.path,
+            is_dir: w.is_dir,
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteThreadSendParams {
@@ -1284,6 +1441,17 @@ pub struct RemoteThreadSendParams {
     /// Omitted on the wire when `false` for 100% compatibility with older hosts using `deny_unknown_fields`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub steer: bool,
+    /// Validated host-ingested image attachments stored under host `attachments_dir` (`WO-195`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_attachments: Vec<ImageAttachment>,
+    /// Validated host-uploaded file attachments confined strictly inside `<attachments_dir>/remote-uploads/` (`WO-195`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_remote_file_attachments",
+        deserialize_with = "deserialize_remote_file_attachments"
+    )]
+    pub file_attachments: Vec<FilePathAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1543,6 +1711,8 @@ mod tests {
             message: "请结合引用与批注修改".into(),
             annotations: vec![quote_ref.clone(), ann.clone()],
             steer: false,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
         };
 
         let encoded = serde_json::to_string(&params).expect("serialize params with annotations");
@@ -1563,10 +1733,14 @@ mod tests {
             message: "普通消息".into(),
             annotations: Vec::new(),
             steer: false,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
         };
         let plain_json = serde_json::to_string(&plain).expect("serialize plain params");
         assert!(!plain_json.contains("\"annotations\""));
         assert!(!plain_json.contains("\"steer\""));
+        assert!(!plain_json.contains("\"image_attachments\""));
+        assert!(!plain_json.contains("\"file_attachments\""));
 
         // Explicit steer=true roundtrips cleanly on the wire (`WO-198`).
         let steered = RemoteThreadSendParams {
@@ -1575,6 +1749,8 @@ mod tests {
             message: "请先修复测试".into(),
             annotations: Vec::new(),
             steer: true,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
         };
         let steered_json = serde_json::to_string(&steered).expect("serialize steered params");
         assert!(steered_json.contains("\"steer\":true"));
@@ -1591,5 +1767,85 @@ mod tests {
         assert_eq!(legacy_decoded.message, "hi");
         assert!(legacy_decoded.annotations.is_empty());
         assert!(!legacy_decoded.steer);
+    }
+
+    #[test]
+    fn wo197_protocol_backward_compatible_active_watch_count() {
+        // 1. Legacy RemoteThreadSummary without `active_watch_count` defaults to 0.
+        let legacy_summary_json = json!({
+            "host_id": "wb-legacy",
+            "shared_workspace_id": "sws-1",
+            "thread_id": "thr-1",
+            "title": "Supervisor",
+            "harness": HarnessKind::Codex,
+            "state": ThreadRunState::Completed,
+            "updated_label": "刚刚",
+            "updated_at_ms": 1700000000000_i64,
+            "total_transcript_items": 3
+        });
+        let parsed_summary: RemoteThreadSummary =
+            serde_json::from_value(legacy_summary_json).expect("legacy RemoteThreadSummary");
+        assert_eq!(parsed_summary.active_watch_count, 0);
+        let serialized_zero =
+            serde_json::to_string(&parsed_summary).expect("serialize zero watch summary");
+        assert!(
+            !serialized_zero.contains("\"active_watch_count\""),
+            "zero active_watch_count should be omitted on the wire"
+        );
+
+        let mut watching_summary = parsed_summary.clone();
+        watching_summary.active_watch_count = 2;
+        let serialized_two =
+            serde_json::to_string(&watching_summary).expect("serialize watching summary");
+        assert!(serialized_two.contains("\"active_watch_count\":2"));
+        let roundtrip_summary: RemoteThreadSummary =
+            serde_json::from_str(&serialized_two).expect("roundtrip watching summary");
+        assert_eq!(roundtrip_summary.active_watch_count, 2);
+
+        // 2. Legacy PeerPushEvent::ThreadViewUpdate(ThreadStateUpdated) without `active_watch_count` defaults to 0.
+        let legacy_push_json = json!({
+            "event_type": "thread_view_update",
+            "subscription_id": 7,
+            "host_id": "wb-legacy",
+            "thread_id": "thr-1",
+            "update": {
+                "update_type": "thread_state_updated",
+                "state": "Completed",
+                "turn_metrics": TurnMetrics::default()
+            }
+        });
+        let parsed_push: PeerPushEvent =
+            serde_json::from_value(legacy_push_json).expect("legacy ThreadStateUpdated push");
+        match parsed_push {
+            PeerPushEvent::ThreadViewUpdate {
+                update:
+                    RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state,
+                        active_watch_count,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(state, ThreadRunState::Completed);
+                assert_eq!(active_watch_count, 0);
+            }
+            other => panic!("unexpected push event: {other:?}"),
+        }
+
+        let watching_push = PeerPushEvent::ThreadViewUpdate {
+            subscription_id: 7,
+            host_id: "wb-new".into(),
+            thread_id: "thr-1".into(),
+            update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::default(),
+                active_watch_count: 1,
+            },
+        };
+        let encoded_push = serde_json::to_string(&watching_push).expect("encode watching push");
+        assert!(encoded_push.contains("\"active_watch_count\":1"));
+        let decoded_push: PeerPushEvent =
+            serde_json::from_str(&encoded_push).expect("decode watching push");
+        assert_eq!(decoded_push, watching_push);
     }
 }

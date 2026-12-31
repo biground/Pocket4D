@@ -554,6 +554,8 @@ impl CoreWorker {
                     message,
                     annotations: Vec::new(),
                     steer: false,
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();

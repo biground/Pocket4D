@@ -90,6 +90,7 @@ pub fn matches_remote_thread_view_filter(
         | CoreEvent::ReasoningDelta { thread_id, .. }
         | CoreEvent::ToolOutputDelta { thread_id, .. }
         | CoreEvent::ThreadStateUpdated { thread_id, .. }
+        | CoreEvent::ThreadWatchCountUpdated { thread_id, .. }
         | CoreEvent::ThreadTitleUpdated { thread_id, .. }
         | CoreEvent::TurnMetricsUpdated { thread_id, .. } => thread_id == target_thread_id,
         CoreEvent::PromptSubmitted { thread, .. } => thread.id == target_thread_id,
@@ -126,6 +127,7 @@ pub fn matches_remote_thread_index_filter(
         | CoreEvent::PromptSubmitted { .. }
         | CoreEvent::TurnStopped { .. }
         | CoreEvent::ThreadStateUpdated { .. }
+        | CoreEvent::ThreadWatchCountUpdated { .. }
         | CoreEvent::ThreadTitleUpdated { .. }
         | CoreEvent::ThreadConfigUpdated { .. }
         | CoreEvent::ThreadPinnedUpdated { .. }
@@ -202,6 +204,7 @@ pub fn classify_thread_index_event(
             ThreadIndexEventImpact::Threads(vec![updated_thread.id.clone()])
         }
         CoreEvent::ThreadStateUpdated { thread_id, .. }
+        | CoreEvent::ThreadWatchCountUpdated { thread_id, .. }
         | CoreEvent::ThreadTitleUpdated { thread_id, .. }
         | CoreEvent::ThreadConfigUpdated { thread_id, .. }
         | CoreEvent::ThreadPinnedUpdated { thread_id, .. } => {

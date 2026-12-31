@@ -398,6 +398,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                 action_summary: "Running tests".into(),
             },
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_100,
     );
@@ -411,6 +412,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_200,
     );
@@ -430,6 +432,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_250,
     );
@@ -447,6 +450,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_300,
     );
@@ -463,6 +467,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_350,
     );
@@ -552,6 +557,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                         action_summary: "Preparing next tool call".into(),
                     },
                     turn_metrics: TurnMetrics::default(),
+                    active_watch_count: 0,
                 },
                 1_380,
             )
@@ -608,6 +614,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_410,
     );
@@ -701,6 +708,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                         action_summary: "Second run".into(),
                     },
                     turn_metrics: TurnMetrics::default(),
+                    active_watch_count: 0,
                 },
                 1_600,
             )
@@ -714,6 +722,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_700,
     );
@@ -1049,8 +1058,9 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         .unwrap()
         .to_string();
 
-    // 1. P0-02: Default `read_only()` grant exposes index/intent/event features but MUST omit
-    //    `file_bytes_v1` and deny `read_file_bytes` with 403 `permission_denied`.
+    // 1. WO-196: Default `read_only()` grant with `allow_read_files = true` exposes
+    //    index/intent/event AND `file_bytes_v1` features so mobile can open remote images/HTML/MD
+    //    out-of-the-box without requiring a hidden `allow_read_file_bytes` toggle.
     let caps_resp = call(json!({
         "cmd": "get_capabilities",
         "host_id": server_id,
@@ -1064,27 +1074,22 @@ fn wo_142a_mobile_bridge_v2_thread_index_path_and_chunked_file_bytes_e2e() {
         FEATURE_THREAD_INDEX_V1,
         FEATURE_CREATION_INTENT_V1,
         FEATURE_THREAD_INDEX_EVENTS_V1,
+        FEATURE_FILE_BYTES_V1,
     ] {
         assert!(
             features.iter().any(|f| f.as_str() == Some(expected)),
             "missing feature {expected} in {features:?}"
         );
     }
-    assert!(
-        !features
-            .iter()
-            .any(|f| f.as_str() == Some(FEATURE_FILE_BYTES_V1)),
-        "default read_only grant must NOT advertise file_bytes_v1"
-    );
-    let ro_bytes_denied = call(json!({
+    let ro_bytes_ok = call(json!({
         "cmd": "read_file_bytes",
         "host_id": server_id,
         "shared_workspace_id": "sws-v2",
         "rel_path": "assets/preview.png",
         "offset": 0,
     }));
-    assert_eq!(ro_bytes_denied["ok"], json!(false));
-    assert_eq!(ro_bytes_denied["error_code"], json!("permission_denied"));
+    assert_eq!(ro_bytes_ok["ok"], json!(true));
+    assert_eq!(ro_bytes_ok["data"]["mime_hint"], json!("image/png"));
 
     // 2. P1-05: Poll `list_thread_index(view=main)` then `list_thread_index(view=attention)` on
     //    a fresh `NotificationTracker` and confirm G's concrete `question_required` notification is
@@ -1559,6 +1564,7 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1040,
     );
@@ -1632,6 +1638,7 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         2000,
     );

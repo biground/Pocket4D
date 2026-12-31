@@ -133,12 +133,14 @@ data class RemoteCapabilities(
     val supportsThreadIndexEvents: Boolean get() = FEATURE_THREAD_INDEX_EVENTS_V1 in features
     val supportsCreationIntent: Boolean get() = FEATURE_CREATION_INTENT_V1 in features
     val supportsFileBytes: Boolean get() = FEATURE_FILE_BYTES_V1 in features
+    val supportsAttachmentUpload: Boolean get() = FEATURE_ATTACHMENT_UPLOAD_V1 in features
 
     companion object {
         const val FEATURE_THREAD_INDEX_V1 = "thread_index_v1"
         const val FEATURE_THREAD_INDEX_EVENTS_V1 = "thread_index_events_v1"
         const val FEATURE_CREATION_INTENT_V1 = "creation_intent_v1"
         const val FEATURE_FILE_BYTES_V1 = "file_bytes_v1"
+        const val FEATURE_ATTACHMENT_UPLOAD_V1 = "attachment_upload_v1"
     }
 }
 
@@ -400,6 +402,7 @@ sealed class TranscriptItem {
         override val id: String,
         val content: String,
         val timestamp: String,
+        val images: List<RemoteImageAttachment> = emptyList(),
     ) : TranscriptItem()
 
     data class AssistantMessage(
@@ -531,6 +534,137 @@ data class RemoteListChangesResult(
     val threadId: String,
     val changes: List<RemoteChangeSummary>,
 )
+
+enum class RemoteUploadPurpose(
+    val wire: String,
+    val maxBytes: Long,
+    val label: String,
+    val badge: String,
+) {
+    IMAGE("image", 8L * 1024L * 1024L, "图片", "IMG"),
+    FILE("file", 16L * 1024L * 1024L, "文件", "FILE");
+
+    companion object {
+        fun fromWire(raw: String?): RemoteUploadPurpose =
+            if (raw.equals("image", ignoreCase = true)) IMAGE else FILE
+    }
+}
+
+data class RemoteImageAttachment(
+    val id: String,
+    val relPath: String,
+    val mimeType: String,
+    val byteLen: Long,
+    val width: Int,
+    val height: Int,
+    val sha256: String,
+    val fileName: String? = null,
+) {
+    val displayName: String
+        get() = fileName?.takeIf { it.isNotBlank() }
+            ?: relPath.substringAfterLast('/').ifBlank { "图片" }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("rel_path", relPath)
+        put("mime_type", mimeType)
+        put("byte_len", byteLen)
+        put("width", width)
+        put("height", height)
+        put("sha256", sha256)
+        if (!fileName.isNullOrBlank()) put("file_name", fileName)
+    }
+}
+
+data class RemoteFilePathAttachment(
+    val path: String,
+    val isDir: Boolean = false,
+) {
+    val displayName: String
+        get() = path.replace('\\', '/').substringAfterLast('/').ifBlank { path }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("path", path)
+        put("is_dir", isDir)
+    }
+}
+
+data class UploadAttachmentBeginResult(
+    val hostId: String,
+    val sharedWorkspaceId: String,
+    val uploadId: String,
+    val safeFileName: String,
+    val maxChunkBytes: Int,
+    val maxTotalBytes: Long,
+)
+
+data class UploadAttachmentChunkResult(
+    val hostId: String,
+    val uploadId: String,
+    val receivedBytes: Long,
+    val totalBytes: Long,
+)
+
+data class UploadAttachmentCommitResult(
+    val hostId: String,
+    val sharedWorkspaceId: String,
+    val uploadId: String,
+    val purpose: RemoteUploadPurpose,
+    val sha256: String,
+    val byteLen: Long,
+    val imageAttachment: RemoteImageAttachment? = null,
+    val fileAttachment: RemoteFilePathAttachment? = null,
+)
+
+enum class PendingAttachmentUploadState {
+    UPLOADING,
+    UPLOADED,
+    FAILED,
+}
+
+data class PendingLocalAttachment(
+    val localId: String,
+    val purpose: RemoteUploadPurpose,
+    val displayName: String,
+    val mimeType: String? = null,
+    val byteLen: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val state: PendingAttachmentUploadState = PendingAttachmentUploadState.UPLOADING,
+    val errorMessage: String? = null,
+    val imageAttachment: RemoteImageAttachment? = null,
+    val fileAttachment: RemoteFilePathAttachment? = null,
+) {
+    val isUploading: Boolean get() = state == PendingAttachmentUploadState.UPLOADING
+    val isUploaded: Boolean get() = state == PendingAttachmentUploadState.UPLOADED
+    val isFailed: Boolean get() = state == PendingAttachmentUploadState.FAILED
+}
+
+fun formatUploadByteSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kib = 1024L
+    val mib = 1024L * 1024L
+    return when {
+        bytes >= mib -> String.format(java.util.Locale.US, "%.1f MiB", bytes.toDouble() / mib.toDouble())
+        bytes >= kib -> String.format(java.util.Locale.US, "%.1f KiB", bytes.toDouble() / kib.toDouble())
+        else -> "$bytes B"
+    }
+}
+
+fun validateUploadByteSize(
+    purpose: RemoteUploadPurpose,
+    byteLen: Long,
+    displayName: String? = null,
+): String? {
+    val nameLabel = displayName?.takeIf { it.isNotBlank() }?.let { "「$it」" }.orEmpty()
+    if (purpose == RemoteUploadPurpose.IMAGE && byteLen <= 0L) {
+        return "图片${nameLabel}内容为空，无法上传"
+    }
+    if (byteLen > purpose.maxBytes) {
+        val capLabel = if (purpose == RemoteUploadPurpose.IMAGE) "8 MiB" else "16 MiB"
+        return "${purpose.label}${nameLabel}超过 $capLabel 上限（当前 ${formatUploadByteSize(byteLen)}）"
+    }
+    return null
+}
 
 enum class NotificationKind {
     TASK_COMPLETED,
@@ -1021,10 +1155,17 @@ internal object ModelParsers {
         val item: TranscriptItem = when {
             rawItem.optJSONObject("UserMessage") != null -> {
                 val u = rawItem.getJSONObject("UserMessage")
+                val imagesArr = u.optJSONArray("images")
+                val images = if (imagesArr != null) {
+                    List(imagesArr.length()) { parseImageAttachment(imagesArr.getJSONObject(it)) }
+                } else {
+                    emptyList()
+                }
                 TranscriptItem.UserMessage(
                     id = u.optString("id").ifBlank { "user-$seq" },
                     content = u.optString("content"),
                     timestamp = u.optString("timestamp"),
+                    images = images,
                 )
             }
             rawItem.optJSONObject("AssistantMessage") != null -> {
@@ -1219,6 +1360,52 @@ internal object ModelParsers {
             changes = changes,
         )
     }
+
+    fun parseImageAttachment(obj: JSONObject): RemoteImageAttachment = RemoteImageAttachment(
+        id = obj.optString("id"),
+        relPath = obj.optString("rel_path"),
+        mimeType = obj.optString("mime_type", "image/png"),
+        byteLen = obj.optLong("byte_len", 0L),
+        width = obj.optInt("width", 0),
+        height = obj.optInt("height", 0),
+        sha256 = obj.optString("sha256"),
+        fileName = obj.optNullableString("file_name"),
+    )
+
+    fun parseFilePathAttachment(obj: JSONObject): RemoteFilePathAttachment = RemoteFilePathAttachment(
+        path = obj.optString("path").ifBlank { obj.optString("file_path") },
+        isDir = obj.optBoolean("is_dir", false),
+    )
+
+    fun parseUploadAttachmentBegin(obj: JSONObject): UploadAttachmentBeginResult =
+        UploadAttachmentBeginResult(
+            hostId = obj.optString("host_id"),
+            sharedWorkspaceId = obj.optString("shared_workspace_id"),
+            uploadId = obj.optString("upload_id"),
+            safeFileName = obj.optString("safe_file_name", "upload.bin"),
+            maxChunkBytes = obj.optInt("max_chunk_bytes", 192 * 1024),
+            maxTotalBytes = obj.optLong("max_total_bytes", 16L * 1024L * 1024L),
+        )
+
+    fun parseUploadAttachmentChunk(obj: JSONObject): UploadAttachmentChunkResult =
+        UploadAttachmentChunkResult(
+            hostId = obj.optString("host_id"),
+            uploadId = obj.optString("upload_id"),
+            receivedBytes = obj.optLong("received_bytes", 0L),
+            totalBytes = obj.optLong("total_bytes", 0L),
+        )
+
+    fun parseUploadAttachmentCommit(obj: JSONObject): UploadAttachmentCommitResult =
+        UploadAttachmentCommitResult(
+            hostId = obj.optString("host_id"),
+            sharedWorkspaceId = obj.optString("shared_workspace_id"),
+            uploadId = obj.optString("upload_id"),
+            purpose = RemoteUploadPurpose.fromWire(obj.optString("purpose")),
+            sha256 = obj.optString("sha256"),
+            byteLen = obj.optLong("byte_len", 0L),
+            imageAttachment = obj.optJSONObject("image_attachment")?.let(::parseImageAttachment),
+            fileAttachment = obj.optJSONObject("file_attachment")?.let(::parseFilePathAttachment),
+        )
 
     fun parsePollEvents(obj: JSONObject): List<MobileBridgeEvent> {
         val arr = obj.optJSONArray("events") ?: return emptyList()
