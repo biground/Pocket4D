@@ -5,6 +5,7 @@ use gpui::{
 use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 use workbench_core::theme::{ColorPalette, SignalPriority, ThemeMode};
+use workbench_core::updater::UpdateSource;
 
 use crate::settings::SettingsWindow;
 use crate::settings::updater::{
@@ -506,6 +507,17 @@ fn software_update_section(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> g
     let mut banner = render_hairline_panel(theme).bg(theme.panel);
     let detail_color = theme.text_muted;
     let mut download = None;
+    let release_mirror_label: Option<&'static str> = match status {
+        AppUpdateStatus::Available { release }
+        | AppUpdateStatus::Downloading { release }
+        | AppUpdateStatus::Installing { release }
+        | AppUpdateStatus::ReadyToOpen { release, .. } => Some(release.source.label()),
+        AppUpdateStatus::Failed {
+            retry_release: Some(release),
+            ..
+        } => Some(release.source.label()),
+        _ => None,
+    };
 
     let status_badge_text: Option<String> = match status {
         AppUpdateStatus::Idle => None,
@@ -612,6 +624,22 @@ fn software_update_section(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> g
                                 .text_color(sig.ink)
                                 .child(badge),
                         )
+                    })
+                    .when_some(release_mirror_label, |row, mirror_label| {
+                        row.child(
+                            div()
+                                .px(px(8.))
+                                .h(px(22.))
+                                .rounded_full()
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child(format!("来源：{mirror_label}")),
+                        )
                     }),
             )
             .child(
@@ -699,9 +727,30 @@ fn software_update_section(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> g
     render_inspector_section(
         theme,
         "软件更新",
-        Some("GitHub Releases · SHA-256 校验后自动重启升级"),
+        Some("GitCode 国内镜像 / GitHub Releases · SHA-256 校验后自动重启升级"),
     )
     .child(div().pt(px(10.)).child(banner))
+    .child(render_inspector_row(
+        theme,
+        "更新源",
+        Some("默认自动优先使用 GitCode 国内镜像，检查或下载异常时自动回退 GitHub 官方".into()),
+        render_segmented_tray(theme).children(
+            UpdateSource::ALL.into_iter().enumerate().map(|(idx, src)| {
+                render_choice_pill(
+                    ("settings-update-source", idx),
+                    src.label(),
+                    theme.update_source == src,
+                    theme,
+                )
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    crate::theme::set_update_source(src, cx);
+                    window.refresh();
+                    cx.notify();
+                }))
+            }),
+        ),
+        false,
+    ))
     .child(render_inspector_row(
         theme,
         "启动时自动检查更新",

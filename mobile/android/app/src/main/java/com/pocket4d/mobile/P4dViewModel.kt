@@ -49,6 +49,7 @@ import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
 import com.pocket4d.mobile.data.TranscriptItem
 import com.pocket4d.mobile.data.UpdateCheckResult
+import com.pocket4d.mobile.data.UpdateSource
 import com.pocket4d.mobile.service.P4dNotificationHelper
 import com.pocket4d.mobile.service.P4dRelayForegroundService
 import com.pocket4d.mobile.ui.MobileMessageQueueState
@@ -476,8 +477,12 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _toast = MutableStateFlow<P4dToast?>(null)
     val toast: StateFlow<P4dToast?> = _toast.asStateFlow()
 
-    // WO-199: Android in-app one-tap self-update state
+    // WO-199 / WO-203: Android in-app one-tap self-update state & mirror source preference
     val currentAppVersion: String = AppUpdater.readCurrentVersionName(app)
+    private val _updateSource = MutableStateFlow(
+        UpdateSource.fromWire(uiPrefs.getString(KEY_UPDATE_SOURCE, null))
+    )
+    val updateSource: StateFlow<UpdateSource> = _updateSource.asStateFlow()
     private val _appUpdateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
     val appUpdateState: StateFlow<AppUpdateUiState> = _appUpdateState.asStateFlow()
     private val appUpdateOpGen = AtomicLong(0L)
@@ -8885,8 +8890,14 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Android In-App Self-Update (`WO-199`)
+    // Android In-App Self-Update (`WO-199` / `WO-203`)
     // -----------------------------------------------------------------------
+
+    fun setUpdateSource(source: UpdateSource) {
+        if (_updateSource.value == source) return
+        _updateSource.value = source
+        uiPrefs.edit().putString(KEY_UPDATE_SOURCE, source.wire).apply()
+    }
 
     fun checkForAppUpdate(manual: Boolean = true) {
         val current = _appUpdateState.value
@@ -8898,6 +8909,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val previousReady = current as? AppUpdateUiState.ReadyToInstall
+        val source = _updateSource.value
         val gen = appUpdateOpGen.incrementAndGet()
         appUpdateJob?.cancel()
         if (manual) {
@@ -8906,7 +8918,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
         appUpdateJob = viewModelScope.launch {
             try {
-                when (val result = AppUpdater.checkLatestRelease(currentAppVersion)) {
+                when (val result = AppUpdater.checkLatestRelease(currentAppVersion, source = source)) {
                     is UpdateCheckResult.UpdateAvailable -> {
                         if (appUpdateOpGen.get() != gen) return@launch
                         val release = result.release
@@ -8915,6 +8927,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                             previousReady.apkFile.isFile
                         ) {
                             _appUpdateState.value = previousReady.copy(
+                                release = release,
                                 needsUnknownSourcesPermission = !AppUpdater.canInstallPackages(app),
                             )
                         } else {
@@ -8944,12 +8957,14 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startAppUpdateDownload(release: AndroidReleaseInfo) {
         val gen = appUpdateOpGen.incrementAndGet()
+        val source = _updateSource.value
+        val initialTotal = if (release.apkSize > 0L) release.apkSize else -1L
         appUpdateJob?.cancel()
         _appUpdateState.value = AppUpdateUiState.Downloading(
             release = release,
-            progress = 0f,
+            progress = if (initialTotal > 0L) 0f else -1f,
             downloadedBytes = 0L,
-            totalBytes = release.apkSize.coerceAtLeast(0L),
+            totalBytes = initialTotal,
         )
 
         appUpdateJob = viewModelScope.launch {
@@ -8959,11 +8974,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     release = release,
                     onProgress = { downloaded, total ->
                         if (appUpdateOpGen.get() != gen) return@downloadAndVerifyApk
-                        val resolvedTotal = if (total > 0L) total else release.apkSize.coerceAtLeast(0L)
+                        val resolvedTotal = when {
+                            total > 0L -> total
+                            release.apkSize > 0L -> release.apkSize
+                            else -> -1L
+                        }
                         val progress = if (resolvedTotal > 0L) {
                             (downloaded.toFloat() / resolvedTotal.toFloat()).coerceIn(0f, 1f)
                         } else {
-                            0f
+                            -1f
                         }
                         _appUpdateState.value = AppUpdateUiState.Downloading(
                             release = release,
@@ -8976,6 +8995,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         if (appUpdateOpGen.get() != gen) return@downloadAndVerifyApk
                         _appUpdateState.value = AppUpdateUiState.Verifying(release)
                     },
+                    source = source,
                 )
                 if (appUpdateOpGen.get() != gen) return@launch
                 _appUpdateState.value = AppUpdateUiState.ReadyToInstall(
@@ -9099,6 +9119,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val KEY_THEME_PREF = "p4d_theme_preference"
+        private const val KEY_UPDATE_SOURCE = "p4d_update_source"
         private const val KEY_ARCHIVED_THREADS = "p4d_archived_threads"
         private const val KEY_MANUAL_UNREAD_THREADS = "p4d_manual_unread_threads"
         private const val KEY_MANUAL_READ_THREADS = "p4d_manual_read_threads"

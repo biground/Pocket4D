@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Entity, Global};
 use workbench_core::updater::{
-    UpdateCheckOutcome, UpdateInstallAction, UpdateReleaseInfo, check_latest_release,
-    download_and_verify_release, launch_downloaded_update,
+    UpdateCheckOutcome, UpdateInstallAction, UpdateReleaseInfo, check_latest_release_with_source,
+    download_and_verify_release_with_source, launch_downloaded_update,
 };
 
 pub fn current_app_version() -> &'static str {
@@ -94,10 +94,11 @@ pub fn trigger_update_check(silent: bool, cx: &mut App) {
     if !update_status(cx).can_check(silent) {
         return;
     }
+    let source = crate::theme::update_source(cx);
     set_status(AppUpdateStatus::Checking, cx);
     let task = cx
         .background_executor()
-        .spawn(async { check_latest_release(current_app_version()) });
+        .spawn(async move { check_latest_release_with_source(current_app_version(), source) });
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| set_status(check_status(result, silent), cx));
@@ -125,6 +126,7 @@ pub fn trigger_update_download_and_install(cx: &mut App) {
         } if download_issue(release).is_none() => release.clone(),
         _ => return,
     };
+    let source = crate::theme::update_source(cx);
     set_status(
         AppUpdateStatus::Downloading {
             release: release.clone(),
@@ -133,8 +135,13 @@ pub fn trigger_update_download_and_install(cx: &mut App) {
     );
     let task = cx.background_executor().spawn(async move {
         let dest_dir = std::env::temp_dir().join("p4d-updates");
-        let result = download_and_verify_release(&release, &dest_dir)
-            .and_then(|file_path| launch_downloaded_update(&file_path, release.is_installer));
+        let mut release = release;
+        let result = download_and_verify_release_with_source(&release, &dest_dir, source).and_then(
+            |(file_path, used_mirror)| {
+                release.source = used_mirror;
+                launch_downloaded_update(&file_path, release.is_installer)
+            },
+        );
         match result {
             Ok(UpdateInstallAction::LaunchedInstallerAndShouldExit { .. }) => {
                 AppUpdateStatus::Installing { release }
@@ -211,6 +218,7 @@ mod tests {
             target_asset: None,
             checksums_asset: None,
             is_installer: false,
+            source: workbench_core::updater::UpdateMirror::GitHub,
         }
     }
 

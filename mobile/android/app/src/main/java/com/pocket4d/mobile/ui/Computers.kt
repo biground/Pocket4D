@@ -55,6 +55,7 @@ import com.pocket4d.mobile.data.HostConnectionStatus
 import com.pocket4d.mobile.data.P4dThemePreference
 import com.pocket4d.mobile.data.PairedHostRecord
 import com.pocket4d.mobile.data.RemoteCapabilities
+import com.pocket4d.mobile.data.UpdateSource
 import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 import com.pocket4d.mobile.ui.theme.p4dIsDark
@@ -102,8 +103,10 @@ internal fun ComputersTabScreen(
     capabilities: RemoteCapabilities?,
     themePreference: P4dThemePreference = P4dThemePreference.SYSTEM,
     currentAppVersion: String = "0.2.1",
+    updateSource: UpdateSource = UpdateSource.AUTO,
     appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
     onSelectTheme: (P4dThemePreference) -> Unit = {},
+    onSelectUpdateSource: (UpdateSource) -> Unit = {},
     onSelectHost: (String) -> Unit,
     onReconnectHost: (String) -> Unit,
     onRemoveHost: (String) -> Unit,
@@ -435,11 +438,13 @@ internal fun ComputersTabScreen(
                 }
             }
 
-            // WO-199: Mobile 2.0 iOS-grouped App Self-Update card
+            // WO-199 / WO-203: Mobile 2.0 iOS-grouped App Self-Update card
             SectionLabel("应用更新", top = 24)
             AppUpdateCard(
                 currentVersion = currentAppVersion,
+                updateSource = updateSource,
                 state = appUpdateState,
+                onSelectUpdateSource = onSelectUpdateSource,
                 onCheckForUpdate = onCheckForUpdate,
                 onDownloadUpdate = onDownloadUpdate,
                 onCancelDownload = onCancelUpdateDownload,
@@ -513,7 +518,9 @@ private fun formatUpdateMb(bytes: Long): String =
 @Composable
 private fun AppUpdateCard(
     currentVersion: String,
+    updateSource: UpdateSource,
     state: AppUpdateUiState,
+    onSelectUpdateSource: (UpdateSource) -> Unit,
     onCheckForUpdate: () -> Unit,
     onDownloadUpdate: (AndroidReleaseInfo) -> Unit,
     onCancelDownload: () -> Unit,
@@ -524,6 +531,8 @@ private fun AppUpdateCard(
     val displayVersion = currentVersion.trim().removePrefix("v").removePrefix("V").ifEmpty { "0.2.1" }
     val checkEnabled = state !is AppUpdateUiState.Checking &&
         state !is AppUpdateUiState.Downloading &&
+        state !is AppUpdateUiState.Verifying
+    val sourceEnabled = state !is AppUpdateUiState.Downloading &&
         state !is AppUpdateUiState.Verifying
 
     InsetCard {
@@ -636,6 +645,60 @@ private fun AppUpdateCard(
             }
         }
 
+        // Update mirror source selector (自动 / GitCode / GitHub)
+        P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 50.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "更新源",
+                fontSize = P4dTypeScale.secondary,
+                fontWeight = FontWeight.Medium,
+                color = p4d.t2,
+            )
+            Spacer(Modifier.weight(1f))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(p4d.fill)
+                    .padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                UpdateSource.entries.forEach { option ->
+                    val selected = updateSource == option
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) p4d.accentTint else p4d.fill)
+                            .clickable(enabled = sourceEnabled, role = Role.Button) {
+                                onSelectUpdateSource(option)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = option.label,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = when {
+                                !sourceEnabled -> p4d.t4
+                                selected -> p4d.accent
+                                else -> p4d.t2
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
         // Secondary action/status panel for active update states
         when (state) {
             is AppUpdateUiState.Available -> {
@@ -667,6 +730,20 @@ private fun AppUpdateCard(
                             overflow = TextOverflow.Ellipsis,
                             style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                         )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(p4d.fill2)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = state.release.source.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = p4d.t2,
+                                maxLines = 1,
+                            )
+                        }
                         if (state.release.apkSize > 0L) {
                             Text(
                                 text = "${formatUpdateMb(state.release.apkSize)} MB",
