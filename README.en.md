@@ -10,7 +10,7 @@
   <img src="./docs/assets/pocket-treasure-meme.gif" width="160" alt="Show you a treasure">
 </p>
 
-<p>An open, native Rust &amp; GPUI platform for coding agent harnesses (formerly SchrodingerBox).<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
+<p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
   <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.2"><img alt="Latest Release · v0.2.2" src="https://img.shields.io/badge/Release-v0.2.2-0D9488?style=flat-square"></a>

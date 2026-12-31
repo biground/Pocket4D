@@ -10,7 +10,7 @@
   <img src="./docs/assets/pocket-treasure-meme.gif" width="160" alt="给你看个宝贝">
 </p>
 
-<p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
+<p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
   <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.2"><img alt="Latest Release · v0.2.2" src="https://img.shields.io/badge/Release-v0.2.2-0D9488?style=flat-square"></a>
