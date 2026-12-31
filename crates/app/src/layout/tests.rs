@@ -10302,3 +10302,360 @@ fn wo189_r1_preview_reopen_resets_write_compact_guard_preview_ctrl_enter_and_esc
         MainWindowEscAction::PassThroughIme
     );
 }
+
+#[test]
+fn wo_194_long_image_drop_and_toast_error_surfacing() {
+    use super::compose::{
+        REMOTE_LOCAL_PATH_BLOCKED_MSG, ingest_clipboard_item_into_store,
+        ingest_external_paths_into_store,
+    };
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, ImageFormat};
+    use std::io::Cursor;
+    use workbench_core::model::{
+        ActiveRemoteThreadState, MAX_IMAGE_ATTACHMENT_DIMENSION, MAX_IMAGES_PER_MESSAGE,
+        THUMBNAIL_MAX_EDGE, ThreadRunState, TranscriptPage, load_thumbnail_png_bytes,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+
+    fn make_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        buf
+    }
+
+    fn make_bmp_header(width: i32, height: i32) -> Vec<u8> {
+        let mut bmp = Vec::with_capacity(54);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&width.to_le_bytes());
+        bmp.extend_from_slice(&height.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 24]);
+        bmp
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo194-drop-toast-{}-{}",
+        std::process::id(),
+        workbench_core::store::unix_epoch_ms()
+    ));
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active demo thread");
+    let mut last_error: Option<String> = None;
+
+    // 1. Long screenshot (1200x4335) drop succeeds without error and generates a non-zero thumbnail.
+    let long_png_bytes = make_png(1200, 4335, [24, 144, 255, 255]);
+    let long_png_path = dir.join("wechat-long.png");
+    std::fs::write(&long_png_path, &long_png_bytes).unwrap();
+    let ok_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&long_png_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(ok_drop.attached_images, 1);
+    assert!(ok_drop.error.is_none());
+    assert!(last_error.is_none());
+    assert!(ok_drop.draft_payload.is_some());
+    let attached = &store.draft_images_for(Some(&tid))[0];
+    assert_eq!((attached.width, attached.height), (1200, 4335));
+    let thumb = load_thumbnail_png_bytes(&attachments_dir, attached).expect("thumbnail bytes");
+    let (tw, th) = image::ImageReader::new(Cursor::new(&thumb))
+        .with_guessed_format()
+        .unwrap()
+        .into_dimensions()
+        .unwrap();
+    assert!(tw >= 1 && th >= 1 && tw <= THUMBNAIL_MAX_EDGE && th <= THUMBNAIL_MAX_EDGE);
+
+    // 2. Oversized dimension (>16384px) drop carries error in ExternalPathsDropOutcome.
+    let over_edge_path = dir.join("over-edge.png");
+    std::fs::write(
+        &over_edge_path,
+        make_png(MAX_IMAGE_ATTACHMENT_DIMENSION + 1, 16, [255, 0, 0, 255]),
+    )
+    .unwrap();
+    let over_edge_out = ingest_external_paths_into_store(
+        std::slice::from_ref(&over_edge_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(over_edge_out.attached_images, 0);
+    assert!(
+        over_edge_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("分辨率超限") && e.contains("16384px")),
+        "oversized edge drop must carry error: {:?}",
+        over_edge_out.error
+    );
+    assert_eq!(last_error, over_edge_out.error);
+
+    // 3. Oversized pixel budget (>16 MP) drop carries error in ExternalPathsDropOutcome.
+    let over_pixels_path = dir.join("over-pixels.bmp");
+    std::fs::write(&over_pixels_path, make_bmp_header(4097, 4097)).unwrap();
+    let over_pixels_out = ingest_external_paths_into_store(
+        std::slice::from_ref(&over_pixels_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(
+        over_pixels_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("像素总量超限")),
+        "oversized pixel drop must carry error: {:?}",
+        over_pixels_out.error
+    );
+
+    // 4. Corrupt image file drop carries error in ExternalPathsDropOutcome.
+    let corrupt_path = dir.join("corrupt.png");
+    std::fs::write(&corrupt_path, b"not a valid image payload").unwrap();
+    let corrupt_out = ingest_external_paths_into_store(
+        std::slice::from_ref(&corrupt_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(corrupt_out.attached_images, 0);
+    assert!(
+        corrupt_out.error.is_some(),
+        "corrupt image drop must carry error"
+    );
+
+    // 5. Stale `last_error` must NOT leak into `outcome.error` on a no-op duplicate file drop.
+    let plain_file = dir.join("notes.txt");
+    std::fs::write(&plain_file, "hello").unwrap();
+    let _ = ingest_external_paths_into_store(
+        std::slice::from_ref(&plain_file),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    last_error = Some("stale unrelated error".into());
+    let dup_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&plain_file),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(dup_drop.attached_files, 0);
+    assert!(
+        dup_drop.error.is_none(),
+        "duplicate no-op drop must not surface stale error"
+    );
+
+    // 6. Clipboard paste of oversized or corrupt image carries error in ClipboardPasteOutcome.
+    let over_edge_clip = ClipboardItem::new_image(&gpui::Image::from_bytes(
+        ImageFormat::Png,
+        make_png(MAX_IMAGE_ATTACHMENT_DIMENSION + 1, 16, [0, 255, 0, 255]),
+    ));
+    let clip_over_out = ingest_clipboard_item_into_store(
+        &over_edge_clip,
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(clip_over_out.handled);
+    assert!(
+        clip_over_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("分辨率超限")),
+        "oversized clipboard paste must carry error: {:?}",
+        clip_over_out.error
+    );
+
+    // 7. Exceeding MAX_IMAGES_PER_MESSAGE surfaces error on both drop and clipboard paste.
+    let small_png = make_png(32, 32, [10, 20, 30, 255]);
+    let small_path = dir.join("small.png");
+    std::fs::write(&small_path, &small_png).unwrap();
+    while store.draft_images_for(Some(&tid)).len() < MAX_IMAGES_PER_MESSAGE {
+        let out = ingest_external_paths_into_store(
+            std::slice::from_ref(&small_path),
+            &mut store,
+            &attachments_dir,
+            &mut last_error,
+        );
+        assert!(out.error.is_none());
+    }
+    let fifth_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&small_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(
+        fifth_drop
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("最多附加")),
+        "5th image drop must carry count-cap error: {:?}",
+        fifth_drop.error
+    );
+    let fifth_paste = ingest_clipboard_item_into_store(
+        &ClipboardItem::new_image(&gpui::Image::from_bytes(
+            ImageFormat::Png,
+            small_png.clone(),
+        )),
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(fifth_paste.handled);
+    assert!(
+        fifth_paste
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("最多附加")),
+        "5th image paste must carry count-cap error: {:?}",
+        fifth_paste.error
+    );
+
+    // 8. Remote session drop/paste carries explicit error for both images and local files.
+    store.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-wo194".into(),
+        "Peer".into(),
+        RemoteThreadSummary {
+            host_id: "peer-wo194".into(),
+            shared_workspace_id: "sw-1".into(),
+            thread_id: "remote-thr-wo194".into(),
+            title: "Remote".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 0,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+            is_pinned: false,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
+            archived_at_ms: None,
+        },
+        TranscriptPage {
+            thread_id: "remote-thr-wo194".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    ));
+    let remote_img_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&small_path),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(
+        remote_img_drop
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("远端会话")),
+        "remote image drop must carry error: {:?}",
+        remote_img_drop.error
+    );
+    let remote_file_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&plain_file),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(
+        remote_file_drop.error.as_deref(),
+        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    );
+    let remote_img_paste = ingest_clipboard_item_into_store(
+        &ClipboardItem::new_image(&gpui::Image::from_bytes(ImageFormat::Png, small_png)),
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(remote_img_paste.handled);
+    assert!(
+        remote_img_paste
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("远端会话")),
+        "remote image paste must carry error: {:?}",
+        remote_img_paste.error
+    );
+    let remote_file_paste = ingest_clipboard_item_into_store(
+        &ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                vec![plain_file].into(),
+            ))],
+        },
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(remote_file_paste.handled);
+    assert_eq!(
+        remote_file_paste.error.as_deref(),
+        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    );
+
+    // 9. Verify UI methods in compose.rs unconditionally show an Error Toast from `outcome.error`.
+    let compose_src = include_str!("compose.rs");
+    let drop_start = compose_src
+        .find("pub fn drop_external_paths_into_composer")
+        .expect("drop_external_paths_into_composer exists");
+    let drop_end = compose_src[drop_start..]
+        .find("pub fn remove_draft_file")
+        .map(|off| drop_start + off)
+        .expect("remove_draft_file follows drop_external_paths_into_composer");
+    let drop_slice = &compose_src[drop_start..drop_end];
+    assert!(
+        drop_slice.contains("if let Some(err) = outcome.error")
+            && drop_slice.contains("self.show_toast(crate::theme::ToastTone::Error, err, cx)"),
+        "drop_external_paths_into_composer must toast any outcome.error"
+    );
+    assert!(
+        !drop_slice.contains("last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)"),
+        "drop_external_paths_into_composer must not restrict Toast to REMOTE_LOCAL_PATH_BLOCKED_MSG"
+    );
+
+    let paste_start = compose_src
+        .find("pub(crate) fn paste_clipboard_item_into_composer")
+        .expect("paste_clipboard_item_into_composer exists");
+    let paste_end = compose_src[paste_start..]
+        .find("pub fn request_insert_thread_reference_excerpt")
+        .map(|off| paste_start + off)
+        .expect("request_insert_thread_reference_excerpt follows paste_clipboard_item_into_composer");
+    let paste_slice = &compose_src[paste_start..paste_end];
+    assert!(
+        paste_slice.contains("if let Some(err) = outcome.error")
+            && paste_slice.contains("self.show_toast(crate::theme::ToastTone::Error, err, cx)"),
+        "paste_clipboard_item_into_composer must toast any outcome.error"
+    );
+    assert!(
+        !paste_slice.contains("last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)"),
+        "paste_clipboard_item_into_composer must not restrict Toast to REMOTE_LOCAL_PATH_BLOCKED_MSG"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
