@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 27;
+pub const CURRENT_SCHEMA_VERSION: i64 = 28;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -796,6 +796,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 27;
     }
 
+    if current < 28 {
+        let tx = conn.transaction()?;
+        apply_migration_028_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![28_i64, "028_thread_pinned_outputs", now_ms],
+        )?;
+        tx.commit()?;
+        current = 28;
+    }
+
     Ok(current)
 }
 
@@ -1449,6 +1460,25 @@ CREATE INDEX IF NOT EXISTS idx_transcript_items_thread_kind_seq
 /// tail-to-latest-user backfill, and user-only in-thread transcript search.
 pub fn apply_migration_027_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(MIGRATION_027_SQL)
+}
+
+pub const MIGRATION_028_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS thread_pinned_outputs (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    item_seq INTEGER NOT NULL,
+    preview_text TEXT NOT NULL,
+    pinned_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_pinned_outputs_thread_seq
+    ON thread_pinned_outputs (thread_id, item_seq ASC);
+"#;
+
+/// Applies Schema v28 `thread_pinned_outputs` table and `(thread_id, item_seq ASC)` index
+/// idempotently inside `tx` (`WO-190`) for per-thread local AI output reading bookmarks.
+pub fn apply_migration_028_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(MIGRATION_028_SQL)
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {

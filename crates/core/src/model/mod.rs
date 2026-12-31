@@ -506,6 +506,118 @@ pub struct TranscriptPage {
 pub const DEFAULT_PROMPT_PREVIEW_MAX_CHARS: usize = 120;
 /// Default character cap for `ThreadPromptAnchor::reply_preview` (`WO-028`).
 pub const DEFAULT_REPLY_PREVIEW_MAX_CHARS: usize = 160;
+/// Maximum character length of a persisted `ThreadPinnedOutput::preview_text` (`WO-190`).
+pub const MAX_PINNED_OUTPUT_PREVIEW_CHARS: usize = 120;
+
+/// One AI assistant output pinned by the user as a local reading-jump bookmark (`WO-190`).
+/// Strictly separate from pinned context facts: never injected into model prompts or context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPinnedOutput {
+    pub thread_id: String,
+    pub item_id: String,
+    pub item_seq: i64,
+    pub preview_text: String,
+    pub pinned_at_ms: i64,
+}
+
+fn is_markdown_decorative_line(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+    {
+        return true;
+    }
+    // Horizontal rules (`---`, `***`, `___`)
+    let non_space: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_space.len() >= 3
+        && (non_space.iter().all(|&c| c == '-')
+            || non_space.iter().all(|&c| c == '*')
+            || non_space.iter().all(|&c| c == '_'))
+    {
+        return true;
+    }
+    // Markdown table delimiter row (`| --- | :---: |`)
+    if trimmed.contains('|')
+        && non_space
+            .iter()
+            .all(|&c| matches!(c, '|' | '-' | ':'))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_atx_heading_line(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+fn extract_first_sentence(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？') {
+            return &text[..end];
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            let prev_is_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+            let next_byte = bytes.get(end).copied();
+            let next_is_digit = next_byte.is_some_and(|b| b.is_ascii_digit());
+            if ch == '.' && prev_is_digit && next_is_digit {
+                continue;
+            }
+            if next_byte.is_none() || next_byte.is_some_and(|b| b.is_ascii_whitespace()) {
+                return &text[..end];
+            }
+        }
+    }
+    text
+}
+
+/// Automatically extracts a concise preview from an AI assistant reply for `ThreadPinnedOutput`
+/// (`WO-190`): prefers the first Markdown heading line, otherwise the first core sentence/line,
+/// stripping Markdown formatting symbols and clamping to [`MAX_PINNED_OUTPUT_PREVIEW_CHARS`] chars.
+pub fn extract_pinned_output_preview(raw: &str) -> String {
+    let mut first_meaningful: Option<(&str, bool)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if is_markdown_decorative_line(trimmed) {
+            continue;
+        }
+        let cleaned_line = clean_markdown_preview(trimmed, MAX_PINNED_OUTPUT_PREVIEW_CHARS);
+        if cleaned_line.is_empty() {
+            continue;
+        }
+        let is_heading = is_atx_heading_line(trimmed);
+        first_meaningful = Some((trimmed, is_heading));
+        break;
+    }
+
+    if let Some((line, is_heading)) = first_meaningful {
+        let cleaned = clean_markdown_preview(line, MAX_PINNED_OUTPUT_PREVIEW_CHARS);
+        if !cleaned.is_empty() {
+            if is_heading {
+                return cleaned;
+            }
+            let sentence = extract_first_sentence(&cleaned).trim();
+            if !sentence.is_empty() {
+                return truncate_preview_chars(sentence, MAX_PINNED_OUTPUT_PREVIEW_CHARS);
+            }
+            return cleaned;
+        }
+    }
+
+    let fallback = clean_markdown_preview(raw, MAX_PINNED_OUTPUT_PREVIEW_CHARS);
+    if fallback.is_empty() {
+        "AI 回复".to_string()
+    } else {
+        fallback
+    }
+}
 
 /// Lightweight user-prompt navigation anchor displayed on the left Prompt Anchor Rail (`WO-028`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,6 +1408,9 @@ pub struct InitialStoreSnapshot {
     /// Last persisted quota window back-calculation samples keyed by window ID (`WO-152`).
     #[serde(default)]
     pub quota_backcalc_samples: BTreeMap<String, QuotaWindowUsageSample>,
+    /// Persisted local AI output reading bookmarks keyed by `thread_id`, sorted `item_seq ASC` (`Schema v28`, `WO-190`).
+    #[serde(default)]
+    pub thread_pinned_outputs: BTreeMap<String, Vec<ThreadPinnedOutput>>,
 }
 
 /// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
@@ -3001,6 +3116,8 @@ pub struct WorkbenchStore {
     /// Cached full real-user prompt anchors keyed by `thread_id` (populated from SQLite via
     /// `CoreEvent::ThreadPromptAnchorsLoaded`; pure in-memory mode derives live from `thread`, `WO-028`).
     pub prompt_anchors: HashMap<String, Vec<ThreadPromptAnchor>>,
+    /// Per-thread pinned AI outputs (local reading bookmarks, sorted `item_seq ASC`) (`WO-190`).
+    pub pinned_outputs: HashMap<String, Vec<ThreadPinnedOutput>>,
     /// Per-thread truthful usage, performance, cache, and cost telemetry snapshot (`WO-007`).
     pub thread_usage: HashMap<String, SessionUsageSnapshot>,
     /// Cached `agy` account quota snapshot queried from `agy --print=/usage` (`WO-007`).
@@ -3125,6 +3242,7 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            pinned_outputs: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
             codex_rate_limits: None,
@@ -3226,6 +3344,7 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            pinned_outputs: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
             codex_rate_limits: None,
@@ -3948,6 +4067,7 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            pinned_outputs: HashMap::new(),
             thread_usage: HashMap::new(),
             agy_quota: None,
             codex_rate_limits: None,
@@ -5503,6 +5623,18 @@ impl WorkbenchStore {
         }
         self.codex_rate_limits = snapshot.codex_rate_limits;
         self.quota_backcalc_samples = snapshot.quota_backcalc_samples;
+        self.pinned_outputs.clear();
+        for (tid, mut pins) in snapshot.thread_pinned_outputs {
+            pins.sort_by(|a, b| {
+                a.item_seq
+                    .cmp(&b.item_seq)
+                    .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                    .then_with(|| a.item_id.cmp(&b.item_id))
+            });
+            if !pins.is_empty() {
+                self.pinned_outputs.insert(tid, pins);
+            }
+        }
         self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
     }
@@ -10078,6 +10210,112 @@ impl WorkbenchStore {
         }
     }
 
+    /// Returns persisted / local pinned AI outputs for `thread_id`, sorted `item_seq ASC`
+    /// (`[#1 oldest, #2 middle, #3 newest]`, `WO-190`).
+    pub fn pinned_outputs_for(&self, thread_id: &str) -> &[ThreadPinnedOutput] {
+        self.pinned_outputs
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `item_id` in `thread_id` is currently pinned as a reading bookmark (`WO-190`).
+    pub fn is_thread_output_pinned(&self, thread_id: &str, item_id: &str) -> bool {
+        self.pinned_outputs_for(thread_id)
+            .iter()
+            .any(|p| p.item_id == item_id)
+    }
+
+    /// Replaces the authoritative pinned output list for `thread_id`, normalizing order to
+    /// `item_seq ASC` and deduplicating by `item_id` (`WO-190`).
+    pub fn apply_thread_pinned_outputs_updated(
+        &mut self,
+        thread_id: String,
+        mut pinned_outputs: Vec<ThreadPinnedOutput>,
+    ) {
+        pinned_outputs.sort_by(|a, b| {
+            a.item_seq
+                .cmp(&b.item_seq)
+                .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        let mut seen = HashSet::with_capacity(pinned_outputs.len());
+        pinned_outputs.retain(|p| seen.insert(p.item_id.clone()));
+        if pinned_outputs.is_empty() {
+            self.pinned_outputs.remove(&thread_id);
+        } else {
+            self.pinned_outputs.insert(thread_id, pinned_outputs);
+        }
+        self.bump_transcript_revision();
+    }
+
+    /// Optimistically / locally inserts or updates a pinned AI output in-memory (`WO-190`).
+    pub fn pin_thread_output_local(&mut self, mut output: ThreadPinnedOutput) -> Vec<ThreadPinnedOutput> {
+        output.preview_text = extract_pinned_output_preview(&output.preview_text);
+        let tid = output.thread_id.clone();
+        let entry = self.pinned_outputs.entry(tid.clone()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|p| p.item_id == output.item_id) {
+            *existing = output;
+        } else {
+            entry.push(output);
+        }
+        entry.sort_by(|a, b| {
+            a.item_seq
+                .cmp(&b.item_seq)
+                .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        let snapshot = entry.clone();
+        self.bump_transcript_revision();
+        snapshot
+    }
+
+    /// Optimistically / locally removes one pinned AI output in-memory (`WO-190`).
+    pub fn unpin_thread_output_local(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Vec<ThreadPinnedOutput> {
+        let mut remaining = Vec::new();
+        let mut changed = false;
+        if let Some(entry) = self.pinned_outputs.get_mut(thread_id) {
+            let before = entry.len();
+            entry.retain(|p| p.item_id != item_id);
+            changed = entry.len() != before;
+            remaining = entry.clone();
+            if entry.is_empty() {
+                self.pinned_outputs.remove(thread_id);
+            }
+        }
+        if changed {
+            self.bump_transcript_revision();
+        }
+        remaining
+    }
+
+    /// Optimistically / locally clears all pinned AI outputs for `thread_id` (`WO-190`).
+    pub fn clear_thread_pinned_outputs_local(&mut self, thread_id: &str) {
+        if self.pinned_outputs.remove(thread_id).is_some() {
+            self.bump_transcript_revision();
+        }
+    }
+
+    /// O(1) (O(log N) map lookup) resolution of a loaded transcript item's monotonic `item_seq`
+    /// without scanning the transcript (`WO-190`).
+    pub fn item_seq_for_loaded_index(&self, thread: &ThreadSummary, raw_index: usize) -> Option<i64> {
+        let item = thread.transcript.get(raw_index)?;
+        if self.active_thread_id.as_deref() == Some(thread.id.as_str())
+            && let Some(&seq) = self.active_thread_item_seqs.get(item.id())
+        {
+            return Some(seq);
+        }
+        let archived_count: usize = thread.archived_history_pages.iter().map(Vec::len).sum();
+        let base = thread
+            .earliest_loaded_seq
+            .unwrap_or_else(|| (archived_count as i64).saturating_add(1));
+        Some(base.saturating_add(raw_index as i64))
+    }
+
     /// Returns the prompt anchors for `thread`:
     /// - When `thread` is the active remote thread, derives anchors strictly from the remote
     ///   host's `items_by_seq` (host-isolated, never consulting local SQLite `prompt_anchors`);
@@ -12639,6 +12877,7 @@ mod tests {
             agy_quota: None,
             codex_rate_limits: None,
             quota_backcalc_samples: BTreeMap::new(),
+            thread_pinned_outputs: BTreeMap::new(),
         };
 
         store.apply_initial_snapshot(snapshot);

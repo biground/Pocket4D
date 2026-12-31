@@ -1469,6 +1469,12 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if self.pinned_capsule.list_open {
+                self.pinned_capsule.list_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -3897,8 +3903,10 @@ impl Render for WorkbenchShell {
             && self.workspace_quick_menu.is_none()
             && !self.header_more_menu_open;
         let mut need_lazy_skill_scan = false;
-        // O(1) steady-state cache check for in-thread Ctrl+F highlights (`WO-184`).
+        // O(1) steady-state cache check for in-thread Ctrl+F highlights (`WO-184`)
+        // and scroll-viewport-aware pinned output capsule (`WO-190`).
         self.find_bar.ensure_synced(&self.store, None);
+        Self::sync_pinned_capsule_fields(&mut self.pinned_capsule, &self.store, &self.transcript);
         let find_highlights = self.find_bar.as_highlights();
         let active_display_thread = self.store.active_display_thread();
         let transcript_selection = if let Some(thread) = active_display_thread {
@@ -4522,6 +4530,7 @@ impl Render for WorkbenchShell {
                             metrics.main_width,
                             prompt_anchors.len(),
                         ),
+                    pinned_capsule_state: &self.pinned_capsule,
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },

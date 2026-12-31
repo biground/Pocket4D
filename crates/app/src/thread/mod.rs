@@ -8,6 +8,7 @@ pub mod context_proposals;
 pub mod find_bar;
 pub mod handoff;
 pub mod math;
+pub mod pinned_capsule;
 pub mod prompt_rail;
 pub mod rich_markdown;
 pub mod table;
@@ -138,6 +139,15 @@ impl TranscriptDisplayRow {
         match self {
             Self::Single { .. } => 1,
             Self::ToolGroup { range, .. } | Self::TurnProcess { range, .. } => range.len(),
+        }
+    }
+
+    pub fn last_transcript_index(&self) -> usize {
+        match self {
+            Self::Single { transcript_index } => *transcript_index,
+            Self::ToolGroup { range, .. } | Self::TurnProcess { range, .. } => {
+                range.end.saturating_sub(1).max(range.start)
+            }
         }
     }
 
@@ -2387,6 +2397,81 @@ impl TranscriptController {
             .map(TranscriptDisplayRow::first_transcript_index)
     }
 
+    /// Computes the inclusive raw `thread.transcript` index range `(start_raw_ix, end_raw_ix)`
+    /// currently visible in the virtualized viewport without ever scanning the full transcript
+    /// (`WO-190`). Probes at most on-screen rows bounded by viewport height.
+    pub fn visible_transcript_index_range(&self, thread: &ThreadSummary) -> Option<(usize, usize)> {
+        if thread.transcript.is_empty() {
+            return None;
+        }
+        let cache = self.grouping.cache.borrow();
+        let cache_valid = !cache.dirty
+            && cache.thread_id.as_deref() == Some(thread.id.as_str())
+            && cache.projection.item_to_row.len() == thread.transcript.len();
+        if !cache_valid || cache.projection.rows.is_empty() {
+            return None;
+        }
+        let rows = &cache.projection.rows;
+        let row_count = rows.len();
+        let top = self.list_state.logical_scroll_top();
+        let mut first_row = top.item_ix.min(row_count - 1);
+
+        let vp = self.list_state.viewport_bounds();
+        let vp_height_valid = vp.size.height > px(0.);
+        if vp_height_valid {
+            let mut steps = 0usize;
+            while steps < 2
+                && first_row + 1 < row_count
+                && self.list_state.item_is_above_viewport(first_row) == Some(true)
+            {
+                first_row += 1;
+                steps += 1;
+            }
+        }
+
+        let last_row = if self.scroll_anchor.is_at_bottom()
+            || self.list_state.is_following_tail()
+            || self.list_state.is_scrolled_to_end() == Some(true)
+        {
+            row_count - 1
+        } else if vp_height_valid {
+            let vp_bottom = vp.bottom();
+            let mut last = first_row;
+            const MAX_VISIBLE_ROW_PROBE: usize = 64;
+            let probe_end = (first_row + MAX_VISIBLE_ROW_PROBE).min(row_count);
+            for row_ix in (first_row + 1)..probe_end {
+                match self.list_state.bounds_for_item(row_ix) {
+                    Some(bounds) if bounds.top() < vp_bottom => {
+                        last = row_ix;
+                    }
+                    Some(_) | None => break,
+                }
+            }
+            last
+        } else {
+            first_row
+        };
+
+        let start_raw = rows[first_row].first_transcript_index();
+        let end_raw = rows[last_row].last_transcript_index();
+        Some((start_raw, end_raw.max(start_raw)))
+    }
+
+    /// Maps the currently visible transcript rows to an inclusive `[visible_start_seq, visible_end_seq]`
+    /// interval in O(1) via `WorkbenchStore::item_seq_for_loaded_index` (`WO-190`).
+    pub fn visible_item_seq_range(
+        &self,
+        store: &WorkbenchStore,
+        thread: &ThreadSummary,
+    ) -> Option<(i64, i64)> {
+        let (start_raw, end_raw) = self.visible_transcript_index_range(thread)?;
+        let start_seq = store.item_seq_for_loaded_index(thread, start_raw)?;
+        let end_seq = store
+            .item_seq_for_loaded_index(thread, end_raw)
+            .unwrap_or(start_seq);
+        Some((start_seq.min(end_seq), start_seq.max(end_seq)))
+    }
+
     pub fn show_load_earlier_banner(&self, thread: &ThreadSummary) -> bool {
         self.grouping.show_load_earlier_banner(
             &self.list_state,
@@ -2476,6 +2561,7 @@ pub struct ThreadSheetProps<'a> {
     /// External right-edge horizontal inset (DIP) reserved for an expanded right-side prompt
     /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184` × `WO-185`).
     pub find_bar_right_inset_px: f32,
+    pub pinned_capsule_state: &'a pinned_capsule::PinnedCapsuleState,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -2761,6 +2847,12 @@ pub fn render_thread_sheet(
                     props.find_bar_state,
                     props.find_bar_input,
                     props.find_bar_right_inset_px,
+                    if active_remote.is_none() {
+                        store.pinned_outputs_for(&thread.id)
+                    } else {
+                        &[]
+                    },
+                    props.pinned_capsule_state,
                     props.shell.clone(),
                     cx,
                 ))
@@ -4849,6 +4941,8 @@ fn render_thread_transcript_body(
     find_bar_state: &find_bar::ThreadFindState,
     find_bar_input: &Entity<InputState>,
     find_bar_right_inset_px: f32,
+    pinned_outputs: &[workbench_core::model::ThreadPinnedOutput],
+    pinned_capsule_state: &pinned_capsule::PinnedCapsuleState,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -4908,7 +5002,16 @@ fn render_thread_transcript_body(
             })
             .map_or(0, |last_blocking_ix| last_blocking_ix + 1)
     });
-    let preview_top_clearance_px = find_bar::find_bar_bottom_clearance_px(find_bar_state);
+    let has_pinned_outputs = !pinned_outputs.is_empty();
+    let pinned_capsule_geom = pinned_capsule::compute_pinned_capsule_geometry(
+        pinned_outputs.len(),
+        main_width,
+        content_width,
+        find_bar_right_inset_px,
+    );
+    let find_bar_top_inset_px = pinned_capsule::compute_find_bar_top_inset_px(has_pinned_outputs);
+    let preview_top_clearance_px =
+        find_bar::find_bar_bottom_clearance_px_at(find_bar_state, find_bar_top_inset_px);
     let prompt_nav_overlays = prompt_rail::render_prompt_navigator_overlays(
         prompt_rail::PromptNavigatorProps {
             thread,
@@ -4951,12 +5054,25 @@ fn render_thread_transcript_body(
             find_bar::FindBarProps {
                 state: find_bar_state,
                 input: find_bar_input,
+                top_inset_px: find_bar_top_inset_px,
                 right_inset_px,
                 available_width_px: main_width,
                 shell: shell_weak.clone(),
             },
             window,
             cx,
+        )
+    });
+    let pinned_capsule_overlay = pinned_capsule_geom.and_then(|geometry| {
+        pinned_capsule::render_pinned_output_capsule(
+            theme,
+            pinned_capsule::PinnedCapsuleProps {
+                thread_id: &thread.id,
+                pinned_outputs,
+                state: pinned_capsule_state,
+                geometry,
+                shell: shell_weak.clone(),
+            },
         )
     });
 
@@ -5123,6 +5239,8 @@ fn render_thread_transcript_body(
                         focused_interaction_id: Option<String>,
                         is_search_target: bool,
                         is_anchor_jump_target: bool,
+                        is_pinned_output: bool,
+                        is_pinned_jump_target: bool,
                         remote_host_label: Option<String>,
                         copied_key: Option<String>,
                         anchor_annotations: Vec<DraftAnnotation>,
@@ -5289,6 +5407,12 @@ fn render_thread_transcript_body(
                                     == Some(item.id());
                             let is_anchor_jump_target = shell_ref
                                 .is_anchor_jump_highlighted(&active_thread.id, item.id());
+                            let is_pinned_output = remote_host_label.is_none()
+                                && shell_ref
+                                    .store()
+                                    .is_thread_output_pinned(&active_thread.id, item.id());
+                            let is_pinned_jump_target = shell_ref
+                                .is_pinned_jump_highlighted(&active_thread.id, item.id());
                             let user_edit_state = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
                                     let is_remote = remote_host_label.is_some();
@@ -5410,6 +5534,8 @@ fn render_thread_transcript_body(
                                     .clone(),
                                 is_search_target,
                                 is_anchor_jump_target,
+                                is_pinned_output,
+                                is_pinned_jump_target,
                                 remote_host_label,
                                 copied_key: shell_ref.copied_feedback_key().map(str::to_string),
                                 anchor_annotations,
@@ -5901,6 +6027,8 @@ fn render_thread_transcript_body(
                         focused_interaction_id,
                         is_search_target,
                         is_anchor_jump_target,
+                        is_pinned_output,
+                        is_pinned_jump_target,
                         remote_host_label,
                         copied_key,
                         anchor_annotations,
@@ -6009,6 +6137,8 @@ fn render_thread_transcript_body(
                             focused_interaction_id.as_deref(),
                             is_search_target,
                             is_anchor_jump_target,
+                            is_pinned_output,
+                            is_pinned_jump_target,
                             remote_host_label.as_deref(),
                             copied_key.as_deref(),
                             text_view_state,
@@ -6171,7 +6301,7 @@ fn render_thread_transcript_body(
                     container.child(
                         div()
                             .absolute()
-                            .top(px(10.))
+                            .top(px(if has_pinned_outputs { 56. } else { 10. }))
                             .left_0()
                             .right_0()
                             .flex()
@@ -6285,7 +6415,10 @@ fn render_thread_transcript_body(
                         .when_some(overlays.preview_card, |el, preview| el.child(preview))
                         .child(overlays.main_element)
                 })
-                .when_some(find_bar_overlay, |container, bar| container.child(bar)),
+                .when_some(find_bar_overlay, |container, bar| container.child(bar))
+                .when_some(pinned_capsule_overlay, |container, capsule| {
+                    container.child(capsule)
+                }),
         )
         // Completed-turn caption strip strictly BELOW `workbench-thread-transcript-viewport` so it
         // never shifts overlay bounds relative to `list_state.viewport_bounds()` (`WO-185` R-1 P1-2).
@@ -6655,6 +6788,8 @@ fn render_virtual_transcript_row(
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
     is_anchor_jump_target: bool,
+    is_pinned_output: bool,
+    is_pinned_jump_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -6719,6 +6854,8 @@ fn render_virtual_transcript_row(
                 focused_interaction_id,
                 is_search_target,
                 is_anchor_jump_target,
+                is_pinned_output,
+                is_pinned_jump_target,
                 remote_host_label,
                 copied_key,
                 text_view_state,
@@ -6754,6 +6891,8 @@ fn render_transcript_item(
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
     is_anchor_jump_target: bool,
+    is_pinned_output: bool,
+    is_pinned_jump_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -6850,6 +6989,8 @@ fn render_transcript_item(
             anchor_annotations,
             referenced_anchor_indices,
             is_search_target,
+            is_pinned_output,
+            is_pinned_jump_target,
             true,
             copied_key,
             content_width,
@@ -8769,6 +8910,8 @@ fn render_assistant_message(
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     is_search_target: bool,
+    is_pinned: bool,
+    is_pinned_jump_target: bool,
     allow_fork: bool,
     copied_key: Option<&str>,
     content_width: f32,
@@ -8779,6 +8922,7 @@ fn render_assistant_message(
     let link_shell = shell.clone();
     let code_shell = shell.clone();
     let actions_shell = shell.clone();
+    let pin_shell = shell.clone();
     let code_item_id = item_id.to_string();
     let rail = AssistantRowRailMetrics::DEFAULT;
 
@@ -8787,7 +8931,15 @@ fn render_assistant_message(
         .relative()
         .w_full()
         .min_w(px(0.))
-        .when(is_search_target, |el| {
+        .when(is_pinned_jump_target, |el| {
+            el.pr(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_md)
+                .bg(theme.brand.opacity(0.11))
+                .border_1()
+                .border_color(theme.brand.opacity(0.46))
+        })
+        .when(!is_pinned_jump_target && is_search_target, |el| {
             el.pr(px(10.))
                 .py(px(8.))
                 .rounded(theme.r_md)
@@ -8880,6 +9032,29 @@ fn render_assistant_message(
                                             .text_size(theme.fonts.meta())
                                             .text_color(theme.signal_running_ink)
                                             .child("流式输出中"),
+                                    ),
+                            )
+                        })
+                        .when(!is_streaming && is_pinned, |row| {
+                            row.child(
+                                div()
+                                    .ml_auto()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg()
+                                            .path(IconName::Pin.path())
+                                            .size(px(11.))
+                                            .text_color(theme.brand),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.brand)
+                                            .child("已置顶"),
                                     ),
                             )
                         }),
@@ -9015,7 +9190,7 @@ fn render_assistant_message(
                         ))
                     },
                 )
-                // Bottom-left quick actions (Copy / Fork from here) below the rendered answer (`WO-057`)
+                // Bottom-left quick actions (Copy / Fork from here / Pin bookmark) below the rendered answer (`WO-057` / `WO-190`)
                 .child(
                     div()
                         .w_full()
@@ -9027,7 +9202,7 @@ fn render_assistant_message(
                         .justify_start()
                         .child(
                             message_actions(item_id)
-                                .when(copied, |el| el.opacity(1.))
+                                .when(copied || is_pinned, |el| el.opacity(1.))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -9048,6 +9223,16 @@ fn render_assistant_message(
                                         item_id,
                                         remote_host_label.is_some(),
                                         actions_shell,
+                                    ))
+                                })
+                                .when(!is_streaming && remote_host_label.is_none(), |row| {
+                                    row.child(render_message_pin_button(
+                                        theme,
+                                        thread_id,
+                                        item_id,
+                                        raw_content.to_string(),
+                                        is_pinned,
+                                        pin_shell,
                                     ))
                                 }),
                         ),
@@ -9308,6 +9493,69 @@ fn render_message_fork_button(
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child("从此分叉"),
+        )
+}
+
+/// Minimalist thin-stroke Pin icon button on finalized AI outputs (`WO-190`).
+/// Pure local reading-jump bookmark — strictly independent from pinned context facts.
+fn render_message_pin_button(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    raw_content: String,
+    is_pinned: bool,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let tid = thread_id.to_string();
+    let mid = item_id.to_string();
+    let tip = if is_pinned {
+        "取消置顶"
+    } else {
+        "置顶此输出"
+    };
+    let amber = theme.brand;
+    div()
+        .id(SharedString::from(format!("btn-pin-msg-{item_id}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(theme.active))
+        .size(px(26.))
+        .rounded(theme.r_sm)
+        .border_1()
+        .border_color(if is_pinned {
+            amber.opacity(0.32)
+        } else {
+            gpui::transparent_black()
+        })
+        .when(is_pinned, |el| el.bg(theme.accent_soft))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|s| {
+            if is_pinned {
+                s.bg(theme.accent_soft).border_color(amber.opacity(0.48))
+            } else {
+                s.bg(theme.hover)
+            }
+        })
+        .active(|s| s.bg(theme.active))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+            cx.stop_propagation();
+        })
+        .on_click(move |_, _window, cx| {
+            cx.stop_propagation();
+            let _ = shell.update(cx, |this, cx| {
+                this.toggle_pin_thread_output(tid.clone(), mid.clone(), raw_content.clone(), cx);
+            });
+        })
+        .child(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(12.))
+                .text_color(if is_pinned { amber } else { theme.text_faint }),
         )
 }
 
