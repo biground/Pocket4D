@@ -7461,9 +7461,11 @@ fn assistant_harness_accent(theme: &GpuiTheme, harness: HarnessKind) -> Hsla {
     match (theme.mode, harness) {
         (ThemeMode::Dark, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x90b5ff)),
         (ThemeMode::Dark, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0xaaa7f4)),
+        (ThemeMode::Dark, HarnessKind::OpenCode) => gpui::Hsla::from(gpui::rgb(0x7fd9a8)),
         (ThemeMode::Dark, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x77cbb9)),
         (ThemeMode::Light, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x33598d)),
         (ThemeMode::Light, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0x564993)),
+        (ThemeMode::Light, HarnessKind::OpenCode) => gpui::Hsla::from(gpui::rgb(0x1f7a4d)),
         (ThemeMode::Light, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x186153)),
     }
 }
@@ -7472,6 +7474,7 @@ fn harness_icon(harness: HarnessKind) -> IconName {
     match harness {
         HarnessKind::Codex => IconName::Terminal,
         HarnessKind::Agy => IconName::Sparkles,
+        HarnessKind::OpenCode => IconName::Code,
         HarnessKind::Pi => IconName::Cpu,
     }
 }

@@ -36,10 +36,10 @@ pub fn render_page(
             div()
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_muted)
-                .child("展示 Codex / Pi / agy 当前托管进程树状态、冷恢复耗时与真实安全门禁阻断原因。"),
+                .child("展示 Codex / Pi / agy / OpenCode 当前托管进程树状态、冷恢复耗时与真实安全门禁阻断原因。"),
         );
 
-    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+    for harness in HarnessKind::ALL {
         reclaim_card = reclaim_card.child(render_engine_reclaim_row(
             theme,
             harness,

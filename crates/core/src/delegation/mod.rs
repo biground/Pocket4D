@@ -184,9 +184,9 @@ impl NativeAcceptanceEvidence {
                 session_id,
                 prompt_rpc_id,
             } => {
-                if expected_harness != HarnessKind::Agy {
+                if !expected_harness.is_acp() {
                     return Err(DelegationError::InvalidAcceptanceEvidence(format!(
-                        "agy acceptance evidence cannot satisfy {} delegation",
+                        "acp acceptance evidence cannot satisfy {} delegation",
                         expected_harness.code()
                     )));
                 }

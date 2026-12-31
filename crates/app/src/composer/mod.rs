@@ -5957,6 +5957,7 @@ fn render_harness_popover(
         (HarnessKind::Codex, "Codex App Server"),
         (HarnessKind::Pi, "Pi RPC"),
         (HarnessKind::Agy, "agy ACP"),
+        (HarnessKind::OpenCode, "OpenCode ACP"),
     ];
     div()
         .id("composer-harness-popover")

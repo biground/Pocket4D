@@ -56,6 +56,7 @@ pub struct AutomationConfig {
     pub codex_path: Option<PathBuf>,
     pub pi_path: Option<PathBuf>,
     pub agy_path: Option<PathBuf>,
+    pub opencode_path: Option<PathBuf>,
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
@@ -79,6 +80,7 @@ impl Default for AutomationConfig {
             codex_path: None,
             pi_path: None,
             agy_path: None,
+            opencode_path: None,
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
@@ -233,6 +235,14 @@ impl AutomationConfig {
                     if let Some(val) = args.get(i + 1) {
                         if !val.trim().is_empty() {
                             cfg.agy_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--opencode-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.opencode_path = Some(PathBuf::from(val));
                         }
                         i += 1;
                     }
@@ -1392,6 +1402,7 @@ fn main() {
                 .with_codex_auto(automation.codex_path.clone())
                 .with_pi_auto(automation.pi_path.clone())
                 .with_agy_auto(automation.agy_path.clone())
+                .with_opencode_auto(automation.opencode_path.clone())
                 .with_watchdog_config(watchdog_config.clone())
                 .with_os_scheduler_sync(true)
                 .with_publish_schedule_endpoint(true)

@@ -976,7 +976,7 @@ fn render_btw_queue_stage(
                                 .child("引擎"),
                         )
                         .children(
-                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                            HarnessKind::ALL
                                 .into_iter()
                                 .map(|kind| {
                                     let selected = kind == active_harness;

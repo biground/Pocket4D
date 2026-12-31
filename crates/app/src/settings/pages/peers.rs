@@ -33,8 +33,12 @@ use super::{
 };
 
 /// Canonical engine display order inside the permissioned pairing & grant editors (`WO-119A-2`).
-pub const GRANT_HARNESS_ORDER: [HarnessKind; 3] =
-    [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::Pi];
+pub const GRANT_HARNESS_ORDER: [HarnessKind; 4] = [
+    HarnessKind::Codex,
+    HarnessKind::Agy,
+    HarnessKind::OpenCode,
+    HarnessKind::Pi,
+];
 
 /// Ready-to-paste Chinese AI deployment prompt for `p4d-relay` (`WO-136`).
 ///
@@ -230,6 +234,7 @@ fn fallback_default_model_id(harness: HarnessKind) -> String {
         .unwrap_or_else(|| match harness {
             HarnessKind::Codex => "gpt-5.4".to_string(),
             HarnessKind::Agy => "gemini-2.5-pro".to_string(),
+            HarnessKind::OpenCode => "opencode/big-pickle".to_string(),
             HarnessKind::Pi => "claude-sonnet-4".to_string(),
         })
 }

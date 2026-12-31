@@ -44,10 +44,15 @@ impl CoreWorker {
             }
         }
         for agy_client in self.agy_clients.values() {
+            let bucket = match agy_client.harness() {
+                HarnessKind::OpenCode => ProcessBucket::OpenCode,
+                _ => ProcessBucket::Agy,
+            };
+            let label = agy_client.harness().label();
             match agy_client.alive_pids() {
                 Ok(alive) => {
                     groups.push(EngineJobGroup {
-                        engine: ProcessBucket::Agy,
+                        engine: bucket,
                         root_pid: agy_client.root_pid(),
                         job_pids: alive,
                     });
@@ -55,7 +60,7 @@ impl CoreWorker {
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "SampleMemoryTelemetry".into(),
-                        message: format!("查询 agy Job Object 存活子进程失败：{}", err.message),
+                        message: format!("查询 {label} Job Object 存活子进程失败：{}", err.message),
                     });
                     return;
                 }
@@ -85,9 +90,15 @@ impl CoreWorker {
         Ok(pids.len())
     }
 
-    pub(super) fn current_agy_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+    pub(super) fn current_acp_alive_child_count(
+        &self,
+        harness: HarnessKind,
+    ) -> Result<usize, crate::process::JobError> {
         let mut pids = HashSet::new();
         for client in self.agy_clients.values() {
+            if client.harness() != harness {
+                continue;
+            }
             for pid in client.alive_pids()? {
                 pids.insert(pid);
             }
@@ -102,11 +113,22 @@ impl CoreWorker {
             .sum()
     }
 
-    pub(super) fn total_agy_queued_prompts(&self) -> usize {
+    pub(super) fn total_acp_queued_prompts(&self, harness: HarnessKind) -> usize {
         self.agy_lifecycles
-            .values()
-            .map(ProcessLifecycleQueue::queued_prompt_count)
+            .iter()
+            .filter(|(tid, _)| {
+                self.agy_clients
+                    .get(*tid)
+                    .map(AgyClient::harness)
+                    .unwrap_or_else(|| self.acp_harness_for_thread(tid, unix_epoch_ms()))
+                    == harness
+            })
+            .map(|(_, q)| q.queued_prompt_count())
             .sum()
+    }
+
+    pub(super) fn total_agy_queued_prompts(&self) -> usize {
+        self.total_acp_queued_prompts(HarnessKind::Agy)
     }
 
     pub(super) fn tick_timers(&mut self) {
@@ -1567,6 +1589,7 @@ pub(super) fn run_worker_loop(
     review_process_guard: ReviewProcessGuard,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
+    opencode_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
     watchdog: Watchdog,
@@ -1574,6 +1597,7 @@ pub(super) fn run_worker_loop(
     codex_mode: CoreCodexMode,
     pi_mode: CorePiMode,
     agy_quota_mode: CoreAgyMode,
+    opencode_mode: CoreOpenCodeMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_wake_poll_interval: Duration,
     agy_wake_expect_timeout: Duration,
@@ -1773,10 +1797,12 @@ pub(super) fn run_worker_loop(
         codex_catalog: Vec::new(),
         pi_factory,
         agy_factory,
+        opencode_factory,
         agy_native_home,
         codex_mode,
         pi_mode,
         agy_quota_mode,
+        opencode_mode,
         btw_tasks: HashMap::new(),
         btw_finished_workers: Vec::new(),
         composer_predictor: Default::default(),
@@ -2280,16 +2306,19 @@ pub(super) fn run_worker_loop(
                 thread_id,
                 outcome: Err(_),
             }) => {
+                let now = unix_epoch_ms();
+                let harness = worker.acp_harness_for_thread(&thread_id, now);
                 worker.handle_agy_reclaim_completed(
                     AgyReclaimTeardownOutcome {
                         thread_id,
+                        harness,
                         ok: false,
                         remaining_pids: Vec::new(),
-                        error: Some("agy 回收后台线程异常退出".to_string()),
+                        error: Some(format!("{} 回收后台线程异常退出", harness.label())),
                         elapsed_ms: 0,
                         auto_triggered: false,
                     },
-                    unix_epoch_ms(),
+                    now,
                 );
             }
             None => {}

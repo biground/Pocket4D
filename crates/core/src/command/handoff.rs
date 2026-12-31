@@ -199,8 +199,13 @@ impl CoreWorker {
                 &self.pi_catalog,
                 effective_model.as_deref(),
             ),
-            HarnessKind::Agy => {
-                let lookup_tid = target_thread_id.unwrap_or("__agy-catalog-probe__");
+            HarnessKind::Agy | HarnessKind::OpenCode => {
+                let probe_key = if target_harness == HarnessKind::OpenCode {
+                    "__opencode-catalog-probe__"
+                } else {
+                    "__agy-catalog-probe__"
+                };
+                let lookup_tid = target_thread_id.unwrap_or(probe_key);
                 let prompt_cap = self
                     .agy_prompt_image_support
                     .get(lookup_tid)
@@ -208,7 +213,7 @@ impl CoreWorker {
                     .flatten()
                     .or_else(|| {
                         self.agy_prompt_image_support
-                            .get("__agy-catalog-probe__")
+                            .get(probe_key)
                             .copied()
                             .flatten()
                     });
@@ -216,14 +221,14 @@ impl CoreWorker {
                     .agy_config_options
                     .get(lookup_tid)
                     .filter(|v| !v.is_empty())
-                    .or_else(|| self.agy_config_options.get("__agy-catalog-probe__"))
+                    .or_else(|| self.agy_config_options.get(probe_key))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let avail = self
                     .agy_available_models
                     .get(lookup_tid)
                     .filter(|v| !v.is_empty())
-                    .or_else(|| self.agy_available_models.get("__agy-catalog-probe__"))
+                    .or_else(|| self.agy_available_models.get(probe_key))
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 crate::harness::validate_agy_supports_images(
@@ -259,7 +264,7 @@ impl CoreWorker {
             return false;
         };
         match harness {
-            HarnessKind::Codex | HarnessKind::Agy => true,
+            HarnessKind::Codex | HarnessKind::Agy | HarnessKind::OpenCode => true,
             HarnessKind::Pi => {
                 let Some(file_str) = self
                     .db
@@ -298,7 +303,7 @@ impl CoreWorker {
                         || format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(mid)
                 })
                 .and_then(|m| m.context_window),
-            HarnessKind::Agy => None,
+            HarnessKind::Agy | HarnessKind::OpenCode => None,
         }
     }
 
@@ -1296,7 +1301,7 @@ impl CoreWorker {
                     .agy_quota
                     .as_ref()
                     .is_some_and(|snap| snap.buckets.iter().any(|b| b.remaining_permille > 0)),
-                HarnessKind::Pi => false,
+                HarnessKind::Pi | HarnessKind::OpenCode => false,
             };
             let timer_reached = origin.resets_at_ms.is_some_and(|ts| now >= ts);
             let source = if live_recovered {

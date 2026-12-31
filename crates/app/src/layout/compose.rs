@@ -1409,7 +1409,7 @@ impl WorkbenchShell {
                     .codex_rate_limits
                     .as_ref()
                     .is_some_and(|snap| !snap.is_empty()),
-                HarnessKind::Pi => false,
+                HarnessKind::Pi | HarnessKind::OpenCode => false,
             };
         let supports_long_session =
             !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
@@ -3295,9 +3295,14 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        match self.store.active_harness() {
-            HarnessKind::Agy => {
-                let normalized = workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id);
+        let active_harness = self.store.active_harness();
+        match active_harness {
+            HarnessKind::Agy | HarnessKind::OpenCode => {
+                let normalized = if active_harness == HarnessKind::Agy {
+                    workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id)
+                } else {
+                    mode_id.trim().to_string()
+                };
                 if normalized.is_empty() {
                     cx.notify();
                     return;
@@ -3323,7 +3328,7 @@ impl WorkbenchShell {
                     self.last_core_error = Some(msg.to_string());
                 } else if self.is_new_session_draft() {
                     self.model_sync
-                        .mark_user_picked_mode_in_draft(HarnessKind::Agy, normalized);
+                        .mark_user_picked_mode_in_draft(active_harness, normalized);
                 }
             }
             HarnessKind::Codex => {
@@ -4179,7 +4184,7 @@ impl WorkbenchShell {
                             mode_id: new_session_mode.clone(),
                         },
                     ),
-                    HarnessKind::Agy => self.try_dispatch_core_command(
+                    HarnessKind::Agy | HarnessKind::OpenCode => self.try_dispatch_core_command(
                         UiCommand::StageNewAgyThreadPermission {
                             mode_id: new_session_mode.clone(),
                         },
@@ -4241,7 +4246,7 @@ impl WorkbenchShell {
                                     UiCommand::StageNewCodexThreadPermission { mode_id: None },
                                 );
                             }
-                            HarnessKind::Agy => {
+                            HarnessKind::Agy | HarnessKind::OpenCode => {
                                 let _ = self.try_dispatch_core_command(
                                     UiCommand::StageNewAgyThreadPermission { mode_id: None },
                                 );

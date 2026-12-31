@@ -146,6 +146,50 @@ impl CoreWorker {
         }));
     }
 
+    pub(super) fn emit_acp_reclaim_report(
+        &self,
+        harness: HarnessKind,
+        thread_id: Option<&str>,
+        phase: ReclaimPhase,
+        blockers: Vec<crate::lifecycle::ReclaimBlocker>,
+        message: String,
+        auto_triggered: bool,
+    ) {
+        let label = harness.label();
+        let (alive_child_processes, final_message) = match self.current_acp_alive_child_count(harness)
+        {
+            Ok(count) => (count, message),
+            Err(err) => {
+                let fallback = self
+                    .agy_clients
+                    .values()
+                    .filter(|c| c.harness() == harness && c.root_pid().is_some())
+                    .count();
+                (
+                    fallback,
+                    format!("{message}（查询 {label} Job Object 失败：{}）", err.message),
+                )
+            }
+        };
+        let has_running_client = self.agy_clients.values().any(|c| c.harness() == harness);
+        let any_reclaiming = self.agy_lifecycles.iter().any(|(tid, q)| {
+            q.is_reclaiming() && self.acp_harness_for_thread(tid, unix_epoch_ms()) == harness
+        });
+        self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+            harness,
+            thread_id: thread_id.map(str::to_string),
+            phase,
+            process_running: has_running_client || any_reclaiming,
+            alive_child_processes,
+            blockers,
+            message: final_message,
+            last_resume_latency_ms: self.last_agy_resume_latency_ms,
+            last_resumed_session_id: self.last_agy_resumed_session_id.clone(),
+            queued_prompts: self.total_acp_queued_prompts(harness),
+            auto_triggered,
+        }));
+    }
+
     pub(super) fn emit_agy_reclaim_report(
         &self,
         thread_id: Option<&str>,
@@ -154,37 +198,14 @@ impl CoreWorker {
         message: String,
         auto_triggered: bool,
     ) {
-        let (alive_child_processes, final_message) = match self.current_agy_alive_child_count() {
-            Ok(count) => (count, message),
-            Err(err) => {
-                let fallback = self
-                    .agy_clients
-                    .values()
-                    .filter(|c| c.root_pid().is_some())
-                    .count();
-                (
-                    fallback,
-                    format!("{message}（查询 agy Job Object 失败：{}）", err.message),
-                )
-            }
-        };
-        let any_reclaiming = self
-            .agy_lifecycles
-            .values()
-            .any(ProcessLifecycleQueue::is_reclaiming);
-        self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
-            harness: HarnessKind::Agy,
-            thread_id: thread_id.map(str::to_string),
+        self.emit_acp_reclaim_report(
+            HarnessKind::Agy,
+            thread_id,
             phase,
-            process_running: !self.agy_clients.is_empty() || any_reclaiming,
-            alive_child_processes,
             blockers,
-            message: final_message,
-            last_resume_latency_ms: self.last_agy_resume_latency_ms,
-            last_resumed_session_id: self.last_agy_resumed_session_id.clone(),
-            queued_prompts: self.total_agy_queued_prompts(),
+            message,
             auto_triggered,
-        }));
+        );
     }
 
     /// Counts active child delegations and `armed`/`pending_delivery` watches waiting to notify
@@ -763,29 +784,36 @@ impl CoreWorker {
             .get(local_tid)
             .is_some_and(|ids| !ids.is_empty());
 
-        let detached_tasks = self
-            .agy_background_trackers
-            .get(local_tid)
-            .map_or(0, AgyBackgroundTracker::active_task_count);
-        let running_subagents = self
-            .agy_background_trackers
-            .get(local_tid)
-            .map_or(0, AgyBackgroundTracker::running_subagent_count);
-        let wake_observing = self
-            .agy_wake_observers
-            .get(local_tid)
-            .is_some_and(AgyWakeObserver::is_observing);
-        let native_status = effective_sid
-            .as_deref()
-            .map_or(AgyNativeStatus::Unknown, |sid| {
-                self.agy_native_reader.read_conversation_status(sid)
-            });
-        let (mut background_tasks, mut background_detail) = evaluate_agy_background_gate(
-            detached_tasks,
-            running_subagents,
-            wake_observing,
-            native_status,
-        );
+        let harness = self.acp_harness_for_thread(local_tid, now);
+        let is_agy_native = harness.is_agy_native();
+        let (native_status, mut background_tasks, mut background_detail) = if is_agy_native {
+            let detached_tasks = self
+                .agy_background_trackers
+                .get(local_tid)
+                .map_or(0, AgyBackgroundTracker::active_task_count);
+            let running_subagents = self
+                .agy_background_trackers
+                .get(local_tid)
+                .map_or(0, AgyBackgroundTracker::running_subagent_count);
+            let wake_observing = self
+                .agy_wake_observers
+                .get(local_tid)
+                .is_some_and(AgyWakeObserver::is_observing);
+            let native_status = effective_sid
+                .as_deref()
+                .map_or(AgyNativeStatus::Unknown, |sid| {
+                    self.agy_native_reader.read_conversation_status(sid)
+                });
+            let (tasks, detail) = evaluate_agy_background_gate(
+                detached_tasks,
+                running_subagents,
+                wake_observing,
+                native_status,
+            );
+            (native_status, tasks, detail)
+        } else {
+            (AgyNativeStatus::Idle, BackgroundTasksState::Known(0), None)
+        };
         let (delegation_bg, delegation_detail) =
             self.active_delegation_or_watch_blocker_for_thread(local_tid);
         if delegation_bg > 0 {
@@ -903,10 +931,15 @@ impl CoreWorker {
                 return Ok(false);
             }
         }
+        let harness = self.acp_harness_for_thread(local_tid, now);
+        let is_agy_native = harness.is_agy_native();
+        let harness_label = harness.label();
         if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
             timer.record_check(Instant::now(), native_status);
         }
-        self.emit_agy_background_status(local_tid, Some(native_status));
+        if is_agy_native {
+            self.emit_agy_background_status(local_tid, Some(native_status));
+        }
 
         match evaluate_shared_process_reclaim(&[snapshot]) {
             ReclaimDecision::Blocked(blockers) => {
@@ -923,6 +956,7 @@ impl CoreWorker {
                     Some(local_tid),
                     "agy.reclaim.blocked",
                     &serde_json::json!({
+                        "harness": harness.code(),
                         "auto_triggered": auto_triggered,
                         "native_status": native_status.code(),
                         "blocker_count": blockers.len(),
@@ -931,7 +965,8 @@ impl CoreWorker {
                     .to_string(),
                     now,
                 );
-                self.emit_agy_reclaim_report(
+                self.emit_acp_reclaim_report(
+                    harness,
                     Some(local_tid),
                     ReclaimPhase::Blocked,
                     blockers.clone(),
@@ -964,8 +999,9 @@ impl CoreWorker {
                     }
                     return Ok(false);
                 };
+                let client_harness = client.harness();
                 self.session_credentials
-                    .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                    .revoke_for_thread(local_tid, Some(client_harness));
                 let job = client.job();
                 self.agy_session_ids.remove(local_tid);
                 self.agy_config_options.remove(local_tid);
@@ -980,18 +1016,23 @@ impl CoreWorker {
                 // last chance to settle its running cards after confirmed Idle.
                 self.settle_idle_agy_tools(local_tid, now);
                 self.agy_wake_observers.remove(local_tid);
-                self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
+                if is_agy_native {
+                    self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
+                }
 
-                self.emit_agy_reclaim_report(
+                self.emit_acp_reclaim_report(
+                    client_harness,
                     Some(local_tid),
                     ReclaimPhase::Reclaiming,
                     Vec::new(),
                     if auto_triggered {
-                        "空闲达阈值且原生状态确认 IDLE，正在自动停止 agy 并核对 Job 子进程归零…"
-                            .to_string()
+                        format!(
+                            "空闲达阈值且状态确认 IDLE，正在自动停止 {harness_label} 并核对 Job 子进程归零…"
+                        )
                     } else {
-                        "全部后台与原生 IDLE 门禁通过，正在停止 agy 会话并核对 Job 子进程归零…"
-                            .to_string()
+                        format!(
+                            "全部后台与 IDLE 门禁通过，正在停止 {harness_label} 会话并核对 Job 子进程归零…"
+                        )
                     },
                     auto_triggered,
                 );
@@ -1008,6 +1049,7 @@ impl CoreWorker {
                             evaluate_reclaim_teardown_result(shutdown_res, alive_pids_res);
                         let _ = tx.send(AgyReclaimTeardownOutcome {
                             thread_id: tid_owned,
+                            harness: client_harness,
                             ok,
                             remaining_pids,
                             error,
@@ -1025,30 +1067,37 @@ impl CoreWorker {
         }
     }
 
-    pub(super) fn handle_agy_reclaim_idle_process(&mut self, now: i64) {
-        let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
+    pub(super) fn handle_acp_reclaim_idle_process(&mut self, harness: HarnessKind, now: i64) {
+        let label = harness.label();
+        let mut active_tids: Vec<String> = self
+            .agy_clients
+            .iter()
+            .filter(|(_, client)| client.harness() == harness)
+            .map(|(tid, _)| tid.clone())
+            .collect();
         active_tids.sort();
-        let any_reclaiming = self
-            .agy_lifecycles
-            .values()
-            .any(ProcessLifecycleQueue::is_reclaiming);
+        let any_reclaiming = self.agy_lifecycles.iter().any(|(tid, q)| {
+            q.is_reclaiming() && self.acp_harness_for_thread(tid, now) == harness
+        });
 
         if active_tids.is_empty() {
             if any_reclaiming {
-                self.emit_agy_reclaim_report(
+                self.emit_acp_reclaim_report(
+                    harness,
                     None,
                     ReclaimPhase::Reclaiming,
                     Vec::new(),
-                    "agy 空闲回收正在进行中，等待旧进程树归零…".to_string(),
+                    format!("{label} 空闲回收正在进行中，等待旧进程树归零…"),
                     false,
                 );
             } else {
                 self.sample_and_emit_memory();
-                self.emit_agy_reclaim_report(
+                self.emit_acp_reclaim_report(
+                    harness,
                     None,
                     ReclaimPhase::Idle,
                     Vec::new(),
-                    "当前无活跃 agy ACP 进程，无需回收".to_string(),
+                    format!("当前无活跃 {label} ACP 进程，无需回收"),
                     false,
                 );
             }
@@ -1062,6 +1111,8 @@ impl CoreWorker {
 
     pub(super) fn handle_agy_reclaim_completed(&mut self, outcome: AgyReclaimTeardownOutcome, now: i64) {
         let tid = outcome.thread_id.clone();
+        let harness = outcome.harness;
+        let label = harness.label();
         self.agy_reclaim_done_rxs.remove(&tid);
         if let Some(handle) = self.agy_reclaim_workers.remove(&tid) {
             let _ = handle.join();
@@ -1081,6 +1132,7 @@ impl CoreWorker {
             Some(&tid),
             "agy.reclaim.completed",
             &serde_json::json!({
+                "harness": harness.code(),
                 "ok": outcome.ok,
                 "remaining_pids": outcome.remaining_pids,
                 "elapsed_ms": outcome.elapsed_ms,
@@ -1091,36 +1143,36 @@ impl CoreWorker {
             now,
         );
 
-        let alive_now = self.current_agy_alive_child_count().unwrap_or(0);
-        let any_reclaiming = self
-            .agy_lifecycles
-            .values()
-            .any(ProcessLifecycleQueue::is_reclaiming);
+        let alive_now = self.current_acp_alive_child_count(harness).unwrap_or(0);
+        let has_running_client = self.agy_clients.values().any(|c| c.harness() == harness);
+        let any_reclaiming = self.agy_lifecycles.iter().any(|(ltid, q)| {
+            q.is_reclaiming() && self.acp_harness_for_thread(ltid, now) == harness
+        });
 
         if outcome.ok {
             let msg = if queued.is_empty() {
                 if outcome.auto_triggered {
                     format!(
-                        "已自动回收 agy 空闲进程，Job 存活子进程 0（耗时 {} ms）",
+                        "已自动回收 {label} 空闲进程，Job 存活子进程 0（耗时 {} ms）",
                         outcome.elapsed_ms
                     )
                 } else {
                     format!(
-                        "已回收 agy 空闲进程，Job 存活子进程 0（耗时 {} ms）",
+                        "已回收 {label} 空闲进程，Job 存活子进程 0（耗时 {} ms）",
                         outcome.elapsed_ms
                     )
                 }
             } else {
                 format!(
-                    "旧 agy 进程已归零，正在经 session/load 冷续原会话并发送 {} 条暂存消息…",
+                    "旧 {label} 进程已归零，正在经 session/load 冷续原会话并发送 {} 条暂存消息…",
                     queued.len()
                 )
             };
             self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
-                harness: HarnessKind::Agy,
+                harness,
                 thread_id: Some(tid.clone()),
                 phase: ReclaimPhase::Reclaimed,
-                process_running: !self.agy_clients.is_empty() || any_reclaiming,
+                process_running: has_running_client || any_reclaiming,
                 alive_child_processes: alive_now,
                 blockers: Vec::new(),
                 message: msg,
@@ -1151,13 +1203,13 @@ impl CoreWorker {
         } else {
             let err_msg = outcome
                 .error
-                .unwrap_or_else(|| "回收 agy 进程树失败".to_string());
+                .unwrap_or_else(|| format!("回收 {label} 进程树失败"));
             self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
-                harness: HarnessKind::Agy,
+                harness,
                 thread_id: Some(tid.clone()),
                 phase: ReclaimPhase::Failed,
                 process_running: !outcome.remaining_pids.is_empty()
-                    || !self.agy_clients.is_empty()
+                    || has_running_client
                     || any_reclaiming,
                 alive_child_processes: outcome.remaining_pids.len().max(alive_now),
                 blockers: Vec::new(),
@@ -1187,7 +1239,7 @@ impl CoreWorker {
                 self.persist_and_emit_notice(
                     &pending.thread.id,
                     "agy-reclaim-err",
-                    format!("旧 agy 进程回收失败，暂存消息未发出：{err_msg}"),
+                    format!("旧 {label} 进程回收失败，暂存消息未发出：{err_msg}"),
                     now,
                 );
             }
@@ -1224,8 +1276,8 @@ impl CoreWorker {
             self.handle_pi_reclaim_idle_process(now);
             return;
         }
-        if harness == HarnessKind::Agy {
-            self.handle_agy_reclaim_idle_process(now);
+        if harness.is_acp() {
+            self.handle_acp_reclaim_idle_process(harness, now);
             return;
         }
         if harness != HarnessKind::Codex {

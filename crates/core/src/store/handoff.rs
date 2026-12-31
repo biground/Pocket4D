@@ -1210,7 +1210,7 @@ impl WorkbenchDb {
                 )?;
                 // Initialize clean context state for FreshThread (including Agy `default_agent_clean`)
                 // and inherit active thread-scoped pinned facts from source thread.
-                let obs = if p.target_harness == HarnessKind::Agy {
+                let obs = if p.target_harness.is_acp() {
                     "manual_only"
                 } else {
                     "native_event"
@@ -1375,7 +1375,7 @@ impl WorkbenchDb {
         // Stage initial `handoff_bundle` receipt (`state = 'staged'`, NEVER `accepted` inside commit tx)
         // whenever a crash-recoverable non-fact body is persisted (`R3-P1-04`).
         let (initial_receipt_id, initial_effective_digest) = if let Some(ref body) = p.pending_non_fact_body {
-            let obs = if p.target_harness == HarnessKind::Agy {
+            let obs = if p.target_harness.is_acp() {
                 "manual_only"
             } else {
                 "native_event"

@@ -1,5 +1,7 @@
 //! agy client lifecycle, catalog/config overrides, prompt dispatch, disconnect handling, event stream processing, and background/wake observation.
 
+use std::path::Path;
+
 use super::*;
 use crate::harness::agy::{
     AgyModeEntry, compact_tool_name, extract_agy_plan_from_tool_call, is_agy_plan_tool_call,
@@ -738,6 +740,27 @@ impl CoreWorker {
         status
     }
 
+    pub(super) fn acp_factory_for(&self, harness: HarnessKind) -> Option<&AgyClientFactory> {
+        match harness {
+            HarnessKind::Agy => self.agy_factory.as_ref(),
+            HarnessKind::OpenCode => self.opencode_factory.as_ref(),
+            HarnessKind::Codex | HarnessKind::Pi => None,
+        }
+    }
+
+    pub(super) fn acp_harness_for_thread(&self, local_tid: &str, now: i64) -> HarnessKind {
+        if let Some(client) = self.agy_clients.get(local_tid) {
+            return client.harness();
+        }
+        self.db
+            .get_thread_metadata(local_tid, now)
+            .ok()
+            .flatten()
+            .map(|m| m.harness)
+            .filter(|h| h.is_acp())
+            .unwrap_or(HarnessKind::Agy)
+    }
+
     pub(super) fn shutdown_all_agy(&mut self) {
         self.shared
             .shutdown_requested
@@ -752,6 +775,8 @@ impl CoreWorker {
         self.agy_quota_in_flight = false;
         self.session_credentials
             .revoke_for_harness(HarnessKind::Agy);
+        self.session_credentials
+            .revoke_for_harness(HarnessKind::OpenCode);
         let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);
         for (_, rx) in rxs {
             let _ = rx.recv_timeout(Duration::from_secs(4));
@@ -790,27 +815,57 @@ impl CoreWorker {
         }
     }
 
-    pub(super) fn emit_agy_catalog(
+    pub(super) fn emit_acp_catalog(
         &self,
+        harness: HarnessKind,
         config_options: &[AgyConfigOption],
         available_models: &[AgyAvailableModel],
         fallback_current_model: Option<&str>,
     ) -> (Option<String>, Option<ThinkingLevel>) {
         let (models, levels, current_model, current_thinking) =
-            project_agy_config_options(config_options, available_models, fallback_current_model);
+            project_acp_config_options(harness, config_options, available_models, fallback_current_model);
         if !models.is_empty() {
-            self.emit(CoreEvent::ModelsLoaded {
-                harness: HarnessKind::Agy,
-                models,
-            });
+            self.emit(CoreEvent::ModelsLoaded { harness, models });
         }
         if !levels.is_empty() {
-            self.emit(CoreEvent::ThinkingLevelsLoaded {
-                harness: HarnessKind::Agy,
-                levels,
-            });
+            self.emit(CoreEvent::ThinkingLevelsLoaded { harness, levels });
         }
         (current_model, current_thinking)
+    }
+
+    pub(super) fn try_emit_opencode_cli_models(
+        &self,
+        op: &str,
+        cwd: Option<&Path>,
+        fallback_error: &str,
+    ) {
+        let target: Option<(PathBuf, Vec<(String, String)>)> = match &self.opencode_mode {
+            CoreOpenCodeMode::Disabled => None,
+            CoreOpenCodeMode::AutoDiscover { override_path } => {
+                crate::process::discover_opencode_binary(override_path.as_deref())
+                    .map(|bin| (bin, Vec::new()))
+            }
+            CoreOpenCodeMode::CustomLaunch(cfg) => Some((cfg.program.clone(), cfg.env.clone())),
+        };
+        if let Some((bin, extra_env)) = target
+            && let Ok(models) = list_opencode_models_via_cli(
+                &bin,
+                cwd,
+                &extra_env,
+                DEFAULT_OPENCODE_MODELS_CLI_TIMEOUT,
+            )
+            && !models.is_empty()
+        {
+            self.emit(CoreEvent::ModelsLoaded {
+                harness: HarnessKind::OpenCode,
+                models,
+            });
+            return;
+        }
+        self.emit(CoreEvent::Error {
+            operation: op.to_string(),
+            message: fallback_error.to_string(),
+        });
     }
 
     pub(super) fn sync_agy_thread_config_from_options(
@@ -973,8 +1028,13 @@ impl CoreWorker {
     }
 
     fn shutdown_agy_client_for_permission_restart(&mut self, local_tid: &str) {
+        let harness = self
+            .agy_clients
+            .get(local_tid)
+            .map(AgyClient::harness)
+            .unwrap_or(HarnessKind::Agy);
         self.session_credentials
-            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+            .revoke_for_thread(local_tid, Some(harness));
         self.agy_session_ids.remove(local_tid);
         self.agy_aborted_prompt_ids.remove(local_tid);
         self.agy_background_trackers.remove(local_tid);
@@ -1015,6 +1075,13 @@ impl CoreWorker {
             ));
         }
         let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
+        let harness = saved_meta
+            .as_ref()
+            .map(|m| m.harness)
+            .filter(|h| h.is_acp())
+            .unwrap_or(HarnessKind::Agy);
+        let is_agy_native = harness.is_agy_native();
+        let harness_label = harness.label();
         let mut saved_native_session_id = saved_meta
             .as_ref()
             .and_then(|m| m.native_session_id.clone())
@@ -1023,13 +1090,23 @@ impl CoreWorker {
         let saved_mode = saved_meta
             .as_ref()
             .and_then(|m| m.permission_mode.as_deref())
-            .map(AgyModeOption::normalize_mode_id)
+            .map(|raw| {
+                if is_agy_native {
+                    AgyModeOption::normalize_mode_id(raw)
+                } else {
+                    raw.trim().to_string()
+                }
+            })
             .filter(|s| !s.is_empty());
-        let saved_is_skip_permissions = saved_mode
-            .as_deref()
-            .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id);
-        let require_skip_permissions =
-            skip_permissions_override.unwrap_or(saved_is_skip_permissions);
+        let saved_is_skip_permissions = is_agy_native
+            && saved_mode
+                .as_deref()
+                .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id);
+        let require_skip_permissions = if is_agy_native {
+            skip_permissions_override.unwrap_or(saved_is_skip_permissions)
+        } else {
+            false
+        };
         let saved_model_id = saved_meta
             .as_ref()
             .and_then(|m| m.model_id.as_deref())
@@ -1057,7 +1134,7 @@ impl CoreWorker {
                 .live_agy_session_family(local_tid, saved_model_id.as_deref())
                 .unwrap_or(AgyModelFamily::Other);
             let crosses_model_family =
-                target_model_id.is_some() && live_family != target_family;
+                is_agy_native && target_model_id.is_some() && live_family != target_family;
             if launched_with_skip == require_skip_permissions && !crosses_model_family {
                 self.touch_agy_activity(local_tid);
                 return Ok(AgyEnsureOutcome {
@@ -1083,8 +1160,8 @@ impl CoreWorker {
                     reset_for_model_family: false,
                 });
             }
-            if self.agy_factory.is_none() {
-                return Err(HarnessError::new("agy ACP 适配器未启用"));
+            if self.acp_factory_for(harness).is_none() {
+                return Err(HarnessError::new(format!("{harness_label} ACP 适配器未启用")));
             }
             if crosses_model_family {
                 if let Some(ref next_mid) = target_model_id {
@@ -1124,14 +1201,15 @@ impl CoreWorker {
                     now,
                 );
             }
-        } else if saved_native_session_id.is_some()
+        } else if is_agy_native
+            && saved_native_session_id.is_some()
             && agy_model_switch_crosses_family(
                 saved_model_id.as_deref(),
                 explicit_target_model.as_deref(),
             )
         {
-            if self.agy_factory.is_none() {
-                return Err(HarnessError::new("agy ACP 适配器未启用"));
+            if self.acp_factory_for(harness).is_none() {
+                return Err(HarnessError::new(format!("{harness_label} ACP 适配器未启用")));
             }
             let prev_family = agy_model_family_for_model(saved_model_id.as_deref());
             self.reset_agy_native_session_for_model_family_switch(
@@ -1146,8 +1224,8 @@ impl CoreWorker {
             saved_native_session_id = None;
             reset_for_model_family = true;
         }
-        let Some(ref factory) = self.agy_factory else {
-            return Err(HarnessError::new("agy ACP 适配器未启用"));
+        let Some(factory) = self.acp_factory_for(harness).cloned() else {
+            return Err(HarnessError::new(format!("{harness_label} ACP 适配器未启用")));
         };
 
         let cwd_str = self
@@ -1163,7 +1241,7 @@ impl CoreWorker {
                     .unwrap_or_else(|_| ".".to_string())
             });
 
-        let session_env = self.build_session_control_env(local_tid, HarnessKind::Agy);
+        let session_env = self.build_session_control_env(local_tid, harness);
         let req = AgySessionLaunchRequest {
             local_thread_id: local_tid.to_string(),
             cwd: Some(PathBuf::from(&cwd_str)),
@@ -1174,7 +1252,7 @@ impl CoreWorker {
             Ok(client) => client,
             Err(err) => {
                 self.session_credentials
-                    .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                    .revoke_for_thread(local_tid, Some(harness));
                 return Err(err);
             }
         };
@@ -1183,19 +1261,22 @@ impl CoreWorker {
             Err(err) => {
                 let _ = client.shutdown(Duration::from_secs(2));
                 self.session_credentials
-                    .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                    .revoke_for_thread(local_tid, Some(harness));
                 return Err(err);
             }
         };
         self.agy_prompt_image_support
             .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
-        let additional_dirs =
-            resolve_agy_additional_dirs_for_model(target_model_id.as_deref());
+        let additional_dirs = if is_agy_native {
+            resolve_agy_additional_dirs_for_model(target_model_id.as_deref())
+        } else {
+            Vec::new()
+        };
         let is_cold_resume = saved_native_session_id.is_some();
         // WO-160 P0: NEVER send `_meta.antigravity.systemPrompt.append` on Agy session/load or
         // session/new (triggers 4x custom agent quota billing).
-        // WO-175: Isolate Gemini-family rules strictly via native `additionalDirectories`.
+        // WO-175: Isolate Gemini-family rules strictly via native `additionalDirectories` (agy only).
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
             match client.session_load(saved_sid, &cwd_str, &additional_dirs) {
                 Ok(res) => {
@@ -1203,9 +1284,9 @@ impl CoreWorker {
                         let got = res.session_id.clone();
                         let _ = client.shutdown(Duration::from_secs(2));
                         self.session_credentials
-                            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                            .revoke_for_thread(local_tid, Some(harness));
                         return Err(HarnessError::new(format!(
-                            "agy session/load 冷续返回的 sessionId 不匹配（期望 '{saved_sid}'，实际 '{got}'）"
+                            "{harness_label} session/load 冷续返回的 sessionId 不匹配（期望 '{saved_sid}'，实际 '{got}'）"
                         )));
                     }
                     res
@@ -1213,7 +1294,7 @@ impl CoreWorker {
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
                     self.session_credentials
-                        .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                        .revoke_for_thread(local_tid, Some(harness));
                     return Err(err);
                 }
             }
@@ -1223,7 +1304,7 @@ impl CoreWorker {
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
                     self.session_credentials
-                        .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                        .revoke_for_thread(local_tid, Some(harness));
                     return Err(err);
                 }
             }
@@ -1301,15 +1382,18 @@ impl CoreWorker {
             native_session_id: Some(sid.clone()),
         });
 
-        let (current_model, current_thinking) = self.emit_agy_catalog(
+        let (current_model, current_thinking) = self.emit_acp_catalog(
+            harness,
             &open_res.config_options,
             &open_res.available_models,
             open_res.current_model_id.as_deref(),
         );
-        let effective_opened_model = target_model_id
-            .as_deref()
-            .or(current_model.as_deref());
-        client.set_opened_model_family(agy_model_family_for_model(effective_opened_model));
+        if is_agy_native {
+            let effective_opened_model = target_model_id
+                .as_deref()
+                .or(current_model.as_deref());
+            client.set_opened_model_family(agy_model_family_for_model(effective_opened_model));
+        }
         if saved_meta
             .as_ref()
             .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
@@ -1322,7 +1406,8 @@ impl CoreWorker {
             );
         }
 
-        if let Some(ref modes) = open_res.modes
+        if is_agy_native
+            && let Some(ref modes) = open_res.modes
             && !modes.available_modes.is_empty()
         {
             self.emit(CoreEvent::AgyModesLoaded {
@@ -1340,14 +1425,24 @@ impl CoreWorker {
             .modes
             .as_ref()
             .and_then(|m| m.current_mode_id.as_deref())
-            .map(AgyModeOption::normalize_mode_id)
+            .map(|raw| {
+                if is_agy_native {
+                    AgyModeOption::normalize_mode_id(raw)
+                } else {
+                    raw.trim().to_string()
+                }
+            })
             .filter(|s| !s.is_empty());
         if let Some(ref mode) = reported_mode {
             client.set_acp_reported_mode(Some(mode));
         }
+        let default_mode_id = client
+            .profile()
+            .default_interaction_mode
+            .unwrap_or(crate::model::AGY_MODE_DEFAULT);
         let reported_is_default_or_none = reported_mode
             .as_deref()
-            .is_none_or(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT));
+            .is_none_or(|m| m.eq_ignore_ascii_case(default_mode_id));
 
         if let Some(explicit_skip) = skip_permissions_override {
             // Caller (`SetAgySessionMode`) is explicitly transitioning the session mode right
@@ -1543,16 +1638,19 @@ impl CoreWorker {
         );
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
 
-        self.init_agy_background(local_tid, &sid, is_cold_resume);
+        if is_agy_native {
+            self.init_agy_background(local_tid, &sid, is_cold_resume);
+        }
 
         if let Some(latency_ms) = resume_latency_ms {
             self.last_agy_resume_latency_ms = Some(latency_ms);
             self.last_agy_resumed_session_id = Some(sid.clone());
-            self.emit_agy_reclaim_report(
+            self.emit_acp_reclaim_report(
+                harness,
                 Some(local_tid),
                 ReclaimPhase::Idle,
                 Vec::new(),
-                format!("已通过 session/load 冷续 agy 原会话 {sid}（耗时 {latency_ms} ms）"),
+                format!("已通过 session/load 冷续 {harness_label} 原会话 {sid}（耗时 {latency_ms} ms）"),
                 false,
             );
         }
@@ -1665,6 +1763,7 @@ impl CoreWorker {
                         let updated =
                             client.session_set_config_option(sid, &cfg_id, &target_val)?;
                         if !updated.is_empty() {
+                            let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
                             let avail = self
                                 .agy_available_models
                                 .get(local_tid)
@@ -1672,7 +1771,7 @@ impl CoreWorker {
                                 .unwrap_or_default();
                             self.agy_config_options
                                 .insert(local_tid.to_string(), updated.clone());
-                            let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
+                            let _ = self.emit_acp_catalog(harness, &updated, &avail, Some(&target_val));
                         }
                     }
                 }
@@ -1712,6 +1811,7 @@ impl CoreWorker {
                     };
                     let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
                     if !updated.is_empty() {
+                        let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
                         let avail = self
                             .agy_available_models
                             .get(local_tid)
@@ -1719,7 +1819,7 @@ impl CoreWorker {
                             .unwrap_or_default();
                         self.agy_config_options
                             .insert(local_tid.to_string(), updated.clone());
-                        let _ = self.emit_agy_catalog(&updated, &avail, None);
+                        let _ = self.emit_acp_catalog(harness, &updated, &avail, None);
                     }
                 }
             }
@@ -1746,26 +1846,30 @@ impl CoreWorker {
     ) {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
-        if self.agy_factory.is_none() {
+        if self.acp_factory_for(thread.harness).is_none() {
             return;
         }
+        let is_agy_native = thread.harness.is_agy_native();
+        let harness_label = thread.harness.label();
         let now = unix_epoch_ms();
         if content.trim().is_empty() && images.is_empty() {
             self.emit(CoreEvent::Error {
                 operation: "AgySubmitPrompt".into(),
-                message: "agy prompt 不能为空（既无正文也无图片附件）".to_string(),
+                message: format!("{harness_label} prompt 不能为空（既无正文也无图片附件）"),
             });
             return;
         }
         self.touch_agy_activity(&thread.id);
-        if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
-            observer.cancel_expected_wake();
-        }
-        self.advance_agy_wake_baseline(&thread.id);
-        if !self.active_agy_turns.contains_key(&thread.id)
-            && let Some(tracker) = self.agy_background_trackers.get_mut(&thread.id)
-        {
-            tracker.clear_pending_idle_confirm();
+        if is_agy_native {
+            if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
+                observer.cancel_expected_wake();
+            }
+            self.advance_agy_wake_baseline(&thread.id);
+            if !self.active_agy_turns.contains_key(&thread.id)
+                && let Some(tracker) = self.agy_background_trackers.get_mut(&thread.id)
+            {
+                tracker.clear_pending_idle_confirm();
+            }
         }
 
         if self.active_agy_turns.contains_key(&thread.id) {
@@ -1934,29 +2038,33 @@ impl CoreWorker {
                     .bind_thread_frozen_prefix(&thread.id, None, Some(&sid), None, now);
             }
 
-            // WO-160: Probe read-only Agy compaction step watermark before ordinary turns;
+            // WO-160: Probe read-only Agy compaction step watermark before ordinary turns (agy only);
             // if unreadable when native_home is configured, mark `OpaqueConservative` honestly.
-            let pre_step_for_compact = match crate::harness::agy_usage::probe_agy_max_compaction_step(
-                self.agy_native_home.as_deref(),
-                &sid,
-            ) {
-                Ok(Some(step)) => {
-                    let _ = self.db.record_agy_db_compaction_step(&thread.id, step, now);
-                    Some(step)
-                }
-                Ok(None) => None,
-                Err(_) => {
-                    if self.agy_native_home.is_some() {
-                        let _ = self.db.set_thread_observability_mode(
-                            &thread.id,
-                            crate::store::ContextObservabilityMode::OpaqueConservative,
-                            now,
-                        );
+            let pre_step_for_compact = if is_agy_native {
+                match crate::harness::agy_usage::probe_agy_max_compaction_step(
+                    self.agy_native_home.as_deref(),
+                    &sid,
+                ) {
+                    Ok(Some(step)) => {
+                        let _ = self.db.record_agy_db_compaction_step(&thread.id, step, now);
+                        Some(step)
                     }
-                    None
+                    Ok(None) => None,
+                    Err(_) => {
+                        if self.agy_native_home.is_some() {
+                            let _ = self.db.set_thread_observability_mode(
+                                &thread.id,
+                                crate::store::ContextObservabilityMode::OpaqueConservative,
+                                now,
+                            );
+                        }
+                        None
+                    }
                 }
+            } else {
+                None
             };
-            if Self::is_compact_slash_prompt(content) {
+            if is_agy_native && Self::is_compact_slash_prompt(content) {
                 self.context_runtime
                     .pending_agy_manual_compact_windows
                     .insert(thread.id.clone(), (pre_step_for_compact, now));
@@ -2104,7 +2212,7 @@ impl CoreWorker {
                     context_used_tokens: thread.turn_metrics.context_used_tokens,
                     context_window_tokens: thread.turn_metrics.context_window_tokens,
                 };
-                let initial_summary = "agy 正在思考与执行…".to_string();
+                let initial_summary = format!("{harness_label} 正在思考与执行…");
                 self.active_agy_turns.insert(
                     thread.id.clone(),
                     ActiveAgyTurn {
@@ -2436,8 +2544,11 @@ impl CoreWorker {
                 .pending_unknown_receipts
                 .insert(local_tid.clone(), rec.clone());
         }
+        let disconnected_harness = self.acp_harness_for_thread(&local_tid, now);
+        let is_agy_native = disconnected_harness.is_agy_native();
+        let harness_label = disconnected_harness.label();
         self.session_credentials
-            .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
+            .revoke_for_thread(&local_tid, Some(disconnected_harness));
         if let Some(mut client) = self.agy_clients.remove(&local_tid) {
             client.clear_pending_server_requests();
             let _ = client.shutdown(Duration::from_secs(2));
@@ -2515,10 +2626,12 @@ impl CoreWorker {
         self.persist_and_emit_notice(
             &local_tid,
             "agy-disconnected",
-            format!("agy ACP 进程已退出：{reason}{suffix}{settled_note}"),
+            format!("{harness_label} ACP 进程已退出：{reason}{suffix}{settled_note}"),
             now,
         );
-        self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
+        if is_agy_native {
+            self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
+        }
         if !settled_deferred_completion {
             if had_unconfirmed_agy_receipt {
                 // WO-160 (P1-02): Disconnect before ACP acceptance evidence -> mark delegation
@@ -2591,11 +2704,12 @@ impl CoreWorker {
             }
         }
         self.sample_and_emit_memory();
-        self.emit_agy_reclaim_report(
+        self.emit_acp_reclaim_report(
+            disconnected_harness,
             Some(&local_tid),
             ReclaimPhase::Idle,
             Vec::new(),
-            "agy ACP 进程已退出".to_string(),
+            format!("{harness_label} ACP 进程已退出"),
             false,
         );
     }
@@ -3035,6 +3149,8 @@ impl CoreWorker {
 
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
         let now = unix_epoch_ms();
+        let harness = self.acp_harness_for_thread(&local_tid, now);
+        let is_agy_native = harness.is_agy_native();
         let starts_tool = matches!(
             &event,
             AgyEvent::SessionUpdate {
@@ -3050,10 +3166,9 @@ impl CoreWorker {
                         return;
                     }
                     self.touch_agy_activity(&local_tid);
-                    // Idle ACP output after foreground turn ended -> arm wake observer to sync
-                    // committed autonomous wake turn from native storage without duplicating chunks.
+                    // Idle ACP output after foreground turn ended -> arm wake observer (agy only)
                     if !self.active_agy_turns.contains_key(&local_tid) {
-                        if !text.trim().is_empty() {
+                        if is_agy_native && !text.trim().is_empty() {
                             self.agy_wake_observers
                                 .entry(local_tid.clone())
                                 .or_default()
@@ -3162,7 +3277,7 @@ impl CoreWorker {
                     }
                     self.touch_agy_activity(&local_tid);
                     if !self.active_agy_turns.contains_key(&local_tid) {
-                        if !text.trim().is_empty() {
+                        if is_agy_native && !text.trim().is_empty() {
                             self.agy_wake_observers
                                 .entry(local_tid.clone())
                                 .or_default()
@@ -3362,13 +3477,14 @@ impl CoreWorker {
                     let native_sid = self.agy_session_ids.get(&local_tid).cloned();
                     let tool_succeeded = merged_update.tool_status().is_succeeded();
                     let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
-                    let empty_list = tool_succeeded
+                    let empty_list = is_agy_native
+                        && tool_succeeded
                         && crate::harness::agy_background::is_manage_task_list_empty(
                             merged_update.display_name(),
                             merged_update.args.as_ref(),
                             output_text,
                         );
-                    let detected = if tool_succeeded {
+                    let detected = if is_agy_native && tool_succeeded {
                         detect_agy_background_task(
                             merged_update.display_name(),
                             merged_update.kind.as_deref(),
@@ -3387,7 +3503,10 @@ impl CoreWorker {
                                     .can_track_task(&task.task_id, task.timer_duration.is_some())
                             })
                     });
-                    if !finishing_tool && !replay && !self.active_agy_turns.contains_key(&local_tid)
+                    if is_agy_native
+                        && !finishing_tool
+                        && !replay
+                        && !self.active_agy_turns.contains_key(&local_tid)
                     {
                         // Poll once for the idle transition without adding a new 90s
                         // wait for an empty list. Preserve any previous wake deadline.
@@ -3445,7 +3564,8 @@ impl CoreWorker {
                             );
                             self.emit_agy_background_status(&local_tid, None);
                         }
-                    } else if tool_succeeded
+                    } else if is_agy_native
+                        && tool_succeeded
                         && let Some(killed_task_id) = extract_killed_background_task_id(
                             merged_update.display_name(),
                             merged_update.args.as_ref(),
@@ -3488,7 +3608,8 @@ impl CoreWorker {
                             self.reconcile_agy_task_cards(&local_tid, cleared, true, now);
                             self.emit_agy_background_status(&local_tid, None);
                         }
-                    } else if !tool_failed
+                    } else if is_agy_native
+                        && !tool_failed
                         && let Some(sub) = detect_agy_subagent_spawn(
                             merged_update.display_name(),
                             merged_update.title.as_deref(),
@@ -3523,7 +3644,8 @@ impl CoreWorker {
                             );
                             self.emit_agy_background_status(&local_tid, None);
                         }
-                    } else if tool_succeeded
+                    } else if is_agy_native
+                        && tool_succeeded
                         && let Some(killed_subs) = extract_killed_subagents(
                             merged_update.display_name(),
                             merged_update.args.as_ref(),
@@ -3709,7 +3831,9 @@ impl CoreWorker {
                         thread_id: local_tid.clone(),
                         turn_metrics: metrics,
                     });
-                    self.schedule_agy_usage_collect(&local_tid, obs, now);
+                    if is_agy_native {
+                        self.schedule_agy_usage_collect(&local_tid, obs, now);
+                    }
                 }
                 AgySessionUpdate::ConfigUpdate { config_options } => {
                     if !config_options.is_empty() {
@@ -3729,7 +3853,7 @@ impl CoreWorker {
                         self.agy_config_options
                             .insert(local_tid.clone(), config_options.clone());
                         let (current_model, current_thinking) =
-                            self.emit_agy_catalog(&config_options, &avail, None);
+                            self.emit_acp_catalog(harness, &config_options, &avail, None);
                         self.sync_agy_thread_config_from_options(
                             &local_tid,
                             current_model,
@@ -4296,7 +4420,7 @@ impl CoreWorker {
                         }
                         if let Some((mid, d_cost, d_tokens)) = steered_delta {
                             self.record_turn_cost_into_quota_backcalc(
-                                HarnessKind::Agy,
+                                harness,
                                 mid.as_deref(),
                                 d_cost,
                                 d_tokens,
@@ -4421,7 +4545,7 @@ impl CoreWorker {
                         .saturating_sub(prev_tokens);
                     if delta_cost > 0 || delta_tokens > 0 {
                         self.record_turn_cost_into_quota_backcalc(
-                            HarnessKind::Agy,
+                            harness,
                             active_model_id.as_deref(),
                             delta_cost,
                             delta_tokens,
@@ -4438,26 +4562,29 @@ impl CoreWorker {
                     .filter(|&v| v > 0);
                 let host_speed_already_recorded =
                     committed_usage.session_timed_output_ms.unwrap_or(0) > prev_timed_ms;
-                let obs = AgyTurnObservation {
-                    active_model_id,
-                    acp_context_used: metrics.context_used_tokens,
-                    acp_context_window: metrics.context_window_tokens,
-                    prompt_usage: None,
-                    host_ttft_ms,
-                    host_stream_duration_ms: (!host_speed_already_recorded)
-                        .then_some(host_stream_duration_ms)
-                        .flatten(),
-                    turn_duration_ms,
-                    previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
-                    is_turn_completion: false,
-                };
-                self.schedule_agy_usage_collect(&local_tid, obs, now);
-                self.trigger_agy_quota_refresh(false);
+                if is_agy_native {
+                    let obs = AgyTurnObservation {
+                        active_model_id,
+                        acp_context_used: metrics.context_used_tokens,
+                        acp_context_window: metrics.context_window_tokens,
+                        prompt_usage: None,
+                        host_ttft_ms,
+                        host_stream_duration_ms: (!host_speed_already_recorded)
+                            .then_some(host_stream_duration_ms)
+                            .flatten(),
+                        turn_duration_ms,
+                        previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
+                        is_turn_completion: false,
+                    };
+                    self.schedule_agy_usage_collect(&local_tid, obs, now);
+                    self.trigger_agy_quota_refresh(false);
+                }
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
                 let normal_end = finished_turn.is_some() && stop_reason == "end_turn" && !had_error;
-                if stop_reason == "end_turn"
+                if is_agy_native
+                    && stop_reason == "end_turn"
                     && !had_error
                     && prompt_was_compact
                 {
@@ -4515,15 +4642,19 @@ impl CoreWorker {
                         now,
                     );
                 }
-                let native_status = self
-                    .agy_session_ids
-                    .get(&local_tid)
-                    .map(|sid| self.agy_native_reader.read_conversation_status(sid))
-                    .unwrap_or(AgyNativeStatus::Unknown);
-                let cleared_bg_pending_idle = self
-                    .agy_background_trackers
-                    .get_mut(&local_tid)
-                    .is_some_and(AgyBackgroundTracker::take_pending_idle_confirm);
+                let native_status = if is_agy_native {
+                    self.agy_session_ids
+                        .get(&local_tid)
+                        .map(|sid| self.agy_native_reader.read_conversation_status(sid))
+                        .unwrap_or(AgyNativeStatus::Unknown)
+                } else {
+                    AgyNativeStatus::Idle
+                };
+                let cleared_bg_pending_idle = is_agy_native
+                    && self
+                        .agy_background_trackers
+                        .get_mut(&local_tid)
+                        .is_some_and(AgyBackgroundTracker::take_pending_idle_confirm);
                 if cleared_bg_pending_idle
                     && !is_cancelled
                     && !had_error
@@ -4538,15 +4669,20 @@ impl CoreWorker {
                         .or_default()
                         .observe_activity(Duration::ZERO, completed_instant);
                 }
-                let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
-                let has_active_bg_work = self
-                    .agy_background_trackers
-                    .get(&local_tid)
-                    .is_some_and(AgyBackgroundTracker::has_active_work)
-                    || self
-                        .agy_wake_observers
+                let (bg_summary, has_active_bg_work) = if is_agy_native {
+                    let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
+                    let active = self
+                        .agy_background_trackers
                         .get(&local_tid)
-                        .is_some_and(AgyWakeObserver::is_observing);
+                        .is_some_and(AgyBackgroundTracker::has_active_work)
+                        || self
+                            .agy_wake_observers
+                            .get(&local_tid)
+                            .is_some_and(AgyWakeObserver::is_observing);
+                    (bg_status.summary, active)
+                } else {
+                    (String::new(), false)
+                };
 
                 if is_cancelled || had_error {
                     if let Some(observer) = self.agy_wake_observers.get_mut(&local_tid) {
@@ -4555,7 +4691,7 @@ impl CoreWorker {
                     self.agy_inflight_tools_by_wire_id.remove(&local_tid);
                     self.settle_running_tools_for_thread(&local_tid, now);
                 } else if !has_active_bg_work && native_status == AgyNativeStatus::Idle {
-                    if self.has_queued_agy_events(&local_tid) {
+                    if is_agy_native && self.has_queued_agy_events(&local_tid) {
                         // A late tool update may already follow PromptCompleted.
                         // Retry the Idle fallback once the driver drains the FIFO.
                         self.agy_wake_observers
@@ -4579,7 +4715,7 @@ impl CoreWorker {
                     ThreadRunState::Idle
                 } else if has_active_bg_work {
                     ThreadRunState::Running {
-                        action_summary: bg_status.summary,
+                        action_summary: bg_summary,
                     }
                 } else {
                     ThreadRunState::Completed
@@ -4743,7 +4879,15 @@ impl CoreWorker {
         if self.agy_clients.is_empty() {
             return;
         }
-        let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
+        let mut active_tids: Vec<String> = self
+            .agy_clients
+            .iter()
+            .filter(|(_, client)| client.profile().supports_agy_background_observer)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        if active_tids.is_empty() {
+            return;
+        }
         active_tids.sort();
         self.poll_agy_observers(active_tids, false, now);
     }
@@ -5194,8 +5338,13 @@ impl CoreWorker {
     /// Gracefully closes a single idle `agy` thread's subprocess and clears all in-memory
     /// per-thread `agy` runtime caches without altering SQLite persistence (`WO-029`).
     pub(super) fn shutdown_agy_session_for_thread(&mut self, local_tid: &str) {
+        let harness = self
+            .agy_clients
+            .get(local_tid)
+            .map(AgyClient::harness)
+            .unwrap_or(HarnessKind::Agy);
         self.session_credentials
-            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+            .revoke_for_thread(local_tid, Some(harness));
         if let Some(rx) = self.agy_reclaim_done_rxs.remove(local_tid) {
             let _ = rx.recv_timeout(Duration::from_secs(4));
         }

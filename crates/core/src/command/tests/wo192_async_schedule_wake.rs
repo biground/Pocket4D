@@ -799,6 +799,8 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         pi_factory: None,
         agy_factory: None,
         agy_native_home: None,
+        opencode_factory: None,
+        opencode_mode: CoreOpenCodeMode::Disabled,
         codex_mode: CoreCodexMode::Disabled,
         pi_mode: CorePiMode::Disabled,
         agy_quota_mode: CoreAgyMode::Disabled,

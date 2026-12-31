@@ -626,7 +626,7 @@ impl CoreWorker {
                 requires_truncation,
                 cwd.as_deref(),
             ),
-            HarnessKind::Agy => self.try_native_fork_agy(
+            HarnessKind::Agy | HarnessKind::OpenCode => self.try_native_fork_agy(
                 &source,
                 resolved_seq,
                 &source_items,
@@ -1283,9 +1283,9 @@ impl CoreWorker {
                 reason: "源 agy 会话尚未建立原生 sessionId，已降级为摘录新建".to_string(),
             };
         };
-        let Some(ref factory) = self.agy_factory else {
+        let Some(factory) = self.acp_factory_for(source.harness).cloned() else {
             return NativeForkAttempt::Fallback {
-                reason: "agy ACP 适配器未启用，已降级为摘录新建".to_string(),
+                reason: format!("{} ACP 适配器未启用，已降级为摘录新建", source.harness.label()),
             };
         };
 
@@ -1371,7 +1371,11 @@ impl CoreWorker {
             .model_id
             .clone()
             .or_else(|| self.live_agy_current_model(&source.id));
-        let additional_dirs = resolve_agy_additional_dirs_for_model(target_model.as_deref());
+        let additional_dirs = if source.harness.is_agy_native() {
+            resolve_agy_additional_dirs_for_model(target_model.as_deref())
+        } else {
+            Vec::new()
+        };
         let fork_res = client.session_fork(
             &source_native_sid,
             &cwd_str,

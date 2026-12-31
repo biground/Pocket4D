@@ -482,6 +482,7 @@ impl CoreWorker {
             HarnessKind::Codex => self.codex_factory.is_some(),
             HarnessKind::Pi => self.pi_factory.is_some(),
             HarnessKind::Agy => self.agy_factory.is_some(),
+            HarnessKind::OpenCode => self.opencode_factory.is_some(),
         }
     }
 
@@ -1164,7 +1165,7 @@ impl CoreWorker {
                         HarnessKind::Agy => {
                             Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string())
                         }
-                        HarnessKind::Pi => None,
+                        HarnessKind::Pi | HarnessKind::OpenCode => None,
                     }
                 })
             }
@@ -1191,11 +1192,11 @@ impl CoreWorker {
                             Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string())
                         }
                         HarnessKind::Agy => Some(mode.to_string()),
-                        HarnessKind::Pi => None,
+                        HarnessKind::Pi | HarnessKind::OpenCode => None,
                     }
                 })
             }
-            Some(HarnessKind::Pi) | None => None,
+            Some(HarnessKind::Pi | HarnessKind::OpenCode) | None => None,
         };
 
         let origin = SubmitOrigin::Delegation {

@@ -8,9 +8,10 @@ pub mod memory;
 
 pub use discovery::{
     AgyBinarySource, CodexBinarySource, DiscoveredAgyBinary, DiscoveredCodexBinary,
-    DiscoveredPiBinary, PiBinarySource, discover_agy_binary, discover_agy_binary_detailed,
-    discover_codex_binary, discover_codex_binary_detailed, discover_pi_binary,
-    discover_pi_binary_detailed,
+    DiscoveredOpenCodeBinary, DiscoveredPiBinary, OpenCodeBinarySource, PiBinarySource,
+    discover_agy_binary, discover_agy_binary_detailed, discover_codex_binary,
+    discover_codex_binary_detailed, discover_opencode_binary, discover_opencode_binary_detailed,
+    discover_pi_binary, discover_pi_binary_detailed,
 };
 pub use job::{JobError, ManagedProcessTree, ProcessJob};
 pub use lifecycle::{

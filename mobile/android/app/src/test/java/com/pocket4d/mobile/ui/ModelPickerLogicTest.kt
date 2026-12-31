@@ -91,6 +91,41 @@ class ModelPickerLogicTest {
     }
 
     @Test
+    fun `opencode harness normalizes cleanly and integrates with remote capabilities`() {
+        assertEquals("opencode", normalizeHarnessKey("OpenCode"))
+        assertEquals("opencode", normalizeHarnessKey("opencode"))
+        assertEquals("opencode", normalizeHarnessKey("opencode2"))
+        assertEquals("OpenCode", harnessDisplayName("OpenCode"))
+
+        val caps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Codex", "Agy", "Pi", "OpenCode"),
+            modelsByHarness = mapOf(
+                "Codex" to listOf("gpt-5.3-codex"),
+                "OpenCode" to listOf("magpie/group/deepseek-flash", "openai/gpt-5.4"),
+            ),
+        )
+        val catalog = ModelCatalogEngine.buildCatalog(caps)
+        assertEquals(listOf("agy", "codex", "pi", "opencode"), catalog.map { it.id })
+        val ocEntry = catalog.first { it.id == "opencode" }
+        assertEquals("OpenCode", ocEntry.label)
+        assertEquals(
+            listOf("magpie/group/deepseek-flash", "openai/gpt-5.4"),
+            ocEntry.models.map { it.id },
+        )
+
+        val init = ModelCatalogEngine.initialState(
+            capabilities = caps,
+            currentHarness = "OpenCode",
+            currentModelId = "magpie/group/deepseek-flash",
+            currentThinkingLevel = "medium",
+        )
+        assertEquals("opencode", init.selectedHarnessId)
+        assertEquals("magpie/group/deepseek-flash", init.selectedModelId)
+    }
+
+    @Test
     fun `markdown quick symbols insert and wrap selection accurately`() {
         val boldEmpty = applyMarkdownQuickSymbol("", 0, 0, WriterQuickSymbol.Bold)
         assertEquals("**加粗**", boldEmpty.text)

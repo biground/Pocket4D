@@ -190,6 +190,9 @@ pub enum CoreAgyMode {
     CustomLaunch(AgyLaunchConfig),
 }
 
+/// Controls how [`CoreRuntime`] lazily spawns per-session `opencode acp` processes (`WO-204`).
+pub type CoreOpenCodeMode = CoreAgyMode;
+
 /// Configuration for [`CoreRuntime`] bounded channel capacities and lazy Harness launch modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreRuntimeConfig {
@@ -200,6 +203,7 @@ pub struct CoreRuntimeConfig {
     pub codex_mode: CoreCodexMode,
     pub pi_mode: CorePiMode,
     pub agy_mode: CoreAgyMode,
+    pub opencode_mode: CoreOpenCodeMode,
     /// Optional automatic idle-reclaim threshold for per-session Pi processes (`M2-04`).
     /// Defaults to 5 minutes (`DEFAULT_PI_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration (e.g. 100–200ms) in deterministic tests.
@@ -268,6 +272,7 @@ impl Default for CoreRuntimeConfig {
             codex_mode: CoreCodexMode::Disabled,
             pi_mode: CorePiMode::Disabled,
             agy_mode: CoreAgyMode::Disabled,
+            opencode_mode: CoreOpenCodeMode::Disabled,
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
             agy_idle_reclaim_timeout: Some(DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT),
             child_stall_check_timeout: Some(DEFAULT_CHILD_STALL_CHECK_TIMEOUT),
@@ -322,6 +327,16 @@ impl CoreRuntimeConfig {
 
     pub fn with_agy_launch(mut self, launch: AgyLaunchConfig) -> Self {
         self.agy_mode = CoreAgyMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_opencode_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.opencode_mode = CoreOpenCodeMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_opencode_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.opencode_mode = CoreOpenCodeMode::CustomLaunch(launch);
         self
     }
 

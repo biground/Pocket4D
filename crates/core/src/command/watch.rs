@@ -524,7 +524,7 @@ impl CoreWorker {
                 .pi_lifecycles
                 .get(thread_id)
                 .is_some_and(ProcessLifecycleQueue::is_reclaiming),
-            HarnessKind::Agy => self
+            HarnessKind::Agy | HarnessKind::OpenCode => self
                 .agy_lifecycles
                 .get(thread_id)
                 .is_some_and(ProcessLifecycleQueue::is_reclaiming),
@@ -1395,6 +1395,7 @@ impl CoreWorker {
                     Some(AgyNativeStatus::Idle | AgyNativeStatus::Running)
                 )
             }
+            HarnessKind::OpenCode => self.agy_clients.get(id).is_some_and(AgyClient::is_alive),
         }
     }
 
@@ -1462,10 +1463,13 @@ impl CoreWorker {
                 }
                 self.active_pi_turns.remove(id);
             }
-            HarnessKind::Agy => {
+            HarnessKind::Agy | HarnessKind::OpenCode => {
                 self.flush_agy_thought_block(id, now);
                 self.flush_agy_text_block(id, now);
-                let mut client = self.agy_clients.remove(id).ok_or("agy 未连接")?;
+                let mut client = self
+                    .agy_clients
+                    .remove(id)
+                    .ok_or_else(|| format!("{} 未连接", meta.harness.label()))?;
                 if let Err(err) = client.shutdown(timeout) {
                     self.handle_agy_disconnect(id.clone(), err.to_string(), Vec::new(), now);
                     return Err(err.to_string());
@@ -1767,6 +1771,7 @@ fn run_watchdog_judge_inner(
     use std::process::{Command, Stdio};
 
     let mut command = match config.harness {
+        HarnessKind::OpenCode => return None,
         HarnessKind::Agy => {
             let args = build_watchdog_judge_agy_args(config.model_id.as_deref(), &prompt)?;
             let mut cmd = Command::new(discover_agy_binary(None)?);
@@ -1802,7 +1807,7 @@ fn run_watchdog_judge_inner(
                     ]);
                     c
                 }
-                HarnessKind::Agy => unreachable!(),
+                HarnessKind::Agy | HarnessKind::OpenCode => unreachable!(),
             };
             if let Some(model) = config
                 .model_id

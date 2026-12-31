@@ -31,6 +31,9 @@ use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::harness::acp_profile::{
+    AGY_ACP_PROFILE, AcpHarnessProfile, normalize_opencode_tool_raw_output,
+};
 use crate::harness::{
     HarnessError, JSONRPC_METHOD_NOT_FOUND, ServerRequestResponse, agy_thought_level_str,
     apply_sanitized_harness_env, thinking_level_from_agy,
@@ -42,7 +45,9 @@ use crate::model::{
     QuestionPromptItem, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
     normalize_agy_slash_commands,
 };
-use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_agy_binary};
+use crate::process::{
+    JobError, ManagedProcessTree, ProcessJob, discover_agy_binary, discover_opencode_binary,
+};
 use crate::theme::ToolCategory;
 
 /// ACP protocol version negotiated during `initialize`.
@@ -220,9 +225,11 @@ fn next_agy_server_request_key() -> String {
     format!("agy-sreq-{ms:x}-{seq}")
 }
 
-/// Launch specification for an `agy acp --stdio` subprocess (real `agy.EXE` or test fixture).
+/// Launch specification for an ACP JSON-RPC 2.0 stdio subprocess (`agy acp --stdio`,
+/// `opencode acp`, or a test fixture).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyLaunchConfig {
+    pub harness: HarnessKind,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -230,29 +237,63 @@ pub struct AgyLaunchConfig {
 }
 
 impl AgyLaunchConfig {
+    /// Builds an Orca-aligned ACP launch configuration for `kind` using its static
+    /// [`AcpHarnessProfile`] (`acp_args` and `extra_env`).
+    pub fn for_harness(kind: HarnessKind, binary_path: PathBuf) -> Self {
+        let profile = AcpHarnessProfile::for_harness(kind).unwrap_or(&AGY_ACP_PROFILE);
+        Self {
+            harness: profile.kind,
+            program: binary_path,
+            args: profile.acp_args.iter().map(|s| (*s).to_string()).collect(),
+            cwd: None,
+            env: profile
+                .extra_env
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
     /// Builds the standard `agy acp --stdio` launch configuration for `binary_path`
     /// (without `--dangerously-skip-permissions`; opt in explicitly via [`Self::with_skip_permissions`]).
     /// Always injects `AGY_CLI_DISABLE_AUTO_UPDATE=true` to prevent background updater interference.
     pub fn for_binary(binary_path: PathBuf) -> Self {
-        Self {
-            program: binary_path,
-            args: vec!["acp".to_string(), "--stdio".to_string()],
-            cwd: None,
-            env: vec![(
-                AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_string(),
-                "true".to_string(),
-            )],
+        Self::for_harness(HarnessKind::Agy, binary_path)
+    }
+
+    /// Discovers the local binary for an ACP-backed `kind` (`Agy` or `OpenCode`) and builds
+    /// its launch config from [`AcpHarnessProfile::for_harness`].
+    pub fn discover_for_harness(
+        kind: HarnessKind,
+        override_path: Option<&Path>,
+    ) -> Result<Self, HarnessError> {
+        match kind {
+            HarnessKind::Agy => {
+                let path = discover_agy_binary(override_path).ok_or_else(|| {
+                    HarnessError::new(
+                        "未在本机找到 agy.EXE（请通过 --agy-path 或 WORKBENCH_AGY_PATH 指定路径）",
+                    )
+                })?;
+                Ok(Self::for_harness(HarnessKind::Agy, path))
+            }
+            HarnessKind::OpenCode => {
+                let path = discover_opencode_binary(override_path).ok_or_else(|| {
+                    HarnessError::new(
+                        "未在本机找到 opencode 可执行文件（请通过 --opencode-path 或 WORKBENCH_OPENCODE_PATH 指定路径）",
+                    )
+                })?;
+                Ok(Self::for_harness(HarnessKind::OpenCode, path))
+            }
+            other => Err(HarnessError::new(format!(
+                "{} 不是 ACP 协议引擎，无法构造 ACP 启动配置",
+                other.label()
+            ))),
         }
     }
 
     /// Discovers the local `agy` binary via M3-01 precedence and builds its launch config.
     pub fn discover(override_path: Option<&Path>) -> Result<Self, HarnessError> {
-        let path = discover_agy_binary(override_path).ok_or_else(|| {
-            HarnessError::new(
-                "未在本机找到 agy.EXE（请通过 --agy-path 或 WORKBENCH_AGY_PATH 指定路径）",
-            )
-        })?;
-        Ok(Self::for_binary(path))
+        Self::discover_for_harness(HarnessKind::Agy, override_path)
     }
 
     /// Sets the working directory for the spawned `agy acp --stdio` process.
@@ -471,7 +512,21 @@ impl AgySessionOpenResult {
         Option<String>,
         Option<ThinkingLevel>,
     ) {
-        project_agy_config_options(
+        self.project_catalog_for_harness(HarnessKind::Agy)
+    }
+
+    /// Projects ACP `configOptions` and `models.availableModels` tagged with `harness`.
+    pub fn project_catalog_for_harness(
+        &self,
+        harness: HarnessKind,
+    ) -> (
+        Vec<ModelOption>,
+        Vec<ThinkingLevel>,
+        Option<String>,
+        Option<ThinkingLevel>,
+    ) {
+        project_acp_config_options(
+            harness,
             &self.config_options,
             &self.available_models,
             self.current_model_id.as_deref(),
@@ -480,8 +535,29 @@ impl AgySessionOpenResult {
 }
 
 /// Projects ACP `configOptions` (and optional fallback `availableModels`) into workbench
-/// model options, thinking levels, and active effective selections.
+/// model options, thinking levels, and active effective selections for `HarnessKind::Agy`.
 pub fn project_agy_config_options(
+    config_options: &[AgyConfigOption],
+    available_models: &[AgyAvailableModel],
+    fallback_current_model: Option<&str>,
+) -> (
+    Vec<ModelOption>,
+    Vec<ThinkingLevel>,
+    Option<String>,
+    Option<ThinkingLevel>,
+) {
+    project_acp_config_options(
+        HarnessKind::Agy,
+        config_options,
+        available_models,
+        fallback_current_model,
+    )
+}
+
+/// Projects ACP `configOptions` (and optional fallback `availableModels`) into workbench
+/// model options, thinking levels, and active effective selections for any ACP `harness`.
+pub fn project_acp_config_options(
+    harness: HarnessKind,
     config_options: &[AgyConfigOption],
     available_models: &[AgyAvailableModel],
     fallback_current_model: Option<&str>,
@@ -509,7 +585,7 @@ pub fn project_agy_config_options(
             models.push(ModelOption {
                 id: choice.value.clone(),
                 label,
-                harness: HarnessKind::Agy,
+                harness,
                 context_window_tokens: None,
                 supports_image: choice.supports_image,
                 supported_thinking_levels: Vec::new(),
@@ -526,7 +602,7 @@ pub fn project_agy_config_options(
             models.push(ModelOption {
                 id: avail.model_id.clone(),
                 label,
-                harness: HarnessKind::Agy,
+                harness,
                 context_window_tokens: None,
                 supports_image: avail.supports_image,
                 supported_thinking_levels: Vec::new(),
@@ -806,6 +882,15 @@ pub fn build_agy_tool_call_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&command);
+        let parsed_exit_code = tool
+            .raw_output
+            .as_ref()
+            .and_then(|v| {
+                v.get("exitCode")
+                    .or_else(|| v.get("exit_code"))
+                    .and_then(Value::as_i64)
+            })
+            .and_then(|code| i32::try_from(code).ok());
         let record = ToolCallRecord {
             id: item_id.to_string(),
             category: ToolCategory::Exec,
@@ -817,11 +902,11 @@ pub fn build_agy_tool_call_record(
             payload: ToolPayload::Command {
                 command,
                 output: output_text,
-                exit_code: match status {
+                exit_code: parsed_exit_code.or(match status {
                     ToolStatus::Succeeded => Some(0),
                     ToolStatus::Failed => Some(1),
                     ToolStatus::Running => None,
-                },
+                }),
                 cwd,
             },
             expanded: false,
@@ -1673,8 +1758,10 @@ enum WriterCommand {
 static AGY_CLIENT_INSTANCE_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-/// Non-blocking line-delimited JSON-RPC 2.0 ACP stdio client for `agy acp --stdio`.
+/// Non-blocking line-delimited JSON-RPC 2.0 ACP stdio client parameterized by [`AcpHarnessProfile`]
+/// (hosts both `agy acp --stdio` and `opencode acp`).
 pub struct AgyClient {
+    harness: HarnessKind,
     client_instance_id: String,
     process: Option<ManagedProcessTree>,
     writer_tx: Option<Sender<WriterCommand>>,
@@ -1704,21 +1791,23 @@ pub struct AgyClient {
 }
 
 impl AgyClient {
-    /// Spawns `agy acp --stdio` (or a custom fixture binary) inside a Windows Job Object
-    /// and starts independent stdio reader, writer, and stderr drain threads.
+    /// Spawns an ACP subprocess (`agy acp --stdio`, `opencode acp`, or a custom fixture binary)
+    /// inside a Windows Job Object and starts independent stdio reader, writer, and stderr drain threads.
     pub fn spawn(config: &AgyLaunchConfig) -> Result<Self, HarnessError> {
         let mut cmd = build_spawn_command(config);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let label = config.harness.label();
         let mut tree = ManagedProcessTree::spawn(&mut cmd)
-            .map_err(|err| HarnessError::new(format!("启动 agy ACP 进程失败：{err}")))?;
+            .map_err(|err| HarnessError::new(format!("启动 {label} ACP 进程失败：{err}")))?;
         let (stdin, stdout, stderr) = tree.take_stdio();
-        let stdin = stdin.ok_or_else(|| HarnessError::new("failed to capture agy stdin"))?;
-        let stdout = stdout.ok_or_else(|| HarnessError::new("failed to capture agy stdout"))?;
+        let stdin = stdin.ok_or_else(|| HarnessError::new(format!("failed to capture {label} stdin")))?;
+        let stdout = stdout.ok_or_else(|| HarnessError::new(format!("failed to capture {label} stdout")))?;
 
         Ok(Self::from_streams(
+            config.harness,
             Some(tree),
             stdout,
             stdin,
@@ -1733,10 +1822,20 @@ impl AgyClient {
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        Self::from_streams(None, reader, writer, None::<std::io::Empty>, false)
+        Self::from_io_for_harness(HarnessKind::Agy, reader, writer)
+    }
+
+    /// Constructs an [`AgyClient`] for a specific ACP [`HarnessKind`] over arbitrary `Read` + `Write` streams.
+    pub fn from_io_for_harness<R, W>(harness: HarnessKind, reader: R, writer: W) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::from_streams(harness, None, reader, writer, None::<std::io::Empty>, false)
     }
 
     fn from_streams<R, W, E>(
+        harness: HarnessKind,
         process: Option<ManagedProcessTree>,
         reader: R,
         writer: W,
@@ -1748,6 +1847,8 @@ impl AgyClient {
         W: Write + Send + 'static,
         E: Read + Send + 'static,
     {
+        let profile = AcpHarnessProfile::for_harness(harness).unwrap_or(&AGY_ACP_PROFILE);
+        let normalize_opencode_raw_output = profile.normalize_opencode_raw_output;
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<AgyEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
         let (event_tx, stop_reader) = super::ReaderEvents::new(event_tx);
@@ -1823,6 +1924,7 @@ impl AgyClient {
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
+                    normalize_opencode_raw_output,
                 );
             })
             .expect("failed to spawn agy-acp-reader thread");
@@ -1834,6 +1936,7 @@ impl AgyClient {
         let client_instance_id = format!("{boot_ms:x}-{seq}");
 
         Self {
+            harness: profile.kind,
             client_instance_id,
             process,
             writer_tx: Some(writer_tx),
@@ -1853,6 +1956,16 @@ impl AgyClient {
             writer_thread: Some(writer_thread),
             stderr_thread,
         }
+    }
+
+    /// Returns the ACP [`HarnessKind`] backed by this client (`Agy` or `OpenCode`).
+    pub fn harness(&self) -> HarnessKind {
+        self.harness
+    }
+
+    /// Returns the static [`AcpHarnessProfile`] for this client.
+    pub fn profile(&self) -> &'static AcpHarnessProfile {
+        AcpHarnessProfile::for_harness(self.harness).unwrap_or(&AGY_ACP_PROFILE)
     }
 
     /// Returns the process-unique instance identifier for this `AgyClient`, preventing
@@ -2488,14 +2601,23 @@ impl AgyClient {
         } else {
             mode_id.trim().to_string()
         };
-        let _ = self.request(
+        let rpc_res = self.request(
             "session/set_mode",
             json!({
                 "sessionId": session_id,
                 "modeId": effective_mode,
             }),
             DEFAULT_RPC_TIMEOUT,
-        )?;
+        );
+        if let Err(err) = rpc_res {
+            if !self.harness.is_agy_native()
+                && matches!(err.rpc_code, Some(JSONRPC_METHOD_NOT_FOUND | -32602))
+            {
+                let _ = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+            } else {
+                return Err(err);
+            }
+        }
         self.set_acp_reported_mode(Some(&effective_mode));
         Ok(())
     }
@@ -2709,6 +2831,22 @@ fn apply_windows_case_variant_dedup<I>(
     }
 }
 
+pub(crate) fn normalize_acp_launch_env(
+    raw_env: &[(String, String)],
+    case_insensitive: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(raw_env.len());
+    for (k, v) in raw_env {
+        if case_insensitive {
+            out.retain(|(existing_k, _)| !existing_k.eq_ignore_ascii_case(k));
+        } else {
+            out.retain(|(existing_k, _)| existing_k != k);
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
 pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
     let mut cmd = {
         #[cfg(windows)]
@@ -2720,7 +2858,11 @@ pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
                 .map(str::to_ascii_lowercase);
             if matches!(ext.as_deref(), Some("cmd" | "bat")) {
                 let mut cmd = Command::new("cmd.exe");
-                cmd.arg("/C").arg(&config.program).args(&config.args);
+                cmd.arg("/d")
+                    .arg("/v:off")
+                    .arg("/c")
+                    .arg(&config.program)
+                    .args(&config.args);
                 cmd
             } else {
                 let mut cmd = Command::new(&config.program);
@@ -2738,7 +2880,11 @@ pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
     if let Some(ref cwd) = config.cwd {
         cmd.current_dir(cwd);
     }
-    let normalized_env = normalize_agy_launch_env(&config.env, cfg!(windows));
+    let normalized_env = if config.harness.is_agy_native() {
+        normalize_agy_launch_env(&config.env, cfg!(windows))
+    } else {
+        normalize_acp_launch_env(&config.env, cfg!(windows))
+    };
     #[cfg(windows)]
     apply_windows_case_variant_dedup(&mut cmd, &normalized_env, std::env::vars_os());
     apply_sanitized_harness_env(&mut cmd, &normalized_env);
@@ -2799,6 +2945,7 @@ fn run_reader_loop<R: Read>(
     writer_tx: Sender<WriterCommand>,
     event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    normalize_opencode_raw_output: bool,
 ) {
     let mut br = BufReader::new(reader);
     let mut line = String::new();
@@ -2825,6 +2972,7 @@ fn run_reader_loop<R: Read>(
                     &active_session_load_rpc_id,
                     &writer_tx,
                     &event_tx,
+                    normalize_opencode_raw_output,
                 );
             }
             Err(err) => break format!("读取 agy ACP stdout 失败：{err}"),
@@ -2851,6 +2999,7 @@ fn run_reader_loop<R: Read>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_frame(
     value: Value,
     pending_rpc: &PendingRpcMap,
@@ -2859,6 +3008,7 @@ fn handle_inbound_frame(
     active_session_load_rpc_id: &AtomicI64,
     writer_tx: &Sender<WriterCommand>,
     event_tx: &super::ReaderEvents<AgyEvent>,
+    normalize_opencode_raw_output: bool,
 ) {
     let Some(obj) = value.as_object() else {
         return;
@@ -2989,7 +3139,8 @@ fn handle_inbound_frame(
     if method == "session/update" {
         let session_id = str_field(params, "sessionId").unwrap_or_default();
         if let Some(raw_update) = params.get("update")
-            && let Some(update) = parse_session_update(raw_update)
+            && let Some(update) =
+                parse_session_update_with_options(raw_update, normalize_opencode_raw_output)
         {
             if active_session_load_rpc_id.load(Ordering::Acquire) != 0
                 && update.is_historical_replay_frame()
@@ -3013,7 +3164,7 @@ fn parse_rpc_response_result(obj: &serde_json::Map<String, Value>) -> Result<Val
     Ok(obj.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn parse_session_open_result(
+pub fn parse_session_open_result(
     value: Value,
     fallback_session_id: Option<&str>,
 ) -> Result<AgySessionOpenResult, HarnessError> {
@@ -3021,12 +3172,25 @@ fn parse_session_open_result(
         .or_else(|| fallback_session_id.map(str::to_string))
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
-            HarnessError::new(format!("agy session/new 响应缺少 sessionId：{value}"))
+            HarnessError::new(format!("ACP session/new 响应缺少 sessionId：{value}"))
         })?;
 
-    let models_obj = value.get("models");
-    let current_model_id = models_obj.and_then(|m| str_field(m, "currentModelId"));
-    let available_models = models_obj
+    let config_options = parse_config_options(value.get("configOptions"));
+
+    let models_obj = value.get("models").filter(|v| !v.is_null());
+    let model_cfg_opt = config_options
+        .iter()
+        .find(|opt| opt.category.as_deref() == Some("model") || opt.id == "model");
+
+    let current_model_id = models_obj
+        .and_then(|m| str_field(m, "currentModelId"))
+        .or_else(|| {
+            model_cfg_opt
+                .map(|opt| opt.current_value.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let mut available_models: Vec<AgyAvailableModel> = models_obj
         .and_then(|m| m.get("availableModels"))
         .and_then(Value::as_array)
         .map(|arr| {
@@ -3044,38 +3208,84 @@ fn parse_session_open_result(
                 .collect()
         })
         .unwrap_or_default();
+    if available_models.is_empty()
+        && let Some(opt) = model_cfg_opt
+    {
+        available_models = opt
+            .options
+            .iter()
+            .map(|choice| AgyAvailableModel {
+                model_id: choice.value.clone(),
+                name: if choice.name.trim().is_empty() {
+                    choice.value.clone()
+                } else {
+                    choice.name.clone()
+                },
+                supports_image: choice.supports_image,
+            })
+            .collect();
+    }
 
-    let modes = value.get("modes").and_then(|m| {
-        let current_mode_id = str_field(m, "currentModeId");
-        let available_modes: Vec<AgyModeEntry> = m
-            .get("availableModes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|entry| {
-                        let id = str_field(entry, "id")?;
-                        let name = str_field(entry, "name").unwrap_or_else(|| id.clone());
-                        let description = str_field(entry, "description");
-                        Some(AgyModeEntry {
-                            id,
-                            name,
-                            description,
+    let modes = value
+        .get("modes")
+        .filter(|v| !v.is_null())
+        .and_then(|m| {
+            let current_mode_id = str_field(m, "currentModeId");
+            let available_modes: Vec<AgyModeEntry> = m
+                .get("availableModes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let id = str_field(entry, "id")?;
+                            let name = str_field(entry, "name").unwrap_or_else(|| id.clone());
+                            let description = str_field(entry, "description");
+                            Some(AgyModeEntry {
+                                id,
+                                name,
+                                description,
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if current_mode_id.is_some() || !available_modes.is_empty() {
-            Some(AgyModesState {
-                current_mode_id,
-                available_modes,
-            })
-        } else {
-            None
-        }
-    });
-
-    let config_options = parse_config_options(value.get("configOptions"));
+                        .collect()
+                })
+                .unwrap_or_default();
+            if current_mode_id.is_some() || !available_modes.is_empty() {
+                Some(AgyModesState {
+                    current_mode_id,
+                    available_modes,
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let mode_opt = config_options
+                .iter()
+                .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")?;
+            let current_mode_id = (!mode_opt.current_value.trim().is_empty())
+                .then(|| mode_opt.current_value.trim().to_string());
+            let available_modes: Vec<AgyModeEntry> = mode_opt
+                .options
+                .iter()
+                .map(|choice| AgyModeEntry {
+                    id: choice.value.clone(),
+                    name: if choice.name.trim().is_empty() {
+                        choice.value.clone()
+                    } else {
+                        choice.name.clone()
+                    },
+                    description: choice.description.clone(),
+                })
+                .collect();
+            if current_mode_id.is_some() || !available_modes.is_empty() {
+                Some(AgyModesState {
+                    current_mode_id,
+                    available_modes,
+                })
+            } else {
+                None
+            }
+        });
 
     Ok(AgySessionOpenResult {
         session_id,
@@ -3192,6 +3402,14 @@ fn parse_prompt_usage(raw: &Value) -> Option<AgyPromptUsage> {
 
 /// Parses an ACP `session/update` payload into a strongly typed [`AgySessionUpdate`].
 pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
+    parse_session_update_with_options(raw, false)
+}
+
+/// Parses an ACP `session/update` payload, optionally normalizing OpenCode `rawOutput` fields.
+pub fn parse_session_update_with_options(
+    raw: &Value,
+    normalize_opencode_raw_output: bool,
+) -> Option<AgySessionUpdate> {
     let kind = str_field(raw, "sessionUpdate")?;
     match kind.as_str() {
         "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
@@ -3235,7 +3453,12 @@ pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
                 .or_else(|| raw.get("rawInput"))
                 .filter(|v| !v.is_null())
                 .cloned();
-            let raw_output = raw.get("rawOutput").filter(|v| !v.is_null()).cloned();
+            let mut raw_output = raw.get("rawOutput").filter(|v| !v.is_null()).cloned();
+            if normalize_opencode_raw_output
+                && let Some(ref mut raw_out) = raw_output
+            {
+                normalize_opencode_tool_raw_output(raw_out);
+            }
             let content = raw
                 .get("content")
                 .and_then(Value::as_array)
@@ -3716,6 +3939,18 @@ pub(crate) fn extract_tool_output_text(raw_output: Option<&Value>, content: &[Va
     if let Some(raw) = raw_output {
         if let Some(s) = raw.as_str() {
             return s.to_string();
+        }
+        if let Some(obj) = raw.as_object()
+            && let Some(stdout) = obj.get("stdout").and_then(Value::as_str)
+        {
+            let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+            if stderr.is_empty() {
+                return stdout.to_string();
+            }
+            if stdout.is_empty() {
+                return stderr.to_string();
+            }
+            return format!("{stdout}\n{stderr}");
         }
         if !raw.is_null() {
             return serde_json::to_string_pretty(raw).unwrap_or_default();
@@ -5043,6 +5278,7 @@ rl.on('close', () => {
         std::fs::write(&script_path, FAKE_AGY_ACP_NODE_SCRIPT).expect("write fake agy script");
         let log_path = state_dir.join("agy-wire.log");
         let cfg = AgyLaunchConfig {
+            harness: HarnessKind::Agy,
             program: PathBuf::from("node"),
             args: vec![script_path.to_string_lossy().into_owned()],
             cwd: Some(cwd.to_path_buf()),
@@ -6923,5 +7159,848 @@ mod tests {
                 "Claude {method} must never inject systemPrompt"
             );
         }
+    }
+
+    #[test]
+    fn wo204_acp_harness_profile_values_for_agy_and_opencode() {
+        use crate::harness::acp_profile::{
+            AGY_ACP_PROFILE, AcpHarnessProfile, OPENCODE_ACP_PROFILE,
+        };
+
+        let agy = AcpHarnessProfile::for_harness(HarnessKind::Agy).expect("agy profile");
+        assert_eq!(agy, &AGY_ACP_PROFILE);
+        assert_eq!(agy.kind, HarnessKind::Agy);
+        assert_eq!(agy.acp_args, &["acp", "--stdio"]);
+        assert_eq!(agy.extra_env, &[(AGY_CLI_DISABLE_AUTO_UPDATE_ENV, "true")]);
+        assert!(agy.supports_agy_background_observer);
+        assert!(agy.supports_agy_gemini_rules);
+        assert!(agy.supports_agy_quota_banner);
+        assert!(agy.diff_null_old_text_is_new_file);
+        assert!(!agy.normalize_opencode_raw_output);
+        assert_eq!(agy.default_interaction_mode, Some("default"));
+
+        let oc = AcpHarnessProfile::for_harness(HarnessKind::OpenCode).expect("opencode profile");
+        assert_eq!(oc, &OPENCODE_ACP_PROFILE);
+        assert_eq!(oc.kind, HarnessKind::OpenCode);
+        assert_eq!(oc.acp_args, &["acp"]);
+        assert!(oc.extra_env.contains(&("OPENCODE_CLIENT", "acp")));
+        assert!(
+            oc.extra_env
+                .contains(&("OPENCODE_ENABLE_QUESTION_TOOL", "false"))
+        );
+        assert!(!oc.supports_agy_background_observer);
+        assert!(!oc.supports_agy_gemini_rules);
+        assert!(!oc.supports_agy_quota_banner);
+        assert!(oc.diff_null_old_text_is_new_file);
+        assert!(oc.normalize_opencode_raw_output);
+        assert_eq!(oc.default_interaction_mode, Some("build"));
+
+        assert!(AcpHarnessProfile::for_harness(HarnessKind::Codex).is_none());
+        assert!(AcpHarnessProfile::for_harness(HarnessKind::Pi).is_none());
+    }
+
+    #[test]
+    fn wo204_normalize_opencode_tool_raw_output_maps_without_clobbering() {
+        use crate::harness::acp_profile::normalize_opencode_tool_raw_output;
+
+        // 1. Maps top-level `output` -> `stdout` and `metadata.exit` -> `exitCode`.
+        let mut from_top = json!({
+            "output": "hello from top\n",
+            "metadata": {
+                "exit": 0,
+                "output": "fallback metadata output"
+            }
+        });
+        normalize_opencode_tool_raw_output(&mut from_top);
+        assert_eq!(
+            from_top.get("stdout").and_then(Value::as_str),
+            Some("hello from top\n")
+        );
+        assert_eq!(from_top.get("exitCode").and_then(Value::as_i64), Some(0));
+
+        // 2. Falls back to `metadata.output` when top-level `output` is missing.
+        let mut from_meta = json!({
+            "metadata": {
+                "exit": 2,
+                "output": "stderr or stdout in metadata"
+            }
+        });
+        normalize_opencode_tool_raw_output(&mut from_meta);
+        assert_eq!(
+            from_meta.get("stdout").and_then(Value::as_str),
+            Some("stderr or stdout in metadata")
+        );
+        assert_eq!(from_meta.get("exitCode").and_then(Value::as_i64), Some(2));
+
+        // 3. Never clobbers existing `stdout` or `exitCode` / `exit_code`.
+        let mut existing_camel = json!({
+            "stdout": "original stdout",
+            "exitCode": 7,
+            "output": "must not overwrite",
+            "metadata": {
+                "exit": 0,
+                "output": "must not overwrite"
+            }
+        });
+        normalize_opencode_tool_raw_output(&mut existing_camel);
+        assert_eq!(
+            existing_camel.get("stdout").and_then(Value::as_str),
+            Some("original stdout")
+        );
+        assert_eq!(
+            existing_camel.get("exitCode").and_then(Value::as_i64),
+            Some(7)
+        );
+
+        let mut existing_snake = json!({
+            "stdout": "keep snake",
+            "exit_code": 13,
+            "metadata": { "exit": 0, "output": "ignored" }
+        });
+        normalize_opencode_tool_raw_output(&mut existing_snake);
+        assert!(existing_snake.get("exitCode").is_none());
+        assert_eq!(
+            existing_snake.get("exit_code").and_then(Value::as_i64),
+            Some(13)
+        );
+
+        // 4. Verify `parse_session_update_with_options` gates normalization on OpenCode dialect flag
+        //    so Agy single-field rawOutput payloads remain untouched (protecting Agy M5-01).
+        let raw_update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-oc-1",
+            "title": "bash",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": {
+                "output": "P4D_OK\n",
+                "metadata": { "exit": 0, "output": "P4D_OK\n" }
+            }
+        });
+        let oc_parsed = parse_session_update_with_options(&raw_update, true).expect("oc update");
+        let AgySessionUpdate::ToolUpdate(oc_tool) = oc_parsed else {
+            panic!("expected ToolUpdate");
+        };
+        assert_eq!(
+            oc_tool
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("stdout"))
+                .and_then(Value::as_str),
+            Some("P4D_OK\n")
+        );
+        assert_eq!(
+            oc_tool
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("exitCode"))
+                .and_then(Value::as_i64),
+            Some(0)
+        );
+
+        let agy_parsed = parse_session_update_with_options(&raw_update, false).expect("agy update");
+        let AgySessionUpdate::ToolUpdate(agy_tool) = agy_parsed else {
+            panic!("expected ToolUpdate");
+        };
+        assert!(
+            agy_tool
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("stdout"))
+                .is_none(),
+            "non-OpenCode profile must not mutate rawOutput"
+        );
+    }
+
+    #[test]
+    fn wo204_parse_session_open_result_opencode_1_19_config_options() {
+        // Real verified OpenCode 1.19.0 `session/new` response shape:
+        // top-level `models` and `modes` are omitted/null; `configOptions` carries both.
+        let opencode_response = json!({
+            "sessionId": "ses_oc_119_live",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "magpie/group/deepseek-flash",
+                    "options": [
+                        {
+                            "value": "magpie/group/deepseek-flash",
+                            "name": "DeepSeek Flash",
+                            "description": "Magpie DeepSeek Flash"
+                        },
+                        {
+                            "value": "opencode/big-pickle",
+                            "name": "Big Pickle"
+                        }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "name": "Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "build",
+                    "options": [
+                        { "value": "build", "name": "Build", "description": "Default mode" },
+                        { "value": "plan", "name": "Plan", "description": "Read-only planning" }
+                    ]
+                }
+            ]
+        });
+
+        let parsed = parse_session_open_result(opencode_response, None).expect("parse OpenCode");
+        assert_eq!(parsed.session_id, "ses_oc_119_live");
+        assert_eq!(
+            parsed.current_model_id.as_deref(),
+            Some("magpie/group/deepseek-flash")
+        );
+        assert_eq!(parsed.available_models.len(), 2);
+        assert_eq!(
+            parsed.available_models[0].model_id,
+            "magpie/group/deepseek-flash"
+        );
+        assert_eq!(parsed.available_models[0].name, "DeepSeek Flash");
+        assert_eq!(parsed.available_models[1].model_id, "opencode/big-pickle");
+
+        let modes = parsed.modes.as_ref().expect("modes from configOptions");
+        assert_eq!(modes.current_mode_id.as_deref(), Some("build"));
+        assert_eq!(modes.available_modes.len(), 2);
+        assert_eq!(modes.available_modes[0].id, "build");
+        assert_eq!(modes.available_modes[1].id, "plan");
+
+        let (catalog, _levels, cur_model, _cur_thinking) = project_acp_config_options(
+            HarnessKind::OpenCode,
+            &parsed.config_options,
+            &parsed.available_models,
+            parsed.current_model_id.as_deref(),
+        );
+        assert_eq!(cur_model.as_deref(), Some("magpie/group/deepseek-flash"));
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog.iter().all(|m| m.harness == HarnessKind::OpenCode));
+
+        // Verify Agy top-level `models` format remains 100% intact.
+        let agy_response = json!({
+            "sessionId": "agy-sess-1",
+            "models": {
+                "currentModelId": "gemini-3-pro",
+                "availableModels": [
+                    { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" }
+                ]
+            },
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    { "id": "default", "name": "Default" }
+                ]
+            }
+        });
+        let agy_parsed = parse_session_open_result(agy_response, None).expect("parse Agy");
+        assert_eq!(agy_parsed.current_model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(agy_parsed.available_models.len(), 1);
+        assert_eq!(
+            agy_parsed
+                .modes
+                .as_ref()
+                .and_then(|m| m.current_mode_id.as_deref()),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn wo204_discover_opencode_binary_precedence_and_windows_cmd_launch_config() {
+        use crate::process::discovery::{OpenCodeBinarySource, discover_opencode_with_inputs};
+
+        let root = std::env::temp_dir().join(format!(
+            "p4d-wo204-opencode-disc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let override_dir = root.join("override");
+        let env_dir = root.join("env");
+        let path_dir = root.join("path");
+        let appdata_dir = root.join("appdata");
+        let npm_dir = appdata_dir.join("npm");
+        let profile_dir = root.join("home");
+        let local_bin_dir = profile_dir.join(".local").join("bin");
+        let opencode_bin_dir = profile_dir.join(".opencode").join("bin");
+        for d in [
+            &override_dir,
+            &env_dir,
+            &path_dir,
+            &npm_dir,
+            &local_bin_dir,
+            &opencode_bin_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let bin_name = if cfg!(windows) {
+            "opencode.cmd"
+        } else {
+            "opencode"
+        };
+        let make_bin = |dir: &std::path::Path| -> PathBuf {
+            let p = dir.join(bin_name);
+            std::fs::write(&p, "@echo off\r\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+
+        let b_override = make_bin(&override_dir);
+        let b_env = make_bin(&env_dir);
+        let b_path = make_bin(&path_dir);
+        let b_npm = make_bin(&npm_dir);
+        let b_local = make_bin(&local_bin_dir);
+        let b_oc_bin = make_bin(&opencode_bin_dir);
+        let path_os = path_dir.as_os_str();
+
+        // 1. Explicit override wins over all.
+        let r1 = discover_opencode_with_inputs(
+            Some(&b_override),
+            Some(&b_env),
+            Some(path_os),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r1.source, OpenCodeBinarySource::ExplicitOverride);
+        assert_eq!(r1.path, b_override);
+
+        // 2. WORKBENCH_OPENCODE_PATH wins over PATH / npm / home bins.
+        let r2 = discover_opencode_with_inputs(
+            None,
+            Some(&b_env),
+            Some(path_os),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r2.source, OpenCodeBinarySource::EnvOverride);
+        assert_eq!(r2.path, b_env);
+
+        // 3. PATH wins over npm / home bins.
+        let r3 = discover_opencode_with_inputs(
+            None,
+            None,
+            Some(path_os),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r3.source, OpenCodeBinarySource::PathLookup);
+        assert_eq!(r3.path, b_path);
+
+        // 4. %APPDATA%\npm wins over ~/.local/bin and ~/.opencode/bin.
+        let r4 = discover_opencode_with_inputs(
+            None,
+            None,
+            None,
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r4.source, OpenCodeBinarySource::AppDataNpm);
+        assert_eq!(r4.path, b_npm);
+
+        // 5. ~/.local/bin wins over ~/.opencode/bin.
+        let r5 = discover_opencode_with_inputs(None, None, None, None, Some(&profile_dir)).unwrap();
+        assert_eq!(r5.source, OpenCodeBinarySource::UserLocalBin);
+        assert_eq!(r5.path, b_local);
+
+        // 6. ~/.opencode/bin fallback when ~/.local/bin is absent.
+        let _ = std::fs::remove_file(&b_local);
+        let r6 = discover_opencode_with_inputs(None, None, None, None, Some(&profile_dir)).unwrap();
+        assert_eq!(r6.source, OpenCodeBinarySource::UserOpenCodeBin);
+        assert_eq!(r6.path, b_oc_bin);
+
+        assert!(discover_opencode_with_inputs(None, None, None, None, None).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Launch config + Windows .cmd shim check.
+        let shim_path = PathBuf::from(r"C:\nvm4w\nodejs\opencode.cmd");
+        let cfg = AgyLaunchConfig::for_harness(HarnessKind::OpenCode, shim_path.clone());
+        assert_eq!(cfg.harness, HarnessKind::OpenCode);
+        assert_eq!(cfg.program, shim_path);
+        assert_eq!(cfg.args, vec!["acp".to_string()]);
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_CLIENT" && v == "acp")
+        );
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_ENABLE_QUESTION_TOOL" && v == "false")
+        );
+
+        #[cfg(windows)]
+        {
+            let cmd = build_spawn_command(&cfg);
+            assert!(
+                cmd.get_program()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("cmd.exe"),
+                "Windows .cmd shim must launch via cmd.exe, got {:?}",
+                cmd.get_program()
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect();
+            assert_eq!(
+                args,
+                vec!["/d", "/v:off", "/c", r"C:\nvm4w\nodejs\opencode.cmd", "acp"]
+            );
+        }
+    }
+
+    #[test]
+    fn wo204_harness_kind_opencode_roundtrip() {
+        use crate::harness::acp_profile::parse_opencode_models_cli_output;
+        use crate::model::{display_harness_name, short_harness_badge};
+
+        assert_eq!(HarnessKind::OpenCode.label(), "OpenCode");
+        assert_eq!(HarnessKind::OpenCode.code(), "opencode");
+        assert_eq!(
+            HarnessKind::from_code("opencode"),
+            Some(HarnessKind::OpenCode)
+        );
+        assert_eq!(
+            HarnessKind::from_code("opencode2"),
+            Some(HarnessKind::OpenCode)
+        );
+        assert_eq!(
+            HarnessKind::from_code("OpenCode"),
+            Some(HarnessKind::OpenCode)
+        );
+        assert_eq!(display_harness_name(HarnessKind::OpenCode), "OpenCode");
+        assert_eq!(short_harness_badge(HarnessKind::OpenCode), "OpenCode");
+
+        assert!(HarnessKind::Agy.is_acp());
+        assert!(HarnessKind::OpenCode.is_acp());
+        assert!(!HarnessKind::Codex.is_acp());
+        assert!(!HarnessKind::Pi.is_acp());
+
+        assert!(HarnessKind::Agy.is_agy_native());
+        assert!(!HarnessKind::OpenCode.is_agy_native());
+        assert!(!HarnessKind::Codex.is_agy_native());
+        assert!(!HarnessKind::Pi.is_agy_native());
+
+        let parsed = parse_opencode_models_cli_output(
+            "\n# comment\nopencode/big-pickle\nmagpie/group/deepseek-flash\nopencode/big-pickle\ninvalid line with spaces\nno-slash\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "opencode/big-pickle");
+        assert_eq!(parsed[0].harness, HarnessKind::OpenCode);
+        assert_eq!(parsed[1].id, "magpie/group/deepseek-flash");
+        assert_eq!(parsed[1].harness, HarnessKind::OpenCode);
+    }
+
+    #[test]
+    fn wo204_opencode_mock_acp_mode_fallback_and_tool_normalization() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req.get("id").cloned();
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => send(
+                        &mut s2c_write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "OpenCode", "version": "1.19.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "promptCapabilities": { "image": true }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => send(
+                        &mut s2c_write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "sessionId": "ses_oc_mock",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "category": "model",
+                                        "currentValue": "magpie/group/deepseek-flash",
+                                        "options": [
+                                            { "value": "magpie/group/deepseek-flash", "name": "DeepSeek Flash" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "mode",
+                                        "category": "mode",
+                                        "currentValue": "build",
+                                        "options": [
+                                            { "value": "build", "name": "Build" },
+                                            { "value": "plan", "name": "Plan" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }),
+                    ),
+                    "session/set_mode" => send(
+                        &mut s2c_write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "error": { "code": -32601, "message": "Method not found" }
+                        }),
+                    ),
+                    "session/set_config_option" => {
+                        let params = req.get("params").unwrap();
+                        assert_eq!(params.get("configId").and_then(Value::as_str), Some("mode"));
+                        assert_eq!(params.get("value").and_then(Value::as_str), Some("plan"));
+                        send(
+                            &mut s2c_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "configOptions": [
+                                        {
+                                            "id": "mode",
+                                            "category": "mode",
+                                            "currentValue": "plan",
+                                            "options": [
+                                                { "value": "build", "name": "Build" },
+                                                { "value": "plan", "name": "Plan" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }),
+                        );
+                    }
+                    "session/prompt" => {
+                        send(
+                            &mut s2c_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "ses_oc_mock",
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": "tc-1",
+                                        "title": "bash",
+                                        "kind": "execute",
+                                        "status": "completed",
+                                        "rawOutput": {
+                                            "output": "mock-stdout",
+                                            "metadata": { "exit": 0, "output": "mock-stdout" }
+                                        }
+                                    }
+                                }
+                            }),
+                        );
+                        send(
+                            &mut s2c_write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io_for_harness(HarnessKind::OpenCode, s2c_read, c2s_write);
+        assert_eq!(client.harness(), HarnessKind::OpenCode);
+        let init = client.initialize().expect("init");
+        assert_eq!(init.agent_name.as_deref(), Some("OpenCode"));
+        let opened = client.session_new("C:\\repo", &[]).expect("session_new");
+        assert_eq!(
+            opened.current_model_id.as_deref(),
+            Some("magpie/group/deepseek-flash")
+        );
+        // Falls back from -32601 `session/set_mode` to `session/set_config_option("mode", "plan")`.
+        client
+            .session_set_mode(&opened.session_id, "plan")
+            .expect("mode fallback");
+        let req_id = client
+            .session_prompt_async(&opened.session_id, "ping")
+            .expect("prompt");
+        let mut saw_normalized_tool = false;
+        let mut saw_done = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.event_receiver().recv_timeout(Duration::from_millis(200)) {
+                Ok(AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ToolUpdate(tool),
+                    ..
+                }) => {
+                    assert_eq!(
+                        tool.raw_output
+                            .as_ref()
+                            .and_then(|v| v.get("stdout"))
+                            .and_then(Value::as_str),
+                        Some("mock-stdout")
+                    );
+                    assert_eq!(
+                        tool.raw_output
+                            .as_ref()
+                            .and_then(|v| v.get("exitCode"))
+                            .and_then(Value::as_i64),
+                        Some(0)
+                    );
+                    saw_normalized_tool = true;
+                }
+                Ok(AgyEvent::PromptCompleted {
+                    request_id,
+                    stop_reason,
+                    error,
+                    ..
+                }) if request_id == req_id => {
+                    assert!(error.is_none());
+                    assert_eq!(stop_reason, "end_turn");
+                    saw_done = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_normalized_tool);
+        assert!(saw_done);
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+    }
+
+    #[test]
+    #[ignore = "Live OpenCode 1.19+ ACP + pi-deepseek (magpie) end-to-end verification"]
+    fn wo204_live_opencode_acp_pi_deepseek_roundtrip() {
+        use crate::process::discover_opencode_binary_detailed;
+
+        let discovered = discover_opencode_binary_detailed(None)
+            .expect("local opencode binary must be discoverable on this host");
+        eprintln!(
+            "[WO-204 LIVE] discovered opencode binary: {} (source={})",
+            discovered.path.display(),
+            discovered.source.as_str()
+        );
+
+        let home = std::env::home_dir().expect("resolve user home dir");
+        let models_json_path = home.join(".pi").join("agent").join("models.json");
+        let models_raw = std::fs::read_to_string(&models_json_path)
+            .expect("read local ~/.pi/agent/models.json");
+        let models_val: Value =
+            serde_json::from_str(&models_raw).expect("parse ~/.pi/agent/models.json");
+        let magpie = models_val
+            .get("providers")
+            .and_then(|p| p.get("magpie"))
+            .expect("providers.magpie entry in ~/.pi/agent/models.json");
+        let base_url = magpie
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .expect("providers.magpie.baseUrl must be present");
+        let api_key = magpie
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .expect("providers.magpie.apiKey must be present");
+        eprintln!("[WO-204 LIVE] magpie provider loaded (baseUrl={base_url}, apiKey=<redacted>)");
+
+        // Build isolated in-memory OPENCODE_CONFIG_CONTENT without mutating ~/.config/opencode/opencode.json.
+        let target_model = "magpie/group/deepseek-flash";
+        let opencode_config = json!({
+            "$schema": "https://opencode.ai/config.json",
+            "model": target_model,
+            "provider": {
+                "magpie": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Magpie",
+                    "options": {
+                        "baseURL": base_url,
+                        "apiKey": api_key
+                    },
+                    "models": {
+                        "group/deepseek-flash": {
+                            "name": "DeepSeek Flash"
+                        }
+                    }
+                }
+            }
+        });
+
+        let temp_cwd = std::env::temp_dir().join(format!(
+            "p4d-wo204-live-opencode-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_cwd);
+        std::fs::create_dir_all(&temp_cwd).expect("create isolated temp cwd");
+        let cwd_str = temp_cwd.to_string_lossy().to_string();
+
+        let launch_cfg = AgyLaunchConfig::for_harness(HarnessKind::OpenCode, discovered.path)
+            .with_cwd(&temp_cwd)
+            .with_env("OPENCODE_CONFIG_CONTENT", opencode_config.to_string());
+
+        let mut client = AgyClient::spawn(&launch_cfg).expect("spawn OpenCode ACP client");
+        let job = client.job().expect("ManagedProcessTree Job Object");
+        let root_pid = client.root_pid();
+        eprintln!("[WO-204 LIVE] spawned OpenCode ACP process (root_pid={root_pid:?})");
+
+        let init = client
+            .initialize_with_timeout(Duration::from_secs(30))
+            .expect("OpenCode ACP initialize");
+        assert_eq!(init.protocol_version, 1);
+        eprintln!(
+            "[WO-204 LIVE] initialize ok: agent={:?} version={:?} loadSession={} image={:?}",
+            init.agent_name,
+            init.agent_version,
+            init.supports_load_session,
+            init.supports_image_prompt
+        );
+
+        let opened = client
+            .session_new(&cwd_str, &[])
+            .expect("OpenCode ACP session/new");
+        eprintln!(
+            "[WO-204 LIVE] session/new ok: session_id={} current_model={:?} available_models={} current_mode={:?}",
+            opened.session_id,
+            opened.current_model_id,
+            opened.available_models.len(),
+            opened
+                .modes
+                .as_ref()
+                .and_then(|m| m.current_mode_id.as_deref())
+        );
+
+        if opened.current_model_id.as_deref() != Some(target_model) {
+            let updated_opts = client
+                .session_set_config_option(&opened.session_id, "model", target_model)
+                .expect("select magpie/group/deepseek-flash via session/set_config_option");
+            eprintln!(
+                "[WO-204 LIVE] switched model to {target_model} (configOptions={})",
+                updated_opts.len()
+            );
+        }
+
+        let prompt_text = "Reply with exactly: P4D_WO204_LIVE_OK";
+        let req_id = client
+            .session_prompt_async(&opened.session_id, prompt_text)
+            .expect("dispatch session/prompt");
+
+        let mut assistant_text = String::new();
+        let mut final_stop_reason: Option<String> = None;
+        let mut final_error: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(90);
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match client
+                .event_receiver()
+                .recv_timeout(remaining.min(Duration::from_secs(2)))
+            {
+                Ok(AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::AgentText { text, .. },
+                    ..
+                }) => {
+                    assistant_text.push_str(&text);
+                }
+                Ok(AgyEvent::PromptCompleted {
+                    request_id,
+                    stop_reason,
+                    error,
+                    usage,
+                    ..
+                }) if request_id == req_id => {
+                    eprintln!(
+                        "[WO-204 LIVE] PromptCompleted: stop_reason={stop_reason} error={:?} usage={:?}",
+                        error.as_ref().map(|e| &e.message),
+                        usage
+                    );
+                    final_stop_reason = Some(stop_reason);
+                    final_error = error.map(|e| e.message);
+                    break;
+                }
+                Ok(AgyEvent::TransportClosed {
+                    reason,
+                    recent_stderr,
+                }) => {
+                    panic!(
+                        "OpenCode ACP transport closed prematurely: {reason} | stderr={recent_stderr:?}"
+                    );
+                }
+                Ok(_) => {}
+                Err(flume::RecvTimeoutError::Timeout) => continue,
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    panic!("OpenCode ACP event channel disconnected before PromptCompleted");
+                }
+            }
+        }
+
+        eprintln!(
+            "[WO-204 LIVE] assistant_reply={:?}",
+            assistant_text.trim()
+        );
+
+        let shutdown_res = client.shutdown(Duration::from_secs(5));
+        let surviving_client_pids = client.alive_pids().expect("query client alive_pids");
+        let surviving_job_pids = job.alive_pids().expect("query Job Object alive_pids");
+        eprintln!(
+            "[WO-204 LIVE] shutdown={shutdown_res:?} surviving_client_pids={surviving_client_pids:?} surviving_job_pids={surviving_job_pids:?}"
+        );
+        let _ = std::fs::remove_dir_all(&temp_cwd);
+
+        shutdown_res.expect("clean OpenCode ACP shutdown");
+        assert!(
+            surviving_client_pids.is_empty(),
+            "expected 0 surviving client PIDs after shutdown, found {surviving_client_pids:?}"
+        );
+        assert!(
+            surviving_job_pids.is_empty(),
+            "expected 0 surviving Job Object PIDs after shutdown, found {surviving_job_pids:?}"
+        );
+        assert!(
+            final_error.is_none(),
+            "unexpected OpenCode ACP prompt error: {final_error:?}"
+        );
+        assert_eq!(
+            final_stop_reason.as_deref(),
+            Some("end_turn"),
+            "expected stopReason == end_turn"
+        );
+        assert!(
+            assistant_text.contains("P4D_WO204_LIVE_OK"),
+            "expected assistant reply to contain P4D_WO204_LIVE_OK, got: {:?}",
+            assistant_text
+        );
     }
 }

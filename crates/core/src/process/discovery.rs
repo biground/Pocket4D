@@ -496,6 +496,173 @@ fn agy_local_appdata_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Origin describing how a local `opencode` binary was located (`WO-204`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenCodeBinarySource {
+    ExplicitOverride,
+    EnvOverride,
+    PathLookup,
+    AppDataNpm,
+    UserLocalBin,
+    UserOpenCodeBin,
+}
+
+impl OpenCodeBinarySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitOverride => "override",
+            Self::EnvOverride => "WORKBENCH_OPENCODE_PATH",
+            Self::PathLookup => "PATH",
+            Self::AppDataNpm => "%APPDATA%\\npm",
+            Self::UserLocalBin => {
+                if cfg!(windows) {
+                    r"%USERPROFILE%\.local\bin"
+                } else {
+                    "~/.local/bin"
+                }
+            }
+            Self::UserOpenCodeBin => {
+                if cfg!(windows) {
+                    r"%USERPROFILE%\.opencode\bin"
+                } else {
+                    "~/.opencode/bin"
+                }
+            }
+        }
+    }
+}
+
+/// Discovered `opencode` executable path paired with its resolution source (`WO-204`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredOpenCodeBinary {
+    pub path: PathBuf,
+    pub source: OpenCodeBinarySource,
+}
+
+/// Discovers the best available local `opencode` binary according to WO-204 precedence:
+/// 1. Explicit override path
+/// 2. `WORKBENCH_OPENCODE_PATH` environment variable
+/// 3. `PATH` lookup (`opencode.exe` / `opencode.cmd` / `opencode.bat` on Windows; `opencode` on Unix)
+/// 4. `%APPDATA%\npm\opencode.cmd` / `opencode.exe` (Windows)
+/// 5. `~/.local/bin` and `~/.opencode/bin`
+pub fn discover_opencode_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_opencode_binary_detailed(override_path).map(|found| found.path)
+}
+
+/// Discovers the best available local `opencode` binary together with its discovery source.
+pub fn discover_opencode_binary_detailed(
+    override_path: Option<&Path>,
+) -> Option<DiscoveredOpenCodeBinary> {
+    let env_override = std::env::var_os("WORKBENCH_OPENCODE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_var = harness_search_path();
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|v| cfg!(windows) && !v.is_empty())
+        .map(PathBuf::from);
+    let user_profile = std::env::home_dir();
+
+    discover_opencode_with_inputs(
+        override_path,
+        env_override.as_deref(),
+        path_var.as_deref(),
+        appdata.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+pub(crate) fn discover_opencode_with_inputs(
+    override_path: Option<&Path>,
+    env_override: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Option<DiscoveredOpenCodeBinary> {
+    // 1. Explicit override (`--opencode-path` / config)
+    if let Some(p) = override_path
+        && executable_file(p)
+    {
+        return Some(DiscoveredOpenCodeBinary {
+            path: p.to_path_buf(),
+            source: OpenCodeBinarySource::ExplicitOverride,
+        });
+    }
+
+    // 2. `WORKBENCH_OPENCODE_PATH`
+    if let Some(p) = env_override
+        && executable_file(p)
+    {
+        return Some(DiscoveredOpenCodeBinary {
+            path: p.to_path_buf(),
+            source: OpenCodeBinarySource::EnvOverride,
+        });
+    }
+
+    // 3. `PATH` lookup (`opencode.exe`, `opencode.cmd`, `opencode.bat` on Windows; `opencode` on Unix)
+    if let Some(found) = find_any_in_path(path_var, opencode_path_candidates()) {
+        return Some(DiscoveredOpenCodeBinary {
+            path: found,
+            source: OpenCodeBinarySource::PathLookup,
+        });
+    }
+
+    // 4. `%APPDATA%\npm\opencode.cmd` / `opencode.exe`
+    if let Some(appdata_dir) = appdata {
+        let npm_dir = appdata_dir.join("npm");
+        for name in opencode_npm_candidates() {
+            let candidate = npm_dir.join(name);
+            if executable_file(&candidate) {
+                return Some(DiscoveredOpenCodeBinary {
+                    path: candidate,
+                    source: OpenCodeBinarySource::AppDataNpm,
+                });
+            }
+        }
+    }
+
+    // 5. `~/.local/bin` and `~/.opencode/bin`
+    if let Some(home) = user_profile {
+        let local_bin = home.join(".local").join("bin");
+        for name in opencode_path_candidates() {
+            let candidate = local_bin.join(name);
+            if executable_file(&candidate) {
+                return Some(DiscoveredOpenCodeBinary {
+                    path: candidate,
+                    source: OpenCodeBinarySource::UserLocalBin,
+                });
+            }
+        }
+        let opencode_bin = home.join(".opencode").join("bin");
+        for name in opencode_path_candidates() {
+            let candidate = opencode_bin.join(name);
+            if executable_file(&candidate) {
+                return Some(DiscoveredOpenCodeBinary {
+                    path: candidate,
+                    source: OpenCodeBinarySource::UserOpenCodeBin,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn opencode_path_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["opencode.exe", "opencode.cmd", "opencode.bat"]
+    } else {
+        &["opencode"]
+    }
+}
+
+fn opencode_npm_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["opencode.cmd", "opencode.exe", "opencode.bat"]
+    } else {
+        &["opencode"]
+    }
+}
+
 fn find_any_in_path(
     path_var: Option<&std::ffi::OsStr>,
     candidates: &[&str],

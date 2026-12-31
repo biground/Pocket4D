@@ -84,6 +84,7 @@ pub enum ProcessBucket {
     Codex,
     Pi,
     Agy,
+    OpenCode,
     McpOther,
 }
 
@@ -106,10 +107,14 @@ pub struct EngineMemoryBreakdown {
     pub codex_private_ws_bytes: u64,
     pub pi_private_ws_bytes: u64,
     pub agy_private_ws_bytes: u64,
+    #[serde(default)]
+    pub opencode_private_ws_bytes: u64,
     pub mcp_other_private_ws_bytes: u64,
     pub codex_pids: Vec<u32>,
     pub pi_pids: Vec<u32>,
     pub agy_pids: Vec<u32>,
+    #[serde(default)]
+    pub opencode_pids: Vec<u32>,
     pub mcp_other_pids: Vec<u32>,
     pub filtered_external_tool_pids: usize,
     pub skipped_pids: usize,
@@ -136,6 +141,10 @@ impl EngineMemoryBreakdown {
         self.agy_private_ws_bytes / 1024
     }
 
+    pub const fn opencode_private_ws_kib(&self) -> u64 {
+        self.opencode_private_ws_bytes / 1024
+    }
+
     pub const fn mcp_other_private_ws_kib(&self) -> u64 {
         self.mcp_other_private_ws_bytes / 1024
     }
@@ -145,6 +154,7 @@ impl EngineMemoryBreakdown {
             ProcessBucket::Codex => &self.codex_pids,
             ProcessBucket::Pi => &self.pi_pids,
             ProcessBucket::Agy => &self.agy_pids,
+            ProcessBucket::OpenCode => &self.opencode_pids,
             ProcessBucket::McpOther => &self.mcp_other_pids,
         }
     }
@@ -154,6 +164,7 @@ impl EngineMemoryBreakdown {
             ProcessBucket::Codex => self.codex_private_ws_kib(),
             ProcessBucket::Pi => self.pi_private_ws_kib(),
             ProcessBucket::Agy => self.agy_private_ws_kib(),
+            ProcessBucket::OpenCode => self.opencode_private_ws_kib(),
             ProcessBucket::McpOther => self.mcp_other_private_ws_kib(),
         }
     }
@@ -162,6 +173,7 @@ impl EngineMemoryBreakdown {
         self.codex_pids.len()
             + self.pi_pids.len()
             + self.agy_pids.len()
+            + self.opencode_pids.len()
             + self.mcp_other_pids.len()
     }
 
@@ -170,6 +182,7 @@ impl EngineMemoryBreakdown {
         all.extend_from_slice(&self.codex_pids);
         all.extend_from_slice(&self.pi_pids);
         all.extend_from_slice(&self.agy_pids);
+        all.extend_from_slice(&self.opencode_pids);
         all.extend_from_slice(&self.mcp_other_pids);
         all
     }
@@ -179,6 +192,7 @@ impl EngineMemoryBreakdown {
             .saturating_add(self.codex_private_ws_bytes)
             .saturating_add(self.pi_private_ws_bytes)
             .saturating_add(self.agy_private_ws_bytes)
+            .saturating_add(self.opencode_private_ws_bytes)
             .saturating_add(self.mcp_other_private_ws_bytes)
     }
 }
@@ -195,6 +209,7 @@ fn stem_matches_promoted_engine(engine: ProcessBucket, exe_name: Option<&str>) -
         ProcessBucket::Codex => stem == "codex",
         ProcessBucket::Pi => stem == "pi" || stem == "node",
         ProcessBucket::Agy => stem == "agy" || stem == "antigravity" || stem == "node",
+        ProcessBucket::OpenCode => stem == "opencode" || stem == "node",
         ProcessBucket::McpOther => false,
     }
 }
@@ -318,6 +333,12 @@ where
                         .agy_private_ws_bytes
                         .saturating_add(private_ws_bytes);
                     breakdown.agy_pids.push(pid);
+                }
+                ProcessBucket::OpenCode => {
+                    breakdown.opencode_private_ws_bytes = breakdown
+                        .opencode_private_ws_bytes
+                        .saturating_add(private_ws_bytes);
+                    breakdown.opencode_pids.push(pid);
                 }
                 ProcessBucket::McpOther => {
                     breakdown.mcp_other_private_ws_bytes = breakdown

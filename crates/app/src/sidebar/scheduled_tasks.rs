@@ -438,6 +438,7 @@ pub const fn scheduled_permission_wire_value(
     match harness {
         HarnessKind::Codex => mode.codex_mode_id(),
         HarnessKind::Agy => mode.agy_mode_id(),
+        HarnessKind::OpenCode => mode.opencode_mode_id(),
         HarnessKind::Pi => mode.key(),
     }
 }
@@ -1383,9 +1384,30 @@ fn default_fallback_candidate(
     existing: &[ScheduledTaskFallbackTarget],
 ) -> ScheduledTaskFallbackTarget {
     let preferred_order = match primary_harness {
-        HarnessKind::Agy => [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
-        HarnessKind::Codex => [HarnessKind::Agy, HarnessKind::Pi, HarnessKind::Codex],
-        HarnessKind::Pi => [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::Pi],
+        HarnessKind::Agy => [
+            HarnessKind::Codex,
+            HarnessKind::Pi,
+            HarnessKind::OpenCode,
+            HarnessKind::Agy,
+        ],
+        HarnessKind::Codex => [
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+            HarnessKind::OpenCode,
+            HarnessKind::Codex,
+        ],
+        HarnessKind::Pi => [
+            HarnessKind::Codex,
+            HarnessKind::Agy,
+            HarnessKind::OpenCode,
+            HarnessKind::Pi,
+        ],
+        HarnessKind::OpenCode => [
+            HarnessKind::Codex,
+            HarnessKind::Agy,
+            HarnessKind::Pi,
+            HarnessKind::OpenCode,
+        ],
     };
     let primary = ScheduledTaskFallbackTarget {
         harness: primary_harness,
@@ -3501,6 +3523,7 @@ fn engine_dot_color(theme: &GpuiTheme, harness: HarnessKind) -> gpui::Hsla {
         HarnessKind::Agy => theme.signal_running,
         HarnessKind::Codex => theme.good,
         HarnessKind::Pi => theme.brand,
+        HarnessKind::OpenCode => theme.category_color(workbench_core::theme::ToolCategory::Read),
     }
 }
 
@@ -3708,7 +3731,7 @@ fn render_model_catalog_list(
     cx: &mut Context<WorkbenchShell>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col().gap(px(2.));
-    for harness in [HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi] {
+    for harness in [HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi, HarnessKind::OpenCode] {
         let dot = engine_dot_color(theme, harness);
         col = col.child(
             div()
@@ -3889,7 +3912,7 @@ fn render_fallback_editor(
                         .flex_row()
                         .flex_wrap()
                         .gap(px(6.))
-                        .children([HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
+                        .children([HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi, HarnessKind::OpenCode].into_iter().map(
                             |h| {
                                 let selected = h == fb_harness;
                                 div()

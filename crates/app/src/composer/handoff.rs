@@ -146,7 +146,7 @@ pub fn build_quota_relay_entries(
     available_models: &[ModelOption],
     harness_defaults: &BTreeMap<HarnessKind, HarnessDefaultConfig>,
 ) -> Vec<QuotaRelayEntryProjection> {
-    [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+    HarnessKind::ALL
         .into_iter()
         .filter(|&h| h != committed_harness)
         .map(|harness| {
@@ -223,7 +223,7 @@ pub(crate) fn render_quota_popover_relay_slot(
     let font_px = theme.typo.ui_sm_size.max(HANDOFF_COMPOSER_MIN_FONT_PX);
     let can_switch = handoff.switch_gate.is_available();
     let disabled_tip = handoff.switch_gate.disabled_tooltip();
-    let other_harnesses: Vec<HarnessKind> = [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+    let other_harnesses: Vec<HarnessKind> = HarnessKind::ALL
         .into_iter()
         .filter(|&h| h != handoff.committed_harness)
         .collect();

@@ -1,5 +1,6 @@
 //! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; `M3-01`–`M3-04` agy ACP & background wake core).
 
+pub mod acp_profile;
 pub mod agy;
 pub mod agy_background;
 pub mod agy_rollback;
@@ -137,14 +138,14 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "at $P4D_CLI_PATH (in PowerShell use $env:P4D_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
     "Real p4d-cli subcommands: ",
-    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/minimal/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true]; ",
+    "delegate start --prompt TEXT [--harness codex/pi/agy/opencode] [--model ID] [--thinking off/minimal/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
     "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
     "thread send --thread-id ID_OR_URI --message TEXT [--host ID] [--workspace ID]; ",
     "thread watch --thread-id ID_OR_URI [--notify-thread-id ID] [--delegation-id ID]; ",
     "thread watches [--thread-id ID] [--notify-thread-id ID] [--state STATE] [--include-terminal] [--limit N]; ",
     "thread cancel [--delegation-id ID] [--request-id ID] [--thread-id ID_OR_URI] [--host ID] [--reason TEXT]; ",
-    "schedule create --prompt TEXT --workspace ID_OR_PATH [--name TEXT] [--daily HH:MM / --workdays HH:MM / --weekly mon,wed,fri --at HH:MM / --every 15m/2h/1d / --once YYYY-MM-DD_HH:MM / --cron EXPR] [--harness codex/pi/agy] [--model ID] [--thinking LEVEL] [--permission MODE] [--fallback harness:model:thinking] [--fallback-on rate_limit,quota_exhausted,unavailable,startup_timeout] [--disabled]; ",
+    "schedule create --prompt TEXT --workspace ID_OR_PATH [--name TEXT] [--daily HH:MM / --workdays HH:MM / --weekly mon,wed,fri --at HH:MM / --every 15m/2h/1d / --once YYYY-MM-DD_HH:MM / --cron EXPR] [--harness codex/pi/agy/opencode] [--model ID] [--thinking LEVEL] [--permission MODE] [--fallback harness:model:thinking] [--fallback-on rate_limit,quota_exhausted,unavailable,startup_timeout] [--disabled]; ",
     "schedule update --task-id ID [--prompt TEXT] [--workspace ID_OR_PATH] [--name TEXT] [--clear-fallbacks]; ",
     "schedule enable/disable/delete/run/status --task-id ID; ",
     "schedule wake --after-seconds N / --at TIME --message TEXT [--thread-id ID] [--request-id ID]; ",
