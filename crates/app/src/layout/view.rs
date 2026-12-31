@@ -3503,6 +3503,8 @@ impl Render for WorkbenchShell {
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
 
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
         self.reconcile_empty_draft_workspace_change(window, cx);
         let is_empty_state = self.store.active_display_thread().is_none();
         self.layout.set_empty_state(is_empty_state);

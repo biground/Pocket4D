@@ -1735,6 +1735,7 @@ impl IndexedItemSig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TranscriptIndexFingerprint {
+    transcript_revision: u64,
     thread_id: String,
     transcript_len: usize,
     total_transcript_items: usize,
@@ -1750,7 +1751,7 @@ struct TranscriptIndexFingerprint {
 }
 
 impl TranscriptIndexFingerprint {
-    fn from_thread(thread: &ThreadSummary) -> Self {
+    fn from_thread(thread: &ThreadSummary, transcript_revision: u64) -> Self {
         let len = thread.transcript.len();
         let first_sig = thread.transcript.first().map(IndexedItemSig::from_item);
         let mid_sig = (len >= 3)
@@ -1763,6 +1764,7 @@ impl TranscriptIndexFingerprint {
             tail_sigs[slot] = Some(IndexedItemSig::from_item(item));
         }
         Self {
+            transcript_revision,
             thread_id: thread.id.clone(),
             transcript_len: len,
             total_transcript_items: thread.total_transcript_items,
@@ -1778,9 +1780,10 @@ impl TranscriptIndexFingerprint {
         }
     }
 
-    fn matches(&self, thread: &ThreadSummary) -> bool {
+    fn matches(&self, thread: &ThreadSummary, transcript_revision: u64) -> bool {
         let len = thread.transcript.len();
-        if self.thread_id != thread.id
+        if self.transcript_revision != transcript_revision
+            || self.thread_id != thread.id
             || self.transcript_len != len
             || self.total_transcript_items != thread.total_transcript_items
             || self.archived_pages_len != thread.archived_history_pages.len()
@@ -1832,8 +1835,8 @@ struct TranscriptCachedIndex {
 }
 
 impl TranscriptCachedIndex {
-    fn build(thread: &ThreadSummary) -> Self {
-        let fingerprint = TranscriptIndexFingerprint::from_thread(thread);
+    fn build(thread: &ThreadSummary, transcript_revision: u64) -> Self {
+        let fingerprint = TranscriptIndexFingerprint::from_thread(thread, transcript_revision);
         let len = thread.transcript.len();
         let mut item_index_by_id = HashMap::with_capacity(len);
         let mut streaming_item_ids = Vec::new();
@@ -1946,6 +1949,7 @@ pub struct TranscriptTextViewCache {
     transcript_index: RefCell<Option<TranscriptCachedIndex>>,
     retained_fingerprint: Option<TranscriptIndexFingerprint>,
     has_unverified_entries: bool,
+    current_transcript_revision: Cell<u64>,
     index_rebuild_count: Cell<u64>,
     retain_prune_count: Cell<u64>,
 }
@@ -1995,19 +1999,27 @@ impl TranscriptTextViewCache {
         }
     }
 
+    /// Synchronizes the monotonic `WorkbenchStore::transcript_revision` so O(1) fingerprints
+    /// invalidate deterministically even on in-place mid-transcript mutations (`WO-183` R-1).
+    #[inline]
+    pub fn set_transcript_revision(&self, revision: u64) {
+        self.current_transcript_revision.set(revision);
+    }
+
     /// Ensures the thread-level O(1) lookup index matches `thread`, rebuilding once in O(N) only
     /// when `TranscriptIndexFingerprint` changes (`WO-183`).
     fn ensure_transcript_index(&self, thread: &ThreadSummary) -> bool {
+        let revision = self.current_transcript_revision.get();
         {
             let index = self.transcript_index.borrow();
             if index
                 .as_ref()
-                .is_some_and(|cached| cached.fingerprint.matches(thread))
+                .is_some_and(|cached| cached.fingerprint.matches(thread, revision))
             {
                 return false;
             }
         }
-        let rebuilt = TranscriptCachedIndex::build(thread);
+        let rebuilt = TranscriptCachedIndex::build(thread, revision);
         *self.transcript_index.borrow_mut() = Some(rebuilt);
         self.index_rebuild_count
             .set(self.index_rebuild_count.get().saturating_add(1));
@@ -2107,11 +2119,12 @@ impl TranscriptTextViewCache {
             self.evict_for_thread_switch(Some(thread.id.clone()));
             return;
         }
+        let revision = self.current_transcript_revision.get();
         if !self.has_unverified_entries
             && self
                 .retained_fingerprint
                 .as_ref()
-                .is_some_and(|fp| fp.matches(thread))
+                .is_some_and(|fp| fp.matches(thread, revision))
         {
             return;
         }
@@ -6785,5 +6798,169 @@ mod tests {
             *verified.lock().unwrap(),
             "headless WO-183 TextView cache verification must execute"
         );
+    }
+
+    #[test]
+    fn wo183_r1_mid_transcript_mutations_invalidate_text_view_index_via_revision() {
+        use workbench_core::model::{
+            HarnessKind, SequencedTranscriptItem, ThreadRunState, ThreadSummary, ToolCallRecord,
+            ToolPayload, ToolStatus, TurnMetrics, UnifiedDiffFile, WorkbenchStore,
+        };
+        use workbench_core::theme::ToolCategory;
+
+        let mut store = WorkbenchStore::empty_state();
+        let mut transcript = Vec::with_capacity(1208);
+        for turn in 0..400usize {
+            let user_msg = if turn == 10 {
+                "检查目标 foo_bar 模块".to_string()
+            } else {
+                format!("第 {turn} 轮问题")
+            };
+            transcript.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                user_msg,
+                "10:00",
+            ));
+            transcript.push(TranscriptItem::system_notice(
+                format!("n-{turn}"),
+                format!("步骤 {turn}"),
+                "10:00",
+            ));
+            transcript.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                format!("第 {turn} 轮回复"),
+                "10:01",
+                false,
+            ));
+        }
+        transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+            id: "t-mid-diff".into(),
+            category: ToolCategory::Edit,
+            tool_name: "edit_file".into(),
+            summary: "修改中段文件".into(),
+            status: ToolStatus::Running,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Diff { files: Vec::new() },
+            expanded: false,
+        }));
+        for pad in 1..=5usize {
+            transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("t-pad-{pad}"),
+                category: ToolCategory::Read,
+                tool_name: "read_file".into(),
+                summary: format!("pad-{pad}"),
+                status: ToolStatus::Running,
+                line_count: None,
+                duration_ms: None,
+                payload: ToolPayload::Text { detail: String::new() },
+                expanded: false,
+            }));
+        }
+        let total_len = transcript.len();
+        assert_eq!(transcript[total_len - 6].id(), "t-mid-diff");
+
+        store.threads.push(ThreadSummary {
+            id: "thr-wo183-r1-ann".into(),
+            workspace_id: store.active_workspace_id.clone(),
+            title: "R1 索引失效测试".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "运行中".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 60_000,
+            turn_metrics: TurnMetrics::default(),
+            pending_interactions: Vec::new(),
+            transcript,
+            archived_history_pages: Vec::new(),
+            total_transcript_items: total_len,
+            earliest_loaded_seq: Some(1),
+            latest_loaded_seq: Some(total_len as i64),
+            has_older_history: false,
+            has_newer_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        });
+        store.active_thread_id = Some("thr-wo183-r1-ann".into());
+
+        let cache = TranscriptTextViewCache::default();
+        cache.set_transcript_revision(store.transcript_revision);
+        let thread = store.active_display_thread().unwrap();
+        assert_eq!(cache.confirmed_transcript_diff_count(thread), 0);
+        assert!(!cache.has_user_message_slash(thread));
+        assert_eq!(cache.index_rebuild_count(), 1);
+
+        // Steady-state calls remain O(1).
+        for _ in 0..10 {
+            cache.set_transcript_revision(store.transcript_revision);
+            assert_eq!(cache.confirmed_transcript_diff_count(thread), 0);
+            assert!(!cache.has_user_message_slash(thread));
+        }
+        assert_eq!(cache.index_rebuild_count(), 1);
+
+        // 1) Upsert `t-mid-diff` at `len - 6` (Running -> Succeeded with confirmed Diff),
+        //    preserving `transcript.len()` and `updated_at_ms`.
+        let _ = store.apply_transcript_item_upserted(
+            "thr-wo183-r1-ann",
+            SequencedTranscriptItem {
+                item_seq: (total_len - 5) as i64,
+                item: TranscriptItem::tool_call(ToolCallRecord {
+                    id: "t-mid-diff".into(),
+                    category: ToolCategory::Edit,
+                    tool_name: "edit_file".into(),
+                    summary: "修改中段文件".into(),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(8),
+                    duration_ms: Some(12),
+                    payload: ToolPayload::Diff {
+                        files: vec![UnifiedDiffFile {
+                            path: "src/mid_confirmed.rs".into(),
+                            additions: 5,
+                            deletions: 2,
+                            confirmed: true,
+                            hunks: Vec::new(),
+                        }],
+                    },
+                    expanded: false,
+                }),
+            },
+        );
+        cache.set_transcript_revision(store.transcript_revision);
+        let thread = store.active_display_thread().unwrap();
+        assert_eq!(
+            cache.confirmed_transcript_diff_count(thread),
+            1,
+            "confirmed_transcript_diff_count must invalidate via transcript_revision on len-6 Diff completion"
+        );
+        assert_eq!(cache.index_rebuild_count(), 2);
+
+        // 2) Equal-length in-place edit on historical UserMessage at index 30 (`foo_bar` -> `/helper`)
+        //    + `bump_transcript_revision()`.
+        if let TranscriptItem::UserMessage { content, .. } = &mut store.threads[0].transcript[30] {
+            let before_len = content.len();
+            *content = content.replace("foo_bar", "/helper");
+            assert_eq!(content.len(), before_len);
+        }
+        store.bump_transcript_revision();
+        cache.set_transcript_revision(store.transcript_revision);
+        let thread = store.active_display_thread().unwrap();
+        assert!(
+            cache.has_user_message_slash(thread),
+            "equal-length historical UserMessage edit must invalidate TranscriptIndexFingerprint"
+        );
+        assert_eq!(cache.index_rebuild_count(), 3);
+
+        // Steady-state resumes O(1) hit immediately.
+        assert!(cache.has_user_message_slash(thread));
+        assert_eq!(cache.index_rebuild_count(), 3);
     }
 }

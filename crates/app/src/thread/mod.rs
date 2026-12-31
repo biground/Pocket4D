@@ -13,7 +13,7 @@ pub mod table;
 pub mod watch_notice;
 pub mod watchdog;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1057,6 +1057,7 @@ impl DisplayItemSig {
 /// `projection_matches_transcript` scans inside `ToolGroupViewState::sync_with_thread` (`WO-183`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DisplayProjectionFingerprint {
+    transcript_revision: u64,
     thread_id: String,
     transcript_len: usize,
     archived_pages_len: usize,
@@ -1071,7 +1072,7 @@ struct DisplayProjectionFingerprint {
 }
 
 impl DisplayProjectionFingerprint {
-    fn from_thread(thread: &ThreadSummary) -> Self {
+    fn from_thread(thread: &ThreadSummary, transcript_revision: u64) -> Self {
         let len = thread.transcript.len();
         let first_sig = thread.transcript.first().map(DisplayItemSig::from_item);
         let mid_sig = (len >= 3)
@@ -1084,6 +1085,7 @@ impl DisplayProjectionFingerprint {
             tail_sigs[slot] = Some(DisplayItemSig::from_item(item));
         }
         Self {
+            transcript_revision,
             thread_id: thread.id.clone(),
             transcript_len: len,
             archived_pages_len: thread.archived_history_pages.len(),
@@ -1098,9 +1100,10 @@ impl DisplayProjectionFingerprint {
         }
     }
 
-    fn matches(&self, thread: &ThreadSummary) -> bool {
+    fn matches(&self, thread: &ThreadSummary, transcript_revision: u64) -> bool {
         let len = thread.transcript.len();
-        if self.thread_id != thread.id
+        if self.transcript_revision != transcript_revision
+            || self.thread_id != thread.id
             || self.transcript_len != len
             || self.archived_pages_len != thread.archived_history_pages.len()
             || self.archived_page_count != thread.archived_history_page_count()
@@ -1155,6 +1158,7 @@ struct ToolGroupViewState {
     cache: RefCell<TranscriptDisplayCache>,
     expanded: RefCell<BTreeSet<String>>,
     expanded_turns: RefCell<BTreeSet<String>>,
+    current_transcript_revision: Cell<u64>,
 }
 
 impl ToolGroupViewState {
@@ -1166,7 +1170,13 @@ impl ToolGroupViewState {
             }),
             expanded: RefCell::new(BTreeSet::new()),
             expanded_turns: RefCell::new(BTreeSet::new()),
+            current_transcript_revision: Cell::new(0),
         }
+    }
+
+    #[inline]
+    fn set_transcript_revision(&self, revision: u64) {
+        self.current_transcript_revision.set(revision);
     }
 
     fn expand_enclosing_for_jump(
@@ -1196,6 +1206,7 @@ impl ToolGroupViewState {
     }
 
     fn sync_with_thread(&self, list_state: &ListState, thread: &ThreadSummary) {
+        let revision = self.current_transcript_revision.get();
         // O(1) fast path (`WO-183`): skip full projection rebuild and full-transcript structural
         // scans whenever no pending mutations exist and the cheap structural fingerprint matches.
         {
@@ -1208,14 +1219,14 @@ impl ToolGroupViewState {
                 && cache
                     .fingerprint
                     .as_ref()
-                    .is_some_and(|fp| fp.matches(thread));
+                    .is_some_and(|fp| fp.matches(thread, revision));
             if already_synced {
                 return;
             }
         }
 
         let new_projection = build_transcript_display_projection(&thread.transcript);
-        let new_fingerprint = DisplayProjectionFingerprint::from_thread(thread);
+        let new_fingerprint = DisplayProjectionFingerprint::from_thread(thread, revision);
         let (pending_remeasures, has_rows, pending_scroll_bottom, target_display_scroll) = {
             let mut cache = self.cache.borrow_mut();
             let same_thread = cache.thread_id.as_deref() == Some(thread.id.as_str());
@@ -1575,7 +1586,8 @@ impl ToolGroupViewState {
         let projection = thread
             .map(|t| build_transcript_display_projection(&t.transcript))
             .unwrap_or_default();
-        let fingerprint = thread.map(DisplayProjectionFingerprint::from_thread);
+        let revision = self.current_transcript_revision.get();
+        let fingerprint = thread.map(|t| DisplayProjectionFingerprint::from_thread(t, revision));
         let count = projection.rows.len();
         {
             let mut cache = self.cache.borrow_mut();
@@ -1995,6 +2007,14 @@ impl TranscriptController {
 
     pub fn has_stream_flush_task(&self) -> bool {
         self.stream_flush_task.is_some()
+    }
+
+    /// Synchronizes the monotonic `WorkbenchStore::transcript_revision` across both the
+    /// `TextView` lookup index and `DisplayProjection` cache (`WO-183` R-1).
+    #[inline]
+    pub fn set_transcript_revision(&self, revision: u64) {
+        self.text_views.set_transcript_revision(revision);
+        self.grouping.set_transcript_revision(revision);
     }
 
     /// Synchronizes the virtualized `ListState` and cached display projection with `thread`.
@@ -11893,6 +11913,110 @@ mod tests {
         assert!(
             !thread_prod[sync_fn_start..sync_fn_end].contains("projection_matches_transcript("),
             "sync_with_thread fast path must use O(1) DisplayProjectionFingerprint, not O(N) projection_matches_transcript"
+        );
+    }
+
+    #[test]
+    fn wo183_r1_mid_transcript_revision_invalidates_display_projection_and_prompt_rail_needs_attention() {
+        use workbench_core::model::SequencedTranscriptItem;
+
+        let mut store = WorkbenchStore::empty_state();
+        let mut items = Vec::with_capacity(1208);
+        for turn in 0..400usize {
+            items.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                format!("第 {turn} 轮问题"),
+                "10:00",
+            ));
+            items.push(make_tool(&format!("t-{turn}"), ToolCategory::Read, "read_file"));
+            items.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                format!("第 {turn} 轮回答"),
+                "10:01",
+                false,
+            ));
+        }
+        // Turn 400 has a pending approval at `len - 6` followed by 4 tools + final assistant reply.
+        items.push(TranscriptItem::user("u-400", "需要审批的回合", "10:10"));
+        items.push(make_tool("t-400-0", ToolCategory::Read, "read_file"));
+        items.push(make_approval("int-mid-400", false)); // index len - 6!
+        for pad in 1..=4usize {
+            items.push(make_tool(
+                &format!("t-400-pad-{pad}"),
+                ToolCategory::Read,
+                "read_file",
+            ));
+        }
+        items.push(TranscriptItem::assistant("a-400", "最终总结", "10:11", false));
+        let total_len = items.len();
+        assert_eq!(items[total_len - 6].id(), "int-mid-400");
+
+        let mut thread = make_thread("thr-wo183-r1-proj", items);
+        thread.transcript_loaded = true;
+        store.threads.push(thread);
+        store.active_thread_id = Some("thr-wo183-r1-proj".into());
+
+        let state = ToolGroupViewState::new(Some("thr-wo183-r1-proj".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+
+        state.set_transcript_revision(store.transcript_revision);
+        state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 1);
+        let rows_before = state.cache.borrow().projection.rows.len();
+        assert!(
+            !state
+                .cache
+                .borrow()
+                .projection
+                .rows
+                .iter()
+                .any(|r| matches!(r, TranscriptDisplayRow::TurnProcess { turn_key, .. } if turn_key == "turn:u-400")),
+            "pending interaction at len-6 must keep turn 400 unfolded initially"
+        );
+
+        // Steady-state calls hit O(1) fast path.
+        for _ in 0..10 {
+            state.set_transcript_revision(store.transcript_revision);
+            state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        }
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 1);
+
+        // Resolve `int-mid-400` in place at `len - 6` via `apply_transcript_item_upserted`
+        // (same `transcript.len()`, same `pending_interactions.len()`, same `updated_at_ms`).
+        let _ = store.apply_transcript_item_upserted(
+            "thr-wo183-r1-proj",
+            SequencedTranscriptItem {
+                item_seq: (total_len - 5) as i64,
+                item: make_approval("int-mid-400", true),
+            },
+        );
+        state.set_transcript_revision(store.transcript_revision);
+        state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        assert_eq!(
+            state.cache.borrow().sync_rebuild_count,
+            2,
+            "in-place resolution at len-6 MUST invalidate DisplayProjectionFingerprint via transcript_revision"
+        );
+        assert!(
+            state.cache.borrow().projection.rows.len() < rows_before
+                && state.cache.borrow().projection.rows.iter().any(
+                    |r| matches!(r, TranscriptDisplayRow::TurnProcess { turn_key, .. } if turn_key == "turn:u-400")
+                ),
+            "turn 400 must fold cleanly once len-6 approval is resolved"
+        );
+
+        // Verify P2-3: prompt_rail pending marker gate honors both `has_pending_interactions()`
+        // and `ThreadRunState::NeedsAttention`.
+        let rail_raw = include_str!("prompt_rail.rs").replace("\r\n", "\n");
+        let rail_prod = rail_raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("prompt_rail prod source");
+        assert!(
+            rail_prod.contains(
+                "props.thread.has_pending_interactions()\n        || props.thread.state == workbench_core::model::ThreadRunState::NeedsAttention"
+            ),
+            "prompt_rail pending marker gate must include ThreadRunState::NeedsAttention (P2-3)"
         );
     }
 }

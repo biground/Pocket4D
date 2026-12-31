@@ -387,6 +387,7 @@ impl WorkbenchShell {
                     existing.earliest_loaded_seq = None;
                     existing.latest_loaded_seq = None;
                     existing.has_newer_history = false;
+                    self.store.bump_transcript_revision();
                 }
                 if !prev_delegation_failed && now_delegation_failed {
                     self.record_turn_finished_for_unread(
@@ -936,10 +937,12 @@ impl WorkbenchShell {
                     | TranscriptItem::AssistantMessage { id, .. } => Some(id.clone()),
                     _ => None,
                 };
+                let mut bumped = false;
                 if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                     thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
                     if thread.transcript_loaded {
                         thread.transcript.push(item.item);
+                        bumped = true;
                         if is_active {
                             self.transcript.on_tail_item_appended_respecting_anchor(
                                 appended_msg_id.as_deref(),
@@ -947,6 +950,9 @@ impl WorkbenchShell {
                             );
                         }
                     }
+                }
+                if bumped {
+                    self.store.bump_transcript_revision();
                 }
                 if is_interaction && is_active {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -2086,6 +2092,8 @@ impl WorkbenchShell {
                             _ => {}
                         }
                         self.transcript.apply_tail_stream_update(res);
+                        self.transcript
+                            .set_transcript_revision(self.store.transcript_revision);
                         if let Some(display_thread) = self.store.active_display_thread() {
                             self.transcript.sync_with_thread(display_thread);
                         }
@@ -2280,6 +2288,8 @@ impl WorkbenchShell {
                     reason,
                 ) {
                     if preserve_anchor {
+                        self.transcript
+                            .set_transcript_revision(self.store.transcript_revision);
                         if let Some(display_thread) = self.store.active_display_thread() {
                             self.transcript.sync_with_thread(display_thread);
                             self.transcript

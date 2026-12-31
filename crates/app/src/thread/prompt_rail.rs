@@ -1328,10 +1328,10 @@ pub fn render_prompt_scrub_overlays(
         .and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
     let target_ix = active_scrub.map(|s| s.target_anchor_index.min(total - 1));
 
-    // Pending interaction marker on its owning user turn (skip full transcript scan when idle, `WO-183`).
-    let pending_ix = props
-        .thread
-        .has_pending_interactions()
+    // Pending interaction marker on its owning user turn (skip full transcript scan when idle;
+    // also honor `NeedsAttention` for pure in-memory / optimistic interaction paths, `WO-183` R-1).
+    let pending_ix = (props.thread.has_pending_interactions()
+        || props.thread.state == workbench_core::model::ThreadRunState::NeedsAttention)
         .then(|| {
             props
                 .thread

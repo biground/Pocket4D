@@ -154,6 +154,7 @@ impl PromptUserSig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PromptAnchorsFingerprint {
+    transcript_revision: u64,
     thread_id: String,
     is_remote: bool,
     is_active: bool,
@@ -212,6 +213,7 @@ impl PromptAnchorsFingerprint {
             (None, None, None)
         };
         Self {
+            transcript_revision: store.transcript_revision,
             thread_id: thread.id.clone(),
             is_remote,
             is_active,
@@ -252,7 +254,8 @@ impl PromptAnchorsFingerprint {
             .as_ref()
             .is_some_and(|r| std::ptr::eq(&r.thread, thread));
         let is_active = !is_remote && store.active_thread_id.as_deref() == Some(thread.id.as_str());
-        if self.thread_id != thread.id
+        if self.transcript_revision != store.transcript_revision
+            || self.thread_id != thread.id
             || self.is_remote != is_remote
             || self.is_active != is_active
             || self.revision != revision
@@ -905,6 +908,7 @@ impl WorkbenchShell {
             )
         {
             item.finish_streaming();
+            self.store.bump_transcript_revision();
             cx.notify();
         }
     }
@@ -922,6 +926,8 @@ impl WorkbenchShell {
             // never inflating `new_message_count`.
             self.transcript.record_detached_tail_changed(false);
             self.transcript.apply_tail_stream_update(result);
+            self.transcript
+                .set_transcript_revision(self.store.transcript_revision);
             if let Some(thread) = self.store.active_display_thread() {
                 self.transcript.sync_with_thread(thread);
             }
@@ -1049,6 +1055,8 @@ impl WorkbenchShell {
         // Streaming deltas on the same message only mark `tail_changed` and NEVER inflate `new_message_count`.
         self.transcript.record_detached_tail_changed(false);
         self.transcript.apply_tail_stream_update(result);
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
         if let Some(display_thread) = self.store.active_display_thread() {
             self.transcript.sync_with_thread(display_thread);
         }
@@ -1090,6 +1098,8 @@ impl WorkbenchShell {
         self.clear_watchdog_recovered_notice();
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
         self.transcript
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
         self.right_files.evict_preview_on_thread_switch();
@@ -2432,6 +2442,8 @@ impl WorkbenchShell {
         thread: &workbench_core::model::ThreadSummary,
         display_ix: usize,
     ) -> Option<(crate::thread::TranscriptDisplayRow, usize)> {
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
         self.transcript.display_row_at(thread, display_ix)
     }
 
@@ -2440,6 +2452,8 @@ impl WorkbenchShell {
         thread: &workbench_core::model::ThreadSummary,
         assistant_item_id: &str,
     ) -> Vec<DraftAnnotation> {
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
         self.transcript
             .numbered_assistant_annotations(thread, assistant_item_id)
     }

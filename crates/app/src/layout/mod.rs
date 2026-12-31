@@ -4016,6 +4016,7 @@ impl WorkbenchShell {
         }
         self.store.active_remote_thread = None;
         self.store.active_thread_id = Some(thread_id.clone());
+        self.store.bump_transcript_revision();
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SelectThread {
                 thread_id: thread_id.clone(),

@@ -2830,6 +2830,7 @@ fn thread_state_tag(state: &workbench_core::model::ThreadRunState) -> u8 {
 struct LibraryAssetsFingerprint {
     thread_scope: String,
     workspace_root: Option<String>,
+    transcript_revision: u64,
     changes_revision: u64,
     refresh_revision: u64,
     is_remote: bool,
@@ -2900,6 +2901,7 @@ impl LibraryAssetsFingerprint {
             Self {
                 thread_scope: thread_scope.to_string(),
                 workspace_root: workspace_path.map(str::to_string),
+                transcript_revision: store.transcript_revision,
                 changes_revision,
                 refresh_revision,
                 is_remote,
@@ -2941,6 +2943,7 @@ impl LibraryAssetsFingerprint {
             Self {
                 thread_scope: thread_scope.to_string(),
                 workspace_root: workspace_path.map(str::to_string),
+                transcript_revision: store.transcript_revision,
                 changes_revision,
                 refresh_revision,
                 is_remote,
@@ -2983,7 +2986,8 @@ impl LibraryAssetsFingerprint {
         refresh_revision: u64,
         thread_scope: &str,
     ) -> bool {
-        if self.thread_scope != thread_scope
+        if self.transcript_revision != store.transcript_revision
+            || self.thread_scope != thread_scope
             || self.workspace_root.as_deref() != workspace_path
             || self.changes_revision != changes_revision
             || self.refresh_revision != refresh_revision
@@ -12315,5 +12319,241 @@ mod tests {
         let (_, _, hit_8) =
             lib.cached_or_collect_session_assets(&store, Some("/other-repo"), 1, &scope);
         assert!(hit_8);
+    }
+
+    #[test]
+    fn wo183_r1_mid_transcript_in_place_mutations_invalidate_library_assets_cache() {
+        use workbench_core::model::{
+            HarnessKind, PayloadBlobKind, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem,
+            ThreadRunState, ThreadSummary, ToolCallRecord, ToolStatus, TurnMetrics,
+            WorkbenchStore,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        let mut transcript = Vec::with_capacity(1208);
+        for turn in 0..400usize {
+            let user_msg = if turn == 10 {
+                "请检查历史引用 @src/a.rs 的实现".to_string()
+            } else {
+                format!("第 {turn} 轮对话")
+            };
+            transcript.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                user_msg,
+                "10:00",
+            ));
+            transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("t-{turn}"),
+                category: ToolCategory::Read,
+                tool_name: "read_file".into(),
+                summary: format!("读取 src/base_{}.rs", turn % 4),
+                status: ToolStatus::Succeeded,
+                line_count: Some(10),
+                duration_ms: Some(5),
+                payload: ToolPayload::ReadResult {
+                    path: format!("src/base_{}.rs", turn % 4),
+                    line_range: Some("1-10".into()),
+                    preview: "fn ok() {}".into(),
+                },
+                expanded: false,
+            }));
+            transcript.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                format!("第 {turn} 轮完成。"),
+                "10:01",
+                false,
+            ));
+        }
+
+        // Append 8 parallel tail tool calls so `t-parallel-slice` sits at `len - 8` and
+        // `t-parallel-diff` sits at `len - 6` (strictly outside first / mid / last-4 sampling!).
+        transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+            id: "t-parallel-slice".into(),
+            category: ToolCategory::Exec,
+            tool_name: "run_command".into(),
+            summary: "运行导出脚本".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: Some(30),
+            payload: ToolPayload::Command {
+                command: "python export.py".into(),
+                output: String::new(),
+                exit_code: Some(0),
+                cwd: None,
+            },
+            expanded: false,
+        }));
+        transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+            id: "t-parallel-pad-7".into(),
+            category: ToolCategory::Read,
+            tool_name: "read_file".into(),
+            summary: "pad7".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Text { detail: String::new() },
+            expanded: false,
+        }));
+        transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+            id: "t-parallel-diff".into(),
+            category: ToolCategory::Edit,
+            tool_name: "edit_file".into(),
+            summary: "编辑并行文件".into(),
+            status: ToolStatus::Running,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Diff { files: Vec::new() },
+            expanded: false,
+        }));
+        for pad in 1..=5usize {
+            transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("t-parallel-tail-{pad}"),
+                category: ToolCategory::Read,
+                tool_name: "read_file".into(),
+                summary: format!("tail-{pad}"),
+                status: ToolStatus::Running,
+                line_count: None,
+                duration_ms: None,
+                payload: ToolPayload::Text { detail: String::new() },
+                expanded: false,
+            }));
+        }
+        let total_len = transcript.len();
+        assert_eq!(total_len, 1208);
+        assert_eq!(transcript[total_len - 6].id(), "t-parallel-diff");
+        assert_eq!(transcript[total_len - 8].id(), "t-parallel-slice");
+
+        let thread = ThreadSummary {
+            id: "thr-wo183-r1-lib".into(),
+            workspace_id: store.active_workspace_id.clone(),
+            title: "R1 并行工具原地更新测试".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "并行执行工具中…".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 50_000,
+            turn_metrics: TurnMetrics::default(),
+            pending_interactions: Vec::new(),
+            transcript,
+            archived_history_pages: Vec::new(),
+            total_transcript_items: total_len,
+            earliest_loaded_seq: Some(1),
+            latest_loaded_seq: Some(total_len as i64),
+            has_older_history: false,
+            has_newer_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        };
+        store.threads.push(thread);
+        store.active_thread_id = Some("thr-wo183-r1-lib".into());
+
+        let scope = library_thread_scope(&store);
+        let mut lib = LibraryPanelState::default();
+        let (assets_0, epoch_0, hit_0) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_0);
+        assert_eq!(lib.session_assets_rebuilds, 1);
+        assert!(assets_0.iter().any(|a| a.display_path.ends_with("src/a.rs")));
+        assert!(!assets_0.iter().any(|a| a.display_path.ends_with("src/parallel_done.rs")));
+
+        // Steady-state hit before any mutation.
+        let (assets_steady, _, hit_steady) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(hit_steady);
+        assert!(Arc::ptr_eq(&assets_0, &assets_steady));
+
+        // 1) In-place upsert of tool at `len - 6` (Running -> Succeeded with confirmed Diff),
+        //    preserving `transcript.len()` and `updated_at_ms`.
+        let rev_before = store.transcript_revision;
+        let diff_file = UnifiedDiffFile {
+            path: "src/parallel_done.rs".into(),
+            additions: 12,
+            deletions: 3,
+            confirmed: true,
+            hunks: Vec::new(),
+        };
+        let upserted = SequencedTranscriptItem {
+            item_seq: (total_len - 5) as i64,
+            item: TranscriptItem::tool_call(ToolCallRecord {
+                id: "t-parallel-diff".into(),
+                category: ToolCategory::Edit,
+                tool_name: "edit_file".into(),
+                summary: "编辑并行文件".into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(15),
+                duration_ms: Some(45),
+                payload: ToolPayload::Diff {
+                    files: vec![diff_file],
+                },
+                expanded: false,
+            }),
+        };
+        let apply_res = store.apply_transcript_item_upserted("thr-wo183-r1-lib", upserted);
+        assert!(apply_res.is_some());
+        assert!(store.transcript_revision > rev_before);
+        assert_eq!(store.threads[0].transcript.len(), total_len);
+        assert_eq!(store.threads[0].updated_at_ms, 50_000);
+
+        let (assets_1, epoch_1, hit_1) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_1, "in-place tool completion at len-6 MUST invalidate Library cache");
+        assert_eq!(lib.session_assets_rebuilds, 2);
+        assert!(assets_1.iter().any(|a| a.display_path.ends_with("src/parallel_done.rs")));
+        assert_eq!(epoch_1.succeeded_tool_count, epoch_0.succeeded_tool_count + 1);
+        assert_eq!(assets_1.as_ref(), &collect_session_assets(&store, Some("/repo")));
+
+        // 2) In-place `apply_payload_slice` at `len - 8` filling Command output with generated PNG.
+        let slice_res = store.apply_payload_slice(PayloadSlice {
+            thread_id: "thr-wo183-r1-lib".into(),
+            item_id: "t-parallel-slice".into(),
+            kind: PayloadBlobKind::CommandOutput,
+            content: "Saved plot to docs/late_slice_chart.png\n".into(),
+            range: PayloadSliceRange::Bytes {
+                offset: 0,
+                limit: 40,
+            },
+            next_cursor: 40,
+            total_bytes: 40,
+            total_lines: 1,
+            has_more: false,
+        });
+        assert_eq!(slice_res, Some(total_len - 8));
+        assert_eq!(store.threads[0].transcript.len(), total_len);
+
+        let (assets_2, _, hit_2) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_2, "apply_payload_slice at len-8 MUST invalidate Library cache");
+        assert_eq!(lib.session_assets_rebuilds, 3);
+        assert!(assets_2.iter().any(|a| a.display_path.ends_with("docs/late_slice_chart.png")));
+
+        // 3) Equal-length in-place edit on historical UserMessage at index 30 (`@src/a.rs` -> `@src/b.rs`).
+        if let TranscriptItem::UserMessage { content, .. } = &mut store.threads[0].transcript[30] {
+            let before_len = content.len();
+            *content = content.replace("@src/a.rs", "@src/b.rs");
+            assert_eq!(content.len(), before_len);
+        }
+        store.bump_transcript_revision();
+
+        let (assets_3, _, hit_3) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(!hit_3, "equal-length historical UserMessage edit MUST invalidate Library cache");
+        assert_eq!(lib.session_assets_rebuilds, 4);
+        assert!(assets_3.iter().any(|a| a.display_path.ends_with("src/b.rs")));
+        assert!(!assets_3.iter().any(|a| a.display_path.ends_with("src/a.rs")));
+
+        // Subsequent steady-state frame hits O(1) cache again.
+        let (assets_4, _, hit_4) =
+            lib.cached_or_collect_session_assets(&store, Some("/repo"), 1, &scope);
+        assert!(hit_4);
+        assert!(Arc::ptr_eq(&assets_3, &assets_4));
     }
 }

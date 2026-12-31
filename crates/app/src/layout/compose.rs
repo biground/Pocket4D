@@ -841,7 +841,9 @@ pub(super) fn apply_queued_message_to_store_in_memory(
         };
         thread.turn_metrics.elapsed_secs = Some(0);
     }
-    thread.transcript.len().checked_sub(1)
+    let appended_idx = thread.transcript.len().checked_sub(1);
+    store.bump_transcript_revision();
+    appended_idx
 }
 
 #[derive(Debug, Clone)]
