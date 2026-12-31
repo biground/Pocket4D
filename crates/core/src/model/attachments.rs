@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 
 /// Single image file size cap (`8 MiB`).
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
-/// Single image max width or height (`4096 px`).
-pub const MAX_IMAGE_ATTACHMENT_DIMENSION: u32 = 4096;
+/// Single image max width or height (`16384 px`, supporting tall/wide screenshots while
+/// [`MAX_IMAGE_ATTACHMENT_PIXELS`] caps total decoded area at 16 MP).
+pub const MAX_IMAGE_ATTACHMENT_DIMENSION: u32 = 16384;
 /// Single image max total pixel count (`4096 * 4096 = 16 MP`).
 pub const MAX_IMAGE_ATTACHMENT_PIXELS: u64 = 16_777_216;
 /// Maximum number of image attachments on a single message or draft.
@@ -477,10 +478,29 @@ pub fn ingest_image_bytes(
     })
 }
 
+/// Computes aspect-preserving thumbnail dimensions bounded by `max_edge`, guaranteeing both
+/// output dimensions are at least `1px` even for extreme long-screenshot aspect ratios
+/// (e.g. `1200×4335`, `100×16000`, or `10×16384`).
+pub fn bounded_thumbnail_dimensions(width: u32, height: u32, max_edge: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || max_edge == 0 {
+        return None;
+    }
+    if width <= max_edge && height <= max_edge {
+        return Some((width, height));
+    }
+    let scale = f64::from(max_edge) / f64::from(width.max(height));
+    let target_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_edge);
+    let target_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_edge);
+    Some((target_w, target_h))
+}
+
 /// Encodes a [`image::DynamicImage`] into a bounded-edge (`<= THUMBNAIL_MAX_EDGE`) PNG thumbnail.
 pub fn encode_bounded_thumbnail_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
-    let resized = if img.width() > THUMBNAIL_MAX_EDGE || img.height() > THUMBNAIL_MAX_EDGE {
-        img.resize(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE, FilterType::Triangle)
+    let (target_w, target_h) =
+        bounded_thumbnail_dimensions(img.width(), img.height(), THUMBNAIL_MAX_EDGE)
+            .ok_or_else(|| "图片尺寸无效（宽或高为 0）".to_string())?;
+    let resized = if target_w != img.width() || target_h != img.height() {
+        img.resize_exact(target_w, target_h, FilterType::Triangle)
     } else {
         img.clone()
     };
@@ -653,6 +673,30 @@ mod tests {
         buf
     }
 
+    fn make_jpeg_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([24, 144, 255]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut buf), RasterFormat::Jpeg)
+            .expect("encode test jpeg");
+        buf
+    }
+
+    fn make_bmp_header_bytes(width: i32, height: i32) -> Vec<u8> {
+        let mut bmp = Vec::with_capacity(54);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&width.to_le_bytes());
+        bmp.extend_from_slice(&height.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 24]);
+        bmp
+    }
+
     fn make_bmp_bytes(width: u32, height: u32) -> Vec<u8> {
         let img = RgbaImage::from_pixel(width, height, Rgba([220, 60, 80, 255]));
         let mut buf = Vec::new();
@@ -701,14 +745,136 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert_eq!(MAX_IMAGE_ATTACHMENT_DIMENSION, 16384);
+
         let huge_png = make_png_bytes(MAX_IMAGE_ATTACHMENT_DIMENSION + 1, 16);
         let err = ingest_image_bytes(&dir, &huge_png, Some("image/png"), None, 100)
             .expect_err("oversized dimension must fail");
         assert!(err.contains("分辨率超限"), "unexpected error: {err}");
+        assert!(err.contains("16384px"), "error must report 16384px cap: {err}");
+
+        let tall_over_edge = make_bmp_header_bytes(16, (MAX_IMAGE_ATTACHMENT_DIMENSION + 1) as i32);
+        let err_tall = ingest_image_bytes(&dir, &tall_over_edge, Some("image/bmp"), None, 101)
+            .expect_err("oversized height must fail");
+        assert!(err_tall.contains("分辨率超限"), "unexpected error: {err_tall}");
+
+        // Edges <= 16384 but total pixels > 16_777_216 (4097*4097 and 1200*14000) must still fail
+        // at header check before decode allocation (OOM-bomb protection).
+        let over_pixels_square = make_bmp_header_bytes(4097, 4097);
+        let err_pixels =
+            ingest_image_bytes(&dir, &over_pixels_square, Some("image/bmp"), None, 102)
+                .expect_err("over 16 MP square image must fail");
+        assert!(
+            err_pixels.contains("像素总量超限"),
+            "unexpected pixel cap error: {err_pixels}"
+        );
+        let err_tall_pixels = validate_image_dimensions(1200, 14_000)
+            .expect_err("1200x14000 exceeds 16 MP pixel cap");
+        assert!(
+            err_tall_pixels.contains("像素总量超限"),
+            "unexpected tall pixel cap error: {err_tall_pixels}"
+        );
 
         assert!(validate_relative_attachment_path("../secret.png").is_err());
         assert!(validate_relative_attachment_path("/abs/path.png").is_err());
         assert!(validate_relative_attachment_path("img-abc.png").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_194_tall_long_screenshot_png_and_jpeg_ingest_and_generate_non_zero_thumbnails() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-att-test-wo194-long-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Typical WeChat / mobile long screenshot: 1200x4335 PNG & JPEG.
+        let tall_png = make_png_bytes(1200, 4335);
+        let att_png = ingest_image_bytes(
+            &dir,
+            &tall_png,
+            Some("image/png"),
+            Some("wechat-long.png"),
+            1_700_000_001_000,
+        )
+        .expect("1200x4335 PNG must succeed");
+        assert_eq!(att_png.width, 1200);
+        assert_eq!(att_png.height, 4335);
+        assert_eq!(att_png.mime_type, "image/png");
+        let thumb_png = load_thumbnail_png_bytes(&dir, &att_png).expect("load PNG thumbnail");
+        let (tw, th) = ImageReader::new(Cursor::new(&thumb_png))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert!(tw >= 1 && th >= 1, "thumbnail must be non-zero: {tw}x{th}");
+        assert!(tw <= THUMBNAIL_MAX_EDGE && th <= THUMBNAIL_MAX_EDGE);
+        assert_eq!((tw, th), (66, THUMBNAIL_MAX_EDGE));
+
+        let tall_jpg = make_jpeg_bytes(1200, 4335);
+        let att_jpg = ingest_image_bytes(
+            &dir,
+            &tall_jpg,
+            Some("image/jpeg"),
+            Some("wechat-long.jpg"),
+            1_700_000_002_000,
+        )
+        .expect("1200x4335 JPEG must succeed");
+        assert_eq!(att_jpg.width, 1200);
+        assert_eq!(att_jpg.height, 4335);
+        assert_eq!(att_jpg.mime_type, "image/jpeg");
+        let thumb_jpg = load_thumbnail_png_bytes(&dir, &att_jpg).expect("load JPEG thumbnail");
+        let (jtw, jth) = ImageReader::new(Cursor::new(&thumb_jpg))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!((jtw, jth), (66, THUMBNAIL_MAX_EDGE));
+
+        // 2. Extreme aspect ratios must clamp thin axis to >= 1px and never panic.
+        assert_eq!(bounded_thumbnail_dimensions(100, 16_000, THUMBNAIL_MAX_EDGE), Some((2, 240)));
+        assert_eq!(bounded_thumbnail_dimensions(10, 16_384, THUMBNAIL_MAX_EDGE), Some((1, 240)));
+        assert_eq!(bounded_thumbnail_dimensions(16_384, 10, THUMBNAIL_MAX_EDGE), Some((240, 1)));
+        assert_eq!(bounded_thumbnail_dimensions(0, 100, THUMBNAIL_MAX_EDGE), None);
+
+        let extreme_tall = make_png_bytes(100, 16_000);
+        let att_extreme = ingest_image_bytes(
+            &dir,
+            &extreme_tall,
+            Some("image/png"),
+            Some("extreme-tall.png"),
+            1_700_000_003_000,
+        )
+        .expect("100x16000 PNG must succeed");
+        let thumb_extreme =
+            load_thumbnail_png_bytes(&dir, &att_extreme).expect("load extreme tall thumbnail");
+        let (etw, eth) = ImageReader::new(Cursor::new(&thumb_extreme))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert!(etw >= 1 && eth >= 1);
+        assert_eq!((etw, eth), (2, THUMBNAIL_MAX_EDGE));
+
+        let razor_thin = make_png_bytes(10, 16_384);
+        let att_razor = ingest_image_bytes(
+            &dir,
+            &razor_thin,
+            Some("image/png"),
+            Some("razor-tall.png"),
+            1_700_000_004_000,
+        )
+        .expect("10x16384 PNG must succeed");
+        let thumb_razor =
+            load_thumbnail_png_bytes(&dir, &att_razor).expect("load razor tall thumbnail");
+        let (rtw, rth) = ImageReader::new(Cursor::new(&thumb_razor))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!((rtw, rth), (1, THUMBNAIL_MAX_EDGE));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2085,12 +2085,8 @@ impl WorkbenchShell {
             &self.attachments_dir,
             &mut self.last_core_error,
         );
-        if self.last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG) {
-            self.show_toast(
-                crate::theme::ToastTone::Error,
-                REMOTE_LOCAL_PATH_BLOCKED_MSG,
-                cx,
-            );
+        if let Some(err) = outcome.error {
+            self.show_toast(crate::theme::ToastTone::Error, err, cx);
         }
         if let Some(payload) = outcome.draft_payload
             && self.core_handle.is_some()
@@ -2233,12 +2229,8 @@ impl WorkbenchShell {
             }
             return false;
         }
-        if self.last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG) {
-            self.show_toast(
-                crate::theme::ToastTone::Error,
-                REMOTE_LOCAL_PATH_BLOCKED_MSG,
-                cx,
-            );
+        if let Some(err) = outcome.error {
+            self.show_toast(crate::theme::ToastTone::Error, err, cx);
         }
         if let Some(payload) = outcome.draft_payload
             && self.core_handle.is_some()
@@ -7299,6 +7291,7 @@ pub(super) struct ExternalPathsDropOutcome {
     pub attached_images: usize,
     pub attached_files: usize,
     pub draft_payload: Option<DraftPayload>,
+    pub error: Option<String>,
 }
 
 /// Pure external file/directory drop ingestion pipeline (`WO-012`).
@@ -7391,20 +7384,22 @@ pub(super) fn ingest_external_paths_into_store(
     if (attached_images > 0 || attached_files > 0) && first_error.is_none() {
         *last_error = None;
     }
-    if let Some(err) = first_error {
-        *last_error = Some(err);
+    if let Some(err) = first_error.as_ref() {
+        *last_error = Some(err.clone());
     }
 
     ExternalPathsDropOutcome {
         attached_images,
         attached_files,
         draft_payload: last_payload,
+        error: first_error,
     }
 }
 
 pub(super) struct ClipboardPasteOutcome {
     pub handled: bool,
     pub draft_payload: Option<DraftPayload>,
+    pub error: Option<String>,
 }
 
 /// Pure clipboard-item ingestion pipeline shared by `Textarea::on_paste` and `capture_key_down`
@@ -7420,6 +7415,7 @@ pub(super) fn ingest_clipboard_item_into_store(
         return ClipboardPasteOutcome {
             handled: false,
             draft_payload: None,
+            error: None,
         };
     }
 
@@ -7459,10 +7455,12 @@ pub(super) fn ingest_clipboard_item_into_store(
         && clipboard_images.is_empty()
         && file_image_paths.is_empty()
     {
-        *last_error = Some(REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string());
+        let err = REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string();
+        *last_error = Some(err.clone());
         return ClipboardPasteOutcome {
             handled: true,
             draft_payload: None,
+            error: Some(err),
         };
     }
 
@@ -7471,15 +7469,18 @@ pub(super) fn ingest_clipboard_item_into_store(
         return ClipboardPasteOutcome {
             handled: false,
             draft_payload: None,
+            error: None,
         };
     }
 
     // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
     if store.is_remote_composer_target() {
-        *last_error = Some("跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string());
+        let err = "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string();
+        *last_error = Some(err.clone());
         return ClipboardPasteOutcome {
             handled: true,
             draft_payload: None,
+            error: Some(err),
         };
     }
 
@@ -7492,13 +7493,15 @@ pub(super) fn ingest_clipboard_item_into_store(
             match std::fs::read(&path) {
                 Ok(bytes) => clipboard_images.push((bytes, None, name)),
                 Err(err) => {
-                    *last_error = Some(format!(
+                    let msg = format!(
                         "读取剪贴板图片文件失败（{}）：{err}",
                         path.display()
-                    ));
+                    );
+                    *last_error = Some(msg.clone());
                     return ClipboardPasteOutcome {
                         handled: true,
                         draft_payload: None,
+                        error: Some(msg),
                     };
                 }
             }
@@ -7540,13 +7543,14 @@ pub(super) fn ingest_clipboard_item_into_store(
     if last_payload.is_some() && first_error.is_none() {
         *last_error = None;
     }
-    if let Some(err) = first_error {
-        *last_error = Some(err);
+    if let Some(err) = first_error.as_ref() {
+        *last_error = Some(err.clone());
     }
 
     ClipboardPasteOutcome {
         handled: true,
         draft_payload: last_payload,
+        error: first_error,
     }
 }
 
