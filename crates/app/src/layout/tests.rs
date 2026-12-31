@@ -9233,3 +9233,265 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
     assert!(fork_btn_src.contains("active_remote_thread"));
     assert!(fork_btn_src.contains("this.fork_thread(tid.clone(), Some(mid.clone()), remote_host_id, window, cx)"));
 }
+
+#[test]
+fn wo183_prompt_anchors_cache_400_turns_o1_hit_and_invalidation() {
+    use workbench_core::model::{ThreadRunState, ThreadSummary, TurnMetrics};
+
+    let mut store = WorkbenchStore::empty_state();
+    let mut transcript = Vec::with_capacity(1200);
+    for turn in 0..400usize {
+        transcript.push(TranscriptItem::user(
+            format!("u-{turn}"),
+            format!("第 {turn} 轮提问内容"),
+            "10:00",
+        ));
+        transcript.push(TranscriptItem::system_notice(
+            format!("n-{turn}"),
+            format!("步骤 {turn}"),
+            "10:00",
+        ));
+        transcript.push(TranscriptItem::assistant(
+            format!("a-{turn}"),
+            format!("第 {turn} 轮回复内容"),
+            "10:01",
+            false,
+        ));
+    }
+    assert_eq!(transcript.len(), 1200);
+
+    let archived_page = vec![
+        TranscriptItem::user("u-old-0", "更早归档提问 0", "09:00"),
+        TranscriptItem::assistant("a-old-0", "更早归档回复 0", "09:01", false),
+        TranscriptItem::user("u-old-1", "更早归档提问 1", "09:02"),
+        TranscriptItem::assistant("a-old-1", "更早归档回复 1", "09:03", false),
+    ];
+
+    let thread = ThreadSummary {
+        id: "thr-wo183-anchors".into(),
+        workspace_id: store.active_workspace_id.clone(),
+        title: "400 轮超长会话".into(),
+        harness: HarnessKind::Codex,
+        native_session_id: None,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Completed,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 10_000,
+        turn_metrics: TurnMetrics::default(),
+        pending_interactions: Vec::new(),
+        transcript,
+        archived_history_pages: vec![archived_page],
+        total_transcript_items: 1204,
+        earliest_loaded_seq: Some(5),
+        latest_loaded_seq: Some(1204),
+        has_older_history: true,
+        has_newer_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        permission_mode: None,
+    };
+    store.threads.push(thread);
+    store.active_thread_id = Some("thr-wo183-anchors".into());
+
+    let mut cache = super::transcript::PromptAnchorsCache::default();
+
+    // First refresh computes full anchors (2 archived + 400 resident = 402).
+    let first = cache.refresh(&store);
+    assert!(!first.hit_fast_path);
+    assert!(first.changed_thread);
+    assert_eq!(cache.rebuild_count(), 1);
+    let expected_first = store.prompt_anchors_for_thread(store.active_display_thread().unwrap());
+    assert_eq!(cache.anchors(), expected_first.as_slice());
+    assert_eq!(cache.anchors().len(), 402);
+
+    // 30 steady-state frames hit the O(1) fingerprint fast path with zero rebuilds.
+    for _ in 0..30 {
+        let outcome = cache.refresh(&store);
+        assert!(outcome.hit_fast_path);
+        assert!(!outcome.changed_anchors);
+    }
+    assert_eq!(cache.rebuild_count(), 1);
+
+    // Indexed O(log A) active anchor resolution must match full computation at top/mid/bottom.
+    let active_thread = store.active_display_thread().unwrap();
+    for (top_ix, at_bottom) in [(0usize, false), (305, false), (1197, false), (1199, true)] {
+        assert_eq!(
+            cache.active_anchor_id(Some(top_ix), at_bottom),
+            crate::thread::prompt_rail::compute_active_prompt_anchor_id(
+                cache.anchors(),
+                &active_thread.transcript,
+                Some(top_ix),
+                at_bottom,
+            ),
+            "indexed active anchor mismatch for top_ix={top_ix}, at_bottom={at_bottom}"
+        );
+    }
+
+    // 1) Appending a new UserMessage invalidates cache and adds the new anchor.
+    store.threads[0].transcript.push(TranscriptItem::user(
+        "u-400",
+        "第 400 轮新增提问",
+        "10:20",
+    ));
+    let after_append = cache.refresh(&store);
+    assert!(!after_append.hit_fast_path);
+    assert!(after_append.changed_anchors);
+    assert_eq!(cache.rebuild_count(), 2);
+    assert_eq!(cache.anchors().len(), 403);
+    assert_eq!(cache.anchors().last().unwrap().item_id, "u-400");
+
+    // 2) Mutating the last user message's content in place invalidates cache via last_user_sig.
+    if let TranscriptItem::UserMessage { content, .. } =
+        store.threads[0].transcript.last_mut().unwrap()
+    {
+        content.push_str("（补充细节）");
+    }
+    let after_edit = cache.refresh(&store);
+    assert!(!after_edit.hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 3);
+    assert!(
+        cache
+            .anchors()
+            .last()
+            .unwrap()
+            .prompt_preview
+            .contains("补充细节")
+    );
+
+    // 3) Loading earlier archived history updates raw indices & invalidates cleanly.
+    let prepended = store.load_earlier_history("thr-wo183-anchors");
+    assert_eq!(prepended, 4);
+    let after_prepend = cache.refresh(&store);
+    assert!(!after_prepend.hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 4);
+    assert_eq!(cache.raw_index_for_anchor(0), Some(0));
+    assert_eq!(cache.raw_index_for_anchor(1), Some(2));
+    assert_eq!(
+        cache.anchors(),
+        store
+            .prompt_anchors_for_thread(store.active_display_thread().unwrap())
+            .as_slice()
+    );
+
+    // 4) Applying authoritative SQLite prompt_anchors + bump_revision invalidates cleanly.
+    let mut sqlite_anchors = cache.anchors().to_vec();
+    sqlite_anchors.last_mut().unwrap().prompt_preview = "SQLite 权威预览".to_string();
+    store.apply_thread_prompt_anchors("thr-wo183-anchors".into(), sqlite_anchors.clone());
+    cache.bump_revision();
+    let after_sqlite = cache.refresh(&store);
+    assert!(!after_sqlite.hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 5);
+    assert_eq!(cache.anchors(), sqlite_anchors.as_slice());
+
+    // Steady state immediately resumes O(1) hit.
+    assert!(cache.refresh(&store).hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 5);
+}
+
+#[test]
+fn wo183_r1_mid_transcript_edit_and_seq_update_invalidate_prompt_anchors_via_revision() {
+    use workbench_core::model::{ThreadRunState, ThreadSummary, TurnMetrics};
+
+    let mut store = WorkbenchStore::empty_state();
+    let mut transcript = Vec::with_capacity(1200);
+    for turn in 0..400usize {
+        let user_text = if turn == 10 {
+            "检查历史文件 @src/a.rs".to_string()
+        } else {
+            format!("第 {turn} 轮提问")
+        };
+        let u_id = format!("u-{turn}");
+        store
+            .active_thread_item_seqs
+            .insert(u_id.clone(), (turn * 3 + 1) as i64);
+        transcript.push(TranscriptItem::user(u_id, user_text, "10:00"));
+        transcript.push(TranscriptItem::system_notice(
+            format!("n-{turn}"),
+            format!("日志 {turn}"),
+            "10:00",
+        ));
+        transcript.push(TranscriptItem::assistant(
+            format!("a-{turn}"),
+            format!("第 {turn} 轮回复"),
+            "10:01",
+            false,
+        ));
+    }
+
+    store.threads.push(ThreadSummary {
+        id: "thr-wo183-r1-anchors".into(),
+        workspace_id: store.active_workspace_id.clone(),
+        title: "R1 锚点版本号测试".into(),
+        harness: HarnessKind::Codex,
+        native_session_id: None,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Completed,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 70_000,
+        turn_metrics: TurnMetrics::default(),
+        pending_interactions: Vec::new(),
+        transcript,
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 1200,
+        earliest_loaded_seq: Some(1),
+        latest_loaded_seq: Some(1200),
+        has_older_history: false,
+        has_newer_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        permission_mode: None,
+    });
+    store.active_thread_id = Some("thr-wo183-r1-anchors".into());
+
+    let mut cache = super::transcript::PromptAnchorsCache::default();
+    assert!(!cache.refresh(&store).hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 1);
+    assert!(cache.anchors()[10].prompt_preview.contains("@src/a.rs"));
+    assert_eq!(cache.anchors()[10].item_seq, 31);
+    assert!(cache.refresh(&store).hit_fast_path);
+
+    // 1) Equal-length in-place edit on historical UserMessage at index 30 (`@src/a.rs` -> `@src/b.rs`)
+    //    keeping transcript.len(), content.len(), and updated_at_ms unchanged.
+    if let TranscriptItem::UserMessage { content, .. } = &mut store.threads[0].transcript[30] {
+        let before_len = content.len();
+        *content = content.replace("@src/a.rs", "@src/b.rs");
+        assert_eq!(content.len(), before_len);
+    }
+    store.bump_transcript_revision();
+
+    let after_edit = cache.refresh(&store);
+    assert!(
+        !after_edit.hit_fast_path,
+        "equal-length historical UserMessage edit MUST invalidate PromptAnchorsFingerprint"
+    );
+    assert_eq!(cache.rebuild_count(), 2);
+    assert!(cache.anchors()[10].prompt_preview.contains("@src/b.rs"));
+
+    // 2) Same-length value mutation inside `active_thread_item_seqs` + `bump_transcript_revision()`.
+    let seqs_len_before = store.active_thread_item_seqs.len();
+    store.active_thread_item_seqs.insert("u-10".into(), 999);
+    assert_eq!(store.active_thread_item_seqs.len(), seqs_len_before);
+    store.bump_transcript_revision();
+
+    let after_seq = cache.refresh(&store);
+    assert!(
+        !after_seq.hit_fast_path,
+        "same-length active_thread_item_seqs value change MUST invalidate PromptAnchorsFingerprint"
+    );
+    assert_eq!(cache.rebuild_count(), 3);
+    assert_eq!(cache.anchors()[10].item_seq, 999);
+
+    // Steady-state resumes O(1) hit.
+    assert!(cache.refresh(&store).hit_fast_path);
+    assert_eq!(cache.rebuild_count(), 3);
+}

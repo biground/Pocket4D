@@ -1293,7 +1293,7 @@ pub struct WorkbenchShell {
     prompt_scrub: crate::thread::prompt_rail::PromptScrubState,
     prompt_scrub_align_gen: u64,
     prompt_scrub_restore_task: Option<Task<()>>,
-    cached_prompt_anchors: (Option<String>, Vec<workbench_core::model::ThreadPromptAnchor>),
+    cached_prompt_anchors: transcript::PromptAnchorsCache,
     pending_library_asset_jump: Option<PendingLibraryAssetJump>,
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
@@ -2748,7 +2748,7 @@ impl WorkbenchShell {
             prompt_scrub: crate::thread::prompt_rail::PromptScrubState::default(),
             prompt_scrub_align_gen: 0,
             prompt_scrub_restore_task: None,
-            cached_prompt_anchors: (None, Vec::new()),
+            cached_prompt_anchors: transcript::PromptAnchorsCache::default(),
             pending_library_asset_jump: None,
             anchor_jump_highlight: None,
             anchor_jump_highlight_task: None,
@@ -4016,6 +4016,7 @@ impl WorkbenchShell {
         }
         self.store.active_remote_thread = None;
         self.store.active_thread_id = Some(thread_id.clone());
+        self.store.bump_transcript_revision();
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SelectThread {
                 thread_id: thread_id.clone(),

@@ -276,6 +276,7 @@ pub fn compute_same_height_target_top(
 
 /// Resolves the raw transcript index range `[user_ix..next_user_ix)` belonging to the turn owned
 /// by `target_item_id`, so that turn stays at full opacity while all other turns softly dim.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_scrub_target_turn_raw_range(
     transcript: &[TranscriptItem],
     target_item_id: &str,
@@ -802,17 +803,36 @@ pub fn compute_active_prompt_anchor_id(
     let mut latest_at_or_before_top: Option<&str> = None;
     let top_ix = top_transcript_index.unwrap_or(0);
 
-    for anchor in anchors {
-        if let Some(raw_ix) = transcript
-            .iter()
-            .position(|item| item.id() == anchor.item_id)
-        {
-            if first_loaded_id.is_none() {
-                first_loaded_id = Some(anchor.item_id.as_str());
+    if anchors.len().saturating_mul(transcript.len()) > 256 {
+        let mut first_pos_by_id: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(transcript.len());
+        for (idx, item) in transcript.iter().enumerate() {
+            first_pos_by_id.entry(item.id()).or_insert(idx);
+        }
+        for anchor in anchors {
+            if let Some(&raw_ix) = first_pos_by_id.get(anchor.item_id.as_str()) {
+                if first_loaded_id.is_none() {
+                    first_loaded_id = Some(anchor.item_id.as_str());
+                }
+                last_loaded_id = Some(anchor.item_id.as_str());
+                if raw_ix <= top_ix {
+                    latest_at_or_before_top = Some(anchor.item_id.as_str());
+                }
             }
-            last_loaded_id = Some(anchor.item_id.as_str());
-            if raw_ix <= top_ix {
-                latest_at_or_before_top = Some(anchor.item_id.as_str());
+        }
+    } else {
+        for anchor in anchors {
+            if let Some(raw_ix) = transcript
+                .iter()
+                .position(|item| item.id() == anchor.item_id)
+            {
+                if first_loaded_id.is_none() {
+                    first_loaded_id = Some(anchor.item_id.as_str());
+                }
+                last_loaded_id = Some(anchor.item_id.as_str());
+                if raw_ix <= top_ix {
+                    latest_at_or_before_top = Some(anchor.item_id.as_str());
+                }
             }
         }
     }
@@ -824,6 +844,42 @@ pub fn compute_active_prompt_anchor_id(
     latest_at_or_before_top
         .or(first_loaded_id)
         .map(str::to_string)
+}
+
+/// O(1) (at bottom) / O(log A) (scrolled) active prompt anchor lookup backed by pre-indexed
+/// `(raw_ix, anchor_ix)` positions built lazily when the prompt anchor cache rebuilds (`WO-183`).
+pub fn compute_active_prompt_anchor_id_indexed(
+    anchors: &[ThreadPromptAnchor],
+    loaded_positions: &[(usize, usize)],
+    loaded_positions_monotonic: bool,
+    top_transcript_index: Option<usize>,
+    is_at_bottom: bool,
+) -> Option<String> {
+    if anchors.is_empty() || loaded_positions.is_empty() {
+        return None;
+    }
+    if is_at_bottom {
+        let &(_, last_anchor_ix) = loaded_positions.last()?;
+        return anchors.get(last_anchor_ix).map(|a| a.item_id.clone());
+    }
+    let top_ix = top_transcript_index.unwrap_or(0);
+    if loaded_positions_monotonic {
+        let pos = loaded_positions.partition_point(|&(raw_ix, _)| raw_ix <= top_ix);
+        let &(_, chosen_anchor_ix) = if pos > 0 {
+            &loaded_positions[pos - 1]
+        } else {
+            &loaded_positions[0]
+        };
+        return anchors.get(chosen_anchor_ix).map(|a| a.item_id.clone());
+    }
+    let mut latest: Option<usize> = None;
+    for &(raw_ix, anchor_ix) in loaded_positions {
+        if raw_ix <= top_ix {
+            latest = Some(anchor_ix);
+        }
+    }
+    let chosen = latest.unwrap_or(loaded_positions[0].1);
+    anchors.get(chosen).map(|a| a.item_id.clone())
 }
 
 /// Geometry of a single tick row inside the vertically centered compact cluster (`WO-060`).
@@ -1053,6 +1109,9 @@ pub fn clamp_preview_card_top(
 pub struct PromptAnchorRailProps<'a> {
     pub thread: &'a ThreadSummary,
     pub anchors: &'a [ThreadPromptAnchor],
+    /// Optional pre-indexed `anchor_ix -> Option<raw_transcript_ix>` avoiding O(64 * N) scans per
+    /// render frame on ultra-long threads (`WO-183`).
+    pub anchor_raw_indices: Option<&'a [Option<usize>]>,
     pub active_anchor_id: Option<&'a str>,
     pub pending_jump_item_id: Option<&'a str>,
     pub scrub_state: &'a PromptScrubState,
@@ -1239,13 +1298,27 @@ pub fn render_prompt_scrub_overlays(
     let active_bookmark = props.scrub_state.bookmark_for_thread(&props.thread.id);
     let is_peeking = active_scrub.is_some();
 
-    let first_loaded = first_loaded_anchor_index(props.anchors, props.thread).unwrap_or_else(|| {
-        if is_prompt_anchor_loaded(&props.anchors[0], props.thread) {
+    let first_loaded = if let Some(seq) = props.thread.earliest_loaded_seq {
+        let pos = props.anchors.partition_point(|anchor| anchor.item_seq < seq);
+        if pos < total { pos } else { total }
+    } else if let Some(raw_indices) = props.anchor_raw_indices {
+        if props.thread.archived_history_pages.is_empty() && !props.thread.has_older_history {
             0
         } else {
-            total
+            raw_indices
+                .iter()
+                .position(Option::is_some)
+                .unwrap_or(total)
         }
-    });
+    } else {
+        first_loaded_anchor_index(props.anchors, props.thread).unwrap_or_else(|| {
+            if is_prompt_anchor_loaded(&props.anchors[0], props.thread) {
+                0
+            } else {
+                total
+            }
+        })
+    };
 
     let active_ix = props
         .active_anchor_id
@@ -1255,28 +1328,34 @@ pub fn render_prompt_scrub_overlays(
         .and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
     let target_ix = active_scrub.map(|s| s.target_anchor_index.min(total - 1));
 
-    // Pending interaction marker on its owning user turn.
-    let pending_ix = props
-        .thread
-        .transcript
-        .iter()
-        .rev()
-        .find_map(|item| match item {
-            TranscriptItem::Interaction { card, .. } if card.is_pending() => Some(item.id()),
-            _ => None,
-        })
-        .and_then(|id| props.thread.find_transcript_item_index(id))
-        .and_then(|ix| {
-            props.thread.transcript[..ix]
+    // Pending interaction marker on its owning user turn (skip full transcript scan when idle;
+    // also honor `NeedsAttention` for pure in-memory / optimistic interaction paths, `WO-183` R-1).
+    let pending_ix = (props.thread.has_pending_interactions()
+        || props.thread.state == workbench_core::model::ThreadRunState::NeedsAttention)
+        .then(|| {
+            props
+                .thread
+                .transcript
                 .iter()
+                .enumerate()
                 .rev()
-                .find_map(|item| match item {
-                    TranscriptItem::UserMessage { id, .. } => {
-                        props.anchors.iter().position(|a| a.item_id == *id)
-                    }
+                .find_map(|(ix, item)| match item {
+                    TranscriptItem::Interaction { card, .. } if card.is_pending() => Some(ix),
                     _ => None,
                 })
-        });
+                .and_then(|ix| {
+                    props.thread.transcript[..ix]
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            TranscriptItem::UserMessage { id, .. } => {
+                                props.anchors.iter().position(|a| a.item_id == *id)
+                            }
+                            _ => None,
+                        })
+                })
+        })
+        .flatten();
 
     let rendered_indices = select_rendered_minimap_indices(total, active_ix, target_ix, loading_ix);
 
@@ -1360,15 +1439,23 @@ pub fn render_prompt_scrub_overlays(
     for anchor_ix in rendered_indices {
         let anchor = &props.anchors[anchor_ix];
         let is_loaded = anchor_ix >= first_loaded;
-        let loaded_item = is_loaded
-            .then(|| {
+        let loaded_item = if is_loaded {
+            if let Some(raw_indices) = props.anchor_raw_indices {
+                raw_indices
+                    .get(anchor_ix)
+                    .copied()
+                    .flatten()
+                    .and_then(|raw_ix| props.thread.transcript.get(raw_ix))
+            } else {
                 props
                     .thread
                     .transcript
                     .iter()
                     .find(|item| item.id() == anchor.item_id)
-            })
-            .flatten();
+            }
+        } else {
+            None
+        };
         let glyph_kind = classify_prompt_anchor_glyph(anchor, loaded_item);
         let tick_state = resolve_prompt_anchor_tick_state(
             anchor,

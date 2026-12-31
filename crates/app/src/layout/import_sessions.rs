@@ -417,6 +417,7 @@ impl WorkbenchShell {
                     if self.store.active_remote_thread.is_some() {
                         self.dispatch_core_command(UiCommand::CloseRemoteThread);
                         self.store.active_remote_thread = None;
+                        self.store.bump_transcript_revision();
                     }
                     self.cold_start_ignition.interrupt();
                     self.store.active_thread_id = Some(thread_id);

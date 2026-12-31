@@ -2361,6 +2361,7 @@ impl WorkbenchShell {
             if self.core_handle.is_some() {
                 self.store.active_thread_id = Some(thread_id.clone());
                 self.store.active_remote_thread = None;
+                self.store.bump_transcript_revision();
             } else {
                 return;
             }
@@ -3665,6 +3666,7 @@ impl WorkbenchShell {
                     if self.core_handle.is_some() {
                         self.store.active_remote_thread = None;
                         self.store.active_thread_id = Some(thread_id.clone());
+                        self.store.bump_transcript_revision();
                     } else {
                         self.show_toast(
                             crate::theme::ToastTone::Warning,

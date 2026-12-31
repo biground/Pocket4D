@@ -13,7 +13,7 @@ pub mod table;
 pub mod watch_notice;
 pub mod watchdog;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,8 +59,8 @@ use crate::composer::{
 use crate::layout::{WorkbenchShell, WorkspaceQuickMenuTarget};
 use crate::theme::{GpuiTheme, WishSlipColors};
 use crate::thread::annotations::{
-    TranscriptTextViewCache, partition_quotes_and_noted_annotations, render_anchor_jump_pills,
-    resolve_display_user_message_annotations, resolve_numbered_assistant_annotations,
+    SubmittedAnnotationSpan, TranscriptTextViewCache, partition_quotes_and_noted_annotations,
+    render_anchor_jump_pills, resolve_display_user_message_annotations,
 };
 use crate::thread::watch_notice::{
     WatchNoticeRenderState, parse_watch_wake_notice, render_watch_wake_notice,
@@ -668,6 +668,7 @@ pub fn compute_display_list_patch(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn matches_process_sub_items(
     sub_items: &[ProcessDisplayItem],
     items: &[TranscriptItem],
@@ -736,6 +737,7 @@ fn matches_process_sub_items(
     expected_next == range.end
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn matches_live_slice_rows(
     projection: &TranscriptDisplayProjection,
     items: &[TranscriptItem],
@@ -805,6 +807,7 @@ fn matches_live_slice_rows(
 
 /// Zero-allocation structural check verifying whether `projection` already matches `items`.
 /// Used as a fast path in `sync_with_thread` to avoid per-frame String/Vec allocations (`P2-4`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn projection_matches_transcript(
     projection: &TranscriptDisplayProjection,
     items: &[TranscriptItem],
@@ -993,14 +996,159 @@ pub fn migrate_expanded_turn_processes_for_prepend(
     }
 }
 
+/// O(1) structural summary of one boundary/tail transcript item for `DisplayProjectionFingerprint`
+/// (`WO-183`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayItemSig {
+    id: String,
+    kind: u8,
+    content_len: usize,
+    flags: u8,
+}
+
+impl DisplayItemSig {
+    fn from_item(item: &TranscriptItem) -> Self {
+        let (kind, content_len, flags) = Self::raw_fields(item);
+        Self {
+            id: item.id().to_string(),
+            kind,
+            content_len,
+            flags,
+        }
+    }
+
+    fn raw_fields(item: &TranscriptItem) -> (u8, usize, u8) {
+        match item {
+            TranscriptItem::UserMessage { content, .. } => (0, content.len(), 0),
+            TranscriptItem::AssistantMessage {
+                content,
+                is_streaming,
+                ..
+            } => (1, content.len(), u8::from(*is_streaming)),
+            TranscriptItem::ToolCall(rec) => {
+                let status_flag = match rec.status {
+                    workbench_core::model::ToolStatus::Running => 1,
+                    workbench_core::model::ToolStatus::Succeeded => 2,
+                    workbench_core::model::ToolStatus::Failed => 3,
+                };
+                (2, rec.summary.len(), status_flag)
+            }
+            TranscriptItem::Interaction { card, .. } => {
+                (3, card.summary.len(), u8::from(card.is_pending()))
+            }
+            TranscriptItem::SystemNotice { content, .. } => (
+                4,
+                content.len(),
+                u8::from(is_hidden_background_task_settlement_notice(item)),
+            ),
+        }
+    }
+
+    fn matches(&self, item: &TranscriptItem) -> bool {
+        if self.id.as_str() != item.id() {
+            return false;
+        }
+        let (kind, content_len, flags) = Self::raw_fields(item);
+        self.kind == kind && self.content_len == content_len && self.flags == flags
+    }
+}
+
+/// Strictly O(1), zero-allocation structural fingerprint replacing per-frame full-transcript
+/// `projection_matches_transcript` scans inside `ToolGroupViewState::sync_with_thread` (`WO-183`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayProjectionFingerprint {
+    transcript_revision: u64,
+    thread_id: String,
+    transcript_len: usize,
+    archived_pages_len: usize,
+    archived_page_count: usize,
+    earliest_loaded_seq: Option<i64>,
+    latest_loaded_seq: Option<i64>,
+    updated_at_ms: i64,
+    pending_interactions_len: usize,
+    first_sig: Option<DisplayItemSig>,
+    mid_sig: Option<DisplayItemSig>,
+    tail_sigs: [Option<DisplayItemSig>; 4],
+}
+
+impl DisplayProjectionFingerprint {
+    fn from_thread(thread: &ThreadSummary, transcript_revision: u64) -> Self {
+        let len = thread.transcript.len();
+        let first_sig = thread.transcript.first().map(DisplayItemSig::from_item);
+        let mid_sig = (len >= 3)
+            .then(|| thread.transcript.get(len / 2))
+            .flatten()
+            .map(DisplayItemSig::from_item);
+        let tail_start = len.saturating_sub(4);
+        let mut tail_sigs: [Option<DisplayItemSig>; 4] = [None, None, None, None];
+        for (slot, item) in thread.transcript[tail_start..].iter().enumerate() {
+            tail_sigs[slot] = Some(DisplayItemSig::from_item(item));
+        }
+        Self {
+            transcript_revision,
+            thread_id: thread.id.clone(),
+            transcript_len: len,
+            archived_pages_len: thread.archived_history_pages.len(),
+            archived_page_count: thread.archived_history_page_count(),
+            earliest_loaded_seq: thread.earliest_loaded_seq,
+            latest_loaded_seq: thread.latest_loaded_seq,
+            updated_at_ms: thread.updated_at_ms,
+            pending_interactions_len: thread.pending_interactions.len(),
+            first_sig,
+            mid_sig,
+            tail_sigs,
+        }
+    }
+
+    fn matches(&self, thread: &ThreadSummary, transcript_revision: u64) -> bool {
+        let len = thread.transcript.len();
+        if self.transcript_revision != transcript_revision
+            || self.thread_id != thread.id
+            || self.transcript_len != len
+            || self.archived_pages_len != thread.archived_history_pages.len()
+            || self.archived_page_count != thread.archived_history_page_count()
+            || self.earliest_loaded_seq != thread.earliest_loaded_seq
+            || self.latest_loaded_seq != thread.latest_loaded_seq
+            || self.updated_at_ms != thread.updated_at_ms
+            || self.pending_interactions_len != thread.pending_interactions.len()
+        {
+            return false;
+        }
+        let matches_opt = |sig: &Option<DisplayItemSig>, item: Option<&TranscriptItem>| match (
+            sig, item,
+        ) {
+            (Some(s), Some(it)) => s.matches(it),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches_opt(&self.first_sig, thread.transcript.first()) {
+            return false;
+        }
+        let mid_item = (len >= 3).then(|| thread.transcript.get(len / 2)).flatten();
+        if !matches_opt(&self.mid_sig, mid_item) {
+            return false;
+        }
+        let tail_start = len.saturating_sub(4);
+        let tail = &thread.transcript[tail_start..];
+        for (slot, sig) in self.tail_sigs.iter().enumerate() {
+            if !matches_opt(sig, tail.get(slot)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct TranscriptDisplayCache {
     thread_id: Option<String>,
+    fingerprint: Option<DisplayProjectionFingerprint>,
     projection: TranscriptDisplayProjection,
     dirty: bool,
     pending_remeasure_transcript_indices: Vec<usize>,
     pending_scroll_to_transcript_index: Option<usize>,
     pending_scroll_to_bottom: bool,
+    sync_rebuild_count: u64,
 }
 
 /// Self-contained grouping & virtual-list synchronization engine shared by [`TranscriptController`]
@@ -1010,6 +1158,7 @@ struct ToolGroupViewState {
     cache: RefCell<TranscriptDisplayCache>,
     expanded: RefCell<BTreeSet<String>>,
     expanded_turns: RefCell<BTreeSet<String>>,
+    current_transcript_revision: Cell<u64>,
 }
 
 impl ToolGroupViewState {
@@ -1021,7 +1170,13 @@ impl ToolGroupViewState {
             }),
             expanded: RefCell::new(BTreeSet::new()),
             expanded_turns: RefCell::new(BTreeSet::new()),
+            current_transcript_revision: Cell::new(0),
         }
+    }
+
+    #[inline]
+    fn set_transcript_revision(&self, revision: u64) {
+        self.current_transcript_revision.set(revision);
     }
 
     fn expand_enclosing_for_jump(
@@ -1051,23 +1206,27 @@ impl ToolGroupViewState {
     }
 
     fn sync_with_thread(&self, list_state: &ListState, thread: &ThreadSummary) {
-        // Fast path (`P2-4`): skip full projection rebuild when no pending mutations exist and
-        // the cached projection already mirrors `thread.transcript` and `list_state`.
+        let revision = self.current_transcript_revision.get();
+        // O(1) fast path (`WO-183`): skip full projection rebuild and full-transcript structural
+        // scans whenever no pending mutations exist and the cheap structural fingerprint matches.
         {
             let cache = self.cache.borrow();
             let already_synced = !cache.dirty
                 && cache.pending_remeasure_transcript_indices.is_empty()
                 && cache.pending_scroll_to_transcript_index.is_none()
                 && !cache.pending_scroll_to_bottom
-                && cache.thread_id.as_deref() == Some(thread.id.as_str())
                 && list_state.item_count() == cache.projection.rows.len()
-                && projection_matches_transcript(&cache.projection, &thread.transcript);
+                && cache
+                    .fingerprint
+                    .as_ref()
+                    .is_some_and(|fp| fp.matches(thread, revision));
             if already_synced {
                 return;
             }
         }
 
         let new_projection = build_transcript_display_projection(&thread.transcript);
+        let new_fingerprint = DisplayProjectionFingerprint::from_thread(thread, revision);
         let (pending_remeasures, has_rows, pending_scroll_bottom, target_display_scroll) = {
             let mut cache = self.cache.borrow_mut();
             let same_thread = cache.thread_id.as_deref() == Some(thread.id.as_str());
@@ -1102,8 +1261,10 @@ impl ToolGroupViewState {
             let pending_scroll_bottom = std::mem::take(&mut cache.pending_scroll_to_bottom);
 
             cache.thread_id = Some(thread.id.clone());
+            cache.fingerprint = Some(new_fingerprint);
             cache.projection = new_projection;
             cache.dirty = false;
+            cache.sync_rebuild_count = cache.sync_rebuild_count.saturating_add(1);
 
             let mapped_remeasures: Vec<usize> = pending_remeasures
                 .into_iter()
@@ -1241,6 +1402,7 @@ impl ToolGroupViewState {
                 true
             }
         };
+        self.cache.borrow_mut().dirty = true;
         if let Some(thread) = active_thread.filter(|t| t.id == thread_id) {
             self.sync_with_thread(list_state, thread);
             let found = {
@@ -1295,6 +1457,7 @@ impl ToolGroupViewState {
                 true
             }
         };
+        self.cache.borrow_mut().dirty = true;
         if let Some(thread) = active_thread.filter(|t| t.id == thread_id) {
             self.sync_with_thread(list_state, thread);
             let found = {
@@ -1423,10 +1586,13 @@ impl ToolGroupViewState {
         let projection = thread
             .map(|t| build_transcript_display_projection(&t.transcript))
             .unwrap_or_default();
+        let revision = self.current_transcript_revision.get();
+        let fingerprint = thread.map(|t| DisplayProjectionFingerprint::from_thread(t, revision));
         let count = projection.rows.len();
         {
             let mut cache = self.cache.borrow_mut();
             cache.thread_id = next_tid;
+            cache.fingerprint = fingerprint;
             cache.projection = projection;
             cache.dirty = false;
             cache.pending_remeasure_transcript_indices.clear();
@@ -1597,6 +1763,7 @@ impl ToolGroupViewState {
                         list_state.set_follow_mode(FollowMode::Tail);
                         list_state.scroll_to_end();
                     }
+                    self.cache.borrow_mut().dirty = true;
                 } else {
                     let mut cache = self.cache.borrow_mut();
                     cache.pending_remeasure_transcript_indices.push(index);
@@ -1670,6 +1837,7 @@ impl ToolGroupViewState {
             &thread.transcript,
             &preview_projection.rows,
         );
+        self.cache.borrow_mut().dirty = true;
         self.sync_with_thread(list_state, thread);
         let fallback_ref = fallback_top
             .as_ref()
@@ -1841,10 +2009,45 @@ impl TranscriptController {
         self.stream_flush_task.is_some()
     }
 
+    /// Synchronizes the monotonic `WorkbenchStore::transcript_revision` across both the
+    /// `TextView` lookup index and `DisplayProjection` cache (`WO-183` R-1).
+    #[inline]
+    pub fn set_transcript_revision(&self, revision: u64) {
+        self.text_views.set_transcript_revision(revision);
+        self.grouping.set_transcript_revision(revision);
+    }
+
     /// Synchronizes the virtualized `ListState` and cached display projection with `thread`.
-    /// Uses minimal prefix/suffix diffing so streaming deltas never reset earlier rows or selection.
+    /// Uses an O(1) structural fingerprint fast path on steady-state frames and minimal
+    /// prefix/suffix diffing on mutations so streaming deltas never reset earlier rows or selection.
     pub fn sync_with_thread(&self, thread: &ThreadSummary) {
         self.grouping.sync_with_thread(&self.list_state, thread);
+    }
+
+    /// O(1) cached lookup of 1-based numbered noted assistant annotations (`WO-183`).
+    pub fn numbered_assistant_annotations(
+        &self,
+        thread: &ThreadSummary,
+        assistant_item_id: &str,
+    ) -> Vec<DraftAnnotation> {
+        self.text_views
+            .numbered_assistant_annotations(thread, assistant_item_id)
+    }
+
+    /// O(1) cached lookup of submitted annotation spans targeting `target_item_id` (`WO-183`).
+    pub fn submitted_annotations_for_target(
+        &self,
+        thread: &ThreadSummary,
+        target_item_id: &str,
+    ) -> Vec<SubmittedAnnotationSpan> {
+        self.text_views
+            .submitted_annotations_for_target(thread, target_item_id)
+    }
+
+    /// O(1) cached count of confirmed diff files in `thread.transcript` when `turn_changes` is empty
+    /// (`WO-183`).
+    pub fn confirmed_transcript_diff_count(&self, thread: &ThreadSummary) -> usize {
+        self.text_views.confirmed_transcript_diff_count(thread)
     }
 
     /// Reads one display row safely during `gpui::list` item rendering (never mutates `ListState`).
@@ -2221,6 +2424,7 @@ impl TranscriptController {
         fallback_top: Option<(String, f32)>,
     ) {
         self.list_state.pause_following_tail();
+        self.grouping.cache.borrow_mut().dirty = true;
         self.sync_with_thread(thread);
         if let Some((item_id, offset)) = fallback_top
             && let Some(raw_ix) = thread.transcript.iter().position(|it| it.id() == item_id)
@@ -2356,6 +2560,7 @@ pub struct ThreadSheetProps<'a> {
     pub agy_plan_expanded: bool,
     pub core_error: Option<&'a str>,
     pub prompt_anchors: &'a [ThreadPromptAnchor],
+    pub prompt_anchor_raw_indices: Option<&'a [Option<usize>]>,
     pub active_prompt_anchor_id: Option<&'a str>,
     // Retained for the WO-036 shell constructor. Hover and scrolling are local to the rail.
     #[allow(dead_code)]
@@ -2642,6 +2847,7 @@ pub fn render_thread_sheet(
                     props.main_content_resizing_side,
                     props.focus_rings,
                     props.prompt_anchors,
+                    props.prompt_anchor_raw_indices,
                     props.active_prompt_anchor_id,
                     window,
                     props.pending_prompt_anchor_jump_item_id,
@@ -4727,6 +4933,7 @@ fn render_thread_transcript_body(
     main_content_resizing_side: Option<MainContentResizeSide>,
     focus_rings: &crate::theme::FocusRingRegistry,
     prompt_anchors: &[ThreadPromptAnchor],
+    prompt_anchor_raw_indices: Option<&[Option<usize>]>,
     active_prompt_anchor_id: Option<&str>,
     window: &mut Window,
     pending_prompt_anchor_jump_item_id: Option<&str>,
@@ -4770,10 +4977,52 @@ fn render_thread_transcript_body(
         (viewport_height - 190.0).max(240.0)
     };
     let is_prompt_scrub_peeking = prompt_scrub.active_for_thread(&thread.id).is_some();
+    let prompt_scrub_target_turn_range: Option<Range<usize>> = prompt_scrub
+        .active_for_thread(&thread.id)
+        .filter(|scrub| scrub.target_loaded)
+        .and_then(|scrub| {
+            let start = prompt_anchor_raw_indices
+                .and_then(|indices| indices.get(scrub.target_anchor_index).copied().flatten())
+                .filter(|&ix| {
+                    thread
+                        .transcript
+                        .get(ix)
+                        .is_some_and(|it| it.id() == scrub.target_item_id)
+                })
+                .or_else(|| {
+                    thread
+                        .transcript
+                        .iter()
+                        .position(|item| item.id() == scrub.target_item_id)
+                })?;
+            let end = thread.transcript[start + 1..]
+                .iter()
+                .position(workbench_core::model::is_user_or_parent_prompt_item)
+                .map_or(thread.transcript.len(), |offset| start + 1 + offset);
+            Some(start..end)
+        });
+    let live_turn_min_end: Option<usize> = is_thread_turn_active(thread).then(|| {
+        thread
+            .transcript
+            .iter()
+            .rposition(|item| {
+                matches!(
+                    item,
+                    TranscriptItem::UserMessage { .. }
+                        | TranscriptItem::AssistantMessage {
+                            is_streaming: false,
+                            ..
+                        }
+                        | TranscriptItem::ToolCall(_)
+                )
+            })
+            .map_or(0, |last_blocking_ix| last_blocking_ix + 1)
+    });
     let prompt_scrub_overlays = prompt_rail::render_prompt_scrub_overlays(
         prompt_rail::PromptAnchorRailProps {
             thread,
             anchors: prompt_anchors,
+            anchor_raw_indices: prompt_anchor_raw_indices,
             active_anchor_id: active_prompt_anchor_id,
             pending_jump_item_id: pending_prompt_anchor_jump_item_id,
             scrub_state: prompt_scrub,
@@ -5023,13 +5272,10 @@ fn render_thread_transcript_body(
                         .active_for_thread(&active_thread.id);
                     if let Some(scrub) = active_scrub {
                         if scrub.target_loaded {
-                            let target_range = prompt_rail::resolve_scrub_target_turn_raw_range(
-                                &active_thread.transcript,
-                                &scrub.target_item_id,
-                            );
                             let first_raw_ix = display_row.first_transcript_index();
-                            scrub_dim_row =
-                                !target_range.is_some_and(|range| range.contains(&first_raw_ix));
+                            scrub_dim_row = !prompt_scrub_target_turn_range
+                                .as_ref()
+                                .is_some_and(|range| range.contains(&first_raw_ix));
                         } else {
                             scrub_dim_row = true;
                         }
@@ -5053,7 +5299,6 @@ fn render_thread_transcript_body(
                         let expanded = shell_ref.is_handoff_divider_expanded(&edge.id);
                         leading_handoff_divider = Some((edge, expanded));
                     }
-                    let thread_is_active = is_thread_turn_active(active_thread);
                     let thread_waiting_user = is_thread_waiting_user(active_thread);
                     // Only inspect the current turn for the tail or a wake row.
                     let current_wake = || active_thread.transcript.iter().rev().find_map(|item| {
@@ -5105,10 +5350,7 @@ fn render_thread_transcript_body(
                                     id,
                                     is_streaming: false,
                                     ..
-                                } => resolve_numbered_assistant_annotations(
-                                    &active_thread.transcript,
-                                    id,
-                                ),
+                                } => shell_ref.numbered_assistant_annotations_for(active_thread, id),
                                 _ => Vec::new(),
                             };
                             let question_input = item
@@ -5239,11 +5481,8 @@ fn render_thread_transcript_body(
                                 })
                                 .unwrap_or_else(|| row_harness.label().to_string());
                             let waiting_user = thread_waiting_user
-                                && is_process_range_in_live_turn(
-                                    thread_is_active,
-                                    &active_thread.transcript,
-                                    transcript_index + 1,
-                                );
+                                && live_turn_min_end
+                                    .is_some_and(|min_end| transcript_index + 1 >= min_end);
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
                                 harness: row_harness,
@@ -5287,11 +5526,8 @@ fn render_thread_transcript_body(
                             if records.is_empty() {
                                 return div().into_any_element();
                             }
-                            let turn_is_live = is_process_range_in_live_turn(
-                                thread_is_active,
-                                &active_thread.transcript,
-                                range_end,
-                            );
+                            let turn_is_live = live_turn_min_end
+                                .is_some_and(|min_end| range_end >= min_end);
                             let waiting_user = turn_is_live && thread_waiting_user;
                             let expanded =
                                 shell_ref.is_tool_group_expanded(&active_thread.id, &group_key);
@@ -5331,11 +5567,8 @@ fn render_thread_transcript_body(
                             if slice.is_empty() {
                                 return div().into_any_element();
                             }
-                            let turn_is_live = is_process_range_in_live_turn(
-                                thread_is_active,
-                                &active_thread.transcript,
-                                range_end,
-                            );
+                            let turn_is_live = live_turn_min_end
+                                .is_some_and(|min_end| range_end >= min_end);
                             let waiting_user = turn_is_live && thread_waiting_user;
                             let summary = if slice
                                 .iter()
@@ -5393,11 +5626,8 @@ fn render_thread_transcript_body(
                                             if records.is_empty() {
                                                 continue;
                                             }
-                                            let child_turn_is_live = is_process_range_in_live_turn(
-                                                thread_is_active,
-                                                &active_thread.transcript,
-                                                child_range_end,
-                                            );
+                                            let child_turn_is_live = live_turn_min_end
+                                                .is_some_and(|min_end| child_range_end >= min_end);
                                             let child_waiting_user =
                                                 child_turn_is_live && thread_waiting_user;
                                             let group_expanded = shell_ref
@@ -5431,10 +5661,11 @@ fn render_thread_transcript_body(
                                                         id,
                                                         is_streaming: false,
                                                         ..
-                                                    } => resolve_numbered_assistant_annotations(
-                                                        &active_thread.transcript,
-                                                        id,
-                                                    ),
+                                                    } => shell_ref
+                                                        .numbered_assistant_annotations_for(
+                                                            active_thread,
+                                                            id,
+                                                        ),
                                                     _ => Vec::new(),
                                                 };
                                             let question_input = item
@@ -5446,11 +5677,9 @@ fn render_thread_transcript_body(
                                             let is_search_target =
                                                 active_search_id == Some(item.id());
                                             let child_waiting_user = thread_waiting_user
-                                                && is_process_range_in_live_turn(
-                                                    thread_is_active,
-                                                    &active_thread.transcript,
-                                                    transcript_index + 1,
-                                                );
+                                                && live_turn_min_end.is_some_and(|min_end| {
+                                                    transcript_index + 1 >= min_end
+                                                });
                                             children.push(ProcessChildSnapshot::Single {
                                                 item: snapshot(item),
                                                 waiting_user: child_waiting_user,
@@ -6947,6 +7176,7 @@ fn is_thread_waiting_user(thread: &ThreadSummary) -> bool {
     thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_process_range_in_live_turn(
     thread_active: bool,
     transcript: &[TranscriptItem],
@@ -11518,5 +11748,275 @@ mod tests {
             crate::cards::CARD_RAIL_GUTTER_WIDTH
         );
         assert_eq!(transcript_item_rail_leading_px(&normal_user_msg, false), 0.0);
+    }
+
+    #[test]
+    fn wo183_display_projection_400_turns_o1_fast_path_and_invalidation() {
+        let mut items = Vec::with_capacity(1204);
+        for turn in 0..400usize {
+            items.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                format!("第 {turn} 轮问题：请检查模块 {turn}"),
+                "10:00",
+            ));
+            items.push(make_tool(
+                &format!("t-{turn}"),
+                ToolCategory::Read,
+                "read_file",
+            ));
+            items.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                format!("第 {turn} 轮回答：已完成模块 {turn} 排查。"),
+                "10:01",
+                false,
+            ));
+        }
+        assert_eq!(items.len(), 1200);
+
+        let mut thread = make_thread("thr-wo183-proj", items);
+        thread.archived_history_pages.push(vec![
+            TranscriptItem::user("u-arch-0", "更早历史提问", "09:00"),
+            TranscriptItem::assistant("a-arch-0", "更早历史回答", "09:01", false),
+        ]);
+
+        let state = ToolGroupViewState::new(Some("thr-wo183-proj".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut anchor = ScrollAnchorState::AtBottom;
+
+        // Initial sync builds projection once.
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 1);
+        let expected_full = build_transcript_display_projection(&thread.transcript);
+        assert_eq!(state.cache.borrow().projection.rows, expected_full.rows);
+        assert_eq!(list_state.item_count(), expected_full.rows.len());
+        assert!(projection_matches_transcript(
+            &state.cache.borrow().projection,
+            &thread.transcript
+        ));
+
+        // 50 steady-state frames must hit the O(1) fingerprint fast path with zero rebuilds.
+        for _ in 0..50 {
+            state.sync_with_thread(&list_state, &thread);
+        }
+        assert_eq!(
+            state.cache.borrow().sync_rebuild_count,
+            1,
+            "steady-state sync_with_thread must hit O(1) fingerprint fast path"
+        );
+
+        // 1) Appending a new turn (user + streaming assistant) invalidates cache & reflects new rows.
+        thread.transcript.push(TranscriptItem::user(
+            "u-400",
+            "第 400 轮新增提问",
+            "10:10",
+        ));
+        state.mark_tail_dirty(&[], true);
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 2);
+        assert_eq!(
+            state.cache.borrow().projection.rows,
+            build_transcript_display_projection(&thread.transcript).rows
+        );
+
+        // 2) Streaming append + delta update + finalize invalidate properly and settle back to O(1).
+        let stream_idx = thread.transcript.len();
+        thread.transcript.push(TranscriptItem::assistant(
+            "a-400",
+            "流式首段",
+            "10:11",
+            true,
+        ));
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::AppendedNew { index: stream_idx },
+        );
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 3);
+
+        thread.transcript[stream_idx].append_assistant_delta("，流式追加内容");
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::UpdatedExisting { index: stream_idx },
+        );
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 4);
+
+        // Finalizing streaming status without calling dirty explicitly is still caught by O(1) fingerprint.
+        thread.transcript[stream_idx].finish_streaming();
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 5);
+        for _ in 0..10 {
+            state.sync_with_thread(&list_state, &thread);
+        }
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 5);
+
+        // 3) Loading earlier archived history prepends items and invalidates projection cleanly.
+        let older = thread.archived_history_pages.pop().expect("archived page");
+        let prepended = older.len();
+        thread.transcript.splice(0..0, older);
+        state.apply_history_prepend(&list_state, &mut anchor, &thread, prepended, None);
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 6);
+        let expected_after_prepend = build_transcript_display_projection(&thread.transcript);
+        assert_eq!(
+            state.cache.borrow().projection.rows,
+            expected_after_prepend.rows
+        );
+        assert_eq!(list_state.item_count(), expected_after_prepend.rows.len());
+
+        // 4) Toggling a folded turn process marks dirty, reconciles, and returns to O(1) steady state.
+        assert!(state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-wo183-proj",
+            "turn:u-0",
+            Some(&thread)
+        ));
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 7);
+        for _ in 0..10 {
+            state.sync_with_thread(&list_state, &thread);
+        }
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 7);
+    }
+
+    #[test]
+    fn wo183_offscreen_list_virtualization_and_render_hotpath_invariants() {
+        assert!(
+            LIST_OVERDRAW_PX <= 400.0,
+            "transcript list overdraw must remain bounded around viewport"
+        );
+        let thread_raw = include_str!("mod.rs").replace("\r\n", "\n");
+        let thread_prod = thread_raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("thread prod source");
+        assert!(
+            !thread_prod.contains(".measure_all("),
+            "gpui::list must never trigger full-list measure_all"
+        );
+        assert!(
+            !thread_prod.contains("ListSizingBehavior::Infer"),
+            "gpui::list must keep Auto sizing behavior so offscreen rows are never built"
+        );
+        assert!(
+            !thread_prod.contains("resolve_numbered_assistant_annotations("),
+            "list render callback must use O(1) cached numbered_assistant_annotations"
+        );
+        let sync_fn_start = thread_prod
+            .find("fn sync_with_thread(&self, list_state: &ListState")
+            .expect("sync_with_thread exists");
+        let sync_fn_end = thread_prod[sync_fn_start..]
+            .find("fn display_row_at(")
+            .map(|off| sync_fn_start + off)
+            .expect("display_row_at follows");
+        assert!(
+            !thread_prod[sync_fn_start..sync_fn_end].contains("projection_matches_transcript("),
+            "sync_with_thread fast path must use O(1) DisplayProjectionFingerprint, not O(N) projection_matches_transcript"
+        );
+    }
+
+    #[test]
+    fn wo183_r1_mid_transcript_revision_invalidates_display_projection_and_prompt_rail_needs_attention() {
+        use workbench_core::model::SequencedTranscriptItem;
+
+        let mut store = WorkbenchStore::empty_state();
+        let mut items = Vec::with_capacity(1208);
+        for turn in 0..400usize {
+            items.push(TranscriptItem::user(
+                format!("u-{turn}"),
+                format!("第 {turn} 轮问题"),
+                "10:00",
+            ));
+            items.push(make_tool(&format!("t-{turn}"), ToolCategory::Read, "read_file"));
+            items.push(TranscriptItem::assistant(
+                format!("a-{turn}"),
+                format!("第 {turn} 轮回答"),
+                "10:01",
+                false,
+            ));
+        }
+        // Turn 400 has a pending approval at `len - 6` followed by 4 tools + final assistant reply.
+        items.push(TranscriptItem::user("u-400", "需要审批的回合", "10:10"));
+        items.push(make_tool("t-400-0", ToolCategory::Read, "read_file"));
+        items.push(make_approval("int-mid-400", false)); // index len - 6!
+        for pad in 1..=4usize {
+            items.push(make_tool(
+                &format!("t-400-pad-{pad}"),
+                ToolCategory::Read,
+                "read_file",
+            ));
+        }
+        items.push(TranscriptItem::assistant("a-400", "最终总结", "10:11", false));
+        let total_len = items.len();
+        assert_eq!(items[total_len - 6].id(), "int-mid-400");
+
+        let mut thread = make_thread("thr-wo183-r1-proj", items);
+        thread.transcript_loaded = true;
+        store.threads.push(thread);
+        store.active_thread_id = Some("thr-wo183-r1-proj".into());
+
+        let state = ToolGroupViewState::new(Some("thr-wo183-r1-proj".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+
+        state.set_transcript_revision(store.transcript_revision);
+        state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 1);
+        let rows_before = state.cache.borrow().projection.rows.len();
+        assert!(
+            !state
+                .cache
+                .borrow()
+                .projection
+                .rows
+                .iter()
+                .any(|r| matches!(r, TranscriptDisplayRow::TurnProcess { turn_key, .. } if turn_key == "turn:u-400")),
+            "pending interaction at len-6 must keep turn 400 unfolded initially"
+        );
+
+        // Steady-state calls hit O(1) fast path.
+        for _ in 0..10 {
+            state.set_transcript_revision(store.transcript_revision);
+            state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        }
+        assert_eq!(state.cache.borrow().sync_rebuild_count, 1);
+
+        // Resolve `int-mid-400` in place at `len - 6` via `apply_transcript_item_upserted`
+        // (same `transcript.len()`, same `pending_interactions.len()`, same `updated_at_ms`).
+        let _ = store.apply_transcript_item_upserted(
+            "thr-wo183-r1-proj",
+            SequencedTranscriptItem {
+                item_seq: (total_len - 5) as i64,
+                item: make_approval("int-mid-400", true),
+            },
+        );
+        state.set_transcript_revision(store.transcript_revision);
+        state.sync_with_thread(&list_state, store.active_display_thread().unwrap());
+        assert_eq!(
+            state.cache.borrow().sync_rebuild_count,
+            2,
+            "in-place resolution at len-6 MUST invalidate DisplayProjectionFingerprint via transcript_revision"
+        );
+        assert!(
+            state.cache.borrow().projection.rows.len() < rows_before
+                && state.cache.borrow().projection.rows.iter().any(
+                    |r| matches!(r, TranscriptDisplayRow::TurnProcess { turn_key, .. } if turn_key == "turn:u-400")
+                ),
+            "turn 400 must fold cleanly once len-6 approval is resolved"
+        );
+
+        // Verify P2-3: prompt_rail pending marker gate honors both `has_pending_interactions()`
+        // and `ThreadRunState::NeedsAttention`.
+        let rail_raw = include_str!("prompt_rail.rs").replace("\r\n", "\n");
+        let rail_prod = rail_raw
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("prompt_rail prod source");
+        assert!(
+            rail_prod.contains(
+                "props.thread.has_pending_interactions()\n        || props.thread.state == workbench_core::model::ThreadRunState::NeedsAttention"
+            ),
+            "prompt_rail pending marker gate must include ThreadRunState::NeedsAttention (P2-3)"
+        );
     }
 }

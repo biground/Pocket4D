@@ -3014,9 +3014,20 @@ pub struct WorkbenchStore {
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
+    /// Monotonically increasing revision bumped on every mutation to local or remote
+    /// `thread.transcript`, `archived_history_pages`, `active_thread_item_seqs`,
+    /// `turn_changes`, `prompt_anchors`, or confirmed Diff state (`WO-183` R-1).
+    pub transcript_revision: u64,
 }
 
 impl WorkbenchStore {
+    /// Bumps the monotonic [`Self::transcript_revision`] counter so O(1) UI render caches
+    /// invalidate deterministically even on in-place mid-transcript mutations (`WO-183` R-1).
+    #[inline]
+    pub fn bump_transcript_revision(&mut self) {
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
+    }
+
     /// Constructs a clean blank workbench store (empty state, zero loaded threads, zero Harness
     /// processes) for measuring cold/blank-state idle memory and starting fresh sessions.
     pub fn empty_state() -> Self {
@@ -3123,6 +3134,7 @@ impl WorkbenchStore {
             drafts: BTreeMap::new(),
             next_thread_seq: 1,
             next_workspace_seq: 1,
+            transcript_revision: 0,
         }
     }
 
@@ -3223,6 +3235,7 @@ impl WorkbenchStore {
             drafts: BTreeMap::new(),
             next_thread_seq: 1,
             next_workspace_seq: 1,
+            transcript_revision: 0,
         }
     }
 
@@ -3944,6 +3957,7 @@ impl WorkbenchStore {
             drafts: BTreeMap::new(),
             next_thread_seq: 1,
             next_workspace_seq: 1,
+            transcript_revision: 0,
         }
     }
 
@@ -4143,6 +4157,7 @@ impl WorkbenchStore {
             entry.text = text;
             entry.version = entry.version.saturating_add(1);
         }
+        self.bump_transcript_revision();
     }
 
     /// Looks up the active [`HandoffChainSnapshot`] containing `thread_id` (matching chain root,
@@ -4273,6 +4288,7 @@ impl WorkbenchStore {
             combined.append(&mut thread.transcript);
             thread.transcript = combined;
         }
+        self.bump_transcript_revision();
     }
 
     /// Promotes any pending trailing handoff divider to anchor directly before `new_tail_item_id`
@@ -5011,9 +5027,11 @@ impl WorkbenchStore {
             format!("已手动停止当前回合{elapsed_suffix}，保留已生成内容。"),
             ts,
         ));
+        let stopped_tid = thread.id.clone();
+        self.bump_transcript_revision();
 
         Some(StopTurnOutcome {
-            thread_id: thread.id.clone(),
+            thread_id: stopped_tid,
             notice_index,
             notice_id,
             stopped_streaming_items,
@@ -5264,6 +5282,7 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
+        self.bump_transcript_revision();
     }
 
     /// Activates an existing thread and optionally records a pending interaction target
@@ -5310,6 +5329,7 @@ impl WorkbenchStore {
         } else {
             self.ensure_in_memory_thread_loaded_to_latest_user(thread_id);
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -5337,6 +5357,7 @@ impl WorkbenchStore {
         let max_items = thread.transcript.len().max(MAX_INITIAL_USER_BACKFILL_ITEMS);
         let mut has_user = thread.transcript.iter().any(is_user_or_parent_prompt_item);
 
+        let mut spliced_any = false;
         while !thread.archived_history_pages.is_empty()
             && thread.transcript.len() < max_items
             && (!has_user || thread.transcript.len() < min_items)
@@ -5348,8 +5369,13 @@ impl WorkbenchStore {
                 has_user = true;
             }
             thread.transcript.splice(0..0, page);
+            spliced_any = true;
         }
+        let changed = spliced_any || !thread.transcript_loaded;
         thread.transcript_loaded = true;
+        if changed {
+            self.bump_transcript_revision();
+        }
     }
 
     /// Explicitly releases resident transcript items, archived history pages, embedded Diffs,
@@ -5389,8 +5415,16 @@ impl WorkbenchStore {
         self.payload_blob_metas
             .retain(|_, meta| keep_thread_id == Some(meta.thread_id.as_str()));
 
-        if keep_thread_id != self.active_thread_id.as_deref() {
+        let cleared_seqs = if keep_thread_id != self.active_thread_id.as_deref()
+            && !self.active_thread_item_seqs.is_empty()
+        {
             self.active_thread_item_seqs.clear();
+            true
+        } else {
+            false
+        };
+        if stats.evicted_threads > 0 || stats.evicted_payload_slices > 0 || cleared_seqs {
+            self.bump_transcript_revision();
         }
 
         stats
@@ -6438,6 +6472,7 @@ impl WorkbenchStore {
         {
             view.summary.title = title.to_string();
             view.thread.title = title.to_string();
+            self.bump_transcript_revision();
         }
     }
 
@@ -6702,6 +6737,7 @@ impl WorkbenchStore {
         view.thread.state = state;
         view.thread.pending_interactions = pending_interactions;
         view.summary.pending_interaction_count = view.thread.pending_interactions.len();
+        self.bump_transcript_revision();
         found_idx
     }
 
@@ -6757,6 +6793,7 @@ impl WorkbenchStore {
         );
         self.sync_remote_host_pending_for_thread(&opened.summary, &opened.thread.pending_interactions);
         self.active_remote_thread = Some(opened);
+        self.bump_transcript_revision();
     }
 
     /// Fast-path streaming delta commit for the active remote thread (`WO-119B`).
@@ -6779,7 +6816,11 @@ impl WorkbenchStore {
         if view.host_id != host_id || view.summary.thread_id != thread_id {
             return None;
         }
-        view.apply_update(update)
+        let res = view.apply_update(update);
+        if res.is_some() {
+            self.bump_transcript_revision();
+        }
+        res
     }
 
     pub fn apply_remote_thread_updated(
@@ -6820,6 +6861,7 @@ impl WorkbenchStore {
             }
             _ => {}
         }
+        self.bump_transcript_revision();
         res
     }
 
@@ -6864,6 +6906,7 @@ impl WorkbenchStore {
             }
         }
         self.sync_remote_host_pending_for_thread(&summary_snapshot, &pending_list);
+        self.bump_transcript_revision();
         true
     }
 
@@ -6874,13 +6917,19 @@ impl WorkbenchStore {
             .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
         {
             self.active_remote_thread = None;
+            self.bump_transcript_revision();
             return true;
         }
         false
     }
 
     pub fn close_active_remote_thread(&mut self) -> bool {
-        self.active_remote_thread.take().is_some()
+        if self.active_remote_thread.take().is_some() {
+            self.bump_transcript_revision();
+            true
+        } else {
+            false
+        }
     }
 
     /// Enters remote new-thread draft mode targeting `(host_id, shared_workspace_id)` without
@@ -6939,6 +6988,7 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
+        self.bump_transcript_revision();
     }
 
     pub fn clear_remote_new_thread_draft(&mut self) -> bool {
@@ -6963,6 +7013,7 @@ impl WorkbenchStore {
             .iter()
             .map(RemoteChangeSummary::to_unified_diff_file)
             .collect();
+        self.bump_transcript_revision();
         true
     }
 
@@ -7561,6 +7612,7 @@ impl WorkbenchStore {
             saved_thinking,
         );
         self.hydrate_draft_from_db(Some(&thread_id), draft);
+        self.bump_transcript_revision();
 
         eviction
     }
@@ -7645,6 +7697,7 @@ impl WorkbenchStore {
                 self.anchor_trailing_handoff_divider_if_needed(&page.thread_id, new_id);
             }
         }
+        self.bump_transcript_revision();
         count
     }
 
@@ -7701,6 +7754,7 @@ impl WorkbenchStore {
         for meta in page.payload_blobs {
             self.payload_blob_metas.insert(meta.item_id.clone(), meta);
         }
+        self.bump_transcript_revision();
         count
     }
 
@@ -7737,6 +7791,7 @@ impl WorkbenchStore {
         }
 
         self.payload_slices.insert(item_id, slice);
+        self.bump_transcript_revision();
         remeasure_idx
     }
 
@@ -7873,6 +7928,7 @@ impl WorkbenchStore {
 
         let empty_ver = self.draft_version_for(None);
         self.clear_draft_if_version_matches(None, empty_ver);
+        self.bump_transcript_revision();
 
         Some(temp_id)
     }
@@ -7978,6 +8034,7 @@ impl WorkbenchStore {
             self.filter.inbox_only = false;
             self.nav_tab = SidebarNavTab::Threads;
         }
+        self.bump_transcript_revision();
 
         PromptSubmittedOutcome {
             appended_index: Some(0),
@@ -8030,8 +8087,10 @@ impl WorkbenchStore {
         if self.active_thread_id.as_deref() == Some(temp_thread_id) {
             self.active_thread_id = None;
             self.focused_interaction_id = None;
+            self.bump_transcript_revision();
             true
         } else {
+            self.bump_transcript_revision();
             false
         }
     }
@@ -8156,6 +8215,7 @@ impl WorkbenchStore {
                 } else {
                     None
                 };
+                self.bump_transcript_revision();
                 return PromptSubmittedOutcome {
                     appended_index,
                     switched_active_thread: false,
@@ -8209,6 +8269,7 @@ impl WorkbenchStore {
             self.focused_interaction_id = None;
             self.filter.inbox_only = false;
             self.nav_tab = SidebarNavTab::Threads;
+            self.bump_transcript_revision();
             return PromptSubmittedOutcome {
                 appended_index: Some(0),
                 switched_active_thread: true,
@@ -8258,12 +8319,14 @@ impl WorkbenchStore {
                     .map_or(user_item_seq, |prev| prev.max(user_item_seq)),
             );
             existing.transcript_loaded = true;
+            let appended_idx = existing.transcript.len().checked_sub(1);
             if record_active_seq {
                 self.active_thread_item_seqs
                     .insert(user_item_id, user_item_seq);
             }
+            self.bump_transcript_revision();
             return PromptSubmittedOutcome {
-                appended_index: existing.transcript.len().checked_sub(1),
+                appended_index: appended_idx,
                 switched_active_thread: false,
                 cleared_matching_draft,
             };
@@ -8306,16 +8369,18 @@ impl WorkbenchStore {
         thread.pending_interactions = updated_thread.pending_interactions;
         thread.total_transcript_items = updated_thread.total_transcript_items;
         let notice_index = thread.transcript.len();
-        if thread
+        let out = if thread
             .transcript
             .last()
             .is_none_or(|last| last.id() != notice_item.item.id())
         {
             thread.transcript.push(notice_item.item);
-            Some((notice_index, interrupted_tools))
+            (notice_index, interrupted_tools)
         } else {
-            Some((notice_index.saturating_sub(1), interrupted_tools))
-        }
+            (notice_index.saturating_sub(1), interrupted_tools)
+        };
+        self.bump_transcript_revision();
+        Some(out)
     }
 
     /// Applies an interaction resolution (approval/question/cancel) persisted by `CoreRuntime`.
@@ -8347,6 +8412,7 @@ impl WorkbenchStore {
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
         }
+        self.bump_transcript_revision();
         row_idx
     }
 
@@ -8378,6 +8444,7 @@ impl WorkbenchStore {
                 viewing.total_transcript_items = viewing
                     .total_transcript_items
                     .max(updated_thread.total_transcript_items);
+                self.bump_transcript_revision();
             }
             return None;
         } else {
@@ -8420,7 +8487,11 @@ impl WorkbenchStore {
             thread.has_unread_changes = true;
         }
         thread.updated_label = "刚刚".into();
-        content_changed || thread.has_unread_changes != prev_unread
+        let changed = content_changed || thread.has_unread_changes != prev_unread;
+        if changed {
+            self.bump_transcript_revision();
+        }
+        changed
     }
 
     /// Clears the unread-changes indicator dot for `thread_id`. Returns `true` if it was previously set.
@@ -8505,6 +8576,7 @@ impl WorkbenchStore {
                 rec.parent_title = Some(trimmed.to_string());
             }
         }
+        self.bump_transcript_revision();
     }
 
     /// Returns `true` when `thread_id` is currently listed in `self.archived_threads` (`WO-007`).
@@ -8587,6 +8659,7 @@ impl WorkbenchStore {
         } else {
             self.ensure_in_memory_thread_loaded_to_latest_user(thread_id);
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -8683,6 +8756,7 @@ impl WorkbenchStore {
             .is_some_and(|t| archived_set.contains(t.id.as_str()))
         {
             self.viewing_archived_thread = None;
+            self.bump_transcript_revision();
         }
         self.archived_threads = archived_threads;
 
@@ -8752,6 +8826,7 @@ impl WorkbenchStore {
         }
         self.threads
             .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+        self.bump_transcript_revision();
     }
 
     /// In-memory cascade archive helper used in replay/demo mode without a backing SQLite worker (`WO-007`).
@@ -9408,6 +9483,7 @@ impl WorkbenchStore {
             self.active_thread_item_seqs.insert(item_id.clone(), item_seq);
             self.anchor_trailing_handoff_divider_if_needed(thread_id, &item_id);
         }
+        self.bump_transcript_revision();
         result
     }
 
@@ -9453,6 +9529,7 @@ impl WorkbenchStore {
                 }
             }
             thread.updated_label = "刚刚".into();
+            self.bump_transcript_revision();
             return Some(StreamApplyResult::UpdatedExisting { index });
         }
 
@@ -9479,6 +9556,7 @@ impl WorkbenchStore {
             thread.state = ThreadRunState::running(&summary);
         }
         thread.updated_label = "刚刚".into();
+        self.bump_transcript_revision();
         Some(StreamApplyResult::AppendedNew { index })
     }
 
@@ -9509,6 +9587,7 @@ impl WorkbenchStore {
                 _ => return None,
             }
             thread.updated_label = "刚刚".into();
+            self.bump_transcript_revision();
             return Some(StreamApplyResult::UpdatedExisting { index });
         }
         None
@@ -9946,6 +10025,9 @@ impl WorkbenchStore {
         };
         let count = page.len();
         thread.transcript.splice(0..0, page);
+        if count > 0 {
+            self.bump_transcript_revision();
+        }
         count
     }
 
@@ -9971,6 +10053,9 @@ impl WorkbenchStore {
                 break;
             }
         }
+        if total_prepended > 0 {
+            self.bump_transcript_revision();
+        }
         total_prepended
     }
 
@@ -9981,11 +10066,14 @@ impl WorkbenchStore {
         anchors: Vec<ThreadPromptAnchor>,
     ) {
         self.prompt_anchors.insert(thread_id, anchors);
+        self.bump_transcript_revision();
     }
 
     /// Clears cached prompt anchors for `thread_id` (`WO-028`).
     pub fn clear_prompt_anchors_for(&mut self, thread_id: &str) {
-        self.prompt_anchors.remove(thread_id);
+        if self.prompt_anchors.remove(thread_id).is_some() {
+            self.bump_transcript_revision();
+        }
     }
 
     /// Returns the prompt anchors for `thread`:
@@ -10063,6 +10151,7 @@ impl WorkbenchStore {
                 .any(|item| matches!(item, TranscriptItem::UserMessage { .. }));
             if can_append && thread.transcript[index].append_assistant_delta(&batch.delta) {
                 thread.updated_label = "刚刚".into();
+                self.bump_transcript_revision();
                 return Some(StreamApplyResult::UpdatedExisting { index });
             }
         }
@@ -10076,6 +10165,7 @@ impl WorkbenchStore {
         ));
         thread.updated_label = "刚刚".into();
         self.anchor_trailing_handoff_divider_if_needed(&batch.thread_id, &batch.item_id);
+        self.bump_transcript_revision();
         Some(StreamApplyResult::AppendedNew { index })
     }
 
@@ -10098,6 +10188,7 @@ impl WorkbenchStore {
                     && record.id == tool_id
                 {
                     record.toggle_expanded();
+                    self.bump_transcript_revision();
                     return Some(idx);
                 }
             }
@@ -10109,6 +10200,7 @@ impl WorkbenchStore {
                 && record.id == tool_id
             {
                 record.toggle_expanded();
+                self.bump_transcript_revision();
                 return Some(idx);
             }
         }
@@ -10139,6 +10231,7 @@ impl WorkbenchStore {
                     && card.id == interaction_id
                     && card.toggle_option(option_id)
                 {
+                    self.bump_transcript_revision();
                     return Some(idx);
                 }
             }
@@ -10150,6 +10243,7 @@ impl WorkbenchStore {
                 && card.id == interaction_id
                 && card.toggle_option(option_id)
             {
+                self.bump_transcript_revision();
                 return Some(idx);
             }
         }
@@ -10179,7 +10273,11 @@ impl WorkbenchStore {
                 if let TranscriptItem::Interaction { card, .. } = item
                     && card.id == interaction_id
                 {
-                    return card.set_free_text(text).then_some(idx);
+                    if card.set_free_text(text) {
+                        self.bump_transcript_revision();
+                        return Some(idx);
+                    }
+                    return None;
                 }
             }
             return None;
@@ -10189,7 +10287,11 @@ impl WorkbenchStore {
             if let TranscriptItem::Interaction { card, .. } = item
                 && card.id == interaction_id
             {
-                return card.set_free_text(text).then_some(idx);
+                if card.set_free_text(text) {
+                    self.bump_transcript_revision();
+                    return Some(idx);
+                }
+                return None;
             }
         }
         None
@@ -10218,9 +10320,11 @@ impl WorkbenchStore {
                 if let TranscriptItem::Interaction { card, .. } = item
                     && card.id == interaction_id
                 {
-                    return card
-                        .set_prompt_free_text(prompt_index, text)
-                        .then_some(idx);
+                    if card.set_prompt_free_text(prompt_index, text) {
+                        self.bump_transcript_revision();
+                        return Some(idx);
+                    }
+                    return None;
                 }
             }
             return None;
@@ -10230,9 +10334,11 @@ impl WorkbenchStore {
             if let TranscriptItem::Interaction { card, .. } = item
                 && card.id == interaction_id
             {
-                return card
-                    .set_prompt_free_text(prompt_index, text)
-                    .then_some(idx);
+                if card.set_prompt_free_text(prompt_index, text) {
+                    self.bump_transcript_revision();
+                    return Some(idx);
+                }
+                return None;
             }
         }
         None
@@ -10303,6 +10409,7 @@ impl WorkbenchStore {
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -10386,6 +10493,7 @@ impl WorkbenchStore {
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -10440,6 +10548,7 @@ impl WorkbenchStore {
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -10476,6 +10585,7 @@ impl WorkbenchStore {
         if self.focused_interaction_id.as_deref() == Some(interaction_id) {
             self.focused_interaction_id = None;
         }
+        self.bump_transcript_revision();
         true
     }
 
@@ -10524,6 +10634,7 @@ impl WorkbenchStore {
             }
             let ver = self.draft_version_for(Some(&thread_id));
             self.clear_draft_if_version_matches(Some(&thread_id), ver);
+            self.bump_transcript_revision();
             return Some(thread_id);
         }
 
@@ -10612,6 +10723,7 @@ impl WorkbenchStore {
         self.threads.insert(0, new_thread);
         self.active_thread_id = Some(thread_id.clone());
         self.focused_interaction_id = None;
+        self.bump_transcript_revision();
         // Clear inbox-only filter so the newly created thread is immediately visible in the sidebar.
         self.filter.inbox_only = false;
         self.nav_tab = SidebarNavTab::Threads;
