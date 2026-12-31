@@ -2748,6 +2748,14 @@ impl WorkbenchShell {
         );
         if next != self.composer_menu {
             self.composer_menu = next;
+            if self.composer_menu
+                != Some(ComposerPopupMenu::Usage(
+                    crate::composer::UsagePopoverKind::Quota,
+                ))
+            {
+                self.quota_particles.clear();
+                self.quota_evaluated_menu_gen = None;
+            }
             cx.notify();
         }
     }

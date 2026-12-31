@@ -1322,8 +1322,8 @@ pub struct WorkbenchShell {
     seen_codex_config_warnings: BTreeSet<String>,
     codex_rate_limits: Option<CodexRateLimitsSnapshot>,
     peer_grants: Vec<workbench_core::peer::PeerPermissionGrant>,
-    quota_snap_played: bool,
-    quota_snap_started_at: Option<Instant>,
+    quota_particles: crate::theme::motion::QuotaPopoverParticleManager,
+    quota_evaluated_menu_gen: Option<u64>,
     quota_backcalc_cache: BTreeMap<String, crate::composer::usage_bar::QuotaWindowUsageSample>,
     quota_backcalc_signature: Option<String>,
     quota_backcalc_task: Option<Task<()>>,
@@ -2814,8 +2814,8 @@ impl WorkbenchShell {
             seen_codex_config_warnings: BTreeSet::new(),
             codex_rate_limits: None,
             peer_grants: Vec::new(),
-            quota_snap_played: false,
-            quota_snap_started_at: None,
+            quota_particles: crate::theme::motion::QuotaPopoverParticleManager::default(),
+            quota_evaluated_menu_gen: None,
             quota_backcalc_cache: BTreeMap::new(),
             quota_backcalc_signature: None,
             quota_backcalc_task: None,
@@ -5068,37 +5068,70 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    fn active_quota_popover_has_used_bar(&self) -> (bool, bool) {
+    fn collect_active_quota_live_entries(&self, now_ms: i64) -> Vec<(String, f32, bool)> {
         if self.store.active_remote_thread.is_some() {
-            return (false, false);
+            return Vec::new();
         }
         match self.store.active_harness() {
-            HarnessKind::Agy => match self.store.agy_quota.as_ref() {
-                Some(snap) if !snap.buckets.is_empty() => {
-                    let any_used = snap
-                        .buckets
-                        .iter()
-                        .any(|b| b.used_percent > 0 || b.remaining_permille < 1000);
-                    (true, any_used)
-                }
-                _ => (false, false),
-            },
-            HarnessKind::Codex => match self.codex_rate_limits.as_ref() {
-                Some(snap) => {
-                    let windows = [snap.primary.as_ref(), snap.secondary.as_ref()];
-                    let has_data = windows
-                        .iter()
-                        .flatten()
-                        .any(|w| w.used_percent.is_some());
-                    let any_used = windows
-                        .iter()
-                        .flatten()
-                        .any(|w| w.used_percent.is_some_and(|u| u > 0));
-                    (has_data, any_used)
-                }
-                None => (false, false),
-            },
-            HarnessKind::Pi => (false, false),
+            HarnessKind::Agy => {
+                let model_id = self
+                    .store
+                    .active_selected_model()
+                    .map(|m| m.id)
+                    .or_else(|| {
+                        self.store
+                            .active_display_thread()
+                            .and_then(|t| t.model_id.clone())
+                    });
+                self.store
+                    .agy_quota
+                    .as_ref()
+                    .map(|snap| {
+                        crate::composer::usage_bar::collect_agy_quota_live_entries(
+                            snap,
+                            model_id.as_deref(),
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or_default()
+            }
+            HarnessKind::Codex => self
+                .codex_rate_limits
+                .as_ref()
+                .map(|snap| crate::composer::usage_bar::collect_codex_quota_live_entries(snap, now_ms))
+                .unwrap_or_default(),
+            HarnessKind::Pi => Vec::new(),
+        }
+    }
+
+    fn evaluate_active_quota_particles(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let now_ms = workbench_core::store::unix_epoch_ms();
+        let entries = self.collect_active_quota_live_entries(now_ms);
+        if entries.is_empty() {
+            return;
+        }
+        let reduce_motion = cx.reduce_motion();
+        let prefs = crate::theme::current_ui_preferences(cx);
+        let track_w_hint = 380.0;
+        let to_persist = self.quota_particles.evaluate_entries(
+            &entries,
+            |key| prefs.quota_last_opened_pct(key),
+            reduce_motion,
+            track_w_hint,
+            now,
+        );
+        crate::theme::record_quota_last_opened_snapshot_preference(&to_persist, cx);
+    }
+
+    /// Switches which quota time window (`5h` vs `7d`) is shown on the external session status
+    /// capsule and persists the choice across App restarts (`WO-191`).
+    pub(crate) fn set_quota_external_window(
+        &mut self,
+        window: crate::theme::QuotaExternalWindow,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::theme::set_quota_external_window_preference(window, cx) {
+            cx.notify();
         }
     }
 
@@ -5147,26 +5180,33 @@ impl WorkbenchShell {
         }
     }
 
-    /// Invoked immediately after toggling the session-bottom quota popover trigger (`WO-101`).
+    /// Invoked immediately after toggling the session-bottom quota popover trigger (`WO-101`, `WO-191`).
     pub(crate) fn on_quota_popover_toggled(&mut self, cx: &mut Context<Self>) {
         if self.composer_menu
             == Some(ComposerPopupMenu::Usage(
                 crate::composer::UsagePopoverKind::Quota,
             ))
         {
+            if self.quota_evaluated_menu_gen != Some(self.composer_menu_gen) {
+                self.quota_particles.clear();
+                self.evaluate_active_quota_particles(Instant::now(), cx);
+                self.quota_evaluated_menu_gen = Some(self.composer_menu_gen);
+            }
             self.trigger_quota_backcalc_refresh(false, cx);
         } else {
-            self.quota_snap_started_at = None;
+            self.quota_particles.clear();
+            self.quota_evaluated_menu_gen = None;
         }
     }
 
-    /// Invoked when fresh `agy` or `Codex` quota snapshots arrive from `CoreRuntime` (`WO-101`).
+    /// Invoked when fresh `agy` or `Codex` quota snapshots arrive from `CoreRuntime` (`WO-101`, `WO-191`).
     pub(crate) fn on_quota_snapshot_updated(&mut self, cx: &mut Context<Self>) {
         if self.composer_menu
             == Some(ComposerPopupMenu::Usage(
                 crate::composer::UsagePopoverKind::Quota,
             ))
         {
+            self.evaluate_active_quota_particles(Instant::now(), cx);
             self.trigger_quota_backcalc_refresh(true, cx);
         }
     }
@@ -5225,38 +5265,31 @@ impl WorkbenchShell {
         }));
     }
 
-    /// Synchronizes the one-shot first-open quota "Thanos snap" particle effect and ensures
-    /// zero animation frames are scheduled once finished or when the popover closes (`WO-101`).
+    /// Steps active WO-191 welding-spark dissolve / particle reassemble animations while the
+    /// quota popover is open, and ensures zero animation frames are scheduled once settled,
+    /// when `reduce_motion` is active, or when the popover closes (`WO-101`, `WO-191`).
     pub(crate) fn sync_quota_popover_effects(
         &mut self,
         now: Instant,
         reduce_motion: bool,
         cx: &mut Context<Self>,
-    ) -> Option<f32> {
+    ) -> bool {
         let quota_popover_open = self.composer_menu
             == Some(ComposerPopupMenu::Usage(
                 crate::composer::UsagePopoverKind::Quota,
             ));
         if !quota_popover_open {
-            self.quota_snap_started_at = None;
-            return None;
+            self.quota_particles.clear();
+            self.quota_evaluated_menu_gen = None;
+            return false;
+        }
+        if self.quota_evaluated_menu_gen != Some(self.composer_menu_gen) {
+            self.quota_particles.clear();
+            self.evaluate_active_quota_particles(now, cx);
+            self.quota_evaluated_menu_gen = Some(self.composer_menu_gen);
         }
         self.trigger_quota_backcalc_refresh(false, cx);
-        let (has_data, any_used) = self.active_quota_popover_has_used_bar();
-        if !self.quota_snap_played && has_data && any_used {
-            self.quota_snap_played = true;
-            if !reduce_motion {
-                self.quota_snap_started_at = Some(now);
-            }
-        }
-        if let Some(started) = self.quota_snap_started_at {
-            let elapsed = now.saturating_duration_since(started).as_secs_f32();
-            if !reduce_motion && elapsed < crate::composer::usage_bar::QUOTA_SNAP_TOTAL_SECS {
-                return Some(elapsed);
-            }
-            self.quota_snap_started_at = None;
-        }
-        None
+        self.quota_particles.step(now, reduce_motion)
     }
 }
 

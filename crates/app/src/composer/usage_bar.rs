@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, Context, Corners, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, fill, point, prelude::FluentBuilder, px, size, svg,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, fill, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, size, svg,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::tooltip::Tooltip;
@@ -34,7 +35,12 @@ use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
-use crate::theme::GpuiTheme;
+use crate::theme::motion::{
+    QUOTA_CANVAS_HEIGHT, QUOTA_CANVAS_PAD_LEFT, QUOTA_CANVAS_PAD_RIGHT, QUOTA_CANVAS_PAD_TOP,
+    QuotaBarOpenDelta, QuotaBarRenderFrame, QuotaParticlePalette, QuotaTransitionKind,
+    lerp_rgb_u8, rgb_u8_to_hsla,
+};
+use crate::theme::{GpuiTheme, QuotaExternalWindow};
 use crate::thread::context_proposals::{ArchivedFactEditorGlobal, wo164_ui_font_px};
 
 /// Which session-bottom detail popover is currently open (`WO-010`, `WO-127`, `WO-160`).
@@ -202,11 +208,15 @@ impl gpui::Global for ComposerLongSessionState {}
 /// Local usage cost & token aggregate observed inside one quota window (`WO-101`, `WO-152`).
 pub use workbench_core::model::QuotaWindowUsageSample;
 
-/// Per-render quota snap animation clock and cached window back-calculation samples
-/// synchronized via `cx.set_global` from `WorkbenchShell::render` (`WO-101`).
+/// Per-render quota particle animation frames, open-session deltas, external window preference,
+/// and cached window back-calculation samples synchronized via `cx.set_global` from
+/// `WorkbenchShell::render` (`WO-101`, `WO-191`).
 #[derive(Debug, Clone, Default)]
 pub struct ComposerQuotaVisualState {
     pub snap_elapsed_secs: Option<f32>,
+    pub bar_frames: BTreeMap<String, QuotaBarRenderFrame>,
+    pub bar_open_deltas: BTreeMap<String, QuotaBarOpenDelta>,
+    pub external_window: QuotaExternalWindow,
     pub backcalc_samples: BTreeMap<String, QuotaWindowUsageSample>,
 }
 
@@ -1270,6 +1280,144 @@ fn context_tone(permille: Option<u16>) -> UsageMetricTone {
     }
 }
 
+/// Resolved external status-bar projection for an `Agy` quota snapshot (`WO-191`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyExternalBucketSelection<'a> {
+    pub bucket: &'a QuotaBucket,
+    pub matched_preferred: bool,
+    pub window_tag: String,
+}
+
+/// Selects the `Agy` quota bucket matching `preferred` (`5h` vs `7d`), preferring the active
+/// model's family group and gracefully falling back with an explicit tag when absent (`WO-191`).
+pub fn select_agy_external_bucket<'a>(
+    snap: &'a AgyQuotaSnapshot,
+    model_id: Option<&str>,
+    preferred: QuotaExternalWindow,
+) -> Option<AgyExternalBucketSelection<'a>> {
+    let ordered = snap.ordered_buckets_for_model(model_id);
+    let leading = *ordered.first()?;
+    let target_period = match preferred {
+        QuotaExternalWindow::FiveHour => QuotaPeriodKind::FiveHour,
+        QuotaExternalWindow::SevenDay => QuotaPeriodKind::Weekly,
+    };
+
+    // 1. Prefer matching period inside the active model's family group (highest usage first).
+    let same_group_match = ordered
+        .iter()
+        .copied()
+        .filter(|b| b.group_order == leading.group_order && b.period == target_period)
+        .max_by_key(|b| b.used_percent);
+    // 2. Otherwise accept a matching period from another group (e.g. shared weekly quota bucket).
+    let any_group_match = same_group_match.or_else(|| {
+        ordered
+            .iter()
+            .copied()
+            .filter(|b| b.period == target_period)
+            .max_by_key(|b| b.used_percent)
+    });
+
+    if let Some(bucket) = any_group_match {
+        return Some(AgyExternalBucketSelection {
+            bucket,
+            matched_preferred: true,
+            window_tag: preferred.short_label().to_string(),
+        });
+    }
+
+    let actual_short = match leading.period {
+        QuotaPeriodKind::FiveHour => "5h",
+        QuotaPeriodKind::Weekly => "7d",
+        QuotaPeriodKind::Unknown => leading.period.short_label(),
+    };
+    Some(AgyExternalBucketSelection {
+        bucket: leading,
+        matched_preferred: false,
+        window_tag: format!("{actual_short}·无{}", preferred.short_label()),
+    })
+}
+
+/// Resolved external status-bar projection for a `Codex` rate-limit snapshot (`WO-191`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexExternalWindowSelection<'a> {
+    pub role: &'static str,
+    pub window: &'a CodexRateLimitWindow,
+    pub matched_preferred: bool,
+    pub window_tag: String,
+}
+
+fn codex_window_is_seven_day(role: &str, w: &CodexRateLimitWindow) -> bool {
+    w.window_duration_mins.is_some_and(|m| m >= 7 * 1_440)
+        || (w.window_duration_mins.is_none() && role == "secondary")
+}
+
+fn codex_window_is_five_hour(role: &str, w: &CodexRateLimitWindow) -> bool {
+    w.window_duration_mins
+        .is_some_and(|m| m > 0 && m <= 24 * 60)
+        || (w.window_duration_mins.is_none() && role == "primary")
+}
+
+/// Selects the `Codex` rate-limit window matching `preferred` (`5h` vs `7d`), gracefully falling
+/// back with an explicit tag when only one window is reported (`WO-191`).
+pub fn select_codex_external_window<'a>(
+    snap: &'a CodexRateLimitsSnapshot,
+    preferred: QuotaExternalWindow,
+) -> Option<CodexExternalWindowSelection<'a>> {
+    let candidates: Vec<(&'static str, &'static str, &'a CodexRateLimitWindow)> = [
+        ("primary", "主窗口", snap.primary.as_ref()),
+        ("secondary", "副窗口", snap.secondary.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, fallback, win)| {
+        win.filter(|w| w.used_percent.is_some())
+            .map(|w| (role, fallback, w))
+    })
+    .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let matched = match preferred {
+        QuotaExternalWindow::FiveHour => candidates
+            .iter()
+            .copied()
+            .find(|(role, _, w)| codex_window_is_five_hour(role, w)),
+        QuotaExternalWindow::SevenDay => candidates
+            .iter()
+            .copied()
+            .find(|(role, _, w)| codex_window_is_seven_day(role, w)),
+    };
+
+    if let Some((role, fallback, window)) = matched {
+        let window_tag = match preferred {
+            QuotaExternalWindow::SevenDay => "7d".to_string(),
+            QuotaExternalWindow::FiveHour => match window.window_duration_mins {
+                Some(300) | None => "5h".to_string(),
+                other => codex_window_short_label(other, fallback),
+            },
+        };
+        return Some(CodexExternalWindowSelection {
+            role,
+            window,
+            matched_preferred: true,
+            window_tag,
+        });
+    }
+
+    let (role, fallback, window) = candidates[0];
+    let actual_short = if window.window_duration_mins == Some(10_080) {
+        "7d".to_string()
+    } else {
+        codex_window_short_label(window.window_duration_mins, fallback)
+    };
+    Some(CodexExternalWindowSelection {
+        role,
+        window,
+        matched_preferred: false,
+        window_tag: format!("{actual_short}·无{}", preferred.short_label()),
+    })
+}
+
 /// Builds the truthful compact summary items for the session-bottom status bar, separated into
 /// the independent harness quota segment (`agy` / `Codex` local; `Pi` & remote hidden) and the
 /// context/performance/cache/cost segment.
@@ -1278,39 +1426,58 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
 }
 
 /// Builds the truthful compact summary items for the Scheme A integrated dock footer (`WO-104`)
-/// with optional live Codex rate limits (`WO-091`).
-///
-/// - For `agy` (local), renders `额度` | `上下文` | `费用`.
-/// - For `Codex` (local), renders Codex `额度` once a snapshot is received; omits before receipt
-///   so `0%` is never fabricated.
-/// - For `Pi` (or remote), omits the quota trigger and renders `上下文` | `费用`.
-/// - Secondary performance (`首字` / `tok/s` / `耗时`) & cache metrics are surfaced in the hover
-///   tooltip and the `UsagePopoverKind::Context` detail popover instead of crowding the strip.
-/// - Any unmeasured dimension explicitly renders `—` rather than fabricating zeroes.
+/// with optional live Codex rate limits (`WO-091`), defaulting external display to `5h`.
+#[allow(dead_code)]
 pub fn build_usage_strip_summary_with_codex_limits(
     state: &ComposerUsageMetricsState,
     codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
 ) -> UsageStripSummary {
-    build_usage_strip_summary_at(
+    build_usage_strip_summary_for_window(
         state,
         codex_rate_limits,
+        QuotaExternalWindow::FiveHour,
+    )
+}
+
+/// Builds the truthful compact summary items for the Scheme A integrated dock footer projected to
+/// the user's persisted [`QuotaExternalWindow`] (`5h` vs `7d`, `WO-191`).
+pub fn build_usage_strip_summary_for_window(
+    state: &ComposerUsageMetricsState,
+    codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    external_window: QuotaExternalWindow,
+) -> UsageStripSummary {
+    build_usage_strip_summary_at_for_window(
+        state,
+        codex_rate_limits,
+        external_window,
         workbench_core::store::unix_epoch_ms(),
     )
 }
 
-fn build_usage_strip_summary_at(
+fn build_usage_strip_summary_at_for_window(
     state: &ComposerUsageMetricsState,
     codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    external_window: QuotaExternalWindow,
     now_ms: i64,
 ) -> UsageStripSummary {
     let usage = state.usage.as_ref();
 
-    // 1. Quota (dynamically switched by active local Harness: Agy / Codex; Pi & remote hidden)
+    // 1. Quota (dynamically switched by active local Harness & external 5h/7d preference)
+    let mut quota_fallback_note: Option<String> = None;
     let (quota_item, quota_remaining_permille) = if state.supports_agy_quota() {
         let (quota_text, tone, rem_pm) = if let Some(ref snap) = state.agy_quota
-            && let Some(bucket) = snap.leading_bucket_for_model(state.model_id.as_deref())
+            && let Some(sel) =
+                select_agy_external_bucket(snap, state.model_id.as_deref(), external_window)
         {
-            let short = bucket.period.short_label();
+            let bucket = sel.bucket;
+            let short = sel.window_tag;
+            if !sel.matched_preferred {
+                quota_fallback_note = Some(format!(
+                    "已选外显 {}，当前引擎暂无 {} 数据，已优雅回退",
+                    external_window.short_label(),
+                    external_window.short_label()
+                ));
+            }
             if quota_window_expired(agy_reset_ms(bucket), now_ms) {
                 ("额度 待更新".into(), UsageMetricTone::Faint, None)
             } else if QuotaBalance::agy(bucket) == QuotaBalance::BelowPrecision {
@@ -1344,26 +1511,26 @@ fn build_usage_strip_summary_at(
     } else if state.has_codex_quota_data(codex_rate_limits)
         && let Some(snap) = codex_rate_limits
     {
-        let leading = snap
-            .primary
-            .as_ref()
-            .filter(|w| w.used_percent.is_some())
-            .map(|w| (w, "主窗口"))
-            .or_else(|| {
-                snap.secondary
-                    .as_ref()
-                    .filter(|w| w.used_percent.is_some())
-                    .map(|w| (w, "副窗口"))
-            });
+        let selected = select_codex_external_window(snap, external_window);
         let reached = codex_reached_at(snap, now_ms).is_some();
-        let (quota_text, tone, rem_pm) = if let Some((win, fallback)) = leading
-            && let Some(used) = win.used_percent
+        let (quota_text, tone, rem_pm) = if let Some(sel) = selected
+            && let Some(used) = sel.window.used_percent
         {
-            if quota_window_expired(win.resets_at.and_then(normalize_unix_epoch_ms), now_ms) {
+            if !sel.matched_preferred {
+                quota_fallback_note = Some(format!(
+                    "已选外显 {}，当前引擎暂无 {} 数据，已优雅回退",
+                    external_window.short_label(),
+                    external_window.short_label()
+                ));
+            }
+            if quota_window_expired(
+                sel.window.resets_at.and_then(normalize_unix_epoch_ms),
+                now_ms,
+            ) {
                 ("额度 待更新".into(), UsageMetricTone::Faint, None)
             } else {
                 let remaining = 100u8.saturating_sub(used);
-                let short = codex_window_short_label(win.window_duration_mins, fallback);
+                let short = sel.window_tag;
                 let tone = if reached {
                     UsageMetricTone::Danger
                 } else {
@@ -1463,9 +1630,13 @@ fn build_usage_strip_summary_at(
     }
     items.extend(context_items.iter().cloned());
 
-    let quota_tooltip_text = quota_item
-        .as_ref()
-        .map(|item| format!("{}（点击展开账户额度）", item.text));
+    let quota_tooltip_text = quota_item.as_ref().map(|item| {
+        if let Some(ref note) = quota_fallback_note {
+            format!("{}（{note} · 点击展开账户额度）", item.text)
+        } else {
+            format!("{}（点击展开账户额度）", item.text)
+        }
+    });
     let context_tooltip_text = format!(
         "{} · {} · {} · {}（点击展开上下文与会话明细）",
         ctx_item.text, perf_text, cache_text, cost_item.text
@@ -1579,7 +1750,12 @@ pub fn render_usage_metrics_bar(
         .try_global::<ComposerContextFactsState>()
         .cloned()
         .unwrap_or_default();
-    let summary = build_usage_strip_summary_with_codex_limits(state, codex_rate_limits.as_ref());
+    let external_window = crate::theme::quota_external_window_preference(cx);
+    let summary = build_usage_strip_summary_for_window(
+        state,
+        codex_rate_limits.as_ref(),
+        external_window,
+    );
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let long_session_help_open = open_popover == Some(UsagePopoverKind::LongSessionHelp);
@@ -2151,6 +2327,336 @@ fn quota_track_color(theme: &GpuiTheme) -> gpui::Hsla {
     }
 }
 
+fn paint_canvas_circle(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: gpui::Hsla,
+) {
+    if radius <= 0.1 || color.a <= 0.005 {
+        return;
+    }
+    let mut quad = fill(
+        Bounds::new(
+            point(px(cx - radius), px(cy - radius)),
+            size(px(radius * 2.0), px(radius * 2.0)),
+        ),
+        color,
+    );
+    quad.corner_radii = Corners::all(px(radius));
+    window.paint_quad(quad);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tapered_needle_wedge(
+    window: &mut Window,
+    tail_x: f32,
+    tail_y: f32,
+    head_x: f32,
+    head_y: f32,
+    ux: f32,
+    uy: f32,
+    nx: f32,
+    ny: f32,
+    half_w: f32,
+    tip_ext: f32,
+    grad_angle: f32,
+    tail_color: gpui::Hsla,
+    head_color: gpui::Hsla,
+) {
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(px(tail_x), px(tail_y)));
+    pb.line_to(point(px(head_x + nx * half_w), px(head_y + ny * half_w)));
+    pb.line_to(point(px(head_x + ux * tip_ext), px(head_y + uy * tip_ext)));
+    pb.line_to(point(px(head_x - nx * half_w), px(head_y - ny * half_w)));
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(
+            path,
+            linear_gradient(
+                grad_angle,
+                linear_color_stop(tail_color, 0.0),
+                linear_color_stop(head_color, 1.0),
+            ),
+        );
+    }
+}
+
+fn paint_wo191_quota_particles(
+    frame: &QuotaBarRenderFrame,
+    bounds: Bounds<Pixels>,
+    palette: QuotaParticlePalette,
+    window: &mut Window,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let actual_track_w = (bw - frame.pad_left - QUOTA_CANVAS_PAD_RIGHT).max(20.0);
+    let scale_x = actual_track_w / frame.sim_track_w.max(1.0);
+    let map_x = |sim_x: f32| x0 + frame.pad_left + (sim_x - frame.pad_left) * scale_x;
+    let map_y = |sim_y: f32| y0 + sim_y;
+
+    // 1. High-energy compact 6–10px electric cutting arc at retracting edge (Dissolve)
+    if let Some(arc) = frame.cutting_arc {
+        let front_x = map_x(arc.front_x);
+        let center_y = map_y(arc.bar_center_y);
+        let ax = front_x + arc.jx;
+        let ay = center_y + arc.jy;
+        let intensity = arc.intensity;
+
+        // Concentric soft warm-orange -> bright-gold -> incandescent-white arc corona
+        paint_canvas_circle(
+            window,
+            ax,
+            ay,
+            arc.halo_r,
+            rgb_u8_to_hsla(
+                palette.arc_halo,
+                intensity * if palette.is_light { 0.24 } else { 0.20 },
+            ),
+        );
+        paint_canvas_circle(
+            window,
+            ax,
+            ay,
+            arc.halo_r * 0.62,
+            rgb_u8_to_hsla(
+                lerp_rgb_u8(palette.arc_halo, palette.arc_gold, 0.55),
+                intensity * if palette.is_light { 0.52 } else { 0.44 },
+            ),
+        );
+        paint_canvas_circle(
+            window,
+            ax,
+            ay,
+            arc.halo_r * 0.34,
+            rgb_u8_to_hsla(palette.arc_gold, intensity * 0.82),
+        );
+
+        // Razor vertical severed seam right along the bar cut face
+        let seam_h = (arc.track_h * 0.92).max(4.0);
+        let mut seam = fill(
+            Bounds::new(
+                point(px(front_x - 0.8), px(center_y - seam_h * 0.5)),
+                size(px(1.6), px(seam_h)),
+            ),
+            rgb_u8_to_hsla(palette.arc_core, intensity * 0.95),
+        );
+        seam.corner_radii = Corners::all(px(0.8));
+        window.paint_quad(seam);
+
+        // 3 high-frequency micro-flare plasma rays radiating from the arc core
+        for r in 0..3 {
+            let phase = arc.elapsed_ms * 0.08 + r as f32 * 2.17;
+            let flare_len = 3.5 + 3.8 * (phase * 1.9).sin().abs();
+            let ang = -1.25 + r as f32 * 0.95 + (phase * 2.7).sin() * 0.35;
+            let mut ray = PathBuilder::stroke(px(0.85));
+            ray.move_to(point(px(ax), px(ay)));
+            ray.line_to(point(
+                px(ax + ang.cos() * flare_len),
+                px(ay + ang.sin() * flare_len),
+            ));
+            if let Ok(path) = ray.build() {
+                let col = if r == 0 {
+                    palette.arc_core
+                } else {
+                    palette.arc_gold
+                };
+                window.paint_path(path, rgb_u8_to_hsla(col, intensity * 0.72));
+            }
+        }
+
+        // Pinpoint incandescent white arc core (1.85px radius)
+        paint_canvas_circle(
+            window,
+            ax,
+            ay,
+            1.85,
+            rgb_u8_to_hsla(palette.arc_core, intensity),
+        );
+    }
+
+    // 2. Velocity-stretched tapered needle sparks + shattered micro-stars (Dissolve)
+    for sp in &frame.needle_sparks {
+        if sp.alpha <= 0.015 {
+            continue;
+        }
+        let x = map_x(sp.x);
+        let y = map_y(sp.y);
+        let prev_x = map_x(sp.prev_x);
+        let prev_y = map_y(sp.prev_y);
+        let dx_frame = x - prev_x;
+        let dy_frame = y - prev_y;
+        let frame_len = dx_frame.hypot(dy_frame);
+        let speed = sp.vx.hypot(sp.vy);
+        let vel_len = (speed * sp.streak_factor).clamp(2.6, 26.0);
+        let target_len = frame_len.max(vel_len);
+
+        let (ux, uy) = if speed > 0.5 {
+            (sp.vx / speed, sp.vy / speed)
+        } else if frame_len > 0.05 {
+            (dx_frame / frame_len, dy_frame / frame_len)
+        } else {
+            (1.0, 0.0)
+        };
+        let tail_x = x - ux * target_len;
+        let tail_y = y - uy * target_len;
+        let nx = -uy;
+        let ny = ux;
+        let grad_angle = (uy.atan2(ux).to_degrees() + 90.0).rem_euclid(360.0);
+
+        let head_col = palette.blackbody_color(sp.heat);
+        let tail_col = palette.blackbody_color((sp.heat - 0.34).max(0.0));
+        let half_w = if palette.is_light {
+            sp.width * 0.46
+        } else {
+            sp.width * 0.50
+        };
+
+        if palette.is_light {
+            // Light theme: sharp copper-rimmed molten needle for high contrast on warm porcelain
+            paint_tapered_needle_wedge(
+                window,
+                tail_x,
+                tail_y,
+                x,
+                y,
+                ux,
+                uy,
+                nx,
+                ny,
+                half_w + 0.32,
+                0.7,
+                grad_angle,
+                rgb_u8_to_hsla(palette.weld_rim, 0.0),
+                rgb_u8_to_hsla(palette.weld_rim, sp.alpha * 0.72),
+            );
+            paint_tapered_needle_wedge(
+                window,
+                tail_x,
+                tail_y,
+                x,
+                y,
+                ux,
+                uy,
+                nx,
+                ny,
+                half_w,
+                0.5,
+                grad_angle,
+                rgb_u8_to_hsla(tail_col, 0.0),
+                rgb_u8_to_hsla(head_col, sp.alpha * 0.98),
+            );
+            paint_canvas_circle(
+                window,
+                x,
+                y,
+                (half_w * 0.92).max(0.55),
+                rgb_u8_to_hsla(palette.weld_white, sp.alpha * 0.94),
+            );
+        } else {
+            // Dark theme: crisp blackbody incandescent needle + white-hot inner leading filament
+            paint_tapered_needle_wedge(
+                window,
+                tail_x,
+                tail_y,
+                x,
+                y,
+                ux,
+                uy,
+                nx,
+                ny,
+                half_w,
+                0.9,
+                grad_angle,
+                rgb_u8_to_hsla(tail_col, 0.0),
+                rgb_u8_to_hsla(head_col, sp.alpha * 0.96),
+            );
+            if sp.heat > 0.56 {
+                let mid_x = tail_x + (x - tail_x) * 0.52;
+                let mid_y = tail_y + (y - tail_y) * 0.52;
+                let mut fil = PathBuilder::stroke(px((sp.width * 0.42).max(0.55)));
+                fil.move_to(point(px(mid_x), px(mid_y)));
+                fil.line_to(point(px(x), px(y)));
+                if let Ok(path) = fil.build() {
+                    window.paint_path(path, rgb_u8_to_hsla(palette.weld_white, sp.alpha * 0.88));
+                }
+            }
+            paint_canvas_circle(
+                window,
+                x,
+                y,
+                (half_w * 0.95).max(0.55),
+                rgb_u8_to_hsla(
+                    palette.weld_white,
+                    sp.alpha * if sp.heat > 0.50 { 0.98 } else { 0.72 },
+                ),
+            );
+        }
+    }
+
+    // 3. Soft crystallization glow at advancing solidification tip (Reassemble)
+    if let Some((tip_sim_x, tip_sim_y, tip_alpha)) = frame.solid_tip {
+        let tx = map_x(tip_sim_x);
+        let ty = map_y(tip_sim_y);
+        let env = tip_alpha * if palette.is_light { 0.36 } else { 0.62 };
+        paint_canvas_circle(window, tx, ty, 11.0, rgb_u8_to_hsla(palette.reform_jade, env * 0.22));
+        paint_canvas_circle(window, tx, ty, 5.8, rgb_u8_to_hsla(palette.reform_jade, env * 0.46));
+        paint_canvas_circle(window, tx, ty, 2.3, rgb_u8_to_hsla(palette.reform_core, env * 0.92));
+    }
+
+    // 4. Arc-converging luminous motes & lock-in crystallization sparks (Reassemble)
+    for m in &frame.reassemble_motes {
+        let mx = map_x(m.x);
+        let my = map_y(m.y);
+        let base_col = if m.is_amber_accent {
+            palette.reform_amber
+        } else {
+            palette.reform_jade
+        };
+
+        if let Some(snap_u) = m.post_land_u {
+            let spark_alpha = (1.0 - snap_u) * if palette.is_light { 0.58 } else { 0.85 };
+            let col = lerp_rgb_u8(palette.reform_core, base_col, snap_u);
+            paint_canvas_circle(window, mx, my, m.radius, rgb_u8_to_hsla(col, spark_alpha));
+            continue;
+        }
+
+        let fade_in = (m.u / 0.22).clamp(0.0, 1.0);
+        let alpha = fade_in
+            * (0.55 + 0.43 * m.u)
+            * if palette.is_light { 0.88 } else { 0.95 };
+        let col = if m.u > 0.78 {
+            lerp_rgb_u8(base_col, palette.reform_core, ((m.u - 0.78) / 0.22) * 0.72)
+        } else {
+            lerp_rgb_u8(palette.reform_jade_hi, base_col, 1.0 - m.u * 0.4)
+        };
+
+        if m.trail_len >= 2 {
+            let mut pb = PathBuilder::stroke(px((m.radius * 0.72).max(0.55)));
+            pb.move_to(point(px(map_x(m.trail[0].0)), px(map_y(m.trail[0].1))));
+            for idx in 1..usize::from(m.trail_len) {
+                pb.line_to(point(px(map_x(m.trail[idx].0)), px(map_y(m.trail[idx].1))));
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(
+                    path,
+                    rgb_u8_to_hsla(
+                        col,
+                        alpha * if palette.is_light { 0.24 } else { 0.32 },
+                    ),
+                );
+            }
+        }
+
+        if !palette.is_light {
+            paint_canvas_circle(window, mx, my, m.radius * 2.1, rgb_u8_to_hsla(col, alpha * 0.20));
+        }
+        paint_canvas_circle(window, mx, my, m.radius, rgb_u8_to_hsla(col, alpha));
+    }
+}
+
 fn progress_bar_with_snap(
     theme: &GpuiTheme,
     fill_ratio: f32,
@@ -2159,30 +2665,134 @@ fn progress_bar_with_snap(
     pace: QuotaPaceStatus,
     remaining_time_ratio: Option<f32>,
     snap_frame: Option<QuotaSnapFrame>,
+    wo191_frame: Option<QuotaBarRenderFrame>,
 ) -> impl IntoElement {
-    let displayed_ratio = snap_frame
+    let displayed_ratio = wo191_frame
         .as_ref()
-        .map_or(fill_ratio, |frame| frame.displayed_pct / 100.0)
+        .map(|f| f.displayed_pct / 100.0)
+        .or_else(|| snap_frame.as_ref().map(|frame| frame.displayed_pct / 100.0))
+        .unwrap_or(fill_ratio)
         .clamp(0.0, 1.0);
-    let particles = snap_frame
-        .map(|frame| frame.particles)
-        .filter(|list| !list.is_empty());
+    let legacy_particles = if wo191_frame.is_none() {
+        snap_frame
+            .map(|frame| frame.particles)
+            .filter(|list| !list.is_empty())
+    } else {
+        None
+    };
     let gold_hex = lerp_rgb_hex(theme.palette.brand, 0xf5b342, 0.72);
     let ember_hex = lerp_rgb_hex(0xf97316, 0xef4444, 0.35);
     let ash_hex = theme.palette.text_faint;
+    let palette = QuotaParticlePalette::for_theme(theme.mode);
 
+    let ghost_band = wo191_frame.as_ref().and_then(|f| f.ghost_band);
+    let specular_progress = wo191_frame.as_ref().and_then(|f| f.specular_sweep_progress);
     let height = if leading { 8. } else { 6. };
+
+    let track_el = div()
+        .relative()
+        .w_full()
+        .h(px(height))
+        .rounded(px(height / 2.))
+        .bg(quota_track_color(theme))
+        .overflow_hidden()
+        .when_some(ghost_band, |track, (left_pct, width_pct, opacity)| {
+            let (left_col, right_col) = if palette.is_light {
+                (
+                    rgb_u8_to_hsla(palette.reform_jade, 0.12 * opacity),
+                    rgb_u8_to_hsla(palette.reform_amber, 0.15 * opacity),
+                )
+            } else {
+                (
+                    rgb_u8_to_hsla(palette.reform_jade, 0.16 * opacity),
+                    rgb_u8_to_hsla(palette.reform_amber, 0.20 * opacity),
+                )
+            };
+            track.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative((left_pct / 100.0).clamp(0.0, 1.0)))
+                    .w(gpui::relative((width_pct / 100.0).clamp(0.0, 1.0)))
+                    .rounded(px(height / 2.))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(left_col, 0.0),
+                        linear_color_stop(right_col, 1.0),
+                    )),
+            )
+        })
+        .child(
+            div()
+                .relative()
+                .h_full()
+                .w(gpui::relative(displayed_ratio))
+                .rounded(px(height / 2.))
+                .bg(fill_color)
+                .overflow_hidden()
+                .when_some(specular_progress, |bar_fill, sweep_u| {
+                    let eased = 1.0 - (1.0 - sweep_u.clamp(0.0, 1.0)).powi(3);
+                    let fade = if sweep_u < 0.18 {
+                        (sweep_u / 0.18).clamp(0.0, 1.0)
+                    } else if sweep_u > 0.82 {
+                        ((1.0 - sweep_u) / 0.18).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let band_left = -0.40 + eased * 1.42;
+                    let (glint_a, glint_b) = if palette.is_light {
+                        (
+                            rgb_u8_to_hsla([255, 255, 255], 0.82 * fade),
+                            rgb_u8_to_hsla([242, 187, 124], 0.56 * fade),
+                        )
+                    } else {
+                        (
+                            rgb_u8_to_hsla([218, 252, 244], 0.68 * fade),
+                            rgb_u8_to_hsla([249, 224, 186], 0.76 * fade),
+                        )
+                    };
+                    bar_fill.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(gpui::relative(band_left))
+                            .w(gpui::relative(0.42))
+                            .bg(linear_gradient(
+                                105.0,
+                                linear_color_stop(glint_a, 0.15),
+                                linear_color_stop(glint_b, 0.85),
+                            )),
+                    )
+                }),
+        );
+
     div()
         .relative()
         .w_full()
         .flex_shrink_0()
-        .child(meter_track(
-            displayed_ratio,
-            height,
-            quota_track_color(theme),
-            fill_color,
-        ))
-        .when_some(particles, |bar, particles| {
+        .child(track_el)
+        .when_some(wo191_frame, |bar, frame| {
+            bar.child(
+                div()
+                    .absolute()
+                    .left(px(-QUOTA_CANVAS_PAD_LEFT))
+                    .right(px(-QUOTA_CANVAS_PAD_RIGHT))
+                    .top(px(-QUOTA_CANVAS_PAD_TOP))
+                    .h(px(QUOTA_CANVAS_HEIGHT))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                                paint_wo191_quota_particles(&frame, bounds, palette, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+        })
+        .when_some(legacy_particles, |bar, particles| {
             bar.child(
                 div()
                     .absolute()
@@ -3291,10 +3901,50 @@ fn render_quota_backcalc_badge(
         .child(label)
 }
 
+/// Collects live numeric `(card_key, remaining_pct, is_leading)` entries for an `Agy` quota
+/// snapshot so `WorkbenchShell` evaluates `>= 5%` particle animations against the exact keys
+/// rendered by the quota popover (`WO-191`).
+pub fn collect_agy_quota_live_entries(
+    snap: &AgyQuotaSnapshot,
+    model_id: Option<&str>,
+    now_ms: i64,
+) -> Vec<(String, f32, bool)> {
+    snap.ordered_buckets_for_model(model_id)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, bucket)| {
+            let card = QuotaCard::agy(bucket);
+            let pct = card.balance_at(now_ms).percent()?;
+            Some((card.key, pct, idx == 0))
+        })
+        .collect()
+}
+
+/// Collects live numeric `(card_key, remaining_pct, is_leading)` entries for a `Codex` rate-limit
+/// snapshot matching the exact keys rendered by the quota popover (`WO-191`).
+pub fn collect_codex_quota_live_entries(
+    snap: &CodexRateLimitsSnapshot,
+    now_ms: i64,
+) -> Vec<(String, f32, bool)> {
+    [
+        ("primary", snap.primary.as_ref()),
+        ("secondary", snap.secondary.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, win)| win.map(|w| QuotaCard::codex(role, w)))
+    .enumerate()
+    .filter_map(|(idx, card)| {
+        let pct = card.balance_at(now_ms).percent()?;
+        Some((card.key, pct, idx == 0))
+    })
+    .collect()
+}
+
 fn render_quota_bucket_card(
     theme: &GpuiTheme,
     card: QuotaCard,
     leading: bool,
+    pinned_external: Option<bool>,
     visual: &ComposerQuotaVisualState,
     now_ms: i64,
 ) -> impl IntoElement {
@@ -3311,14 +3961,42 @@ fn render_quota_bucket_card(
     let tone = remaining.map_or(SignalPriority::Idle, |pct| pace.priority(pct));
     let signal = quota_signal(theme, tone);
     let warning = matches!(tone, SignalPriority::Error | SignalPriority::Pending);
-    let (pct_text, pct_tip) = balance.display();
-    let snap_frame = remaining
-        .zip(visual.snap_elapsed_secs)
-        .map(|(pct, elapsed)| compute_quota_snap_state(pct, elapsed, quota_snap_seed(&card.key)));
+    let wo191_frame = visual.bar_frames.get(&card.key).cloned();
+    let open_delta = visual.bar_open_deltas.get(&card.key).copied();
+    let active_mode = wo191_frame
+        .as_ref()
+        .filter(|f| f.is_active)
+        .map_or(QuotaTransitionKind::None, |f| f.mode);
+    let (base_pct_text, mut pct_tip) = balance.display();
+    let pct_text = match wo191_frame.as_ref().filter(|f| f.is_active) {
+        Some(frame) => {
+            let v = frame.displayed_pct.clamp(0.0, 100.0);
+            format!("{}%", if v > 0.0 { v.round().max(1.0) } else { 0.0 })
+        }
+        None => base_pct_text,
+    };
+    if let Some(delta) = open_delta {
+        pct_tip.push_str(&format!(" · 上次打开 {:.0}%", delta.prev_pct.round()));
+    }
+    let snap_frame = if wo191_frame.is_none() {
+        remaining
+            .zip(visual.snap_elapsed_secs)
+            .map(|(pct, elapsed)| compute_quota_snap_state(pct, elapsed, quota_snap_seed(&card.key)))
+    } else {
+        None
+    };
     let estimate = visual
         .backcalc_samples
         .get(&card.key)
         .and_then(|sample| balance.estimate(sample));
+
+    let palette = QuotaParticlePalette::for_theme(theme.mode);
+    let amber_accent = if theme.mode == ThemeMode::Dark {
+        rgb_u8_to_hsla([242, 187, 124], 1.0)
+    } else {
+        rgb_u8_to_hsla([140, 74, 14], 1.0)
+    };
+    let jade_accent = rgb_u8_to_hsla(palette.reform_jade, 1.0);
 
     let reset_clock = reset
         .and_then(|ms| reset_calendar_parts(ms / 1000, true))
@@ -3343,12 +4021,104 @@ fn render_quota_bucket_card(
         render_quota_pace(theme, pace, tone, signal, leading, tip).into_any_element()
     };
 
+    let delta_badge = open_delta.and_then(|d| {
+        let diff = (d.current_pct - d.prev_pct).round() as i32;
+        if diff == 0 && d.kind == QuotaTransitionKind::None {
+            return None;
+        }
+        let (label, fg, bg, border) = match d.kind {
+            QuotaTransitionKind::Dissolve => (
+                format!("{diff}% 消散"),
+                amber_accent,
+                amber_accent.opacity(if theme.mode == ThemeMode::Dark { 0.13 } else { 0.10 }),
+                amber_accent.opacity(0.36),
+            ),
+            QuotaTransitionKind::Reassemble => (
+                format!("+{diff}% 复原"),
+                jade_accent,
+                jade_accent.opacity(if theme.mode == ThemeMode::Dark { 0.14 } else { 0.10 }),
+                jade_accent.opacity(0.36),
+            ),
+            QuotaTransitionKind::None => (
+                format!("{}{diff}% 静默", if diff > 0 { "+" } else { "" }),
+                theme.text_muted,
+                theme.inset,
+                theme.line,
+            ),
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .px(px(7.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_color(fg)
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child(label),
+        )
+    });
+
+    let ext_badge = pinned_external.map(|matched_preferred| {
+        let is_7d = visual.external_window == QuotaExternalWindow::SevenDay && matched_preferred;
+        let accent = if is_7d { jade_accent } else { amber_accent };
+        let label = if matched_preferred {
+            "底栏外显"
+        } else {
+            "底栏外显·回退"
+        };
+        div()
+            .flex_shrink_0()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded_full()
+            .bg(accent.opacity(if theme.mode == ThemeMode::Dark { 0.13 } else { 0.09 }))
+            .border_1()
+            .border_color(accent.opacity(0.34))
+            .text_color(accent)
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .child(label)
+    });
+
+    let card_border = match active_mode {
+        QuotaTransitionKind::Dissolve => amber_accent.opacity(0.42),
+        QuotaTransitionKind::Reassemble => jade_accent.opacity(0.42),
+        QuotaTransitionKind::None => {
+            if leading {
+                if warning {
+                    signal.border
+                } else {
+                    theme.line_strong
+                }
+            } else if pinned_external.is_some() {
+                theme.line_strong
+            } else {
+                theme.line
+            }
+        }
+    };
+    let pct_color = match active_mode {
+        QuotaTransitionKind::Dissolve => amber_accent,
+        QuotaTransitionKind::Reassemble => jade_accent,
+        QuotaTransitionKind::None => {
+            if warning {
+                signal.ink
+            } else {
+                theme.text
+            }
+        }
+    };
+
     let has_period = !card.period.is_empty();
     let title = div()
         .flex()
         .min_w_0()
-        .items_baseline()
-        .gap(px(4.))
+        .items_center()
+        .gap(px(5.))
         .font_weight(if leading {
             FontWeight::SEMIBOLD
         } else {
@@ -3371,7 +4141,8 @@ fn render_quota_bucket_card(
                     })
                     .child(name),
             )
-        });
+        })
+        .when_some(ext_badge, |title, badge| title.child(badge));
     div()
         .id(SharedString::from(card.key))
         .w_full()
@@ -3379,18 +4150,13 @@ fn render_quota_bucket_card(
         .flex()
         .flex_col()
         .border_1()
-        .border_color(theme.line)
+        .border_color(card_border)
         .rounded(theme.r_control)
         .px(px(13.))
         .py(px(10.))
         .gap(px(7.))
         .when(leading, |el| {
             el.bg(theme.inset)
-                .border_color(if warning {
-                    signal.border
-                } else {
-                    theme.line_strong
-                })
                 .rounded(px(8.))
                 .px(px(15.))
                 .py(px(14.))
@@ -3404,13 +4170,21 @@ fn render_quota_bucket_card(
                 .gap(px(if leading { 10. } else { 8. }))
                 .child(title)
                 .child(
-                    quota_hint(theme, "quota-pct", pct_tip)
+                    div()
                         .flex_shrink_0()
-                        .text_size(px(if leading { 24. } else { 16. }))
-                        .line_height(px(if leading { 24. } else { 22. }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if warning { signal.ink } else { theme.text })
-                        .child(pct_text),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(delta_badge, |row, badge| row.child(badge))
+                        .child(
+                            quota_hint(theme, "quota-pct", pct_tip)
+                                .flex_shrink_0()
+                                .text_size(px(if leading { 24. } else { 16. }))
+                                .line_height(px(if leading { 24. } else { 22. }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pct_color)
+                                .child(pct_text),
+                        ),
                 ),
         )
         .when_some(remaining, |el, pct| {
@@ -3422,6 +4196,7 @@ fn render_quota_bucket_card(
                 pace,
                 tick,
                 snap_frame,
+                wo191_frame,
             ))
         })
         .child(
@@ -3661,12 +4436,112 @@ fn render_quota_popover_body(
     } else {
         state.harness.label()
     };
+    let external_window = crate::theme::quota_external_window_preference(cx);
+    let pinned_external_key: Option<(String, bool)> = if agy {
+        state.agy_quota.as_ref().and_then(|snap| {
+            select_agy_external_bucket(snap, state.model_id.as_deref(), external_window)
+                .map(|sel| (agy_quota_backcalc_key(sel.bucket), sel.matched_preferred))
+        })
+    } else if let Some(snap) = codex {
+        select_codex_external_window(snap, external_window)
+            .map(|sel| (codex_quota_backcalc_key(sel.role), sel.matched_preferred))
+    } else {
+        None
+    };
+
+    let amber_accent = if theme.mode == ThemeMode::Dark {
+        rgb_u8_to_hsla([242, 187, 124], 1.0)
+    } else {
+        rgb_u8_to_hsla([140, 74, 14], 1.0)
+    };
+    let jade_accent = rgb_u8_to_hsla(QuotaParticlePalette::for_theme(theme.mode).reform_jade, 1.0);
+    let ext_window_switch = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .when(width >= 380., |row| {
+            row.child(
+                div()
+                    .text_color(theme.text_muted)
+                    .whitespace_nowrap()
+                    .child("外显："),
+            )
+        })
+        .child(
+            quota_hint(
+                theme,
+                "quota-ext-window-switch",
+                "切换外部会话区底栏胶囊显示的额度窗口（5h / 7d），自动持久保存",
+            )
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .child({
+                let active = external_window == QuotaExternalWindow::FiveHour;
+                div()
+                    .id("btn-quota-ext-window-5h")
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .text_color(amber_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.border_1()
+                            .border_color(gpui::transparent_black())
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_quota_external_window(QuotaExternalWindow::FiveHour, cx);
+                    }))
+                    .child("5h")
+            })
+            .child({
+                let active = external_window == QuotaExternalWindow::SevenDay;
+                div()
+                    .id("btn-quota-ext-window-7d")
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .text_color(jade_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.border_1()
+                            .border_color(gpui::transparent_black())
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_quota_external_window(QuotaExternalWindow::SevenDay, cx);
+                    }))
+                    .child("7d")
+            }),
+        );
+
     let header = div()
         .w_full()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -3715,7 +4590,8 @@ fn render_quota_popover_body(
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(2.))
+                .gap(px(4.))
+                .child(ext_window_switch)
                 .when(
                     agy || windows
                         .iter()
@@ -3772,10 +4648,13 @@ fn render_quota_popover_body(
     let visual = cx
         .try_global::<ComposerQuotaVisualState>()
         .unwrap_or(&fallback);
-    let mut cards = windows
-        .into_iter()
-        .enumerate()
-        .map(|(i, card)| render_quota_bucket_card(theme, card, i == 0, visual, now_ms));
+    let mut cards = windows.into_iter().enumerate().map(|(i, card)| {
+        let pinned_ext = pinned_external_key
+            .as_ref()
+            .filter(|(k, _)| *k == card.key)
+            .map(|(_, matched)| *matched);
+        render_quota_bucket_card(theme, card, i == 0, pinned_ext, visual, now_ms)
+    });
     let error = state.agy_quota_error.as_deref().filter(|_| agy);
     let mut body = div()
         .w_full()
@@ -4234,6 +5113,19 @@ fn render_long_session_help_popover_body(
 mod tests {
     use super::*;
     use workbench_core::model::{CostSource, QuotaPeriodKind};
+
+    fn build_usage_strip_summary_at(
+        state: &ComposerUsageMetricsState,
+        codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+        now_ms: i64,
+    ) -> UsageStripSummary {
+        build_usage_strip_summary_at_for_window(
+            state,
+            codex_rate_limits,
+            QuotaExternalWindow::FiveHour,
+            now_ms,
+        )
+    }
 
     #[test]
     fn empty_state_renders_honest_dashes_without_fabricating_zeroes() {
@@ -5832,5 +6724,166 @@ mod tests {
         assert!(workspaces_prod.contains("项目固定事实"));
         assert!(workspaces_prod.contains("新增项目固定事实"));
         assert!(!workspaces_prod.contains(forbidden_legacy));
+    }
+
+    #[test]
+    fn wo191_quota_external_window_projection_5h_7d_and_graceful_fallback() {
+        let now_ms = 1_798_000_000_000_i64;
+        let future_5h = Some("2099-12-26T10:00:00Z".to_string());
+        let future_7d = Some("2099-12-31T10:00:00Z".to_string());
+
+        // 1. Agy with both 5h and 7d buckets: switching 5h <-> 7d immediately switches pill data.
+        let agy_dual = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon-high".into()),
+            agy_quota: Some(AgyQuotaSnapshot {
+                fetched_at_ms: now_ms,
+                description: None,
+                source: "agy".into(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-5h".into(),
+                        group_name: Some("Gemini Models".into()),
+                        group_order: 0,
+                        window: "5h".into(),
+                        period: QuotaPeriodKind::FiveHour,
+                        remaining_permille: 680,
+                        used_percent: 32,
+                        remaining_percent: 68,
+                        reset_time: future_5h.clone(),
+                        description: None,
+                    },
+                    QuotaBucket {
+                        id: "gemini-weekly".into(),
+                        group_name: Some("Gemini Models".into()),
+                        group_order: 0,
+                        window: "weekly".into(),
+                        period: QuotaPeriodKind::Weekly,
+                        remaining_permille: 910,
+                        used_percent: 9,
+                        remaining_percent: 91,
+                        reset_time: future_7d.clone(),
+                        description: None,
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+
+        let s_5h = build_usage_strip_summary_at_for_window(
+            &agy_dual,
+            None,
+            QuotaExternalWindow::FiveHour,
+            now_ms,
+        );
+        assert_eq!(s_5h.quota_item.as_ref().unwrap().text, "额度 68% (5h)");
+        assert_eq!(s_5h.quota_remaining_permille, Some(680));
+
+        let s_7d = build_usage_strip_summary_at_for_window(
+            &agy_dual,
+            None,
+            QuotaExternalWindow::SevenDay,
+            now_ms,
+        );
+        assert_eq!(s_7d.quota_item.as_ref().unwrap().text, "额度 91% (7d)");
+        assert_eq!(s_7d.quota_remaining_permille, Some(910));
+
+        // 2. Agy with ONLY 5h bucket when 7d is selected: gracefully falls back & annotates.
+        let agy_5h_only = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon-high".into()),
+            agy_quota: Some(AgyQuotaSnapshot {
+                fetched_at_ms: now_ms,
+                description: None,
+                source: "agy".into(),
+                buckets: vec![QuotaBucket {
+                    id: "gemini-5h".into(),
+                    group_name: Some("Gemini Models".into()),
+                    group_order: 0,
+                    window: "5h".into(),
+                    period: QuotaPeriodKind::FiveHour,
+                    remaining_permille: 640,
+                    used_percent: 36,
+                    remaining_percent: 64,
+                    reset_time: future_5h,
+                    description: None,
+                }],
+            }),
+            ..Default::default()
+        };
+        let fallback_agy = build_usage_strip_summary_at_for_window(
+            &agy_5h_only,
+            None,
+            QuotaExternalWindow::SevenDay,
+            now_ms,
+        );
+        assert_eq!(fallback_agy.quota_item.as_ref().unwrap().text, "额度 64% (5h·无7d)");
+        assert_eq!(fallback_agy.quota_remaining_permille, Some(640));
+        assert!(
+            fallback_agy
+                .quota_tooltip_text
+                .as_deref()
+                .unwrap()
+                .contains("已优雅回退")
+        );
+
+        // 3. Codex with 5h primary & 7d secondary: switches cleanly and handles 5h-only fallback.
+        let codex_state = ComposerUsageMetricsState {
+            harness: HarnessKind::Codex,
+            ..Default::default()
+        };
+        let codex_dual = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+            primary: Some(CodexRateLimitWindow {
+                used_percent: Some(64),
+                resets_at: Some((now_ms + 3_600_000) / 1000),
+                window_duration_mins: Some(300),
+            }),
+            secondary: Some(CodexRateLimitWindow {
+                used_percent: Some(22),
+                resets_at: Some((now_ms + 86_400_000) / 1000),
+                window_duration_mins: Some(10_080),
+            }),
+        };
+        let c_5h = build_usage_strip_summary_at_for_window(
+            &codex_state,
+            Some(&codex_dual),
+            QuotaExternalWindow::FiveHour,
+            now_ms,
+        );
+        assert_eq!(c_5h.quota_item.as_ref().unwrap().text, "额度 36% (5h)");
+        assert_eq!(c_5h.quota_remaining_permille, Some(360));
+
+        let c_7d = build_usage_strip_summary_at_for_window(
+            &codex_state,
+            Some(&codex_dual),
+            QuotaExternalWindow::SevenDay,
+            now_ms,
+        );
+        assert_eq!(c_7d.quota_item.as_ref().unwrap().text, "额度 78% (7d)");
+        assert_eq!(c_7d.quota_remaining_permille, Some(780));
+
+        let codex_5h_only = CodexRateLimitsSnapshot {
+            secondary: None,
+            ..codex_dual
+        };
+        let c_fb = build_usage_strip_summary_at_for_window(
+            &codex_state,
+            Some(&codex_5h_only),
+            QuotaExternalWindow::SevenDay,
+            now_ms,
+        );
+        assert_eq!(c_fb.quota_item.as_ref().unwrap().text, "额度 36% (5h·无7d)");
+        assert_eq!(c_fb.quota_remaining_permille, Some(360));
+
+        // 4. Static wiring guard for popover 5h/7d toggle & WO-191 Canvas renderer.
+        let raw = include_str!("usage_bar.rs");
+        let prod = raw.split("#[cfg(test)]").next().expect("prod section");
+        assert!(prod.contains("btn-quota-ext-window-5h"));
+        assert!(prod.contains("btn-quota-ext-window-7d"));
+        assert!(prod.contains("paint_wo191_quota_particles("));
+        assert!(prod.contains("set_quota_external_window("));
     }
 }
