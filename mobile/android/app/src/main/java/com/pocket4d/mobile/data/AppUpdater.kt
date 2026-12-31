@@ -1,5 +1,6 @@
 package com.pocket4d.mobile.data
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,7 +23,27 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
+
+enum class UpdateSource(val wire: String, val label: String) {
+    AUTO("auto", "自动"),
+    GITCODE("gitcode", "GitCode"),
+    GITHUB("github", "GitHub");
+
+    companion object {
+        fun fromWire(raw: String?): UpdateSource = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "gitcode" -> GITCODE
+            "github" -> GITHUB
+            else -> AUTO
+        }
+    }
+}
+
+enum class UpdateMirror(val wire: String, val label: String) {
+    GITCODE("gitcode", "GitCode 国内镜像"),
+    GITHUB("github", "GitHub 官方"),
+}
 
 data class AndroidReleaseInfo(
     val tagName: String,
@@ -32,6 +53,8 @@ data class AndroidReleaseInfo(
     val apkDownloadUrl: String,
     val apkSize: Long,
     val sha256SumsUrl: String,
+    val publishedAt: String = "",
+    val source: UpdateMirror = UpdateMirror.GITHUB,
 ) {
     val normalizedVersion: String
         get() = tagName.trim().let { raw ->
@@ -45,17 +68,26 @@ sealed class UpdateCheckResult {
 }
 
 /**
- * Android in-app self-updater (`WO-199`):
- * - Checks GitHub Releases `latest` over HTTPS.
- * - Stream-downloads `p4d-android-arm64-*.apk` to `cacheDir/apk-updates/<apk>.part` with real byte progress.
+ * Android in-app self-updater (`WO-199` / `WO-203`):
+ * - Checks GitCode domestic mirror / GitHub Releases `latest` over HTTPS (auto fallback to GitHub).
+ * - Stream-downloads `p4d-android-arm64-*.apk` to a unique per-download temp `.part` file with real byte progress.
  * - Mandatory SHA-256 verification against `SHA256SUMS.txt` using constant-time `MessageDigest.isEqual`.
  * - Atomically promotes verified APK and launches the system package installer via `FileProvider`.
  */
 object AppUpdater {
     const val LATEST_RELEASE_API_URL =
         "https://api.github.com/repos/biground/Pocket4D/releases/latest"
+    const val GITHUB_RELEASE_TAG_BASE_URL =
+        "https://github.com/biground/Pocket4D/releases/tag"
+    const val GITHUB_RELEASE_DOWNLOAD_BASE_URL =
+        "https://github.com/biground/Pocket4D/releases/download"
+    const val GITCODE_LATEST_RELEASE_API_URL =
+        "https://api.gitcode.com/api/v5/repos/biground/Pocket4D/releases/latest"
+    const val GITCODE_RELEASE_TAG_BASE_URL =
+        "https://gitcode.com/biground/Pocket4D/releases/tag"
 
     private const val GITHUB_ACCEPT = "application/vnd.github+json"
+    private const val GITCODE_ACCEPT = "application/json"
     private const val USER_AGENT = "Pocket4D-Android"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 15_000
@@ -69,6 +101,13 @@ object AppUpdater {
     private val SEMVER_TRIPLE_REGEX = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)$")
     private val SHA256_LINE_REGEX = Regex("^([0-9a-fA-F]{64})(?:  | \\*)(.+)$")
     private val APK_ASSET_NAME_REGEX = Regex("^p4d-android-arm64-[A-Za-z0-9._-]+\\.apk$")
+    private val downloadPartSeq = AtomicLong(0L)
+
+    internal fun buildTempPartFileName(
+        apkName: String,
+        downloadGen: Long,
+        timestampMs: Long,
+    ): String = "$apkName.$downloadGen.$timestampMs.part"
 
     // -----------------------------------------------------------------------
     // Pure, JVM-testable functions
@@ -118,12 +157,16 @@ object AppUpdater {
     }
 
     /**
-     * Parses a GitHub Releases API JSON payload for `tag_name`, `html_url`, `body`,
-     * the `p4d-android-arm64-*.apk` asset (`name`/`browser_download_url`/`size`), and
-     * the `SHA256SUMS.txt` asset (`browser_download_url`).
+     * Parses a GitCode or GitHub Releases API JSON payload for `tag_name`, `html_url`, `body`,
+     * `published_at`/`created_at`, the `p4d-android-arm64-*.apk` asset (`name`/`browser_download_url`/`size`),
+     * and the `SHA256SUMS.txt` asset (`browser_download_url`).
+     * Ignores GitCode source archive entries (`type == "source"` or `raw.gitcode.com/.../archive/...`).
      * Returns `null` if JSON is invalid, `tag_name` is missing, or either required asset is missing.
      */
-    fun parseLatestReleaseJson(json: String): AndroidReleaseInfo? {
+    fun parseLatestReleaseJson(
+        json: String,
+        source: UpdateMirror = UpdateMirror.GITHUB,
+    ): AndroidReleaseInfo? {
         val root = try {
             SimpleJsonParser.parseObject(json)
         } catch (_: IllegalArgumentException) {
@@ -132,8 +175,15 @@ object AppUpdater {
 
         val tagName = (root["tag_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             ?: return null
-        val htmlUrl = (root["html_url"] as? String)?.trim().orEmpty()
+        val fallbackTagBase = when (source) {
+            UpdateMirror.GITCODE -> GITCODE_RELEASE_TAG_BASE_URL
+            UpdateMirror.GITHUB -> GITHUB_RELEASE_TAG_BASE_URL
+        }
+        val htmlUrl = (root["html_url"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "$fallbackTagBase/$tagName"
         val body = (root["body"] as? String).orEmpty()
+        val publishedAt = (root["published_at"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (root["created_at"] as? String)?.trim().orEmpty()
         val assets = root["assets"] as? List<*> ?: return null
 
         var apkName: String? = null
@@ -143,12 +193,15 @@ object AppUpdater {
 
         for (item in assets) {
             val obj = item as? Map<*, *> ?: continue
+            val assetType = (obj["type"] as? String)?.trim()
+            if (assetType.equals("source", ignoreCase = true)) continue
+
             val name = (obj["name"] as? String)?.trim() ?: continue
             val downloadUrl = (obj["browser_download_url"] as? String)?.trim() ?: continue
-            if (!isHttpsUrl(downloadUrl)) continue
+            if (!isHttpsUrl(downloadUrl) || isGitCodeSourceArchiveUrl(downloadUrl)) continue
 
             when {
-                name == SHA256SUMS_ASSET_NAME && sha256SumsUrl == null -> {
+                name.equals(SHA256SUMS_ASSET_NAME, ignoreCase = true) && sha256SumsUrl == null -> {
                     sha256SumsUrl = downloadUrl
                 }
                 isSafeApkAssetName(name) && apkName == null -> {
@@ -172,6 +225,8 @@ object AppUpdater {
             apkDownloadUrl = resolvedApkUrl,
             apkSize = apkSize,
             sha256SumsUrl = resolvedSumsUrl,
+            publishedAt = publishedAt,
+            source = source,
         )
     }
 
@@ -179,32 +234,33 @@ object AppUpdater {
     // Network check, streaming download & mandatory SHA-256 verification
     // -----------------------------------------------------------------------
 
-    suspend fun checkLatestRelease(currentVersion: String): UpdateCheckResult =
-        withContext(Dispatchers.IO) {
-            val responseBody = fetchHttpsText(
-                urlString = LATEST_RELEASE_API_URL,
-                accept = GITHUB_ACCEPT,
-                notFoundMessage = "暂未找到可用发布版本",
-                rateLimitMessage = "GitHub API 请求过于频繁，请稍后再试",
-            )
-            // Validate JSON envelope before checking Android asset presence
+    internal suspend fun checkLatestReleaseWithFetcher(
+        currentVersion: String,
+        source: UpdateSource,
+        fetchJson: suspend (UpdateMirror) -> String,
+    ): UpdateCheckResult {
+        suspend fun queryMirror(mirror: UpdateMirror): Pair<String?, AndroidReleaseInfo?> {
+            val responseBody = fetchJson(mirror)
             val parsedRoot = try {
                 SimpleJsonParser.parseObject(responseBody)
             } catch (_: IllegalArgumentException) {
                 null
             } ?: throw IOException("更新信息响应格式异常，请稍后重试")
 
-            val release = parseLatestReleaseJson(responseBody)
+            val rawTag = (parsedRoot["tag_name"] as? String)?.trim()
+                ?.let { stripVersionPrefix(it).takeIf(String::isNotEmpty) }
+            val release = parseLatestReleaseJson(responseBody, source = mirror)
+            return rawTag to release
+        }
+
+        fun evaluateSingle(rawTag: String?, release: AndroidReleaseInfo?): UpdateCheckResult {
             if (release == null) {
-                val rawTag = (parsedRoot["tag_name"] as? String)?.trim()
-                    ?.let { stripVersionPrefix(it).takeIf(String::isNotEmpty) }
-                return@withContext UpdateCheckResult.UpToDate(
+                return UpdateCheckResult.UpToDate(
                     currentVersion = currentVersion,
                     latestVersion = rawTag,
                 )
             }
-
-            if (isNewerVersion(currentVersion, release.tagName)) {
+            return if (isNewerVersion(currentVersion, release.tagName)) {
                 UpdateCheckResult.UpdateAvailable(release)
             } else {
                 UpdateCheckResult.UpToDate(
@@ -214,12 +270,157 @@ object AppUpdater {
             }
         }
 
+        return when (source) {
+            UpdateSource.GITCODE -> {
+                val (rawTag, release) = queryMirror(UpdateMirror.GITCODE)
+                evaluateSingle(rawTag, release)
+            }
+            UpdateSource.GITHUB -> {
+                val (rawTag, release) = queryMirror(UpdateMirror.GITHUB)
+                evaluateSingle(rawTag, release)
+            }
+            UpdateSource.AUTO -> {
+                var gitcodeError: Throwable? = null
+                var gitcodeResult: Pair<String?, AndroidReleaseInfo?>? = null
+                try {
+                    gitcodeResult = queryMirror(UpdateMirror.GITCODE)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    gitcodeError = t
+                }
+
+                val gcRelease = gitcodeResult?.second
+                if (gcRelease != null) {
+                    if (isNewerVersion(currentVersion, gcRelease.tagName)) {
+                        return UpdateCheckResult.UpdateAvailable(gcRelease)
+                    }
+                    // GitCode is not newer than currentVersion; check GitHub best-effort in case
+                    // the mirror has not synced a newer release yet.
+                    val ghRelease = try {
+                        queryMirror(UpdateMirror.GITHUB).second
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    return if (ghRelease != null &&
+                        isNewerVersion(gcRelease.tagName, ghRelease.tagName) &&
+                        isNewerVersion(currentVersion, ghRelease.tagName)
+                    ) {
+                        UpdateCheckResult.UpdateAvailable(ghRelease)
+                    } else {
+                        UpdateCheckResult.UpToDate(
+                            currentVersion = currentVersion,
+                            latestVersion = gcRelease.normalizedVersion,
+                        )
+                    }
+                }
+
+                // GitCode either failed or returned a release missing APK / SHA256SUMS.txt -> fallback to GitHub.
+                try {
+                    val (ghRawTag, ghRelease) = queryMirror(UpdateMirror.GITHUB)
+                    evaluateSingle(ghRawTag, ghRelease)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (ghErr: Throwable) {
+                    val gcErr = gitcodeError
+                    if (gcErr != null) {
+                        val gcMsg = gcErr.message?.trim()?.takeIf { it.isNotEmpty() } ?: gcErr.javaClass.simpleName
+                        val ghMsg = ghErr.message?.trim()?.takeIf { it.isNotEmpty() } ?: ghErr.javaClass.simpleName
+                        throw IOException("GitCode 镜像检查失败（$gcMsg），自动回退 GitHub 亦失败（$ghMsg）", ghErr)
+                    }
+                    // GitCode responded with a valid release envelope (no Android asset) and GitHub is unreachable.
+                    UpdateCheckResult.UpToDate(
+                        currentVersion = currentVersion,
+                        latestVersion = gitcodeResult?.first,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun checkLatestRelease(
+        currentVersion: String,
+        source: UpdateSource = UpdateSource.AUTO,
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
+        checkLatestReleaseWithFetcher(currentVersion, source) { mirror ->
+            when (mirror) {
+                UpdateMirror.GITCODE -> fetchHttpsText(
+                    urlString = GITCODE_LATEST_RELEASE_API_URL,
+                    accept = GITCODE_ACCEPT,
+                    notFoundMessage = "暂未找到可用发布版本",
+                    rateLimitMessage = "GitCode API 请求过于频繁，请稍后再试",
+                )
+                UpdateMirror.GITHUB -> fetchHttpsText(
+                    urlString = LATEST_RELEASE_API_URL,
+                    accept = GITHUB_ACCEPT,
+                    notFoundMessage = "暂未找到可用发布版本",
+                    rateLimitMessage = "GitHub API 请求过于频繁，请稍后再试",
+                )
+            }
+        }
+    }
+
+    private fun buildGithubFallbackRelease(release: AndroidReleaseInfo): AndroidReleaseInfo? {
+        if (!isSafeReleaseTag(release.tagName) || !isSafeApkAssetName(release.apkName)) {
+            return null
+        }
+        val tag = release.tagName.trim()
+        return release.copy(
+            htmlUrl = "$GITHUB_RELEASE_TAG_BASE_URL/$tag",
+            apkDownloadUrl = "$GITHUB_RELEASE_DOWNLOAD_BASE_URL/$tag/${release.apkName}",
+            sha256SumsUrl = "$GITHUB_RELEASE_DOWNLOAD_BASE_URL/$tag/$SHA256SUMS_ASSET_NAME",
+            source = UpdateMirror.GITHUB,
+        )
+    }
+
     suspend fun downloadAndVerifyApk(
         context: Context,
         release: AndroidReleaseInfo,
         onProgress: (downloaded: Long, total: Long) -> Unit,
         onVerifying: () -> Unit = {},
+        source: UpdateSource = UpdateSource.AUTO,
     ): File = withContext(Dispatchers.IO) {
+        try {
+            downloadAndVerifySingleApk(
+                context = context,
+                release = release,
+                onProgress = onProgress,
+                onVerifying = onVerifying,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (gcErr: Throwable) {
+            if (source == UpdateSource.AUTO && release.source == UpdateMirror.GITCODE) {
+                val fallback = buildGithubFallbackRelease(release)
+                if (fallback != null) {
+                    return@withContext try {
+                        downloadAndVerifySingleApk(
+                            context = context,
+                            release = fallback,
+                            onProgress = onProgress,
+                            onVerifying = onVerifying,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (ghErr: Throwable) {
+                        val gcMsg = gcErr.message?.trim()?.takeIf { it.isNotEmpty() } ?: gcErr.javaClass.simpleName
+                        val ghMsg = ghErr.message?.trim()?.takeIf { it.isNotEmpty() } ?: ghErr.javaClass.simpleName
+                        throw IOException("GitCode 镜像下载失败（$gcMsg），自动回退 GitHub 亦失败（$ghMsg）", ghErr)
+                    }
+                }
+            }
+            throw gcErr
+        }
+    }
+
+    private suspend fun downloadAndVerifySingleApk(
+        context: Context,
+        release: AndroidReleaseInfo,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+        onVerifying: () -> Unit = {},
+    ): File {
         if (!isSafeApkAssetName(release.apkName)) {
             throw IOException("安装包文件名异常，已中止下载")
         }
@@ -239,11 +440,15 @@ object AppUpdater {
             ?: throw IOException("未在 SHA256SUMS.txt 中找到安装包校验值，已中止下载")
         val expectedDigestBytes = hexToBytes(expectedHex)
 
-        // 2. Stream-download APK into cacheDir/apk-updates/<apkName>.part while hashing incrementally
+        // 2. Stream-download APK into a unique per-download temp .part file while hashing incrementally
         val updatesDir = File(context.applicationContext.cacheDir, APK_UPDATES_DIR).apply { mkdirs() }
-        val partFile = File(updatesDir, "${release.apkName}.part")
+        val downloadGen = downloadPartSeq.incrementAndGet()
+        val startedAtMs = System.currentTimeMillis()
+        val partFile = File(
+            updatesDir,
+            buildTempPartFileName(release.apkName, downloadGen, startedAtMs),
+        )
         val finalFile = File(updatesDir, release.apkName)
-        runCatching { if (partFile.exists()) partFile.delete() }
 
         val digest = MessageDigest.getInstance("SHA-256")
         var connection: HttpURLConnection? = null
@@ -268,7 +473,11 @@ object AppUpdater {
             }
 
             val contentLength = conn.contentLengthLong
-            val totalBytes = if (contentLength > 0L) contentLength else release.apkSize.coerceAtLeast(0L)
+            val totalBytes = when {
+                contentLength > 0L -> contentLength
+                release.apkSize > 0L -> release.apkSize
+                else -> -1L
+            }
             onProgress(0L, totalBytes)
 
             val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
@@ -312,9 +521,13 @@ object AppUpdater {
 
             // 4. Atomically move .part -> final APK and clean up older files
             moveAtomicallyOrReplace(partFile, finalFile)
-            cleanupOlderUpdateFiles(updatesDir, keepFileName = finalFile.name)
+            cleanupOlderUpdateFiles(
+                updatesDir = updatesDir,
+                keepFileName = finalFile.name,
+                deletePartsOlderThanMs = startedAtMs,
+            )
 
-            finalFile
+            return finalFile
         } catch (e: CancellationException) {
             runCatching { partFile.delete() }
             throw e
@@ -360,6 +573,7 @@ object AppUpdater {
         )
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
+            clipData = ClipData.newUri(context.contentResolver, apkFile.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -511,6 +725,25 @@ object AppUpdater {
     private fun isHttpsUrl(raw: String): Boolean =
         raw.startsWith("https://", ignoreCase = true) && raw.length > "https://".length
 
+    private fun isGitCodeSourceArchiveUrl(raw: String): Boolean {
+        val parsed = runCatching { URL(raw) }.getOrNull() ?: return false
+        return parsed.host.equals("raw.gitcode.com", ignoreCase = true) &&
+            parsed.path.contains("/archive/", ignoreCase = true)
+    }
+
+    private fun isSafeReleaseTag(tag: String): Boolean {
+        val trimmed = tag.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.contains('/') ||
+            trimmed.contains('\\') ||
+            trimmed.contains("..") ||
+            trimmed.any { it.isWhitespace() || it.isISOControl() }
+        ) {
+            return false
+        }
+        return parseSemverTriple(stripVersionPrefix(trimmed)) != null
+    }
+
     private fun isSafeApkAssetName(name: String): Boolean {
         if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
         return APK_ASSET_NAME_REGEX.matches(name)
@@ -556,14 +789,18 @@ object AppUpdater {
         }
     }
 
-    private fun cleanupOlderUpdateFiles(updatesDir: File, keepFileName: String) {
+    private fun cleanupOlderUpdateFiles(
+        updatesDir: File,
+        keepFileName: String,
+        deletePartsOlderThanMs: Long,
+    ) {
         runCatching {
             updatesDir.listFiles()?.forEach { file ->
-                if (file.isFile &&
-                    file.name != keepFileName &&
-                    (file.name.endsWith(".apk", ignoreCase = true) ||
-                        file.name.endsWith(".part", ignoreCase = true))
-                ) {
+                if (!file.isFile || file.name == keepFileName) return@forEach
+                val isStaleApk = file.name.endsWith(".apk", ignoreCase = true)
+                val isStalePart = file.name.endsWith(".part", ignoreCase = true) &&
+                    file.lastModified() < deletePartsOlderThanMs
+                if (isStaleApk || isStalePart) {
                     file.delete()
                 }
             }

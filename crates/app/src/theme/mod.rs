@@ -774,6 +774,7 @@ pub struct UiPreferences {
     /// `None` uses the selected Harness's default/lightweight model.
     pub prompt_prediction_model: Option<String>,
     pub auto_check_updates: bool,
+    pub update_source: workbench_core::updater::UpdateSource,
     /// Whether unfocused OS desktop notifications are enabled (`WO-158`, defaults to `true`).
     pub desktop_notifications_enabled: bool,
     pub watchdog_timeout_secs: Option<u64>,
@@ -840,6 +841,7 @@ impl Default for UiPreferences {
             prompt_prediction_harness: None,
             prompt_prediction_model: None,
             auto_check_updates: true,
+            update_source: workbench_core::updater::UpdateSource::Auto,
             desktop_notifications_enabled: true,
             watchdog_timeout_secs: Some(300),
             watchdog_judge_harness: None,
@@ -1579,6 +1581,7 @@ impl UiPreferences {
                 "humorous_process_copy={}\n",
                 "prompt_prediction_enabled={}\n",
                 "auto_check_updates={}\n",
+                "update_source={}\n",
                 "desktop_notifications_enabled={}\n",
                 "watchdog_timeout_secs={}\n",
                 "watchdog_judge_harness={}\n",
@@ -1611,6 +1614,7 @@ impl UiPreferences {
             self.humorous_process_copy,
             self.prompt_prediction_enabled,
             self.auto_check_updates,
+            self.update_source.key(),
             self.desktop_notifications_enabled,
             self.watchdog_timeout_secs
                 .map_or_else(|| "off".to_string(), |secs| secs.to_string()),
@@ -1827,6 +1831,11 @@ impl UiPreferences {
                 "auto_check_updates" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.auto_check_updates = enabled;
+                    }
+                }
+                "update_source" => {
+                    if let Some(source) = workbench_core::updater::UpdateSource::from_key(val) {
+                        prefs.update_source = source;
                     }
                 }
                 "desktop_notifications_enabled" => {
@@ -2064,6 +2073,7 @@ pub struct GpuiTheme {
     tokens: Arc<ThemeTokens>,
     pub humorous_process_copy: bool,
     pub auto_check_updates: bool,
+    pub update_source: workbench_core::updater::UpdateSource,
     // Most actions (including approvals) are neutral. Only the composer opts into indigo.
     pub ink: Hsla,
     pub ink_fg: Hsla,
@@ -2378,6 +2388,7 @@ impl GpuiTheme {
             tokens: Arc::new(tokens),
             humorous_process_copy: prefs.humorous_process_copy,
             auto_check_updates: prefs.auto_check_updates,
+            update_source: prefs.update_source,
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
         }
@@ -2412,6 +2423,7 @@ impl GpuiTheme {
             tokens: self.tokens.clone(),
             humorous_process_copy: self.humorous_process_copy,
             auto_check_updates: self.auto_check_updates,
+            update_source: self.update_source,
             ink: self.brand,
             ink_fg: self.brand_fg,
         }
@@ -3315,6 +3327,17 @@ pub fn set_watchdog_prefs(config: &WatchdogConfig, cx: &mut App) -> bool {
 
 pub fn set_auto_check_updates(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.auto_check_updates = enabled);
+}
+
+pub fn update_source(cx: &App) -> workbench_core::updater::UpdateSource {
+    cx.try_global::<UiPreferencesState>()
+        .map_or(workbench_core::updater::UpdateSource::Auto, |state| {
+            state.prefs.update_source
+        })
+}
+
+pub fn set_update_source(source: workbench_core::updater::UpdateSource, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.update_source = source);
 }
 
 pub fn desktop_notifications_enabled(cx: &App) -> bool {
@@ -4577,6 +4600,23 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn wo203_update_source_defaults_auto_and_roundtrips() {
+        use workbench_core::updater::UpdateSource;
+        let mut prefs = UiPreferences::from_conf_str("density=compact\n");
+        assert_eq!(prefs.update_source, UpdateSource::Auto);
+        for src in UpdateSource::ALL {
+            prefs.update_source = src;
+            let conf = prefs.to_conf_string();
+            assert!(conf.contains(&format!("update_source={}\n", src.key())));
+            assert_eq!(UiPreferences::from_conf_str(&conf).update_source, src);
+        }
+        assert_eq!(
+            UiPreferences::from_conf_str("update_source=unknown\n").update_source,
+            UpdateSource::Auto
+        );
     }
 
     #[test]

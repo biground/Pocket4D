@@ -1,12 +1,15 @@
 package com.pocket4d.mobile.data
 
 import com.pocket4d.mobile.ui.P4dIcons
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class AppUpdaterTest {
 
@@ -242,5 +245,183 @@ class AppUpdaterTest {
         assertEquals("P4d.Download", icon.name)
         assertEquals(24f, icon.viewportWidth)
         assertEquals(24f, icon.viewportHeight)
+    }
+
+    // -----------------------------------------------------------------------
+    // WO-203: GitCode mirror parsing, Auto fallback & per-download temp file
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun `parseLatestReleaseJson parses GitCode payload missing size html_url and ignores source archives`() {
+        val gitcodeJson = """
+            {
+              "tag_name": "v0.2.3",
+              "name": "v0.2.3",
+              "body": "Pocket4D v0.2.3 中文发布说明",
+              "created_at": "2027-01-01T01:57:36+08:00",
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "p4d-android-arm64-v0.2.3.apk",
+                  "browser_download_url": "https://raw.gitcode.com/biground/Pocket4D/archive/refs/heads/v0.2.3.zip",
+                  "type": "source"
+                },
+                {
+                  "name": "p4d-android-arm64-v0.2.3.apk",
+                  "browser_download_url": "https://raw.gitcode.com/biground/Pocket4D/archive/refs/tags/v0.2.3.apk"
+                },
+                {
+                  "name": "p4d-android-arm64-v0.2.3.apk",
+                  "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-android-arm64-v0.2.3.apk",
+                  "type": "attach"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+                  "type": "attach"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val release = AppUpdater.parseLatestReleaseJson(gitcodeJson, source = UpdateMirror.GITCODE)
+        assertNotNull(release)
+        release!!
+        assertEquals("v0.2.3", release.tagName)
+        assertEquals("https://gitcode.com/biground/Pocket4D/releases/tag/v0.2.3", release.htmlUrl)
+        assertEquals("2027-01-01T01:57:36+08:00", release.publishedAt)
+        assertEquals(UpdateMirror.GITCODE, release.source)
+        assertEquals("p4d-android-arm64-v0.2.3.apk", release.apkName)
+        assertEquals(0L, release.apkSize)
+        assertEquals(
+            "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-android-arm64-v0.2.3.apk",
+            release.apkDownloadUrl,
+        )
+        assertEquals(
+            "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+            release.sha256SumsUrl,
+        )
+    }
+
+    @Test
+    fun `checkLatestReleaseWithFetcher handles Auto GitCode-first and GitHub fallback`() = runBlocking {
+        val gitcodeValidJson = """
+            {
+              "tag_name": "v0.3.0",
+              "created_at": "2027-01-01T00:00:00Z",
+              "assets": [
+                {
+                  "name": "p4d-android-arm64-v0.3.0.apk",
+                  "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt"
+                }
+              ]
+            }
+        """.trimIndent()
+        val gitcodeMissingSumsJson = """
+            {
+              "tag_name": "v0.3.0",
+              "assets": [
+                {
+                  "name": "p4d-android-arm64-v0.3.0.apk",
+                  "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val githubValidJson = """
+            {
+              "tag_name": "v0.3.0",
+              "html_url": "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
+              "published_at": "2027-01-01T00:00:00Z",
+              "assets": [
+                {
+                  "name": "p4d-android-arm64-v0.3.0.apk",
+                  "size": 30000000,
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "size": 256,
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        // 1. Auto prefers GitCode when complete & newer without touching GitHub
+        val visited1 = mutableListOf<UpdateMirror>()
+        val r1 = AppUpdater.checkLatestReleaseWithFetcher("0.2.3", UpdateSource.AUTO) { mirror ->
+            visited1 += mirror
+            if (mirror == UpdateMirror.GITCODE) gitcodeValidJson else error("GitHub should not be called")
+        }
+        assertTrue(r1 is UpdateCheckResult.UpdateAvailable)
+        assertEquals(UpdateMirror.GITCODE, (r1 as UpdateCheckResult.UpdateAvailable).release.source)
+        assertEquals(listOf(UpdateMirror.GITCODE), visited1)
+
+        // 2. Auto falls back to GitHub when GitCode throws network error
+        val visited2 = mutableListOf<UpdateMirror>()
+        val r2 = AppUpdater.checkLatestReleaseWithFetcher("0.2.3", UpdateSource.AUTO) { mirror ->
+            visited2 += mirror
+            when (mirror) {
+                UpdateMirror.GITCODE -> throw IOException("gitcode timeout")
+                UpdateMirror.GITHUB -> githubValidJson
+            }
+        }
+        assertTrue(r2 is UpdateCheckResult.UpdateAvailable)
+        assertEquals(UpdateMirror.GITHUB, (r2 as UpdateCheckResult.UpdateAvailable).release.source)
+        assertEquals(listOf(UpdateMirror.GITCODE, UpdateMirror.GITHUB), visited2)
+
+        // 3. Auto falls back to GitHub when GitCode lacks SHA256SUMS.txt
+        val visited3 = mutableListOf<UpdateMirror>()
+        val r3 = AppUpdater.checkLatestReleaseWithFetcher("0.2.3", UpdateSource.AUTO) { mirror ->
+            visited3 += mirror
+            when (mirror) {
+                UpdateMirror.GITCODE -> gitcodeMissingSumsJson
+                UpdateMirror.GITHUB -> githubValidJson
+            }
+        }
+        assertTrue(r3 is UpdateCheckResult.UpdateAvailable)
+        assertEquals(UpdateMirror.GITHUB, (r3 as UpdateCheckResult.UpdateAvailable).release.source)
+        assertEquals(listOf(UpdateMirror.GITCODE, UpdateMirror.GITHUB), visited3)
+
+        // 4. Explicit GITHUB / GITCODE never touch the other mirror
+        val rGh = AppUpdater.checkLatestReleaseWithFetcher("0.2.3", UpdateSource.GITHUB) { mirror ->
+            assertEquals(UpdateMirror.GITHUB, mirror)
+            githubValidJson
+        }
+        assertEquals(UpdateMirror.GITHUB, (rGh as UpdateCheckResult.UpdateAvailable).release.source)
+
+        val rGc = AppUpdater.checkLatestReleaseWithFetcher("0.2.3", UpdateSource.GITCODE) { mirror ->
+            assertEquals(UpdateMirror.GITCODE, mirror)
+            gitcodeValidJson
+        }
+        assertEquals(UpdateMirror.GITCODE, (rGc as UpdateCheckResult.UpdateAvailable).release.source)
+    }
+
+    @Test
+    fun `UpdateSource wire mapping and unique per-download part filenames`() {
+        assertEquals(UpdateSource.AUTO, UpdateSource.fromWire(null))
+        assertEquals(UpdateSource.AUTO, UpdateSource.fromWire("unknown"))
+        assertEquals(UpdateSource.GITCODE, UpdateSource.fromWire("gitcode"))
+        assertEquals(UpdateSource.GITHUB, UpdateSource.fromWire("GITHUB"))
+
+        assertEquals(
+            "https://api.gitcode.com/api/v5/repos/biground/Pocket4D/releases/latest",
+            AppUpdater.GITCODE_LATEST_RELEASE_API_URL,
+        )
+        assertEquals(
+            "https://gitcode.com/biground/Pocket4D/releases/tag",
+            AppUpdater.GITCODE_RELEASE_TAG_BASE_URL,
+        )
+
+        val p1 = AppUpdater.buildTempPartFileName("p4d-android-arm64-v0.3.0.apk", 1L, 1700000000000L)
+        val p2 = AppUpdater.buildTempPartFileName("p4d-android-arm64-v0.3.0.apk", 2L, 1700000000000L)
+        assertNotEquals(p1, p2)
+        assertTrue(p1.endsWith(".part"))
+        assertTrue(p2.endsWith(".part"))
     }
 }

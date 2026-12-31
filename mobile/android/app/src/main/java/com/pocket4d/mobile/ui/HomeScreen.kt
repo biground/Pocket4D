@@ -134,6 +134,7 @@ fun HomeScreen(viewModel: P4dViewModel) {
     val subSessionsState by viewModel.subSessionsState.collectAsState()
     val filesState by viewModel.filesState.collectAsState()
     val themePref by viewModel.themePreference.collectAsState()
+    val updateSource by viewModel.updateSource.collectAsState()
     val appUpdateState by viewModel.appUpdateState.collectAsState()
     val context = LocalContext.current
 
@@ -179,8 +180,10 @@ fun HomeScreen(viewModel: P4dViewModel) {
                     capabilities = homeState.capabilities,
                     themePreference = themePref,
                     currentAppVersion = viewModel.currentAppVersion,
+                    updateSource = updateSource,
                     appUpdateState = appUpdateState,
                     onSelectTheme = { viewModel.setThemePreference(it) },
+                    onSelectUpdateSource = { viewModel.setUpdateSource(it) },
                     onSelectHost = { viewModel.selectHost(it) },
                     onReconnectHost = { viewModel.reconnectHost(it) },
                     onRemoveHost = { viewModel.removeHost(it) },

@@ -1,4 +1,4 @@
-//! Blocking GitHub release checks and downloads. Call off the UI thread.
+//! Blocking GitCode / GitHub release checks and downloads. Call off the UI thread.
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -18,6 +18,77 @@ pub const RELEASE_DOWNLOAD_BASE_URL: &str =
     "https://github.com/biground/Pocket4D/releases/download";
 pub const RELEASE_TAG_BASE_URL: &str =
     "https://github.com/biground/Pocket4D/releases/tag";
+
+pub const GITCODE_LATEST_RELEASE_API_URL: &str =
+    "https://api.gitcode.com/api/v5/repos/biground/Pocket4D/releases/latest";
+pub const GITCODE_RELEASE_TAG_BASE_URL: &str =
+    "https://gitcode.com/biground/Pocket4D/releases/tag";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateSource {
+    #[default]
+    Auto,
+    #[serde(rename = "gitcode")]
+    GitCode,
+    #[serde(rename = "github")]
+    GitHub,
+}
+
+impl UpdateSource {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::GitCode, Self::GitHub];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GitCode => "gitcode",
+            Self::GitHub => "github",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "gitcode" => Some(Self::GitCode),
+            "github" => Some(Self::GitHub),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::GitCode => "GitCode 国内镜像",
+            Self::GitHub => "GitHub 官方",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMirror {
+    #[serde(rename = "gitcode")]
+    GitCode,
+    #[default]
+    #[serde(rename = "github")]
+    GitHub,
+}
+
+impl UpdateMirror {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::GitCode => "gitcode",
+            Self::GitHub => "github",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GitCode => "GitCode 国内镜像",
+            Self::GitHub => "GitHub 官方",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -46,6 +117,8 @@ pub struct UpdateReleaseInfo {
     pub target_asset: Option<ReleaseAssetInfo>,
     pub checksums_asset: Option<ReleaseAssetInfo>,
     pub is_installer: bool,
+    #[serde(default)]
+    pub source: UpdateMirror,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,41 +271,193 @@ pub fn select_platform_asset(
     (selected.cloned(), false)
 }
 
+fn parse_https_host_and_path(url: &str) -> Option<(&str, &str)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+    let rest = strip_ascii_prefix(trimmed, "https://")?;
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn is_https_url(url: &str) -> bool {
+    parse_https_host_and_path(url).is_some()
+}
+
+fn is_allowed_download_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "github.com"
+        || lower == "api.github.com"
+        || lower.ends_with(".githubusercontent.com")
+        || lower == "gitcode.com"
+        || lower == "api.gitcode.com"
+        || lower == "raw.gitcode.com"
+        || lower.ends_with(".gitcode.com")
+        || lower == "myhuaweicloud.com"
+        || lower.ends_with(".myhuaweicloud.com")
+}
+
+pub fn validate_download_url(url: &str) -> Result<(), String> {
+    let Some((host, _)) = parse_https_host_and_path(url) else {
+        return Err(format!("仅允许使用 HTTPS 更新下载地址：{url}"));
+    };
+    if !is_allowed_download_host(host) {
+        return Err(format!("拒绝不受信任的更新下载域名：{host}"));
+    }
+    Ok(())
+}
+
+fn is_gitcode_source_archive_url(url: &str) -> bool {
+    let Some((host, path)) = parse_https_host_and_path(url) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("raw.gitcode.com")
+        && path.to_ascii_lowercase().contains("/archive/")
+}
+
+pub fn parse_release_json_for_mirror(
+    json_str: &str,
+    target_os: &str,
+    target_arch: &str,
+    mirror: UpdateMirror,
+) -> Result<UpdateReleaseInfo, String> {
+    #[derive(Deserialize)]
+    struct RawReleaseAsset {
+        name: String,
+        #[serde(alias = "browser_download_url")]
+        download_url: String,
+        #[serde(alias = "size", default)]
+        size_bytes: u64,
+        #[serde(rename = "type", default)]
+        asset_type: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawRelease {
+        tag_name: String,
+        name: Option<String>,
+        body: Option<String>,
+        #[serde(default)]
+        html_url: Option<String>,
+        published_at: Option<String>,
+        created_at: Option<String>,
+        #[serde(default)]
+        assets: Vec<RawReleaseAsset>,
+    }
+
+    let mirror_name = match mirror {
+        UpdateMirror::GitCode => "GitCode",
+        UpdateMirror::GitHub => "GitHub",
+    };
+    let release: RawRelease = serde_json::from_str(json_str)
+        .map_err(|err| format!("无法解析 {mirror_name} 发布信息：{err}"))?;
+    let assets: Vec<ReleaseAssetInfo> = release
+        .assets
+        .into_iter()
+        .filter(|asset| {
+            !asset
+                .asset_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("source"))
+                && !is_gitcode_source_archive_url(&asset.download_url)
+                && is_https_url(&asset.download_url)
+        })
+        .map(|asset| ReleaseAssetInfo {
+            name: asset.name,
+            download_url: asset.download_url,
+            size_bytes: asset.size_bytes,
+        })
+        .collect();
+    let (target_asset, is_installer) = select_platform_asset(&assets, target_os, target_arch);
+    let checksums_asset = assets
+        .into_iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+    let html_url = release
+        .html_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let base = match mirror {
+                UpdateMirror::GitCode => GITCODE_RELEASE_TAG_BASE_URL,
+                UpdateMirror::GitHub => RELEASE_TAG_BASE_URL,
+            };
+            format!("{base}/{}", release.tag_name)
+        });
+    let published_at = release
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            release
+                .created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let name = release
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| release.tag_name.clone());
+    Ok(UpdateReleaseInfo {
+        name,
+        tag_name: release.tag_name,
+        body: release.body.unwrap_or_default(),
+        html_url,
+        published_at,
+        target_asset,
+        checksums_asset,
+        is_installer,
+        source: mirror,
+    })
+}
+
 pub fn parse_github_release_json(
     json_str: &str,
     target_os: &str,
     target_arch: &str,
 ) -> Result<UpdateReleaseInfo, String> {
-    #[derive(Deserialize)]
-    struct GithubRelease {
-        tag_name: String,
-        name: Option<String>,
-        body: Option<String>,
-        #[serde(default)]
-        html_url: String,
-        published_at: Option<String>,
-        #[serde(default)]
-        assets: Vec<ReleaseAssetInfo>,
-    }
+    parse_release_json_for_mirror(json_str, target_os, target_arch, UpdateMirror::GitHub)
+}
 
-    let release: GithubRelease =
-        serde_json::from_str(json_str).map_err(|err| format!("无法解析 GitHub 发布信息：{err}"))?;
-    let (target_asset, is_installer) =
-        select_platform_asset(&release.assets, target_os, target_arch);
-    let checksums_asset = release
-        .assets
-        .into_iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
-    Ok(UpdateReleaseInfo {
-        name: release.name.unwrap_or_else(|| release.tag_name.clone()),
-        tag_name: release.tag_name,
-        body: release.body.unwrap_or_default(),
-        html_url: release.html_url,
-        published_at: release.published_at.unwrap_or_default(),
-        target_asset,
-        checksums_asset,
-        is_installer,
-    })
+pub fn parse_gitcode_release_json(
+    json_str: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    parse_release_json_for_mirror(json_str, target_os, target_arch, UpdateMirror::GitCode)
 }
 
 fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -346,6 +571,7 @@ pub fn parse_release_from_sha256sums(
         target_asset,
         checksums_asset,
         is_installer,
+        source: UpdateMirror::GitHub,
     })
 }
 
@@ -384,7 +610,7 @@ fn curl_request(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    // Ignore local curlrc options and disallow non-HTTPS redirects.
+    // Ignore local curlrc options and disallow non-HTTPS requests or redirects.
     command
         .args([
             "-q",
@@ -392,6 +618,8 @@ fn curl_request(
             "--connect-timeout",
             "15",
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--globoff",
         ])
@@ -441,6 +669,11 @@ fn curl_api_text(url: &str, version: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|err| format!("更新信息不是有效的 UTF-8 文本：{err}"))
 }
 
+fn curl_gitcode_api_text(url: &str, version: &str) -> Result<String, String> {
+    let bytes = curl_request(url, version, &["-H", "Accept: application/json"], true, None)?;
+    String::from_utf8(bytes).map_err(|err| format!("更新信息不是有效的 UTF-8 文本：{err}"))
+}
+
 fn curl_head_headers(url: &str, version: &str) -> Result<String, String> {
     let bytes = curl_request(url, version, &["--head"], false, None)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -456,6 +689,10 @@ fn format_combined_check_error(api_err: &str, fallback_err: &str) -> String {
     }
 }
 
+fn is_release_complete(release: &UpdateReleaseInfo) -> bool {
+    release.target_asset.is_some() && release.checksums_asset.is_some()
+}
+
 fn resolve_latest_release(
     fetch_api: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
     fetch_fallback: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
@@ -465,6 +702,56 @@ fn resolve_latest_release(
         Err(api_err) => fetch_fallback()
             .map_err(|fallback_err| format_combined_check_error(&api_err, &fallback_err)),
     }
+}
+
+fn resolve_release_for_source(
+    source: UpdateSource,
+    current_version: &str,
+    fetch_gitcode: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
+    fetch_github: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
+) -> Result<UpdateReleaseInfo, String> {
+    match source {
+        UpdateSource::GitCode => fetch_gitcode(),
+        UpdateSource::GitHub => fetch_github(),
+        UpdateSource::Auto => match fetch_gitcode() {
+            Ok(gitcode_release) if is_release_complete(&gitcode_release) => {
+                if is_version_newer(current_version, &gitcode_release.tag_name) {
+                    Ok(gitcode_release)
+                } else {
+                    match fetch_github() {
+                        Ok(github_release)
+                            if is_release_complete(&github_release)
+                                && is_version_newer(
+                                    &gitcode_release.tag_name,
+                                    &github_release.tag_name,
+                                ) =>
+                        {
+                            Ok(github_release)
+                        }
+                        _ => Ok(gitcode_release),
+                    }
+                }
+            }
+            Ok(incomplete_gitcode) => match fetch_github() {
+                Ok(github_release) => Ok(github_release),
+                Err(_) => Ok(incomplete_gitcode),
+            },
+            Err(gitcode_err) => fetch_github().map_err(|github_err| {
+                format!(
+                    "GitCode 国内镜像检查失败：{gitcode_err}；已自动回退 GitHub 但仍失败：{github_err}"
+                )
+            }),
+        },
+    }
+}
+
+fn fetch_latest_release_via_gitcode(
+    current_version: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    let json = curl_gitcode_api_text(GITCODE_LATEST_RELEASE_API_URL, current_version)?;
+    parse_gitcode_release_json(&json, target_os, target_arch)
 }
 
 fn fetch_latest_release_via_api(
@@ -488,12 +775,28 @@ fn fetch_latest_release_via_web_fallback(
     parse_release_from_sha256sums(&tag, &sums_text, target_os, target_arch)
 }
 
-pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckOutcome, String> {
-    let target_os = std::env::consts::OS;
-    let target_arch = std::env::consts::ARCH;
-    let release = resolve_latest_release(
+fn fetch_latest_release_via_github(
+    current_version: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    resolve_latest_release(
         || fetch_latest_release_via_api(current_version, target_os, target_arch),
         || fetch_latest_release_via_web_fallback(current_version, target_os, target_arch),
+    )
+}
+
+pub fn check_latest_release_with_source(
+    current_version: &str,
+    source: UpdateSource,
+) -> Result<UpdateCheckOutcome, String> {
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+    let release = resolve_release_for_source(
+        source,
+        current_version,
+        || fetch_latest_release_via_gitcode(current_version, target_os, target_arch),
+        || fetch_latest_release_via_github(current_version, target_os, target_arch),
     )?;
     let current = current_version.to_owned();
     if is_version_newer(&current, &release.tag_name) {
@@ -504,6 +807,21 @@ pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckOutcome,
             latest: release.tag_name,
         })
     }
+}
+
+pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckOutcome, String> {
+    check_latest_release_with_source(current_version, UpdateSource::Auto)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 // Only publish complete files. Never truncate an existing package or follow a stale .part symlink.
@@ -518,7 +836,7 @@ fn stage_download(
     let result = download(file).and_then(|()| {
         if let Some(expected) = expected {
             let actual = compute_file_sha256_hex(&part)?;
-            if actual != expected {
+            if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
                 return Err(format!(
                     "更新包 SHA-256 校验失败，预期 {expected}，实际 {actual}"
                 ));
@@ -529,6 +847,36 @@ fn stage_download(
     result.map_err(|error| match fs::remove_file(&part) {
         Ok(()) => error,
         Err(err) => format!("{error}；无法删除临时文件 {}：{err}", part.display()),
+    })
+}
+
+pub fn github_fallback_release(release: &UpdateReleaseInfo) -> Option<UpdateReleaseInfo> {
+    if !is_safe_release_tag(&release.tag_name) {
+        return None;
+    }
+    let asset = release.target_asset.as_ref()?;
+    if !is_safe_asset_filename(&asset.name) {
+        return None;
+    }
+    let tag = &release.tag_name;
+    Some(UpdateReleaseInfo {
+        tag_name: release.tag_name.clone(),
+        name: release.name.clone(),
+        body: release.body.clone(),
+        html_url: format!("{RELEASE_TAG_BASE_URL}/{tag}"),
+        published_at: release.published_at.clone(),
+        target_asset: Some(ReleaseAssetInfo {
+            name: asset.name.clone(),
+            download_url: format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/{}", asset.name),
+            size_bytes: asset.size_bytes,
+        }),
+        checksums_asset: Some(ReleaseAssetInfo {
+            name: "SHA256SUMS.txt".to_owned(),
+            download_url: format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/SHA256SUMS.txt"),
+            size_bytes: 0,
+        }),
+        is_installer: release.is_installer,
+        source: UpdateMirror::GitHub,
     })
 }
 
@@ -544,6 +892,12 @@ pub fn download_and_verify_release(
     if !is_safe_asset_filename(name) {
         return Err(format!("更新包文件名无效：{name}"));
     }
+    let checksums = release
+        .checksums_asset
+        .as_ref()
+        .ok_or("发布页缺少 SHA256SUMS.txt，无法校验更新包")?;
+    validate_download_url(&asset.download_url)?;
+    validate_download_url(&checksums.download_url)?;
     fs::create_dir_all(dest_dir)
         .map_err(|err| format!("无法创建下载目录 {}：{err}", dest_dir.display()))?;
     // P4D_APP_VERSION is scoped to the app crate. The release job supplies the same tag to core.
@@ -551,20 +905,39 @@ pub fn download_and_verify_release(
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"));
-    let expected = if let Some(checksums) = &release.checksums_asset {
-        let sums = curl_text(&checksums.download_url, version)?;
-        Some(
-            parse_sha256sums_for_file(&sums, name)
-                .ok_or_else(|| format!("SHA256SUMS.txt 中没有 {name} 的有效 SHA-256 校验值"))?,
-        )
-    } else {
-        None
-    };
+    let sums = curl_text(&checksums.download_url, version)?;
+    let expected = parse_sha256sums_for_file(&sums, name)
+        .ok_or_else(|| format!("SHA256SUMS.txt 中没有 {name} 的有效 SHA-256 校验值"))?;
     let path = dest_dir.join(name);
-    stage_download(&path, expected.as_deref(), |file| {
+    stage_download(&path, Some(&expected), |file| {
         curl(&asset.download_url, version, Some(file)).map(|_| ())
     })?;
     Ok(path)
+}
+
+pub fn download_and_verify_release_with_source(
+    release: &UpdateReleaseInfo,
+    dest_dir: &Path,
+    source: UpdateSource,
+) -> Result<(PathBuf, UpdateMirror), String> {
+    match download_and_verify_release(release, dest_dir) {
+        Ok(path) => Ok((path, release.source)),
+        Err(gitcode_err)
+            if source == UpdateSource::Auto && release.source == UpdateMirror::GitCode =>
+        {
+            let Some(fallback) = github_fallback_release(release) else {
+                return Err(gitcode_err);
+            };
+            download_and_verify_release(&fallback, dest_dir)
+                .map(|path| (path, UpdateMirror::GitHub))
+                .map_err(|github_err| {
+                    format!(
+                        "GitCode 国内镜像下载失败：{gitcode_err}；已自动回退 GitHub 但仍失败：{github_err}"
+                    )
+                })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn launch_downloaded_update(
@@ -1026,6 +1399,7 @@ mod tests {
             target_asset: None,
             checksums_asset: None,
             is_installer: false,
+            source: UpdateMirror::GitHub,
         };
         let fallback_release = UpdateReleaseInfo {
             body: String::new(),
@@ -1064,5 +1438,267 @@ mod tests {
         assert!(network_both_failed.contains("dns failure"));
         assert!(network_both_failed.contains("connection refused"));
         assert!(!network_both_failed.contains("限流"));
+    }
+
+    #[test]
+    fn wo203_parses_gitcode_release_json_missing_size_html_url_and_ignores_archives() {
+        let gitcode_json = r#"{
+            "tag_name": "v0.2.3",
+            "target_commitish": "5751f95fc3279418dd506670824798107291508e",
+            "prerelease": false,
+            "name": "v0.2.3",
+            "body": "Pocket4D v0.2.3 中文发布说明",
+            "created_at": "2027-01-01T01:57:36+08:00",
+            "assets": [
+                {
+                    "browser_download_url": "https://raw.gitcode.com/biground/Pocket4D/archive/refs/heads/v0.2.3.zip",
+                    "name": "p4d-windows-x64-v0.2.3.zip",
+                    "type": "source"
+                },
+                {
+                    "browser_download_url": "https://raw.gitcode.com/biground/Pocket4D/archive/refs/tags/v0.2.3.tar.gz",
+                    "name": "p4d-linux-x64-v0.2.3.tar.gz"
+                },
+                {
+                    "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe",
+                    "name": "p4d-windows-x64-v0.2.3-setup.exe",
+                    "type": "attach"
+                },
+                {
+                    "browser_download_url": "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+                    "name": "SHA256SUMS.txt",
+                    "type": "attach"
+                }
+            ]
+        }"#;
+
+        let win = parse_gitcode_release_json(gitcode_json, "windows", "x86_64").unwrap();
+        assert_eq!(win.tag_name, "v0.2.3");
+        assert_eq!(win.name, "v0.2.3");
+        assert_eq!(win.body, "Pocket4D v0.2.3 中文发布说明");
+        assert_eq!(
+            win.html_url,
+            "https://gitcode.com/biground/Pocket4D/releases/tag/v0.2.3"
+        );
+        assert_eq!(win.published_at, "2027-01-01T01:57:36+08:00");
+        assert_eq!(win.source, UpdateMirror::GitCode);
+        assert!(win.is_installer);
+        let target = win.target_asset.as_ref().unwrap();
+        assert_eq!(target.name, "p4d-windows-x64-v0.2.3-setup.exe");
+        assert_eq!(target.size_bytes, 0);
+        assert_eq!(
+            target.download_url,
+            "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe"
+        );
+        let sums = win.checksums_asset.as_ref().unwrap();
+        assert_eq!(sums.name, "SHA256SUMS.txt");
+        assert_eq!(sums.size_bytes, 0);
+
+        // Source archive at raw.gitcode.com/.../archive/... must be ignored even if filename matches platform pattern.
+        let linux = parse_gitcode_release_json(gitcode_json, "linux", "x86_64").unwrap();
+        assert_eq!(linux.target_asset, None);
+    }
+
+    #[test]
+    fn wo203_auto_fallback_order_and_source_selection() {
+        let mk = |tag: &str, mirror: UpdateMirror, has_target: bool, has_sums: bool| {
+            let base = match mirror {
+                UpdateMirror::GitCode => "https://gitcode.com/biground/Pocket4D/releases/download",
+                UpdateMirror::GitHub => RELEASE_DOWNLOAD_BASE_URL,
+            };
+            UpdateReleaseInfo {
+                tag_name: tag.into(),
+                name: tag.into(),
+                body: String::new(),
+                html_url: format!(
+                    "{}/{tag}",
+                    match mirror {
+                        UpdateMirror::GitCode => GITCODE_RELEASE_TAG_BASE_URL,
+                        UpdateMirror::GitHub => RELEASE_TAG_BASE_URL,
+                    }
+                ),
+                published_at: String::new(),
+                target_asset: has_target.then(|| ReleaseAssetInfo {
+                    name: format!("p4d-windows-x64-{tag}-setup.exe"),
+                    download_url: format!("{base}/{tag}/p4d-windows-x64-{tag}-setup.exe"),
+                    size_bytes: 0,
+                }),
+                checksums_asset: has_sums.then(|| ReleaseAssetInfo {
+                    name: "SHA256SUMS.txt".into(),
+                    download_url: format!("{base}/{tag}/SHA256SUMS.txt"),
+                    size_bytes: 0,
+                }),
+                is_installer: has_target,
+                source: mirror,
+            }
+        };
+
+        // 1. Auto + GitCode complete & newer -> uses GitCode without calling GitHub.
+        let gc = mk("v0.2.3", UpdateMirror::GitCode, true, true);
+        let chosen = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.2",
+            || Ok(gc.clone()),
+            || unreachable!("GitHub should not be called when GitCode has a newer complete release"),
+        )
+        .unwrap();
+        assert_eq!(chosen.source, UpdateMirror::GitCode);
+        assert_eq!(chosen.tag_name, "v0.2.3");
+
+        // 2. Auto + GitCode network error -> falls back to GitHub.
+        let gh = mk("v0.2.3", UpdateMirror::GitHub, true, true);
+        let chosen = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.2",
+            || Err("gitcode timeout".into()),
+            || Ok(gh.clone()),
+        )
+        .unwrap();
+        assert_eq!(chosen.source, UpdateMirror::GitHub);
+
+        // 3. Auto + GitCode missing checksums -> falls back to GitHub.
+        let gc_no_sums = mk("v0.2.3", UpdateMirror::GitCode, true, false);
+        let chosen = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.2",
+            || Ok(gc_no_sums),
+            || Ok(gh.clone()),
+        )
+        .unwrap();
+        assert_eq!(chosen.source, UpdateMirror::GitHub);
+        assert!(chosen.checksums_asset.is_some());
+
+        // 4. Auto + GitCode older than GitHub when current == GitCode -> picks newer GitHub.
+        let gh_newer = mk("v0.2.4", UpdateMirror::GitHub, true, true);
+        let chosen = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.3",
+            || Ok(gc.clone()),
+            || Ok(gh_newer.clone()),
+        )
+        .unwrap();
+        assert_eq!(chosen.source, UpdateMirror::GitHub);
+        assert_eq!(chosen.tag_name, "v0.2.4");
+
+        // 5. Auto + GitCode up-to-date and GitHub unreachable -> stays UpToDate cleanly via GitCode.
+        let chosen = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.3",
+            || Ok(gc.clone()),
+            || Err("github unreachable".into()),
+        )
+        .unwrap();
+        assert_eq!(chosen.source, UpdateMirror::GitCode);
+
+        // 6. Auto + both fail -> merged error mentioning both mirrors.
+        let err = resolve_release_for_source(
+            UpdateSource::Auto,
+            "0.2.2",
+            || Err("gc dns error".into()),
+            || Err("gh timeout".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("gc dns error"));
+        assert!(err.contains("gh timeout"));
+
+        // 7. Explicit GitCode / GitHub modes never call the other mirror.
+        let gc_only = resolve_release_for_source(
+            UpdateSource::GitCode,
+            "0.2.2",
+            || Ok(gc.clone()),
+            || unreachable!("GitHub must not be called in GitCode-only mode"),
+        )
+        .unwrap();
+        assert_eq!(gc_only.source, UpdateMirror::GitCode);
+
+        let gh_only = resolve_release_for_source(
+            UpdateSource::GitHub,
+            "0.2.2",
+            || unreachable!("GitCode must not be called in GitHub-only mode"),
+            || Ok(gh.clone()),
+        )
+        .unwrap();
+        assert_eq!(gh_only.source, UpdateMirror::GitHub);
+    }
+
+    #[test]
+    fn wo203_enforces_https_only_allowed_hosts_and_mandatory_sha256() {
+        for ok_url in [
+            "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe",
+            "https://raw.gitcode.com/biground/Pocket4D/raw/main/SHA256SUMS.txt",
+            "https://obs.cn-north-4.myhuaweicloud.com/gitcode-bucket/p4d.exe",
+            "https://myhuaweicloud.com/p4d.exe",
+            "https://github.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo",
+        ] {
+            assert!(
+                validate_download_url(ok_url).is_ok(),
+                "expected allowed HTTPS URL: {ok_url}"
+            );
+        }
+
+        for bad_url in [
+            "http://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+            "http://github.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt",
+            "https://evil.com/biground/Pocket4D/releases/download/v0.2.3/p4d.exe",
+            "https://gitcode.com.evil.com/p4d.exe",
+            "https://gitcode.com@evil.com/p4d.exe",
+            "https://gitcode.com:8443/p4d.exe",
+            "file:///C:/Windows/System32/calc.exe",
+        ] {
+            assert!(
+                validate_download_url(bad_url).is_err(),
+                "expected rejection for URL: {bad_url}"
+            );
+        }
+
+        // Missing SHA256SUMS.txt must be rejected before downloading for all mirrors.
+        let dest = std::env::temp_dir();
+        let no_sums = UpdateReleaseInfo {
+            tag_name: "v0.2.3".into(),
+            name: "v0.2.3".into(),
+            body: String::new(),
+            html_url: "https://gitcode.com/biground/Pocket4D/releases/tag/v0.2.3".into(),
+            published_at: String::new(),
+            target_asset: Some(ReleaseAssetInfo {
+                name: "p4d-windows-x64-v0.2.3-setup.exe".into(),
+                download_url: "https://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe".into(),
+                size_bytes: 100,
+            }),
+            checksums_asset: None,
+            is_installer: true,
+            source: UpdateMirror::GitCode,
+        };
+        assert!(
+            download_and_verify_release(&no_sums, &dest)
+                .unwrap_err()
+                .contains("SHA256SUMS.txt")
+        );
+
+        // Plain HTTP asset URL must be rejected before downloading.
+        let mut http_asset = no_sums;
+        http_asset.checksums_asset = Some(ReleaseAssetInfo {
+            name: "SHA256SUMS.txt".into(),
+            download_url: "http://gitcode.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt".into(),
+            size_bytes: 64,
+        });
+        assert!(
+            download_and_verify_release(&http_asset, &dest)
+                .unwrap_err()
+                .contains("HTTPS")
+        );
+
+        // UpdateSource serde & key roundtrip + UpdateReleaseInfo serde default source=GitHub.
+        for src in UpdateSource::ALL {
+            assert_eq!(UpdateSource::from_key(src.key()), Some(src));
+            let json = serde_json::to_string(&src).unwrap();
+            assert_eq!(serde_json::from_str::<UpdateSource>(&json).unwrap(), src);
+        }
+        let legacy_release_json = r#"{
+            "tag_name":"v0.2.2","name":"v0.2.2","body":"","html_url":"",
+            "published_at":"","target_asset":null,"checksums_asset":null,"is_installer":false
+        }"#;
+        let legacy_parsed: UpdateReleaseInfo = serde_json::from_str(legacy_release_json).unwrap();
+        assert_eq!(legacy_parsed.source, UpdateMirror::GitHub);
     }
 }
