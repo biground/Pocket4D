@@ -8669,7 +8669,7 @@ fn render_evidence_chips(
         }))
 }
 
-fn transcript_markdown_extensions(
+pub(crate) fn transcript_markdown_extensions(
     item_id: &str,
     raw_content: &str,
     allow_anchor_links: bool,
@@ -8741,7 +8741,7 @@ fn transcript_markdown_extensions(
     ))
 }
 
-fn transcript_link_handler(
+pub(crate) fn transcript_link_handler(
     shell: WeakEntity<WorkbenchShell>,
     allow_anchor_links: bool,
 ) -> impl Fn(&SharedString, &gpui::ClickEvent, &mut Window, &mut gpui::App) + Send + Sync + 'static

@@ -1354,6 +1354,7 @@ pub struct WorkbenchShell {
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
+    expanded_composer: crate::composer::ExpandedComposerState,
     predictions: crate::composer::prediction::ComposerPredictions,
     annotation_input: Entity<InputState>,
     annotation_popover: Option<PendingAnnotationPopover>,
@@ -1751,6 +1752,8 @@ impl WorkbenchShell {
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
         });
+        let expanded_composer = crate::composer::ExpandedComposerState::new(window, cx);
+        let expanded_composer_textarea = expanded_composer.textarea.clone();
         let annotation_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入针对所选原文的批注或追问…")
@@ -1851,6 +1854,7 @@ impl WorkbenchShell {
         let mut prediction_harness = crate::theme::prompt_prediction_harness(cx);
         let mut prediction_model = crate::theme::prompt_prediction_model(cx);
         let mut last_caret = None;
+        let mut last_expanded_caret = None;
         let subscriptions = vec![
             cx.observe_global::<crate::theme::UiPreferencesState>(move |this, cx| {
                 let enabled = crate::theme::prompt_prediction_enabled(cx);
@@ -1872,6 +1876,14 @@ impl WorkbenchShell {
                 let caret = (input.is_composing(), input.selections());
                 if last_caret.as_ref() != Some(&caret) {
                     last_caret = Some(caret);
+                    cx.notify();
+                }
+            }),
+            cx.observe(&expanded_composer_textarea, move |_, editor, cx| {
+                let input = editor.read(cx);
+                let caret = (input.is_composing(), input.selections());
+                if last_expanded_caret.as_ref() != Some(&caret) {
+                    last_expanded_caret = Some(caret);
                     cx.notify();
                 }
             }),
@@ -2031,6 +2043,9 @@ impl WorkbenchShell {
                 window,
                 |this, state, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
+                        if this.expanded_composer.syncing {
+                            return;
+                        }
                         let text = state.read(cx).value().to_string();
                         this.on_composer_draft_changed(text, cx);
                     }
@@ -2106,6 +2121,83 @@ impl WorkbenchShell {
                         if matches!(event, InputEvent::Focus) {
                             this.on_composer_focused(cx);
                         }
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &expanded_composer_textarea,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if this.expanded_composer.syncing {
+                            return;
+                        }
+                        this.on_expanded_composer_textarea_changed(window, cx);
+                    }
+                    InputEvent::PressEnter { secondary, shift } => {
+                        let (is_composing, textarea_text) = {
+                            let snapshot = state.read(cx);
+                            (snapshot.is_composing(), snapshot.value().to_string())
+                        };
+                        if is_composing
+                            || this.is_lightbox_open(cx)
+                            || this.import_sessions.open
+                        {
+                            return;
+                        }
+                        this.close_empty_tray_menu_if_needed();
+                        this.close_unsupported_usage_quota_popover_if_needed();
+                        let mention_open = this.is_mention_menu_open(cx);
+                        let slash_open = !mention_open && this.is_slash_menu_open(cx);
+                        let active_draft_key = this.store.active_composer_draft_key();
+                        let has_submittable = compose::has_submittable_draft_content(
+                            &textarea_text,
+                            this.store.draft_annotations_for(active_draft_key.as_deref()),
+                            this.store.draft_images_for(active_draft_key.as_deref()),
+                            this.store.draft_files_for(active_draft_key.as_deref()),
+                            this.active_confirmed_slash_command().is_some(),
+                        );
+                        match crate::composer::decide_expanded_enter_action(
+                            is_composing,
+                            *secondary,
+                            *shift,
+                            mention_open || slash_open,
+                            this.composer_menu.is_some(),
+                            has_submittable,
+                        ) {
+                            crate::composer::ExpandedEnterAction::PassThroughIme
+                            | crate::composer::ExpandedEnterAction::InsertNewline
+                            | crate::composer::ExpandedEnterAction::Noop => {}
+                            crate::composer::ExpandedEnterAction::ConsumeForOverlay => {
+                                if !*shift && !*secondary {
+                                    if mention_open {
+                                        let overlay = this.compute_mention_overlay_state(cx);
+                                        if !overlay.projection.selectable_items().is_empty() {
+                                            this.select_mention_menu_index(
+                                                overlay.selected_index,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    } else if slash_open {
+                                        let overlay = this.compute_slash_overlay_state(cx);
+                                        if !overlay.projection.selectable_items().is_empty() {
+                                            this.select_slash_menu_index(
+                                                overlay.selected_index,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            crate::composer::ExpandedEnterAction::Submit => {
+                                this.submit_from_expanded_composer(window, cx);
+                            }
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {
                         cx.notify();
                     }
                 },
@@ -2846,6 +2938,7 @@ impl WorkbenchShell {
             pairing_code_input,
             relay_url_input,
             composer_textarea,
+            expanded_composer,
             predictions: Default::default(),
             annotation_input,
             annotation_popover: None,
@@ -3272,6 +3365,7 @@ impl WorkbenchShell {
 
     pub fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
         self.composer_textarea.read(cx).is_composing()
+            || self.expanded_composer.textarea.read(cx).is_composing()
             || self.palette_input.read(cx).is_composing()
             || self.find_bar_input.read(cx).is_composing()
             || self.import_sessions_input.read(cx).is_composing()
