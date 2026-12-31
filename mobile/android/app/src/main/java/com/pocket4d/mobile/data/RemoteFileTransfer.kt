@@ -113,7 +113,7 @@ data class SavedDownloadResult(
 object RemoteFileTransfer {
     const val CHUNK_SIZE_BYTES = 192 * 1024 // 196,608 bytes
     const val MAX_FILE_BYTES = 16L * 1024L * 1024L // 16 MiB
-    const val MAX_HTML_PREVIEW_BYTES = 512L * 1024L // 512 KiB strict cap for sandboxed HTML rendering
+    const val MAX_HTML_PREVIEW_BYTES = 2L * 1024L * 1024L // 2 MiB cap for offline sandboxed HTML/SVG rendering
     const val DEFAULT_TEXT_PREVIEW_BYTES = 128 * 1024 // 128 KiB fast text preview default (`P1-R1-05`)
     const val EXPANDED_TEXT_PREVIEW_BYTES = 512 * 1024 // 512 KiB expanded text preview cap
     const val MAX_CLIPBOARD_CHARS = 256 * 1024 // Binder transaction safety cap (~512 KB UTF-16)
@@ -136,7 +136,7 @@ object RemoteFileTransfer {
     )
 
     private val SAFE_TEXT_EXTENSIONS = setOf(
-        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "html", "htm",
+        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "svg", "html", "htm",
         "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "kt", "kts",
         "java", "rs", "py", "go", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "swift",
         "rb", "php", "lua", "sh", "bash", "zsh", "fish", "sql", "gradle", "properties",
@@ -152,7 +152,7 @@ object RemoteFileTransfer {
     )
 
     private val UNSUPPORTED_ACTIVE_OR_ARCHIVE_EXTENSIONS = setOf(
-        "svg", "svgz", "zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar",
+        "svgz", "zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar",
         "apk", "aab", "dex", "jar", "war", "ear", "class", "exe", "dll", "so",
         "dylib", "bin", "wasm", "dmg", "iso", "msi", "bat", "cmd", "ps1", "vbs",
         "lnk", "pif", "scr", "com", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
@@ -234,8 +234,16 @@ object RemoteFileTransfer {
     fun looksLikeImageOrPdfOrHtmlPath(relPath: String): Boolean {
         val leaf = relPath.replace('\\', '/').substringAfterLast('/')
         val ext = leaf.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return ext in setOf("png", "jpg", "jpeg", "webp", "gif", "pdf", "html", "htm")
+        return ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "pdf", "html", "htm")
     }
+
+    fun looksLikeHtmlOrSvgPath(relPath: String): Boolean {
+        val leaf = relPath.replace('\\', '/').substringAfterLast('/')
+        val ext = leaf.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext in setOf("html", "htm", "svg")
+    }
+
+    fun looksLikeHtmlContent(text: String): Boolean = HTML_MARKUP_HINT.containsMatchIn(text.take(8192))
 
     fun acquirePreviewRef(cached: CachedRemoteFile) {
         val key = CacheKey(cached.hostId, cached.sharedWorkspaceId, cached.relativePath)
@@ -723,6 +731,7 @@ object RemoteFileTransfer {
         val format = when {
             result.isBinary -> RemoteFileFormat.BINARY
             ext == "html" || ext == "htm" -> RemoteFileFormat.HTML
+            ext == "svg" && result.content.contains("<svg", ignoreCase = true) -> RemoteFileFormat.IMAGE
             ext == "md" || ext == "markdown" -> RemoteFileFormat.MARKDOWN
             ext == "json" -> RemoteFileFormat.JSON
             else -> RemoteFileFormat.TEXT_CODE
@@ -808,6 +817,22 @@ object RemoteFileTransfer {
             }
         }
 
+        val isBmp = readLen >= 18 &&
+            header[0] == 'B'.code.toByte() && header[1] == 'M'.code.toByte() && run {
+            val dibSize = (header[14].toInt() and 0xFF) or
+                ((header[15].toInt() and 0xFF) shl 8) or
+                ((header[16].toInt() and 0xFF) shl 16) or
+                ((header[17].toInt() and 0xFF) shl 24)
+            dibSize in setOf(12, 40, 52, 56, 64, 108, 124)
+        }
+        if (isBmp) {
+            return if (ext.isEmpty() || ext == "bmp") {
+                SniffedFileType(RemoteFileFormat.IMAGE, "image/bmp")
+            } else {
+                SniffedFileType(RemoteFileFormat.BINARY, "application/octet-stream")
+            }
+        }
+
         val isPdf = readLen >= 5 &&
             header[0] == '%'.code.toByte() && header[1] == 'P'.code.toByte() &&
             header[2] == 'D'.code.toByte() && header[3] == 'F'.code.toByte() &&
@@ -821,7 +846,7 @@ object RemoteFileTransfer {
         }
 
         // Known binary extension with non-matching magic -> reject as conflict binary
-        if (ext in setOf("png", "jpg", "jpeg", "webp", "gif", "pdf")) {
+        if (ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "pdf")) {
             return SniffedFileType(RemoteFileFormat.BINARY, "application/octet-stream")
         }
 
@@ -855,6 +880,14 @@ object RemoteFileTransfer {
         }
 
         return when (ext) {
+            "svg" -> {
+                val prefixText = String(header, 0, readLen, Charsets.UTF_8)
+                if (file.length() in 1L..MAX_HTML_PREVIEW_BYTES && prefixText.contains("<svg", ignoreCase = true)) {
+                    SniffedFileType(RemoteFileFormat.IMAGE, "image/svg+xml")
+                } else {
+                    SniffedFileType(RemoteFileFormat.BINARY, "application/octet-stream")
+                }
+            }
             "html", "htm" -> {
                 val prefixText = String(header, 0, readLen, Charsets.UTF_8)
                 val eligible = file.length() in 1L..MAX_HTML_PREVIEW_BYTES && HTML_MARKUP_HINT.containsMatchIn(prefixText)
@@ -973,6 +1006,8 @@ object RemoteFileTransfer {
             "image/jpeg" -> if (rawExt == "jpeg") "jpeg" else "jpg"
             "image/webp" -> "webp"
             "image/gif" -> "gif"
+            "image/bmp" -> "bmp"
+            "image/svg+xml" -> "svg"
             "application/pdf" -> "pdf"
             "text/html" -> "html"
             "text/markdown" -> "md"

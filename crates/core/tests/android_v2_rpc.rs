@@ -935,8 +935,8 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         .await
         .expect("connect peer_a -> server");
 
-        // 1. Capabilities advertise v2 index/intent/event features; `file_bytes_v1` MUST stay off
-        //    on default `read_only()` grants until `allow_read_file_bytes` is explicitly granted (`P0-02`).
+        // 1. Capabilities advertise v2 index/intent/event/file_bytes features when `allow_read_files`
+        //    is granted (`WO-196`), while wire capabilities keep `allow_read_file_bytes` omitted (`P1-A`).
         let caps_resp = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-a".into()),
@@ -946,7 +946,7 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_V1));
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_CREATION_INTENT_V1));
         assert!(caps_resp.features.iter().any(|f| f == FEATURE_THREAD_INDEX_EVENTS_V1));
-        assert!(!caps_resp.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+        assert!(caps_resp.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
         assert!(!caps_resp.capabilities.allow_read_file_bytes);
 
         // 2. Legacy list_threads (top_level_only omitted) stays 100% backward compatible.
@@ -1908,10 +1908,20 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
     )
     .unwrap();
-    // 4. HTML
+    // 4. HTML, BMP, and SVG
     std::fs::write(
         ws_dir.join("docs").join("page.html"),
         b"<!DOCTYPE html><html><body><h1>Hello</h1></body></html>",
+    )
+    .unwrap();
+    let mut valid_bmp = vec![0u8; 54];
+    valid_bmp[0] = b'B';
+    valid_bmp[1] = b'M';
+    valid_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    std::fs::write(ws_dir.join("docs").join("icon.bmp"), &valid_bmp).unwrap();
+    std::fs::write(
+        ws_dir.join("docs").join("vector.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>",
     )
     .unwrap();
     // 5. Spoofed `.png` extension with plain text bytes -> must sniff `application/octet-stream`
@@ -1956,18 +1966,19 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         .await
         .expect("connect");
 
-        // 0a. P0-02: Legacy `read_only()` grant omits `file_bytes_v1`, keeps legacy `read_file`
-        //     working, and denies `read_file_bytes` with 403 `permission_denied`.
+        // 0a. WO-196: A `read_only()` grant with `allow_read_files = true` (even when
+        //     `allow_read_file_bytes == false`) advertises `file_bytes_v1` and allows reading
+        //     workspace files immediately out-of-the-box without hidden opt-in friction.
         let caps_ro = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
             })
             .await
             .expect("get_capabilities read_only");
-        assert!(!caps_ro.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
+        assert!(caps_ro.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
         assert!(caps_ro.capabilities.allow_read_files);
         assert!(!caps_ro.capabilities.allow_read_file_bytes);
-        let ro_denied = client
+        let ro_ok = client
             .read_file_bytes(&RemoteReadFileBytesParams {
                 shared_workspace_id: "sws-files".into(),
                 relative_path: "docs/spec.pdf".into(),
@@ -1976,11 +1987,11 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
                 expected_revision: None,
             })
             .await
-            .expect_err("read_only grant without allow_read_file_bytes must fail 403");
-        assert_eq!(ro_denied.status_code, 403);
-        assert_eq!(ro_denied.code, "permission_denied");
+            .expect("read_only grant with allow_read_files=true must allow read_file_bytes");
+        assert_eq!(ro_ok.mime_hint, "application/pdf");
 
-        // 0b. P0-02: `allow_read_file_bytes=true` WITHOUT `allow_read_files` must ALSO fail 403.
+        // 0b. `allow_read_files=false` MUST omit `file_bytes_v1` and fail 403 even if
+        //     `allow_read_file_bytes=true`.
         let mut bytes_only_caps = PeerCapabilities::read_only();
         bytes_only_caps.allow_read_files = false;
         bytes_only_caps.allow_read_file_bytes = true;
@@ -2019,8 +2030,9 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         assert_eq!(bytes_only_denied.status_code, 403);
         assert_eq!(bytes_only_denied.code, "permission_denied");
 
-        // 0b2. P0-02: Default `PeerCapabilities::all()` (desktop unrestricted default) MUST ALSO
-        //      keep `allow_read_file_bytes == false`, omit `file_bytes_v1`, and deny 403.
+        // 0b2. WO-196: Default `PeerCapabilities::all()` (desktop unrestricted pairing with
+        //      `allow_read_files = true`) advertises `file_bytes_v1` and allows reading images,
+        //      HTML, and Markdown immediately out-of-the-box!
         let grant_v2b = update_grant(
             &server,
             &peer_a_id,
@@ -2038,24 +2050,34 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
             .await
             .expect("get_capabilities all default");
         assert!(
-            !caps_all_default
+            caps_all_default
                 .features
                 .iter()
                 .any(|f| f == FEATURE_FILE_BYTES_V1),
-            "default PeerCapabilities::all() must NOT advertise file_bytes_v1"
+            "default PeerCapabilities::all() with allow_read_files must advertise file_bytes_v1"
         );
-        let all_default_denied = client
+        let all_default_ok = client
             .read_file_bytes(&RemoteReadFileBytesParams {
                 shared_workspace_id: "sws-files".into(),
-                relative_path: "docs/spec.pdf".into(),
+                relative_path: "docs/vector.svg".into(),
                 offset: 0,
-                length: Some(64),
+                length: Some(256),
                 expected_revision: None,
             })
             .await
-            .expect_err("default PeerCapabilities::all() must deny read_file_bytes with 403");
-        assert_eq!(all_default_denied.status_code, 403);
-        assert_eq!(all_default_denied.code, "permission_denied");
+            .expect("default PeerCapabilities::all() must allow reading SVG via read_file_bytes");
+        assert_eq!(all_default_ok.mime_hint, "image/svg+xml");
+        let bmp_ok = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: "sws-files".into(),
+                relative_path: "docs/icon.bmp".into(),
+                offset: 0,
+                length: Some(256),
+                expected_revision: None,
+            })
+            .await
+            .expect("default PeerCapabilities::all() must allow reading BMP via read_file_bytes");
+        assert_eq!(bmp_ok.mime_hint, "image/bmp");
 
         // 0c. P0-02 + P1-A: Explicitly enabling BOTH `allow_read_files` and `allow_read_file_bytes`
         //     advertises `file_bytes_v1` in `features`, unlocks chunked binary reads, AND keeps the
@@ -2323,9 +2345,10 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         assert!(!legacy_text.is_binary);
         assert!(!legacy_text.truncated);
 
-        // 9. P0-02: Revoking `allow_read_file_bytes` (while keeping `allow_read_files = true`)
-        //    immediately drops `file_bytes_v1` and denies `read_file_bytes` with 403 while
-        //    keeping legacy UTF-8 `read_file` working.
+        // 9. Revoking `allow_read_files` immediately drops `file_bytes_v1` and denies
+        //    `read_file_bytes` with 403.
+        let mut no_read_files = PeerCapabilities::read_only();
+        no_read_files.allow_read_files = false;
         let grant_v4 = update_grant(
             &server,
             &peer_a_id,
@@ -2333,7 +2356,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
             make_draft(
                 &["sws-files"],
                 &[(HarnessKind::Codex, &["M1"])],
-                PeerCapabilities::read_only(),
+                no_read_files,
             ),
         );
 
@@ -2342,7 +2365,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
                 shared_workspace_id: Some("sws-files".into()),
             })
             .await
-            .expect("get_capabilities without allow_read_file_bytes");
+            .expect("get_capabilities without allow_read_files");
         assert!(!caps_no_bytes.features.iter().any(|f| f == FEATURE_FILE_BYTES_V1));
 
         let denied = client
@@ -2354,7 +2377,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
                 expected_revision: None,
             })
             .await
-            .expect_err("read_file_bytes without allow_read_file_bytes must return 403");
+            .expect_err("read_file_bytes without allow_read_files must return 403");
         assert_eq!(denied.status_code, 403);
         assert_eq!(denied.code, "permission_denied");
 
