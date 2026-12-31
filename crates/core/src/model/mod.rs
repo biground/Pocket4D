@@ -2125,6 +2125,24 @@ impl AgyModeOption {
         !trimmed.is_empty() && !Self::is_auto_mode_id(trimmed)
     }
 
+    /// Harness-aware initial mode gate (`WO-205`):
+    /// - For native `agy`, preserves [`Self::is_safe_initial_mode_id`] (blocks `auto` prior to ACP
+    ///   confirmation while permitting `--dangerously-skip-permissions`).
+    /// - For non-`agy` ACP harnesses (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`), allows valid
+    ///   modes including Qwen Code's `auto` while rejecting empty strings and `agy`'s exclusive
+    ///   `dangerously-skip-permissions`.
+    pub fn is_safe_initial_mode_id_for(harness: HarnessKind, mode_id: &str) -> bool {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if harness.is_agy_native() {
+            Self::is_safe_initial_mode_id(trimmed)
+        } else {
+            !Self::is_dangerously_skip_permissions_mode_id(trimmed)
+        }
+    }
+
     /// Local option representing `agy acp --stdio --dangerously-skip-permissions` (`WO-002`).
     pub fn dangerously_skip_permissions_option() -> Self {
         Self {
@@ -9587,7 +9605,9 @@ impl WorkbenchStore {
             | HarnessKind::Omp
             | HarnessKind::Cline => {
                 let norm = raw.trim().to_string();
-                if norm.is_empty() {
+                if norm.is_empty()
+                    || AgyModeOption::is_dangerously_skip_permissions_mode_id(&norm)
+                {
                     return;
                 }
                 norm
@@ -9916,7 +9936,9 @@ impl WorkbenchStore {
                 })
                 .and_then(|t| t.permission_mode.as_deref())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.is_empty() && !AgyModeOption::is_dangerously_skip_permissions_mode_id(s)
+                })
                 .map(str::to_string);
             let confirmed = self
                 .agy_confirmed_mode_for(tid)

@@ -2625,6 +2625,12 @@ impl AgyClient {
     /// sending a `session/set_mode` RPC so ACP does not reject it with `-32602`.
     pub fn session_set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HarnessError> {
         let effective_mode = if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+            if !self.harness.is_agy_native() {
+                return Err(HarnessError::new(format!(
+                    "{} 不支持 agy 专属跳过权限模式（dangerously-skip-permissions）",
+                    self.harness.label()
+                )));
+            }
             if let Some(native_id) = self.resolve_native_skip_permissions_mode_id() {
                 native_id
             } else {
@@ -8395,6 +8401,237 @@ mod tests {
             .unwrap();
         assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Cline), None);
         assert_eq!(store.take_acp_new_thread_mode_pref(HarnessKind::Cline), None);
+    }
+
+    #[test]
+    fn wo205_harness_aware_initial_mode_gate_and_skip_permissions_rejection() {
+        use crate::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig, UiCommand};
+        use crate::model::{
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption, SubmitOrigin, WorkbenchStore,
+        };
+
+        // 1. P1: Qwen Code `auto` is allowed as an initial mode, while Agy `auto` remains blocked.
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "auto"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "auto-edit"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "yolo"
+        ));
+        assert!(!AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::Agy,
+            "auto"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::Agy,
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+        ));
+        for non_agy in [
+            HarnessKind::OpenCode,
+            HarnessKind::QwenCode,
+            HarnessKind::Kilo,
+            HarnessKind::Omp,
+            HarnessKind::Cline,
+        ] {
+            assert!(
+                !AgyModeOption::is_safe_initial_mode_id_for(
+                    non_agy,
+                    AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+                ),
+                "{non_agy:?} must reject dangerously-skip-permissions as initial mode"
+            );
+            assert!(!AgyModeOption::is_safe_initial_mode_id_for(non_agy, "   "));
+        }
+
+        // 2. P2-1: Non-Agy `AgyClient::session_set_mode` explicitly rejects dangerously-skip-permissions.
+        {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+            let mut qwen_client =
+                AgyClient::from_io_for_harness(HarnessKind::QwenCode, s2c_read, c2s_write);
+            let skip_err = qwen_client
+                .session_set_mode("ses-qwen-1", AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+                .expect_err("non-Agy client must reject dangerously-skip-permissions");
+            assert!(skip_err.message.contains("Qwen Code"));
+            drop(s2c_write);
+            drop(c2s_read);
+            let _ = qwen_client.shutdown(Duration::from_secs(1));
+        }
+
+        // 3. P1 + P2-1 + P2-2: CoreWorker StageNewAgyThreadPermission + SubmitPrompt + SetAgySessionMode
+        //    and `WorkbenchStore` hydration defense against dirty persisted skip-permissions.
+        let mut cfg = CoreRuntimeConfig::default();
+        cfg.enable_control_pipe = false;
+        let runtime = CoreRuntime::spawn_in_memory(cfg);
+        let ws_dir =
+            std::env::temp_dir().join(format!("p4d-wo205-mode-gate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws_dir);
+        runtime
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_dir.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait WorkspaceOpened")
+                .event
+            {
+                CoreEvent::WorkspaceOpened { project, .. } => break project.id,
+                _ => continue,
+            }
+        };
+
+        // Qwen Code `auto` stages cleanly and persists onto the new QwenCode thread.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::QwenCode,
+                mode_id: Some("auto".into()),
+            })
+            .unwrap();
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "qwen auto initial mode".into(),
+                harness: HarnessKind::QwenCode,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let (qwen_thread, qwen_user_item) = loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait Qwen PromptSubmitted")
+                .event
+            {
+                CoreEvent::PromptSubmitted {
+                    thread, user_item, ..
+                } if thread.harness == HarnessKind::QwenCode => {
+                    assert_eq!(thread.permission_mode.as_deref(), Some("auto"));
+                    break (thread, user_item);
+                }
+                CoreEvent::Error { operation, message }
+                    if operation == "StageNewAgyThreadPermission" =>
+                {
+                    panic!("Qwen Code auto must not be rejected: {message}");
+                }
+                _ => continue,
+            }
+        };
+        let qwen_tid = qwen_thread.id.clone();
+
+        // P2-1: `hydrate_agy_mode_from_summary` rejects persisted dangerously-skip-permissions on non-Agy threads.
+        let mut store = WorkbenchStore::empty_state();
+        let mut dirty_qwen_thread = qwen_thread;
+        dirty_qwen_thread.id = "thr-qwen-dirty".to_string();
+        dirty_qwen_thread.permission_mode = Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string());
+        store.apply_prompt_submitted(
+            dirty_qwen_thread,
+            qwen_user_item,
+            true,
+            &SubmitOrigin::default(),
+        );
+        assert_eq!(store.agy_confirmed_mode_for("thr-qwen-dirty"), None);
+        let view = store
+            .active_acp_mode_view(HarnessKind::QwenCode)
+            .expect("qwen mode view");
+        assert_eq!(view.mode_id, "default");
+
+        // SetAgySessionMode on QwenCode MUST explicitly reject dangerously-skip-permissions.
+        runtime
+            .try_send(UiCommand::SetAgySessionMode {
+                thread_id: qwen_tid,
+                mode_id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+            })
+            .unwrap();
+        let mut saw_skip_rejected = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(seq) = runtime.receiver().recv_timeout(Duration::from_millis(200))
+                && let CoreEvent::Error { operation, message } = seq.event
+                && operation == "SetAgySessionMode"
+            {
+                assert!(message.contains("Qwen Code"));
+                saw_skip_rejected = true;
+                break;
+            }
+        }
+        assert!(
+            saw_skip_rejected,
+            "SetAgySessionMode must reject dangerously-skip-permissions for QwenCode"
+        );
+
+        // Kilo default mode (`code`) is treated as default and NOT persisted as an explicit override.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::Kilo,
+                mode_id: Some("code".into()),
+            })
+            .unwrap();
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "kilo default mode".into(),
+                harness: HarnessKind::Kilo,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait Kilo PromptSubmitted")
+                .event
+            {
+                CoreEvent::PromptSubmitted { thread, .. }
+                    if thread.harness == HarnessKind::Kilo =>
+                {
+                    assert_eq!(thread.permission_mode, None);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        // Native Agy `auto` is still rejected at StageNewAgyThreadPermission with harness label.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::Agy,
+                mode_id: Some("auto".into()),
+            })
+            .unwrap();
+        let mut saw_agy_auto_rejected = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(seq) = runtime.receiver().recv_timeout(Duration::from_millis(200))
+                && let CoreEvent::Error { operation, message } = seq.event
+                && operation == "StageNewAgyThreadPermission"
+            {
+                assert!(message.contains("agy"));
+                saw_agy_auto_rejected = true;
+                break;
+            }
+        }
+        assert!(saw_agy_auto_rejected, "Agy auto must still be rejected");
+
+        runtime.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
     #[test]

@@ -759,11 +759,15 @@ pub enum UiCommand {
     StageNewCodexThreadPermission {
         mode_id: Option<String>,
     },
-    /// Stages the preferred safe initial execution/permission mode for a brand-new `agy` thread
-    /// draft; consumed when the subsequent `SubmitPrompt*` creates the `agy` thread so the first
-    /// `agy acp --stdio` launch carries `--dangerously-skip-permissions` (or applies safe non-`auto`
-    /// ACP modes such as `plan` / `accept-edits`) before Turn 1 starts. Rejects `auto`.
+    /// Stages the preferred safe initial execution/permission mode for a brand-new ACP thread
+    /// draft (`agy` or non-`agy` ACP harness); consumed when the subsequent `SubmitPrompt*`
+    /// creates the matching harness thread so Turn 1 applies the chosen mode cleanly.
+    ///
+    /// - For native `agy`: rejects `auto` before ACP confirmation and allows `--dangerously-skip-permissions`.
+    /// - For non-`agy` ACP harnesses: allows valid harness modes (including Qwen Code `auto`) and
+    ///   rejects `agy`-exclusive `dangerously-skip-permissions`.
     StageNewAgyThreadPermission {
+        harness: HarnessKind,
         mode_id: Option<String>,
     },
     /// Edits a previous user message in a local idle `agy` thread by cloning & truncating its

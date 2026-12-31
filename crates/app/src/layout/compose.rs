@@ -4205,6 +4205,7 @@ impl WorkbenchShell {
                     | HarnessKind::Omp
                     | HarnessKind::Cline => self.try_dispatch_core_command(
                         UiCommand::StageNewAgyThreadPermission {
+                            harness,
                             mode_id: new_session_mode.clone(),
                         },
                     ),
@@ -4272,7 +4273,10 @@ impl WorkbenchShell {
                             | HarnessKind::Omp
                             | HarnessKind::Cline => {
                                 let _ = self.try_dispatch_core_command(
-                                    UiCommand::StageNewAgyThreadPermission { mode_id: None },
+                                    UiCommand::StageNewAgyThreadPermission {
+                                        harness,
+                                        mode_id: None,
+                                    },
                                 );
                             }
                             HarnessKind::Pi => {}

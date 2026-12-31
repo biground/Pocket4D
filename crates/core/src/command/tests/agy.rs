@@ -5006,6 +5006,7 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
     // launches `agy acp --stdio --dangerously-skip-permissions` immediately without post-start restart.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
         })
         .unwrap();
@@ -12887,6 +12888,7 @@ rl.on('line', async (line) => {
     //    with `--dangerously-skip-permissions` immediately and auto-approve with NO approval card.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some("--dangerously-skip-permissions".into()),
         })
         .unwrap();
@@ -12971,6 +12973,7 @@ rl.on('line', async (line) => {
     //    the running process (existing safety mechanism), taking effect on Turn 2 instead.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_DEFAULT.into()),
         })
         .unwrap();
@@ -13191,11 +13194,13 @@ fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_pl
     // 1. Staging `auto` MUST be rejected and MUST clear any previously staged skip-permissions.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
         })
         .unwrap();
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some("auto".into()),
         })
         .unwrap();
@@ -13214,6 +13219,7 @@ fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_pl
     // 2. Staging skip-permissions followed by a failed SubmitPrompt MUST drain the staged slot.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
         })
         .unwrap();
@@ -13292,6 +13298,7 @@ fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_pl
     //    to the delegation thread nor leak to a subsequent user thread.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
         })
         .unwrap();
@@ -13393,6 +13400,7 @@ fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_pl
     //    and sends `session/set_mode("plan")` BEFORE Turn 1's `session/prompt`.
     handle
         .try_send(UiCommand::StageNewAgyThreadPermission {
+            harness: HarnessKind::Agy,
             mode_id: Some(AGY_MODE_PLAN.into()),
         })
         .unwrap();

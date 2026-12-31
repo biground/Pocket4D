@@ -478,14 +478,15 @@ impl CoreWorker {
             None
         };
         let staged_agy_permission = if thread_id.is_none() && harness.is_acp() {
-            self.shared.take_staged_agy_thread_permission().filter(|mode| {
-                if harness.is_agy_native() {
-                    true
-                } else {
-                    !crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(mode)
-                        && !mode.eq_ignore_ascii_case("build")
-                }
-            })
+            let default_mode = crate::model::acp_default_mode_id(harness)
+                .unwrap_or(crate::model::AGY_MODE_DEFAULT);
+            self.shared
+                .take_staged_agy_thread_permission()
+                .and_then(|(staged_harness, mode)| (staged_harness == harness).then_some(mode))
+                .filter(|mode| {
+                    crate::model::AgyModeOption::is_safe_initial_mode_id_for(harness, mode)
+                        && !mode.eq_ignore_ascii_case(default_mode)
+                })
         } else {
             None
         };
@@ -671,8 +672,12 @@ impl CoreWorker {
                     && created_new_thread
                     && thread.harness.is_acp()
                     && let Some(staged_mode) = staged_agy_permission
-                    && crate::model::AgyModeOption::is_safe_initial_mode_id(&staged_mode)
-                    && !staged_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)
+                    && crate::model::AgyModeOption::is_safe_initial_mode_id_for(
+                        thread.harness,
+                        &staged_mode,
+                    )
+                    && !crate::model::acp_default_mode_id(thread.harness)
+                        .is_some_and(|def| staged_mode.eq_ignore_ascii_case(def))
                     && self
                         .db
                         .update_thread_permission_mode(&thread.id, Some(&staged_mode), now)
@@ -1432,6 +1437,20 @@ impl CoreWorker {
                     });
                     return;
                 }
+                if !thread.harness.is_agy_native()
+                    && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                        &normalized_mode,
+                    )
+                {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "{} 不支持 agy 专属跳过权限模式（dangerously-skip-permissions）",
+                            thread.harness.label()
+                        ),
+                    });
+                    return;
+                }
                 if self.acp_factory_for(thread.harness).is_none() {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
@@ -1591,22 +1610,46 @@ impl CoreWorker {
                 }
                 return;
             }
-            UiCommand::StageNewAgyThreadPermission { mode_id } => {
+            UiCommand::StageNewAgyThreadPermission { harness, mode_id } => {
+                if !harness.is_acp() {
+                    self.shared.stage_agy_thread_permission(None);
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "{} 不是 ACP 引擎，无法预设 ACP 新会话模式",
+                            harness.label()
+                        ),
+                    });
+                    return;
+                }
                 match mode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(raw) => {
-                        let normalized = crate::model::AgyModeOption::normalize_mode_id(raw);
-                        if !crate::model::AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                        let normalized = if harness.is_agy_native() {
+                            crate::model::AgyModeOption::normalize_mode_id(raw)
+                        } else {
+                            raw.to_string()
+                        };
+                        if !crate::model::AgyModeOption::is_safe_initial_mode_id_for(
+                            harness,
+                            &normalized,
+                        ) {
                             self.shared.stage_agy_thread_permission(None);
                             self.emit(CoreEvent::Error {
                                 operation: op.to_string(),
-                                message: format!("新会话未确认前不可预设该 agy 模式：{raw}"),
+                                message: format!(
+                                    "新会话未确认前不可预设该 {} 模式：{raw}",
+                                    harness.label()
+                                ),
                             });
                             return;
                         }
-                        if normalized.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT) {
+                        let default_mode = crate::model::acp_default_mode_id(harness)
+                            .unwrap_or(crate::model::AGY_MODE_DEFAULT);
+                        if normalized.eq_ignore_ascii_case(default_mode) {
                             self.shared.stage_agy_thread_permission(None);
                         } else {
-                            self.shared.stage_agy_thread_permission(Some(normalized));
+                            self.shared
+                                .stage_agy_thread_permission(Some((harness, normalized)));
                         }
                     }
                     None => {
