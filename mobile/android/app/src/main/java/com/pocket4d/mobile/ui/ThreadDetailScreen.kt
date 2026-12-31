@@ -228,6 +228,36 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             val wsId = state.sharedWorkspaceId ?: summary?.sharedWorkspaceId
             homeState.workspaces.firstOrNull { it.sharedWorkspaceId == wsId }?.name
         }
+        val workspaceRootPath = remember(state.items, workspaceName) {
+            inferWorkspaceRootPathFromTranscript(state.items, workspaceName)
+        }
+
+        fun openRemoteFileLink(
+            rawUrl: String,
+            siblings: List<String> = emptyList(),
+            baseFilePath: String? = null,
+        ) {
+            val resolved = resolveRemoteFileLink(
+                rawUrl = rawUrl,
+                workspaceRootPath = workspaceRootPath,
+                workspaceName = workspaceName,
+                baseFilePath = baseFilePath,
+            ) ?: if (!workspaceRootPath.isNullOrBlank() && !workspaceName.isNullOrBlank()) {
+                resolveRemoteFileLink(
+                    rawUrl = rawUrl,
+                    workspaceRootPath = null,
+                    workspaceName = workspaceName,
+                    baseFilePath = baseFilePath,
+                )
+            } else {
+                null
+            }
+            if (resolved != null) {
+                viewModel.openNativeFileViewer(resolved, siblingPaths = siblings)
+            } else {
+                viewModel.showToast("无法解析或访问当前工作区之外的文件链接", P4dToastKind.Warning)
+            }
+        }
 
         // Collect all live pending Approval & Question cards from transcript
         val pendingCards = remember(state.items) {
@@ -880,8 +910,13 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                         is DisplayTranscriptEntry.User -> UserMessageBubble(
                                             content = entry.content,
                                             searchHighlight = entryHighlight,
+                                            workspaceRootPath = workspaceRootPath,
+                                            workspaceName = workspaceName,
                                             onOpenFile = if (canReadFiles || canFetchOriginal) {
                                                 { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
+                                            } else null,
+                                            onOpenRemoteFile = if (canReadFiles || canFetchOriginal) {
+                                                { rawUrl, siblings -> openRemoteFileLink(rawUrl, siblings = siblings) }
                                             } else null,
                                         )
                                         is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
@@ -891,9 +926,14 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             modelLabel = summary?.modelId?.takeIf { it.isNotBlank() },
                                             timestamp = entry.timestamp,
                                             searchHighlight = entryHighlight,
+                                            workspaceRootPath = workspaceRootPath,
+                                            workspaceName = workspaceName,
                                             canOpenFiles = canReadFiles || canFetchOriginal,
                                             onOpenFile = { path, siblings ->
                                                 viewModel.openNativeFileViewer(path, siblingPaths = siblings)
+                                            },
+                                            onOpenRemoteFile = { rawUrl, siblings ->
+                                                openRemoteFileLink(rawUrl, siblings = siblings)
                                             },
                                         )
                                         is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
@@ -1189,6 +1229,13 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 canFetchOriginal = canFetchOriginal,
                 onSwitchFile = { path ->
                     viewModel.openNativeFileViewer(path, siblingPaths = fileViewerState.siblingPaths)
+                },
+                onOpenRemoteFile = { rawUrl, baseFilePath ->
+                    openRemoteFileLink(
+                        rawUrl = rawUrl,
+                        siblings = fileViewerState.siblingPaths,
+                        baseFilePath = baseFilePath,
+                    )
                 },
                 onRetryOriginal = {
                     viewModel.openNativeFileViewer(

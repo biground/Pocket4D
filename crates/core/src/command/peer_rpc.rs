@@ -703,9 +703,7 @@ impl CoreWorker {
                 {
                     features.push(FEATURE_CREATION_INTENT_V1.to_string());
                 }
-                if grant.has_capability(PeerCapabilityKind::ReadFiles)
-                    && grant.has_capability(PeerCapabilityKind::ReadFileBytes)
-                {
+                if grant.has_capability(PeerCapabilityKind::ReadFiles) {
                     features.push(FEATURE_FILE_BYTES_V1.to_string());
                 }
                 PeerRpcControlReply::ok(
@@ -2891,10 +2889,7 @@ impl CoreWorker {
             METHOD_AUTHORIZE_FILE_BYTES => {
                 let grant = match self.authorize_peer_request(
                     ctx,
-                    &[
-                        PeerCapabilityKind::ReadFiles,
-                        PeerCapabilityKind::ReadFileBytes,
-                    ],
+                    &[PeerCapabilityKind::ReadFiles],
                     now,
                 ) {
                     Ok(g) => g,
@@ -2917,14 +2912,7 @@ impl CoreWorker {
                     Err(reply) => return *reply,
                 };
                 let authorized = self
-                    .authorize_peer_request(
-                        ctx,
-                        &[
-                            PeerCapabilityKind::ReadFiles,
-                            PeerCapabilityKind::ReadFileBytes,
-                        ],
-                        now,
-                    )
+                    .authorize_peer_request(ctx, &[PeerCapabilityKind::ReadFiles], now)
                     .ok()
                     .filter(|g| g.grant_id == req.grant_id && g.version == req.grant_version)
                     .and_then(|g| {
@@ -2940,10 +2928,7 @@ impl CoreWorker {
             METHOD_READ_FILE_BYTES => {
                 let grant = match self.authorize_peer_request(
                     ctx,
-                    &[
-                        PeerCapabilityKind::ReadFiles,
-                        PeerCapabilityKind::ReadFileBytes,
-                    ],
+                    &[PeerCapabilityKind::ReadFiles],
                     now,
                 ) {
                     Ok(g) => g,

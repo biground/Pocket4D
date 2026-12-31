@@ -140,6 +140,7 @@ internal sealed interface InlineMdSpan {
     data class Strike(val text: String) : InlineMdSpan
     data class Code(val text: String) : InlineMdSpan
     data class Link(val label: String, val url: String) : InlineMdSpan
+    data class Image(val alt: String, val url: String) : InlineMdSpan
     data class InlineMath(val latex: String) : InlineMdSpan
     data class SkillChip(val name: String) : InlineMdSpan
 }
@@ -159,11 +160,11 @@ internal fun parseInlineMarkdownSpans(
     val spans = mutableListOf<InlineMdSpan>()
     val pattern = if (highlightSkills) {
         Regex(
-            """!?\[([^\]]+)]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|(?<!~)~~(?!~)(?=\S)(.+?)(?<=\S)(?<!~)~~(?!~)|\*([^*\s](?:[^*]*[^*\s])?)\*|\$([^$\n]+)\$|(?<=^|\s)(/[a-z][a-z0-9-]{2,})"""
+            """!?\[([^\]]*)]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|(?<!~)~~(?!~)(?=\S)(.+?)(?<=\S)(?<!~)~~(?!~)|\*([^*\s](?:[^*]*[^*\s])?)\*|\$([^$\n]+)\$|(?<=^|\s)(/[a-z][a-z0-9-]{2,})"""
         )
     } else {
         Regex(
-            """!?\[([^\]]+)]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|(?<!~)~~(?!~)(?=\S)(.+?)(?<=\S)(?<!~)~~(?!~)|\*([^*\s](?:[^*]*[^*\s])?)\*|\$([^$\n]+)\$"""
+            """!?\[([^\]]*)]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|(?<!~)~~(?!~)(?=\S)(.+?)(?<=\S)(?<!~)~~(?!~)|\*([^*\s](?:[^*]*[^*\s])?)\*|\$([^$\n]+)\$"""
         )
     }
     var from = 0
@@ -176,7 +177,9 @@ internal fun parseInlineMarkdownSpans(
                 val label = match.groupValues[1]
                 val url = match.groupValues[2]
                 if (match.value.startsWith('!')) {
-                    spans.add(InlineMdSpan.Plain(label))
+                    spans.add(InlineMdSpan.Image(label, url))
+                } else if (label.isEmpty()) {
+                    spans.add(InlineMdSpan.Plain(match.value))
                 } else {
                     spans.add(InlineMdSpan.Link(label, url))
                 }
@@ -506,6 +509,7 @@ internal fun MarkdownContent(
     selectable: Boolean = true,
     searchHighlight: EntrySearchHighlight? = null,
     onOpenImagePath: ((String) -> Unit)? = null,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     val blockHighlights = remember(blocks, searchHighlight) {
@@ -540,12 +544,13 @@ internal fun MarkdownContent(
                 searchHighlight = blockHighlights.getOrNull(index),
                 onExpandTable = { rows -> lightboxTable = rows },
                 onExpandFigure = { caption, src ->
-                    if (onOpenImagePath != null && RemoteFileTransfer.validateRelativePath(src) != null) {
-                        onOpenImagePath(src)
-                    } else {
-                        lightboxFigure = caption to src
+                    when {
+                        onOpenRemoteFile != null && isRemoteFileLinkCandidate(src) -> onOpenRemoteFile(src)
+                        onOpenImagePath != null && RemoteFileTransfer.validateRelativePath(src) != null -> onOpenImagePath(src)
+                        else -> lightboxFigure = caption to src
                     }
                 },
+                onOpenRemoteFile = onOpenRemoteFile,
             )
         }
     }
@@ -553,13 +558,14 @@ internal fun MarkdownContent(
     lightboxTable?.let { rows ->
         TableLightboxDialog(
             rows = rows,
+            onOpenRemoteFile = onOpenRemoteFile,
             onDismiss = { lightboxTable = null },
         )
     }
 
     lightboxFigure?.let { (caption, src) ->
         FigureLightboxDialog(
-            title = caption.ifBlank { src.substringAfterLast('/') },
+            title = caption.ifBlank { extractFileNameFromLink(src).ifBlank { src.substringAfterLast('/') } },
             sourcePath = src,
             onDismiss = { lightboxFigure = null },
         )
@@ -574,6 +580,7 @@ internal fun MarkdownBlockItem(
     searchHighlight: EntrySearchHighlight? = null,
     onExpandTable: ((List<List<String>>) -> Unit)? = null,
     onExpandFigure: ((caption: String, src: String) -> Unit)? = null,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     when (block.kind) {
@@ -593,6 +600,7 @@ internal fun MarkdownBlockItem(
                 rows = rows,
                 searchHighlight = searchHighlight,
                 onExpand = { onExpandTable?.invoke(rows) },
+                onOpenRemoteFile = onOpenRemoteFile,
             )
         }
         "quote" -> {
@@ -611,15 +619,20 @@ internal fun MarkdownBlockItem(
                     .padding(start = 14.dp, top = 2.dp, bottom = 2.dp),
             ) {
                 Text(
-                    text = buildInlineMarkdownString(block.text, p4d, searchHighlight = searchHighlight),
+                    text = buildInlineMarkdownString(
+                        block.text,
+                        p4d,
+                        searchHighlight = searchHighlight,
+                        onOpenRemoteFile = onOpenRemoteFile,
+                    ),
                     fontSize = if (compact) 14.sp else OpusReaderType.bodySize,
                     lineHeight = if (compact) 22.sp else OpusReaderType.bodyLineHeight,
                     color = p4d.t2,
                 )
             }
         }
-        "tasks" -> MarkdownTaskList(block.text, searchHighlight)
-        "list" -> MarkdownMultiLevelList(block.text, compact, searchHighlight)
+        "tasks" -> MarkdownTaskList(block.text, searchHighlight, onOpenRemoteFile = onOpenRemoteFile)
+        "list" -> MarkdownMultiLevelList(block.text, compact, searchHighlight, onOpenRemoteFile = onOpenRemoteFile)
         "math" -> MarkdownMathBlock(block.text)
         "figure" -> MarkdownFigureCard(
             caption = block.text,
@@ -631,7 +644,12 @@ internal fun MarkdownBlockItem(
             val heading = block.kind.toIntOrNull()
             val paragraph: @Composable () -> Unit = {
                 Text(
-                    text = buildInlineMarkdownString(block.text, p4d, searchHighlight = searchHighlight),
+                    text = buildInlineMarkdownString(
+                        block.text,
+                        p4d,
+                        searchHighlight = searchHighlight,
+                        onOpenRemoteFile = onOpenRemoteFile,
+                    ),
                     fontSize = when (heading) {
                         1 -> 22.sp
                         2 -> 18.sp
@@ -684,6 +702,7 @@ private fun MarkdownTableCard(
     rows: List<List<String>>,
     searchHighlight: EntrySearchHighlight?,
     onExpand: () -> Unit,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     if (rows.isEmpty()) return
     val p4d = p4dColors()
@@ -713,6 +732,7 @@ private fun MarkdownTableCard(
                     colWidthsDp = colWidths,
                     extraEndHeaderPadding = true,
                     searchHighlight = searchHighlight,
+                    onOpenRemoteFile = onOpenRemoteFile,
                 )
             }
 
@@ -776,6 +796,7 @@ private fun GfmTableGrid(
     colWidthsDp: List<Int>,
     extraEndHeaderPadding: Boolean,
     searchHighlight: EntrySearchHighlight?,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     rows.forEachIndexed { rowIdx, row ->
@@ -804,7 +825,12 @@ private fun GfmTableGrid(
                         ),
                 ) {
                     Text(
-                        text = buildInlineMarkdownString(cell, p4d, searchHighlight = searchHighlight),
+                        text = buildInlineMarkdownString(
+                            cell,
+                            p4d,
+                            searchHighlight = searchHighlight,
+                            onOpenRemoteFile = onOpenRemoteFile,
+                        ),
                         fontSize = if (isHeader) 13.sp else P4dTypeScale.secondary,
                         lineHeight = 20.sp,
                         fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal,
@@ -827,8 +853,9 @@ private fun GfmTableGrid(
  * Pure black chrome, close button, and 90° rotate button for landscape wide-table reading.
  */
 @Composable
-private fun TableLightboxDialog(
+internal fun TableLightboxDialog(
     rows: List<List<String>>,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val p4d = p4dColors()
@@ -905,6 +932,7 @@ private fun TableLightboxDialog(
                             colWidthsDp = colWidths,
                             extraEndHeaderPadding = false,
                             searchHighlight = null,
+                            onOpenRemoteFile = onOpenRemoteFile,
                         )
                     }
                 }
@@ -917,6 +945,7 @@ private fun TableLightboxDialog(
 private fun MarkdownTaskList(
     raw: String,
     searchHighlight: EntrySearchHighlight?,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     val parsed = remember(raw) {
@@ -960,7 +989,12 @@ private fun MarkdownTaskList(
                     }
                 }
                 Text(
-                    text = buildInlineMarkdownString(label, p4d, searchHighlight = searchHighlight),
+                    text = buildInlineMarkdownString(
+                        label,
+                        p4d,
+                        searchHighlight = searchHighlight,
+                        onOpenRemoteFile = onOpenRemoteFile,
+                    ),
                     modifier = Modifier.weight(1f),
                     fontSize = OpusReaderType.bodySize,
                     lineHeight = OpusReaderType.bodyLineHeight,
@@ -977,6 +1011,7 @@ private fun MarkdownMultiLevelList(
     raw: String,
     compact: Boolean,
     searchHighlight: EntrySearchHighlight?,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     Column(
@@ -1011,7 +1046,12 @@ private fun MarkdownMultiLevelList(
                     style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                 )
                 Text(
-                    text = buildInlineMarkdownString(body, p4d, searchHighlight = searchHighlight),
+                    text = buildInlineMarkdownString(
+                        body,
+                        p4d,
+                        searchHighlight = searchHighlight,
+                        onOpenRemoteFile = onOpenRemoteFile,
+                    ),
                     modifier = Modifier.weight(1f),
                     fontSize = if (compact) 14.sp else OpusReaderType.bodySize,
                     lineHeight = if (compact) 22.sp else OpusReaderType.bodyLineHeight,
@@ -1082,7 +1122,7 @@ private fun MarkdownFigureCard(
                     tint = p4d.accent,
                 )
                 Text(
-                    text = src.substringAfterLast('/'),
+                    text = extractFileNameFromLink(src).ifBlank { src.substringAfterLast('/') },
                     fontSize = P4dTypeScale.secondary,
                     fontFamily = FontFamily.Monospace,
                     color = p4d.codeT,
@@ -1120,7 +1160,7 @@ private fun MarkdownFigureCard(
 }
 
 @Composable
-private fun FigureLightboxDialog(
+internal fun FigureLightboxDialog(
     title: String,
     sourcePath: String,
     onDismiss: () -> Unit,
@@ -1210,6 +1250,7 @@ internal fun buildInlineMarkdownString(
     p4d: P4dColors,
     highlightSkills: Boolean = false,
     searchHighlight: EntrySearchHighlight? = null,
+    onOpenRemoteFile: ((String) -> Unit)? = null,
 ): AnnotatedString {
     val spans = parseInlineMarkdownSpans(text, highlightSkills = highlightSkills)
     val base = buildAnnotatedString {
@@ -1238,19 +1279,59 @@ internal fun buildInlineMarkdownString(
                     append(" ${span.text} ")
                 }
                 is InlineMdSpan.Link -> {
-                    val isWebLink = runCatching {
-                        java.net.URI(span.url).scheme in listOf("https", "http", "mailto")
-                    }.getOrDefault(false)
                     val style = SpanStyle(
                         color = p4d.accent,
                         textDecoration = TextDecoration.Underline,
                     )
-                    if (isWebLink) {
-                        withLink(LinkAnnotation.Url(span.url, TextLinkStyles(style))) {
-                            append(span.label)
+                    when {
+                        isWebOrExternalLink(span.url) -> {
+                            withLink(LinkAnnotation.Url(span.url, TextLinkStyles(style))) {
+                                append(span.label)
+                            }
                         }
-                    } else {
-                        withStyle(style) { append(span.label) }
+                        onOpenRemoteFile != null && isRemoteFileLinkCandidate(span.url) -> {
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "remote_file",
+                                    styles = TextLinkStyles(style),
+                                    linkInteractionListener = { onOpenRemoteFile(span.url) },
+                                )
+                            ) {
+                                append(span.label)
+                            }
+                        }
+                        else -> withStyle(style) { append(span.label) }
+                    }
+                }
+                is InlineMdSpan.Image -> {
+                    val displayLabel = span.alt.trim()
+                        .ifEmpty { extractFileNameFromLink(span.url) }
+                        .ifEmpty { "图片" }
+                    val chipText = " [图片: $displayLabel] "
+                    val chipStyle = SpanStyle(
+                        color = p4d.accent,
+                        background = p4d.accentTint,
+                        fontWeight = FontWeight.Medium,
+                        textDecoration = TextDecoration.Underline,
+                    )
+                    when {
+                        onOpenRemoteFile != null && isRemoteFileLinkCandidate(span.url) -> {
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "remote_image",
+                                    styles = TextLinkStyles(chipStyle),
+                                    linkInteractionListener = { onOpenRemoteFile(span.url) },
+                                )
+                            ) {
+                                append(chipText)
+                            }
+                        }
+                        isWebOrExternalLink(span.url) -> {
+                            withLink(LinkAnnotation.Url(span.url, TextLinkStyles(chipStyle))) {
+                                append(chipText)
+                            }
+                        }
+                        else -> withStyle(chipStyle) { append(chipText) }
                     }
                 }
                 is InlineMdSpan.InlineMath -> withStyle(

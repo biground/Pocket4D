@@ -7791,6 +7791,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
             val isTextPath = RemoteFileTransfer.looksLikeTextPath(validPath)
             val isImagePdfHtml = RemoteFileTransfer.looksLikeImageOrPdfOrHtmlPath(validPath)
+            val isHtmlOrSvg = RemoteFileTransfer.looksLikeHtmlOrSvgPath(validPath)
 
             // Ordinary text/code/MD/JSON defaults to fast bounded 128 KiB preview
             if (!preferFullOriginal && isTextPath && !isImagePdfHtml && effectiveCaps.canReadFiles) {
@@ -7804,8 +7805,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            // P1-R2-11 / P1-R3-02: Independent `file_bytes_v1` negotiation — NEVER infer permission denial
-            // merely because other features are non-empty; keep both version & grant possibilities honest!
+            // P1-R2-11 / P1-R3-02 / WO-196: When host lacks `file_bytes_v1` (e.g. older desktop host),
+            // HTML, SVG, and text/Markdown files gracefully fall back to UTF-8 `read_file` up to 512 KiB
+            // so HTML/SVG/MD ALWAYS render without extra permission friction!
             if (!effectiveCaps.supportsFileBytes) {
                 if (!preferFullOriginal && isTextPath && effectiveCaps.canReadFiles) {
                     loadBoundedTextPreviewInternal(
@@ -7813,7 +7815,11 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         hostId = hostId,
                         sharedWorkspaceId = wsId,
                         validPath = validPath,
-                        maxBytes = RemoteFileTransfer.DEFAULT_TEXT_PREVIEW_BYTES,
+                        maxBytes = if (isHtmlOrSvg) {
+                            RemoteFileTransfer.EXPANDED_TEXT_PREVIEW_BYTES
+                        } else {
+                            RemoteFileTransfer.DEFAULT_TEXT_PREVIEW_BYTES
+                        },
                     )
                     return@launch
                 }
@@ -7832,13 +7838,32 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            fetchOriginalForCurrentGen(
+            val fetched = fetchOriginalForCurrentGen(
                 gen = gen,
                 hostId = hostId,
                 sharedWorkspaceId = wsId,
                 validPath = validPath,
                 forceRefresh = forceRefresh,
             )
+            // WO-196: If `read_file_bytes` was denied by an older host with `allow_read_file_bytes == false`,
+            // automatically fall back to `read_file` UTF-8 text for HTML / SVG so preview still renders!
+            if (fetched == null && !preferFullOriginal && isHtmlOrSvg && effectiveCaps.canReadFiles && fileViewerGen.get() == gen) {
+                val errKind = _fileViewerState.value.error?.kind
+                if (errKind == RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES ||
+                    errKind == RemoteFileErrorKind.UNSUPPORTED_LEGACY_HOST
+                ) {
+                    _fileViewerState.update { st ->
+                        if (st.viewerGen == gen) st.copy(isLoading = true, error = null) else st
+                    }
+                    loadBoundedTextPreviewInternal(
+                        gen = gen,
+                        hostId = hostId,
+                        sharedWorkspaceId = wsId,
+                        validPath = validPath,
+                        maxBytes = RemoteFileTransfer.EXPANDED_TEXT_PREVIEW_BYTES,
+                    )
+                }
+            }
         }
     }
 

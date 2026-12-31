@@ -417,7 +417,7 @@ internal fun FileExtBadge(path: String) {
     val tint = when (ext) {
         "PDF" -> p4d.bad
         "HTML", "HTM" -> p4d.good
-        "PNG", "JPG", "JPEG", "WEBP", "GIF" -> p4d.accentInk
+        "PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "SVG" -> p4d.accentInk
         "MD", "KT", "RS", "TS", "JS", "PY", "JSON" -> p4d.sigRun
         else -> p4d.textMuted
     }
