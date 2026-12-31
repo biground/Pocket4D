@@ -146,7 +146,7 @@ object P4dNotificationHelper {
         }
         return NotificationCompat.Builder(context, CHANNEL_KEEPALIVE)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("哆啦A梦的四次元口袋 · 后台运行中")
+            .setContentTitle("四次元口袋 · 后台运行中")
             .setContentText(contentText)
             .setOngoing(true)
             .setSilent(true)
@@ -254,7 +254,7 @@ object P4dNotificationHelper {
 
         val publicVersion = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("哆啦A梦的四次元口袋")
+            .setContentTitle("四次元口袋")
             .setContentText(publicText)
             .setAutoCancel(true)
             .build()

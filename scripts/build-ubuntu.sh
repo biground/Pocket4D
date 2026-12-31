@@ -70,9 +70,9 @@ cat > "$out/p4d.desktop" <<'EOF'
 Version=1.0
 Type=Application
 Name=Pocket4D
-Name[zh_CN]=哆啦A梦的四次元口袋
+Name[zh_CN]=四次元口袋
 GenericName=AI Harness Workbench
-Comment=四次元口袋里，总有刚好趁手的工具
+Comment=给我一点 Token，我给你看个宝贝。
 Exec=p4d %U
 Icon=p4d
 Terminal=false

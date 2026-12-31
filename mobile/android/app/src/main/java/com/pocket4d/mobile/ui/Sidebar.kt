@@ -101,7 +101,7 @@ internal fun P4dSidebar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "哆啦A梦的四次元口袋",
+                text = "四次元口袋",
                 modifier = Modifier.weight(1f),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,

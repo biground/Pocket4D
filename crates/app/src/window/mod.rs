@@ -122,7 +122,7 @@ fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch
 }
 
 /// Product display brand name.
-pub const APP_DISPLAY_NAME: &str = "哆啦A梦的四次元口袋";
+pub const APP_DISPLAY_NAME: &str = "四次元口袋";
 /// ASCII product name for packaging and system metadata.
 #[allow(dead_code)]
 pub const APP_ENGLISH_NAME: &str = "Pocket4D";
@@ -130,14 +130,14 @@ pub const APP_ENGLISH_NAME: &str = "Pocket4D";
 #[allow(dead_code)]
 pub const APP_SHORT_NAME: &str = "p4d";
 /// Product brand slogan displayed on the empty-state welcome hero.
-pub const APP_SLOGAN: &str = "四次元口袋里，总有刚好趁手的工具";
+pub const APP_SLOGAN: &str = "给我一点 Token，我给你看个宝贝。";
 pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1200.0;
 pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
 pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
 pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
 const SETTINGS_WINDOW_WORK_AREA_MARGIN: f32 = 48.0;
 
-/// Formats the main or secondary window title (e.g. `外观与动效 — 哆啦A梦的四次元口袋`).
+/// Formats the main or secondary window title (e.g. `外观与动效 — 四次元口袋`).
 pub fn format_window_title(section: &str) -> String {
     let trimmed = section.trim();
     if trimmed.is_empty() {
@@ -765,15 +765,15 @@ mod tests {
 
     #[test]
     fn window_title_formatter_uses_p4d_brand() {
-        assert_eq!(APP_DISPLAY_NAME, "哆啦A梦的四次元口袋");
+        assert_eq!(APP_DISPLAY_NAME, "四次元口袋");
         assert_eq!(APP_ENGLISH_NAME, "Pocket4D");
         assert_eq!(APP_SHORT_NAME, "p4d");
-        assert_eq!(APP_SLOGAN, "四次元口袋里，总有刚好趁手的工具");
-        assert_eq!(format_window_title(""), "哆啦A梦的四次元口袋");
-        assert_eq!(format_window_title("   "), "哆啦A梦的四次元口袋");
+        assert_eq!(APP_SLOGAN, "给我一点 Token，我给你看个宝贝。");
+        assert_eq!(format_window_title(""), "四次元口袋");
+        assert_eq!(format_window_title("   "), "四次元口袋");
         assert_eq!(
             format_window_title("外观与动效"),
-            "外观与动效 — 哆啦A梦的四次元口袋"
+            "外观与动效 — 四次元口袋"
         );
     }
 
@@ -792,7 +792,7 @@ mod tests {
         assert!(!titlebar.appears_transparent);
         assert_eq!(
             titlebar.title.as_ref().map(|s| s.as_ref()),
-            Some("外观与动效 — 哆啦A梦的四次元口袋")
+            Some("外观与动效 — 四次元口袋")
         );
     }
 

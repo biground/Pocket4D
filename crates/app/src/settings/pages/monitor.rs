@@ -178,7 +178,7 @@ pub fn render_page(
                         .child(render_tnum_metric_tile(
                             theme,
                             IconName::MemoryStick,
-                            "哆啦A梦的四次元口袋私有工作集",
+                            "四次元口袋私有工作集",
                             MemoryReadings::format_mib(readings.app_private_ws_kib),
                             if cfg!(target_os = "linux") {
                                 "p4d · RssAnon"

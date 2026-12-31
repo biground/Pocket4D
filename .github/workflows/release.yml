@@ -225,9 +225,9 @@ jobs:
           Version=1.0
           Type=Application
           Name=Pocket4D
-          Name[zh_CN]=哆啦A梦的四次元口袋
+          Name[zh_CN]=四次元口袋
           GenericName=AI Harness Workbench
-          Comment=四次元口袋里，总有刚好趁手的工具
+          Comment=给我一点 Token，我给你看个宝贝。
           Exec=p4d %U
           Icon=p4d
           Terminal=false
@@ -308,9 +308,9 @@ jobs:
           Version=1.0
           Type=Application
           Name=Pocket4D
-          Name[zh_CN]=哆啦A梦的四次元口袋
+          Name[zh_CN]=四次元口袋
           GenericName=AI Harness Workbench
-          Comment=四次元口袋里，总有刚好趁手的工具
+          Comment=给我一点 Token，我给你看个宝贝。
           Exec=/usr/bin/p4d %U
           Icon=p4d
           Terminal=false
@@ -328,11 +328,11 @@ jobs:
           Architecture: amd64
           Installed-Size: ${installed_size}
           Maintainer: biground <noreply@users.noreply.github.com>
-          Homepage: https://github.com/biground/SchrodingerBox
+          Homepage: https://github.com/biground/Pocket4D
           Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
           Recommends: mesa-vulkan-drivers, fonts-noto-cjk
           Description: Pocket4D (p4d)
-           四次元口袋里，总有刚好趁手的工具。
+           给我一点 Token，我给你看个宝贝。
            跨平台多智能体并行工作台（包含 p4d、p4d-cli 与 p4d-relay）。
           EOF
           chmod 0755 "${deb_root}/DEBIAN"
@@ -418,9 +418,9 @@ jobs:
           fi
 
           cat > ../release-notes.md <<EOF
-          ## 🎁 哆啦A梦的四次元口袋 · Pocket4D (p4d) ${RELEASE_TAG}
+          ## 🎁 四次元口袋 · Pocket4D (p4d) ${RELEASE_TAG}
 
-          > **「四次元口袋里，总有刚好趁手的工具」**
+          > **「给我一点 Token，我给你看个宝贝。」**
           ${partial_notice}
           ### 📦 本次发布产物
 

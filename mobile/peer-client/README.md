@@ -1,6 +1,6 @@
 # `mobile/peer-client` (`p4d-mobile-peer-client`)
 
-Pocket4D（哆啦A梦的四次元口袋）共享 Rust 移动端通信客户端（独立 Cargo workspace，不纳入根仓库桌面端 `members`），直接复用 `workbench-core` 的真实密码学、配对与 Peer RPC 实现：
+Pocket4D（四次元口袋）共享 Rust 移动端通信客户端（独立 Cargo workspace，不纳入根仓库桌面端 `members`），直接复用 `workbench-core` 的真实密码学、配对与 Peer RPC 实现：
 
 - `HostIdentity::load_or_generate`：Ed25519 密钥与自签 X.509 证书持久化到 Android `filesDir`（或 iOS App Sandbox）。
 - `decode_pairing_v2_code`：离线解析 `p4dpair2:`（兼容 `sbpair2:` / `wbpair2:`），返回权限摘要供扫码/粘贴后核对（绝不暴露 `secret`）。

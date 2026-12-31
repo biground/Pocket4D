@@ -2,17 +2,17 @@
 
 <img src="./crates/app/assets/p4d-icon-512.png" width="88" height="88" alt="Pocket4D">
 
-<h1>哆啦A梦的四次元口袋 · Pocket4D</h1>
+<h1>四次元口袋 · Pocket4D</h1>
 
-<p><strong>四次元口袋里，总有刚好趁手的工具。</strong></p>
+<p><strong>给我一点 Token，我给你看个宝贝。</strong></p>
 
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.2.1"><img alt="Latest Release · v0.2.1" src="https://img.shields.io/badge/Release-v0.2.1-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.1/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.2.1/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.1/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.1"><img alt="Latest Release · v0.2.1" src="https://img.shields.io/badge/Release-v0.2.1-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.1/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/tree/v0.2.1/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.1/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -36,7 +36,7 @@
 
 ---
 
-Pocket4D（哆啦A梦的四次元口袋，`p4d`）是多引擎桌面工作台，通过各引擎的官方 CLI 协议调度 Coding Agent，不拦截或改写 Harness 发往模型服务的请求。每条会话可独立选择引擎，共用会话树、子会话委派、人工审批与本地索引。
+Pocket4D（四次元口袋，`p4d`）是多引擎桌面工作台，通过各引擎的官方 CLI 协议调度 Coding Agent，不拦截或改写 Harness 发往模型服务的请求。每条会话可独立选择引擎，共用会话树、子会话委派、人工审批与本地索引。
 
 | Harness | 接入协议 | 适配器 | 状态 |
 | --- | --- | --- | --- |
@@ -119,15 +119,15 @@ flowchart LR
 
 > **v0.2.1 亮点**：**修复桌面端最终输出被折入「过程说明」与 `agy` 重复唤醒回复**（尾部连续回复及纯进度打勾工具前的主报告保持外露，WO-193）；**修复微信/手机长截图（最高 `16384px`）无法拖入与静默报错**（拖拽/粘贴失败统一弹 Error Toast，WO-194）；**手机端本地图片与文件 192 KiB 分块上传全链路**（SHA-256 校验、远端沙箱落盘、`+` 菜单上传图片/文件与纯附件发送，WO-195）；**手机端聊天直开远端 HTML / 图片（含 BMP/SVG）/ Markdown 文件**（`file:///` 链接与行内图片一键点击直达、Markdown 与离线交互 HTML 预览/源码切换，WO-196）；**监听子会话期间屏蔽手机端「任务已执行完成」推送通知**（WO-197）；**手机端会话 FIFO 排队托盘、一键「插队 / Steer」纠偏与 `[workbench thread watch]` 子会话完成卡片美化直达**（WO-198）。
 
-| 平台 | [v0.2.1 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.2.1) | 安装方式 |
+| 平台 | [v0.2.1 预构建包](https://github.com/biground/Pocket4D/releases/tag/v0.2.1) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-windows-x64-v0.2.1-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-windows-x64-v0.2.1.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d_0.2.1_amd64.deb) | `sudo apt install ./p4d_0.2.1_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-linux-x64-v0.2.1.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-android-arm64-v0.2.1.apk) | 下载 APK 直接安装（含文件上传、直开远端 HTML/图片/MD、排队/Steer 与子会话完成卡片，兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
+| Windows x64 | [安装程序](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-windows-x64-v0.2.1-setup.exe) · [便携包](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-windows-x64-v0.2.1.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d_0.2.1_amd64.deb) | `sudo apt install ./p4d_0.2.1_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-linux-x64-v0.2.1.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.zip) · [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/Pocket4D/releases/download/v0.2.1/p4d-android-arm64-v0.2.1.apk) | 下载 APK 直接安装（含文件上传、直开远端 HTML/图片/MD、排队/Steer 与子会话完成卡片，兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/Pocket4D/releases/download/v0.2.1/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
@@ -165,8 +165,8 @@ xattr -dr com.apple.quarantine /Applications/Pocket4D.app
 构建环境需提前安装 Git 与 rustup，[工具链配置](./rust-toolchain.toml)固定为 Rust `1.100.0`。Windows 需安装 MSVC C++ 生成工具与 Windows SDK；Ubuntu 可在仓库根目录执行 [`bash scripts/build-ubuntu.sh --deps-only`](./scripts/build-ubuntu.sh) 检查系统依赖。
 
 ```sh
-git clone https://github.com/biground/SchrodingerBox.git
-cd SchrodingerBox
+git clone https://github.com/biground/Pocket4D.git
+cd Pocket4D
 
 # 仅构建桌面端
 cargo build --release --bin p4d

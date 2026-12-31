@@ -3775,7 +3775,7 @@ const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
 
 fn usage_text() -> String {
     let mut out = String::from(concat!(
-        "p4d-cli — local control CLI for 哆啦A梦的四次元口袋 (Pocket4D / p4d)\n\n",
+        "p4d-cli — local control CLI for 四次元口袋 (Pocket4D / p4d)\n\n",
         "USAGE:\n",
         "  p4d-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n",
         "  p4d-cli <SUBCOMMAND> --help\n\n",

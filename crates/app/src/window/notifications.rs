@@ -375,7 +375,7 @@ pub fn format_window_title_with_badge(base_title: &str, todo_count: usize) -> St
     }
 }
 
-/// Formats the default main window title (`哆啦A梦的四次元口袋`) with pending count prefix.
+/// Formats the default main window title (`四次元口袋`) with pending count prefix.
 pub fn format_main_window_title_with_badge(todo_count: usize) -> String {
     format_window_title_with_badge(APP_DISPLAY_NAME, todo_count)
 }
@@ -1155,7 +1155,7 @@ impl NativeNotificationController {
         }
     }
 
-    /// Synchronizes the main window's title prefix `(N) 哆啦A梦的四次元口袋` (all platforms) and
+    /// Synchronizes the main window's title prefix `(N) 四次元口袋` (all platforms) and
     /// native taskbar badge (`ITaskbarList3::SetOverlayIcon` on Windows), clearing cleanly at 0.
     pub fn sync_taskbar_badge(&mut self, todo_count: usize, window: &mut gpui::Window) {
         let next_title = format_main_window_title_with_badge(todo_count);
@@ -1303,7 +1303,7 @@ mod windows_notify {
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO,
                 uCallbackMessage: WM_NOTIFY_CALLBACK,
                 hIcon: self.icon,
-                szTip: encode_utf16_fixed::<128>("哆啦A梦的四次元口袋 · 待办通知"),
+                szTip: encode_utf16_fixed::<128>("四次元口袋 · 待办通知"),
                 szInfo: encode_utf16_fixed::<256>(&payload.body),
                 szInfoTitle: encode_utf16_fixed::<64>(&payload.title),
                 dwInfoFlags: info_flags_for(payload.category),
@@ -1677,8 +1677,8 @@ mod windows_taskbar {
             state.exact_match = Some(hwnd);
             return BOOL(0);
         }
-        // Main window title is `哆啦A梦的四次元口袋` or `(N) 哆啦A梦的四次元口袋`, whereas secondary Settings
-        // windows use `<section> — 哆啦A梦的四次元口袋`.
+        // Main window title is `四次元口袋` or `(N) 四次元口袋`, whereas secondary Settings
+        // windows use `<section> — 四次元口袋`.
         if state.fallback_match.is_none()
             && title.ends_with(APP_DISPLAY_NAME)
             && !title.contains(" — ")
@@ -2174,7 +2174,7 @@ mod tests {
     fn wo_158_todo_count_title_badge_and_zero_clear_cover_local_remote_and_revoked() {
         let mut store = WorkbenchStore::empty_for_persistence();
         assert_eq!(compute_todo_attention_summary(&store).total_pending(), 0);
-        assert_eq!(format_main_window_title_with_badge(0), "哆啦A梦的四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(0), "四次元口袋");
         assert_eq!(format_taskbar_badge_label(0), None);
 
         // Add local thread with 1 approval + 1 question, plus another thread in NeedsAttention-only.
@@ -2267,9 +2267,9 @@ mod tests {
         assert_eq!(summary.interaction_count(), 3);
         assert_eq!(summary.total_pending(), 4);
 
-        assert_eq!(format_main_window_title_with_badge(4), "(4) 哆啦A梦的四次元口袋");
-        assert_eq!(format_main_window_title_with_badge(99), "(99) 哆啦A梦的四次元口袋");
-        assert_eq!(format_main_window_title_with_badge(120), "(99+) 哆啦A梦的四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(4), "(4) 四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(99), "(99) 四次元口袋");
+        assert_eq!(format_main_window_title_with_badge(120), "(99+) 四次元口袋");
         assert_eq!(format_taskbar_badge_label(120), Some("99+".to_string()));
 
         // Clearing all pending items resets summary and title prefix back to 0 / clean title.
@@ -2281,7 +2281,7 @@ mod tests {
         assert_eq!(cleared.total_pending(), 0);
         assert_eq!(
             format_main_window_title_with_badge(cleared.total_pending()),
-            "哆啦A梦的四次元口袋"
+            "四次元口袋"
         );
     }
 
@@ -2474,7 +2474,7 @@ mod tests {
     fn wo_158_platform_command_builders_and_badge_bitmap_are_safe_and_non_empty() {
         // macOS osascript uses argv passing so quotes/newlines cannot inject script commands.
         let mac_args = macos_notification_osascript_args(
-            "哆啦A梦的四次元口袋",
+            "四次元口袋",
             "待审批 · \"quoted\"",
             "rm -rf / \"$(whoami)\"",
             true,
@@ -2545,7 +2545,7 @@ mod tests {
         };
         match gate.evaluate(blank_candidate.clone(), true, false, t0) {
             NotificationGateDecision::Dispatch(p) => {
-                assert_eq!(p.title, "需要关注 · 哆啦A梦的四次元口袋");
+                assert_eq!(p.title, "需要关注 · 四次元口袋");
                 assert_eq!(p.body, "点击查看并处理当前待办");
             }
             other => panic!("expected Dispatch with fallback text, got {other:?}"),

@@ -53,7 +53,7 @@ sealed class UpdateCheckResult {
  */
 object AppUpdater {
     const val LATEST_RELEASE_API_URL =
-        "https://api.github.com/repos/biground/SchrodingerBox/releases/latest"
+        "https://api.github.com/repos/biground/Pocket4D/releases/latest"
 
     private const val GITHUB_ACCEPT = "application/vnd.github+json"
     private const val USER_AGENT = "Pocket4D-Android"
