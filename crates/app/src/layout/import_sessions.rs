@@ -459,11 +459,15 @@ pub fn render_import_sessions_modal(
         .clone()
         .unwrap_or_else(|| "当前无活跃工作区".to_string());
 
-    let engine_tabs: [(Option<HarnessKind>, &'static str); 5] = [
+    let engine_tabs: [(Option<HarnessKind>, &'static str); 9] = [
         (None, "全部"),
         (Some(HarnessKind::Codex), "Codex"),
         (Some(HarnessKind::Agy), "agy"),
         (Some(HarnessKind::OpenCode), "OpenCode"),
+        (Some(HarnessKind::QwenCode), "Qwen Code"),
+        (Some(HarnessKind::Kilo), "Kilo"),
+        (Some(HarnessKind::Omp), "OMP"),
+        (Some(HarnessKind::Cline), "Cline"),
         (Some(HarnessKind::Pi), "Pi"),
     ];
 
@@ -670,6 +674,14 @@ pub fn render_import_sessions_modal(
                                                 Some(HarnessKind::Agy) => "btn-import-filter-agy",
                                                 Some(HarnessKind::OpenCode) => {
                                                     "btn-import-filter-opencode"
+                                                }
+                                                Some(HarnessKind::QwenCode) => {
+                                                    "btn-import-filter-qwen"
+                                                }
+                                                Some(HarnessKind::Kilo) => "btn-import-filter-kilo",
+                                                Some(HarnessKind::Omp) => "btn-import-filter-omp",
+                                                Some(HarnessKind::Cline) => {
+                                                    "btn-import-filter-cline"
                                                 }
                                                 Some(HarnessKind::Pi) => "btn-import-filter-pi",
                                             };

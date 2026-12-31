@@ -354,9 +354,14 @@ pub(crate) fn resolve_btw_cli_spec(
                 parse_agy_stream_json: false,
             })
         }
-        HarnessKind::OpenCode => {
-            Err("OpenCode 暂不支持独立 /btw 旁白解释模式".to_string())
-        }
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => Err(format!(
+            "{} 暂不支持独立 /btw 旁白解释模式",
+            harness.label()
+        )),
         HarnessKind::Agy => {
             let (program, mut extra_env) = match agy_mode {
                 CoreAgyMode::Disabled => {

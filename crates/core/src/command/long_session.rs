@@ -736,7 +736,12 @@ impl CoreWorker {
             HarnessKind::Pi => {
                 self.shutdown_pi_session_for_relay(thread_id, now);
             }
-            HarnessKind::Agy | HarnessKind::OpenCode => {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 self.shutdown_agy_session_for_relay(thread_id, now);
             }
         }
@@ -1193,7 +1198,11 @@ impl CoreWorker {
                             now,
                         );
                     }
-                    HarnessKind::OpenCode => {}
+                    HarnessKind::OpenCode
+                    | HarnessKind::QwenCode
+                    | HarnessKind::Kilo
+                    | HarnessKind::Omp
+                    | HarnessKind::Cline => {}
                 }
             }
         }
@@ -1607,7 +1616,7 @@ mod tests {
             codex_catalog: Vec::new(),
             pi_factory: None,
             agy_factory: None,
-            opencode_factory: None,
+            acp_factories: BTreeMap::new(),
             agy_native_home: None,
             codex_mode: CoreCodexMode::Disabled,
             pi_mode: CorePiMode::Disabled,

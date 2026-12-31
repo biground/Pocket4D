@@ -117,6 +117,36 @@ internal object ModelCatalogEngine {
                 ModelOptionSpec("openai/gpt-5.4", "GPT-5.4", "GPT-5.4", "OpenCode ACP 多文件工程开发", listOf("low", "medium", "high", "xhigh")),
             ),
         ),
+        HarnessCatalogEntry(
+            id = "qwen",
+            label = "Qwen Code",
+            models = listOf(
+                ModelOptionSpec("group/deepseek-flash", "DeepSeek Flash", "DS Flash", "Qwen Code ACP 轻量快速编程", listOf("off", "low", "medium")),
+                ModelOptionSpec("qwen3-coder-plus", "Qwen3 Coder Plus", "Qwen3 Coder", "Qwen Code ACP 代码生成与重构", listOf("off", "low", "medium", "high")),
+            ),
+        ),
+        HarnessCatalogEntry(
+            id = "kilo",
+            label = "Kilo",
+            models = listOf(
+                ModelOptionSpec("magpie/group/deepseek-flash", "DeepSeek Flash", "DS Flash", "Kilo ACP 轻量快速编程", listOf("off", "low", "medium")),
+                ModelOptionSpec("anthropic/claude-sonnet-4", "Claude Sonnet 4", "Sonnet 4", "Kilo ACP 多模式协同开发", listOf("off", "low", "medium", "high")),
+            ),
+        ),
+        HarnessCatalogEntry(
+            id = "omp",
+            label = "OMP",
+            models = listOf(
+                ModelOptionSpec("magpie/group/deepseek-flash", "DeepSeek Flash", "DS Flash", "OMP ACP 轻量快速编程", listOf("off", "low", "medium")),
+            ),
+        ),
+        HarnessCatalogEntry(
+            id = "cline",
+            label = "Cline",
+            models = listOf(
+                ModelOptionSpec("group/deepseek-flash", "DeepSeek Flash", "DS Flash", "Cline ACP 轻量快速编程", listOf("off", "low", "medium")),
+            ),
+        ),
     )
 
     fun inferSupportedEfforts(modelId: String): List<String> {
@@ -169,10 +199,12 @@ internal object ModelCatalogEngine {
             models.forEach { m -> if (m !in list) list.add(m) }
         }
 
-        val orderedKeys = listOf("agy", "codex", "pi", "opencode").filter { it in byNormHarness } +
-            byNormHarness.keys.filterNot { it in setOf("agy", "codex", "pi", "opencode") }
+        val canonicalOrder = listOf("agy", "codex", "pi", "opencode", "qwen", "kilo", "omp", "cline")
+        val canonicalSet = canonicalOrder.toSet()
+        val orderedKeys = canonicalOrder.filter { it in byNormHarness } +
+            byNormHarness.keys.filterNot { it in canonicalSet }
 
-        val finalKeys = if (orderedKeys.isNotEmpty()) orderedKeys else listOf("agy", "codex", "pi", "opencode")
+        val finalKeys = if (orderedKeys.isNotEmpty()) orderedKeys else canonicalOrder
         return finalKeys.map { hId ->
             val defaultEntry = DEFAULT_CATALOG.firstOrNull { it.id == hId }
             val remoteModels = byNormHarness[hId].orEmpty()

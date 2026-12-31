@@ -204,6 +204,10 @@ pub struct CoreRuntimeConfig {
     pub pi_mode: CorePiMode,
     pub agy_mode: CoreAgyMode,
     pub opencode_mode: CoreOpenCodeMode,
+    pub qwen_mode: CoreAgyMode,
+    pub kilo_mode: CoreAgyMode,
+    pub omp_mode: CoreAgyMode,
+    pub cline_mode: CoreAgyMode,
     /// Optional automatic idle-reclaim threshold for per-session Pi processes (`M2-04`).
     /// Defaults to 5 minutes (`DEFAULT_PI_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration (e.g. 100–200ms) in deterministic tests.
@@ -273,6 +277,10 @@ impl Default for CoreRuntimeConfig {
             pi_mode: CorePiMode::Disabled,
             agy_mode: CoreAgyMode::Disabled,
             opencode_mode: CoreOpenCodeMode::Disabled,
+            qwen_mode: CoreAgyMode::Disabled,
+            kilo_mode: CoreAgyMode::Disabled,
+            omp_mode: CoreAgyMode::Disabled,
+            cline_mode: CoreAgyMode::Disabled,
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
             agy_idle_reclaim_timeout: Some(DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT),
             child_stall_check_timeout: Some(DEFAULT_CHILD_STALL_CHECK_TIMEOUT),
@@ -337,6 +345,46 @@ impl CoreRuntimeConfig {
 
     pub fn with_opencode_launch(mut self, launch: AgyLaunchConfig) -> Self {
         self.opencode_mode = CoreOpenCodeMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_qwen_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.qwen_mode = CoreAgyMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_qwen_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.qwen_mode = CoreAgyMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_kilo_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.kilo_mode = CoreAgyMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_kilo_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.kilo_mode = CoreAgyMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_omp_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.omp_mode = CoreAgyMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_omp_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.omp_mode = CoreAgyMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_cline_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.cline_mode = CoreAgyMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_cline_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.cline_mode = CoreAgyMode::CustomLaunch(launch);
         self
     }
 
@@ -711,11 +759,15 @@ pub enum UiCommand {
     StageNewCodexThreadPermission {
         mode_id: Option<String>,
     },
-    /// Stages the preferred safe initial execution/permission mode for a brand-new `agy` thread
-    /// draft; consumed when the subsequent `SubmitPrompt*` creates the `agy` thread so the first
-    /// `agy acp --stdio` launch carries `--dangerously-skip-permissions` (or applies safe non-`auto`
-    /// ACP modes such as `plan` / `accept-edits`) before Turn 1 starts. Rejects `auto`.
+    /// Stages the preferred safe initial execution/permission mode for a brand-new ACP thread
+    /// draft (`agy` or non-`agy` ACP harness); consumed when the subsequent `SubmitPrompt*`
+    /// creates the matching harness thread so Turn 1 applies the chosen mode cleanly.
+    ///
+    /// - For native `agy`: rejects `auto` before ACP confirmation and allows `--dangerously-skip-permissions`.
+    /// - For non-`agy` ACP harnesses: allows valid harness modes (including Qwen Code `auto`) and
+    ///   rejects `agy`-exclusive `dangerously-skip-permissions`.
     StageNewAgyThreadPermission {
+        harness: HarnessKind,
         mode_id: Option<String>,
     },
     /// Edits a previous user message in a local idle `agy` thread by cloning & truncating its

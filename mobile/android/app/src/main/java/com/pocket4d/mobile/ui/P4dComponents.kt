@@ -161,6 +161,10 @@ internal fun normalizeHarnessKey(harness: String?): String {
     val key = harness?.trim()?.lowercase(Locale.ROOT).orEmpty()
     return when {
         key.contains("opencode") -> "opencode"
+        key.contains("qwen") -> "qwen"
+        key.contains("kilo") -> "kilo"
+        key == "omp" || key.contains("oh-my-pi") -> "omp"
+        key.contains("cline") -> "cline"
         key.contains("codex") || key.contains("openai") -> "codex"
         key == "pi" || key.contains("pi-") || key.startsWith("pi ") -> "pi"
         key.contains("agy") || key.contains("antigravity") -> "agy"
@@ -171,7 +175,12 @@ internal fun normalizeHarnessKey(harness: String?): String {
 internal fun resolveAgentMark(harness: String?): P4dAgentMark? {
     val key = harness?.trim()?.lowercase(Locale.ROOT) ?: return null
     return when {
-        key.contains("opencode") -> null
+        key.contains("opencode")
+            || key.contains("qwen")
+            || key.contains("kilo")
+            || key == "omp"
+            || key.contains("oh-my-pi")
+            || key.contains("cline") -> null
         key.contains("codex") || key.contains("openai") ->
             P4dAgentMark("codex", "codex", R.drawable.agent_codex, invertInDark = true)
         key == "pi" || key.contains("pi-") || key.startsWith("pi ") ->
@@ -186,7 +195,20 @@ internal fun harnessDisplayName(harness: String?): String = when (normalizeHarne
     "codex" -> "codex"
     "pi" -> "pi"
     "opencode" -> "OpenCode"
+    "qwen" -> "Qwen Code"
+    "kilo" -> "Kilo"
+    "omp" -> "OMP"
+    "cline" -> "Cline"
     else -> harness?.takeIf { it.isNotBlank() && resolveAgentMark(it) == null } ?: "agy"
+}
+
+internal fun acpHarnessShortBadge(harness: String?): String? = when (normalizeHarnessKey(harness)) {
+    "opencode" -> "OC"
+    "qwen" -> "QW"
+    "kilo" -> "KL"
+    "omp" -> "OM"
+    "cline" -> "CL"
+    else -> null
 }
 
 internal fun delegationPhaseLabel(phase: String?): String? = when (phase?.trim()?.lowercase(Locale.ROOT)) {
@@ -212,10 +234,17 @@ internal fun AgentLogo(
     size: Int = 20,
     modifier: Modifier = Modifier,
 ) {
-    if (normalizeHarnessKey(harness) == "opencode") {
-        val p4d = p4dColors()
+    val acpBadge = acpHarnessShortBadge(harness)
+    if (acpBadge != null) {
         val isDark = p4dIsDark()
-        val tint = if (isDark) Color(0xFF7FD9A8) else Color(0xFF1F7A4D)
+        val tint = when (normalizeHarnessKey(harness)) {
+            "opencode" -> if (isDark) Color(0xFF7FD9A8) else Color(0xFF1F7A4D)
+            "qwen" -> if (isDark) Color(0xFFB49BFF) else Color(0xFF5E43A8)
+            "kilo" -> if (isDark) Color(0xFFF2BF6D) else Color(0xFF9C6112)
+            "omp" -> if (isDark) Color(0xFF6FD3E6) else Color(0xFF156F82)
+            "cline" -> if (isDark) Color(0xFFF0959B) else Color(0xFFA33642)
+            else -> if (isDark) Color(0xFF7FD9A8) else Color(0xFF1F7A4D)
+        }
         Box(
             modifier = modifier
                 .size(size.dp)
@@ -224,7 +253,7 @@ internal fun AgentLogo(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "OC",
+                text = acpBadge,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = (size * 0.48f).coerceAtLeast(8f).sp,

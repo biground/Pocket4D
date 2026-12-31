@@ -301,7 +301,12 @@ pub fn expand_inline_skill_tokens_for_harness(
                 out.push_str("/skill:");
                 out.push_str(&name);
             }
-            HarnessKind::Agy | HarnessKind::OpenCode => {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 out.push('/');
                 out.push_str(&name);
             }
@@ -690,9 +695,14 @@ impl HarnessSlashCommand {
 ///   workspace cache) rather than hardcoded guesses.
 pub fn builtin_slash_commands_for_harness(harness: HarnessKind) -> Vec<HarnessSlashCommand> {
     match harness {
-        HarnessKind::Codex | HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => {
-            Vec::new()
-        }
+        HarnessKind::Codex
+        | HarnessKind::Pi
+        | HarnessKind::Agy
+        | HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => Vec::new(),
     }
 }
 
@@ -710,7 +720,12 @@ pub fn format_skill_invocation_text(
     let trigger = match harness {
         HarnessKind::Codex => format!("${name}"),
         HarnessKind::Pi => format!("/skill:{name}"),
-        HarnessKind::Agy | HarnessKind::OpenCode => format!("/{name}"),
+        HarnessKind::Agy
+        | HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => format!("/{name}"),
     };
     let trimmed = body_text.trim_start();
     if trimmed.trim().is_empty() {

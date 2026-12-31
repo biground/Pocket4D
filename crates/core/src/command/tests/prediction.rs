@@ -204,7 +204,11 @@ fn exercise_turn(harness: HarnessKind, concurrent: bool, pure: bool) {
                 error_message: None,
             });
         }
-        HarnessKind::OpenCode => unreachable!(),
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => unreachable!(),
     }
 
     let mut streamed = String::new();
@@ -493,7 +497,12 @@ fn rpc_echoes_never_reach_errors_notices_or_journal() {
                     None,
                 );
             }
-            HarnessKind::Agy | HarnessKind::OpenCode => {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 worker.agy_factory = Some(Arc::new(move |_| Err(err.clone())));
                 worker.dispatch_agy_prompt(
                     &thread,

@@ -728,7 +728,12 @@ impl Checkpoint {
         let body = match kind {
             HarnessKind::Codex => v.get("payload"),
             HarnessKind::Pi => v.get("message"),
-            HarnessKind::Agy | HarnessKind::OpenCode => None,
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => None,
         }
         .filter(|x| x.is_object())
         .unwrap_or(v);
@@ -794,7 +799,12 @@ impl Checkpoint {
                 t
             }
             HarnessKind::Pi => Tokens::parse(body.get("usage").or_else(|| v.get("usage"))?)?,
-            HarnessKind::Agy | HarnessKind::OpenCode => {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 let usage = v
                     .get("usage")
                     .or_else(|| v.get("usageMetadata"))
@@ -957,7 +967,12 @@ fn line_may_be_relevant(kind: HarnessKind, line: &[u8]) -> bool {
                         return true;
                     }
                 }
-                HarnessKind::Agy | HarnessKind::OpenCode => {
+                HarnessKind::Agy
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => {
                     if rest.starts_with(b"usage")
                         || rest.starts_with(b"input")
                         || rest.starts_with(b"output")
@@ -1043,7 +1058,11 @@ fn discover(
                 HarnessKind::Codex => name.starts_with("rollout-"),
                 HarnessKind::Pi => true,
                 HarnessKind::Agy => depth == 3 && name == "transcript.jsonl",
-                HarnessKind::OpenCode => false,
+                HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => false,
             }
         {
             files.push((kind, path));

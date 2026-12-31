@@ -622,9 +622,10 @@ impl WorkbenchShell {
         let harness = self.store.active_harness();
         let view = match harness {
             HarnessKind::Agy => self.store.active_agy_mode_view(),
-            HarnessKind::OpenCode => self.store.active_opencode_mode_view(),
+            h if h.is_acp() => self.store.active_acp_mode_view(h),
             HarnessKind::Codex => self.store.active_codex_permission_view(),
             HarnessKind::Pi => None,
+            _ => None,
         };
         let pending = view.as_ref().and_then(|v| {
             let tid = v.thread_id.as_deref()?;
@@ -3195,12 +3196,7 @@ impl WorkbenchShell {
         let (peer_online, peer_label) = summarize_remote_peers(&self.store);
 
         let (raw_proc_rows, live_badge_count) = build_runtime_monitor_process_rows(
-            [
-                self.store.process_reclaim_for(HarnessKind::Codex),
-                self.store.process_reclaim_for(HarnessKind::Pi),
-                self.store.process_reclaim_for(HarnessKind::Agy),
-                self.store.process_reclaim_for(HarnessKind::OpenCode),
-            ],
+            HarnessKind::ALL.map(|h| self.store.process_reclaim_for(h)),
             self.last_memory_breakdown.as_ref(),
             self.last_process_tree_telemetry.as_ref(),
             readings,

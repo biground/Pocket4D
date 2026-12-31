@@ -478,14 +478,15 @@ impl CoreWorker {
             None
         };
         let staged_agy_permission = if thread_id.is_none() && harness.is_acp() {
-            self.shared.take_staged_agy_thread_permission().filter(|mode| {
-                if harness.is_agy_native() {
-                    true
-                } else {
-                    !crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(mode)
-                        && !mode.eq_ignore_ascii_case("build")
-                }
-            })
+            let default_mode = crate::model::acp_default_mode_id(harness)
+                .unwrap_or(crate::model::AGY_MODE_DEFAULT);
+            self.shared
+                .take_staged_agy_thread_permission()
+                .and_then(|(staged_harness, mode)| (staged_harness == harness).then_some(mode))
+                .filter(|mode| {
+                    crate::model::AgyModeOption::is_safe_initial_mode_id_for(harness, mode)
+                        && !mode.eq_ignore_ascii_case(default_mode)
+                })
         } else {
             None
         };
@@ -550,12 +551,18 @@ impl CoreWorker {
                     &self.pi_catalog,
                     effective_model.as_deref(),
                 ),
-                HarnessKind::Agy | HarnessKind::OpenCode => {
-                    let probe_key = if effective_harness == HarnessKind::OpenCode {
-                        "__opencode-catalog-probe__"
+                HarnessKind::Agy
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => {
+                    let probe_key_owned = if effective_harness == HarnessKind::Agy {
+                        AGY_CATALOG_PROBE_KEY.to_string()
                     } else {
-                        AGY_CATALOG_PROBE_KEY
+                        format!("__{}-catalog-probe__", effective_harness.code())
                     };
+                    let probe_key = probe_key_owned.as_str();
                     let lookup_tid = thread_id.as_deref().unwrap_or(probe_key);
                     let prompt_cap = self
                         .agy_prompt_image_support
@@ -665,8 +672,12 @@ impl CoreWorker {
                     && created_new_thread
                     && thread.harness.is_acp()
                     && let Some(staged_mode) = staged_agy_permission
-                    && crate::model::AgyModeOption::is_safe_initial_mode_id(&staged_mode)
-                    && !staged_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)
+                    && crate::model::AgyModeOption::is_safe_initial_mode_id_for(
+                        thread.harness,
+                        &staged_mode,
+                    )
+                    && !crate::model::acp_default_mode_id(thread.harness)
+                        .is_some_and(|def| staged_mode.eq_ignore_ascii_case(def))
                     && self
                         .db
                         .update_thread_permission_mode(&thread.id, Some(&staged_mode), now)
@@ -1220,11 +1231,12 @@ impl CoreWorker {
                     }
                 } else if harness.is_acp() {
                     let harness_label = harness.label();
-                    let probe_key = if harness == HarnessKind::OpenCode {
-                        "__opencode-catalog-probe__"
+                    let probe_key_owned = if harness == HarnessKind::Agy {
+                        AGY_CATALOG_PROBE_KEY.to_string()
                     } else {
-                        AGY_CATALOG_PROBE_KEY
+                        format!("__{}-catalog-probe__", harness.code())
                     };
+                    let probe_key = probe_key_owned.as_str();
                     if self.agy_lifecycles.iter().any(|(tid, q)| {
                         q.is_reclaiming() && self.acp_harness_for_thread(tid, now) == harness
                     }) {
@@ -1407,7 +1419,7 @@ impl CoreWorker {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
                         message: format!(
-                            "当前会话 Harness 为 {}，仅本地 ACP 会话（agy / OpenCode）支持执行模式切换",
+                            "当前会话 Harness 为 {}，仅本地 ACP 会话支持执行模式切换",
                             thread.harness.label()
                         ),
                     });
@@ -1422,6 +1434,20 @@ impl CoreWorker {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
                         message: format!("{} 模式 ID 不能为空", thread.harness.label()),
+                    });
+                    return;
+                }
+                if !thread.harness.is_agy_native()
+                    && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                        &normalized_mode,
+                    )
+                {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "{} 不支持 agy 专属跳过权限模式（dangerously-skip-permissions）",
+                            thread.harness.label()
+                        ),
                     });
                     return;
                 }
@@ -1584,22 +1610,46 @@ impl CoreWorker {
                 }
                 return;
             }
-            UiCommand::StageNewAgyThreadPermission { mode_id } => {
+            UiCommand::StageNewAgyThreadPermission { harness, mode_id } => {
+                if !harness.is_acp() {
+                    self.shared.stage_agy_thread_permission(None);
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "{} 不是 ACP 引擎，无法预设 ACP 新会话模式",
+                            harness.label()
+                        ),
+                    });
+                    return;
+                }
                 match mode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(raw) => {
-                        let normalized = crate::model::AgyModeOption::normalize_mode_id(raw);
-                        if !crate::model::AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                        let normalized = if harness.is_agy_native() {
+                            crate::model::AgyModeOption::normalize_mode_id(raw)
+                        } else {
+                            raw.to_string()
+                        };
+                        if !crate::model::AgyModeOption::is_safe_initial_mode_id_for(
+                            harness,
+                            &normalized,
+                        ) {
                             self.shared.stage_agy_thread_permission(None);
                             self.emit(CoreEvent::Error {
                                 operation: op.to_string(),
-                                message: format!("新会话未确认前不可预设该 agy 模式：{raw}"),
+                                message: format!(
+                                    "新会话未确认前不可预设该 {} 模式：{raw}",
+                                    harness.label()
+                                ),
                             });
                             return;
                         }
-                        if normalized.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT) {
+                        let default_mode = crate::model::acp_default_mode_id(harness)
+                            .unwrap_or(crate::model::AGY_MODE_DEFAULT);
+                        if normalized.eq_ignore_ascii_case(default_mode) {
                             self.shared.stage_agy_thread_permission(None);
                         } else {
-                            self.shared.stage_agy_thread_permission(Some(normalized));
+                            self.shared
+                                .stage_agy_thread_permission(Some((harness, normalized)));
                         }
                     }
                     None => {
@@ -3873,7 +3923,12 @@ impl CoreWorker {
                             meta.native_session_id.as_deref(),
                             now,
                         ),
-                        HarnessKind::Agy | HarnessKind::OpenCode => {
+                        HarnessKind::Agy
+                        | HarnessKind::OpenCode
+                        | HarnessKind::QwenCode
+                        | HarnessKind::Kilo
+                        | HarnessKind::Omp
+                        | HarnessKind::Cline => {
                             self.best_effort_agy_archive_thread(&meta.id, now)
                         }
                         HarnessKind::Pi => self.best_effort_pi_archive_thread(&meta.id, now),
@@ -4019,7 +4074,13 @@ impl CoreWorker {
             .map_err(|e| e.to_string())?;
         let approval_rule_enabled = self.is_long_session_enabled_for_thread(thread_id);
         let context_proposal_tool_ready = match meta.harness {
-            HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => true,
+            HarnessKind::Pi
+            | HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => true,
             HarnessKind::Codex => {
                 let live_sid = meta
                     .native_session_id

@@ -71,6 +71,10 @@ impl ConfirmedSlashCommand {
                 HarnessKind::Pi => "Pi 指令",
                 HarnessKind::Agy => "agy 指令",
                 HarnessKind::OpenCode => "OpenCode 指令",
+                HarnessKind::QwenCode => "Qwen Code 指令",
+                HarnessKind::Kilo => "Kilo 指令",
+                HarnessKind::Omp => "OMP 指令",
+                HarnessKind::Cline => "Cline 指令",
             },
             ConfirmedSlashKind::Skill { source, .. } => source.badge_label(),
             ConfirmedSlashKind::LocalTemplate { .. } => "模板",
@@ -1655,6 +1659,10 @@ pub fn render_slash_template_modal(
                                                         (Some(HarnessKind::Pi), "Pi"),
                                                         (Some(HarnessKind::Agy), "agy"),
                                                         (Some(HarnessKind::OpenCode), "OpenCode"),
+                                                        (Some(HarnessKind::QwenCode), "Qwen Code"),
+                                                        (Some(HarnessKind::Kilo), "Kilo"),
+                                                        (Some(HarnessKind::Omp), "OMP"),
+                                                        (Some(HarnessKind::Cline), "Cline"),
                                                     ]
                                                     .into_iter()
                                                     .enumerate()

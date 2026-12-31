@@ -26,12 +26,16 @@ pub const WORKSPACE_WORKTREE_POLICY_OPTIONS: [(WorktreePolicy, &str); 3] = [
     (WorktreePolicy::Forbid, "禁用"),
 ];
 
-const HARNESS_PREF_OPTIONS: [(Option<HarnessKind>, &str); 5] = [
+const HARNESS_PREF_OPTIONS: [(Option<HarnessKind>, &str); 9] = [
     (None, "跟随全局"),
     (Some(HarnessKind::Codex), "Codex"),
     (Some(HarnessKind::Pi), "Pi"),
     (Some(HarnessKind::Agy), "agy"),
     (Some(HarnessKind::OpenCode), "OpenCode"),
+    (Some(HarnessKind::QwenCode), "Qwen Code"),
+    (Some(HarnessKind::Kilo), "Kilo"),
+    (Some(HarnessKind::Omp), "OMP"),
+    (Some(HarnessKind::Cline), "Cline"),
 ];
 
 pub fn render_page(

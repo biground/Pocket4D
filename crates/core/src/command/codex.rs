@@ -1991,7 +1991,12 @@ impl CoreWorker {
                 );
                 return;
             }
-            HarnessKind::Agy | HarnessKind::OpenCode => {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 self.dispatch_agy_prompt(
                     &thread,
                     &retry_prompt,

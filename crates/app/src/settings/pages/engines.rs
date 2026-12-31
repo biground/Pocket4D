@@ -38,7 +38,7 @@ pub fn render_page(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("基于真实环境探测 Codex / Pi / agy 可执行文件；留空则按优先级自动探测。"),
+                        .child("基于真实环境探测本机所有已接入引擎的可执行文件；留空则按优先级自动探测。"),
                 )
                 .child(
                     div()
@@ -241,6 +241,26 @@ fn render_composer_prediction_card(
             Some(HarnessKind::OpenCode),
             "OpenCode",
             "settings-prediction-harness-opencode",
+        ),
+        (
+            Some(HarnessKind::QwenCode),
+            "Qwen Code",
+            "settings-prediction-harness-qwen",
+        ),
+        (
+            Some(HarnessKind::Kilo),
+            "Kilo",
+            "settings-prediction-harness-kilo",
+        ),
+        (
+            Some(HarnessKind::Omp),
+            "OMP",
+            "settings-prediction-harness-omp",
+        ),
+        (
+            Some(HarnessKind::Cline),
+            "Cline",
+            "settings-prediction-harness-cline",
         ),
     ];
 
@@ -1834,6 +1854,10 @@ fn render_slash_template_manager_card(
                                                 (Some(HarnessKind::Pi), "Pi"),
                                                 (Some(HarnessKind::Agy), "agy"),
                                                 (Some(HarnessKind::OpenCode), "OpenCode"),
+                                                (Some(HarnessKind::QwenCode), "Qwen Code"),
+                                                (Some(HarnessKind::Kilo), "Kilo"),
+                                                (Some(HarnessKind::Omp), "OMP"),
+                                                (Some(HarnessKind::Cline), "Cline"),
                                             ]
                                             .into_iter()
                                             .enumerate()

@@ -431,7 +431,12 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
     let execution_mode_label = if is_remote {
         "远程实时订阅（只读文件）".to_string()
     } else if harness.is_acp() {
-        match store.active_agy_mode_view() {
+        let mode_view = if harness.is_agy_native() {
+            store.active_agy_mode_view()
+        } else {
+            store.active_acp_mode_view(harness)
+        };
+        match mode_view {
             Some(view) => {
                 let label = view
                     .available_modes

@@ -184,12 +184,19 @@ pub fn build_rate_limit_card_projection(
     harness_defaults: &std::collections::BTreeMap<HarnessKind, HarnessDefaultConfig>,
     now_ms: i64,
 ) -> RateLimitCardProjection {
-    let backup_order: [HarnessKind; 3] = match notice.limited_harness {
-        HarnessKind::Codex => [HarnessKind::Pi, HarnessKind::Agy, HarnessKind::OpenCode],
-        HarnessKind::Pi => [HarnessKind::Codex, HarnessKind::Agy, HarnessKind::OpenCode],
-        HarnessKind::Agy => [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::OpenCode],
-        HarnessKind::OpenCode => [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
-    };
+    let backup_order: Vec<HarnessKind> = [
+        HarnessKind::Codex,
+        HarnessKind::Pi,
+        HarnessKind::Agy,
+        HarnessKind::OpenCode,
+        HarnessKind::QwenCode,
+        HarnessKind::Kilo,
+        HarnessKind::Omp,
+        HarnessKind::Cline,
+    ]
+    .into_iter()
+    .filter(|&h| h != notice.limited_harness)
+    .collect();
 
     let alternatives: Vec<RateLimitBackupCandidate> = backup_order
         .into_iter()

@@ -1392,7 +1392,13 @@ impl CoreWorker {
                         );
                     }
                 }
-                HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => {
+                HarnessKind::Pi
+                | HarnessKind::Agy
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => {
                     let settled = self.reconcile_non_codex_unknown_receipt_from_native_files(
                         &meta,
                         &rec,
@@ -1550,7 +1556,12 @@ impl CoreWorker {
                     },
                 )
             }
-            HarnessKind::Codex | HarnessKind::OpenCode => return false,
+            HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => return false,
         };
 
         self.pending_disconnect_checks.remove(&meta.id);

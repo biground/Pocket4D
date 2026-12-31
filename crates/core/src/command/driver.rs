@@ -46,6 +46,10 @@ impl CoreWorker {
         for agy_client in self.agy_clients.values() {
             let bucket = match agy_client.harness() {
                 HarnessKind::OpenCode => ProcessBucket::OpenCode,
+                HarnessKind::QwenCode => ProcessBucket::QwenCode,
+                HarnessKind::Kilo => ProcessBucket::Kilo,
+                HarnessKind::Omp => ProcessBucket::Omp,
+                HarnessKind::Cline => ProcessBucket::Cline,
                 _ => ProcessBucket::Agy,
             };
             let label = agy_client.harness().label();
@@ -1589,7 +1593,7 @@ pub(super) fn run_worker_loop(
     review_process_guard: ReviewProcessGuard,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
-    opencode_factory: Option<AgyClientFactory>,
+    acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
     watchdog: Watchdog,
@@ -1797,7 +1801,7 @@ pub(super) fn run_worker_loop(
         codex_catalog: Vec::new(),
         pi_factory,
         agy_factory,
-        opencode_factory,
+        acp_factories,
         agy_native_home,
         codex_mode,
         pi_mode,

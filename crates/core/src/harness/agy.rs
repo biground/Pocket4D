@@ -46,7 +46,8 @@ use crate::model::{
     normalize_agy_slash_commands,
 };
 use crate::process::{
-    JobError, ManagedProcessTree, ProcessJob, discover_agy_binary, discover_opencode_binary,
+    JobError, ManagedProcessTree, ProcessJob, discover_acp_binary_for_harness, discover_agy_binary,
+    discover_opencode_binary,
 };
 use crate::theme::ToolCategory;
 
@@ -261,8 +262,8 @@ impl AgyLaunchConfig {
         Self::for_harness(HarnessKind::Agy, binary_path)
     }
 
-    /// Discovers the local binary for an ACP-backed `kind` (`Agy` or `OpenCode`) and builds
-    /// its launch config from [`AcpHarnessProfile::for_harness`].
+    /// Discovers the local binary for any ACP-backed `kind` (`Agy`, `OpenCode`, `QwenCode`,
+    /// `Kilo`, `Omp`, `Cline`) and builds its launch config from [`AcpHarnessProfile::for_harness`].
     pub fn discover_for_harness(
         kind: HarnessKind,
         override_path: Option<&Path>,
@@ -283,6 +284,22 @@ impl AgyLaunchConfig {
                     )
                 })?;
                 Ok(Self::for_harness(HarnessKind::OpenCode, path))
+            }
+            HarnessKind::QwenCode | HarnessKind::Kilo | HarnessKind::Omp | HarnessKind::Cline => {
+                let (cli_flag, env_var) = match kind {
+                    HarnessKind::QwenCode => ("--qwen-path", "WORKBENCH_QWEN_PATH"),
+                    HarnessKind::Kilo => ("--kilo-path", "WORKBENCH_KILO_PATH"),
+                    HarnessKind::Omp => ("--omp-path", "WORKBENCH_OMP_PATH"),
+                    HarnessKind::Cline => ("--cline-path", "WORKBENCH_CLINE_PATH"),
+                    _ => unreachable!(),
+                };
+                let path = discover_acp_binary_for_harness(kind, override_path).ok_or_else(|| {
+                    HarnessError::new(format!(
+                        "未在本机找到 {} 可执行文件（请通过 {cli_flag} 或 {env_var} 指定路径）",
+                        kind.code()
+                    ))
+                })?;
+                Ok(Self::for_harness(kind, path))
             }
             other => Err(HarnessError::new(format!(
                 "{} 不是 ACP 协议引擎，无法构造 ACP 启动配置",
@@ -2608,6 +2625,12 @@ impl AgyClient {
     /// sending a `session/set_mode` RPC so ACP does not reject it with `-32602`.
     pub fn session_set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HarnessError> {
         let effective_mode = if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+            if !self.harness.is_agy_native() {
+                return Err(HarnessError::new(format!(
+                    "{} 不支持 agy 专属跳过权限模式（dangerously-skip-permissions）",
+                    self.harness.label()
+                )));
+            }
             if let Some(native_id) = self.resolve_native_skip_permissions_mode_id() {
                 native_id
             } else {
@@ -7880,7 +7903,10 @@ mod tests {
             store.agy_new_thread_mode_pref.as_deref(),
             Some(AGY_MODE_ACCEPT_EDITS)
         );
-        assert_eq!(store.opencode_new_thread_mode_pref, None);
+        assert_eq!(
+            store.acp_new_thread_mode_pref(HarnessKind::OpenCode),
+            None
+        );
 
         store.set_new_thread_harness(HarnessKind::OpenCode);
         assert!(
@@ -7892,7 +7918,10 @@ mod tests {
         store
             .set_opencode_new_thread_mode_pref("plan")
             .expect("set opencode draft mode");
-        assert_eq!(store.opencode_new_thread_mode_pref.as_deref(), Some("plan"));
+        assert_eq!(
+            store.acp_new_thread_mode_pref(HarnessKind::OpenCode),
+            Some("plan")
+        );
         assert_eq!(
             store.agy_new_thread_mode_pref.as_deref(),
             Some(AGY_MODE_ACCEPT_EDITS),
@@ -7912,7 +7941,10 @@ mod tests {
             store.take_opencode_new_thread_mode_pref().as_deref(),
             Some("plan")
         );
-        assert_eq!(store.opencode_new_thread_mode_pref, None);
+        assert_eq!(
+            store.acp_new_thread_mode_pref(HarnessKind::OpenCode),
+            None
+        );
         assert_eq!(
             store.agy_new_thread_mode_pref.as_deref(),
             Some(AGY_MODE_ACCEPT_EDITS)
@@ -8120,6 +8152,1101 @@ mod tests {
             assistant_text.contains("P4D_WO204_LIVE_OK"),
             "expected assistant reply to contain P4D_WO204_LIVE_OK, got: {:?}",
             assistant_text
+        );
+    }
+
+    #[test]
+    fn wo205_acp_harness_profiles_for_qwen_kilo_omp_cline() {
+        use crate::harness::acp_profile::{
+            AcpHarnessProfile, CLINE_ACP_PROFILE, KILO_ACP_PROFILE, OMP_ACP_PROFILE,
+            QWEN_CODE_ACP_PROFILE,
+        };
+
+        let qwen = AcpHarnessProfile::for_harness(HarnessKind::QwenCode).expect("qwen profile");
+        assert_eq!(qwen, &QWEN_CODE_ACP_PROFILE);
+        assert_eq!(qwen.kind, HarnessKind::QwenCode);
+        assert_eq!(qwen.acp_args, &["--acp"]);
+        assert!(qwen.extra_env.is_empty());
+        assert!(!qwen.supports_agy_background_observer);
+        assert!(!qwen.supports_agy_gemini_rules);
+        assert!(!qwen.supports_agy_quota_banner);
+        assert!(qwen.diff_null_old_text_is_new_file);
+        assert!(!qwen.normalize_opencode_raw_output);
+        assert_eq!(qwen.default_interaction_mode, Some("default"));
+
+        let kilo = AcpHarnessProfile::for_harness(HarnessKind::Kilo).expect("kilo profile");
+        assert_eq!(kilo, &KILO_ACP_PROFILE);
+        assert_eq!(kilo.kind, HarnessKind::Kilo);
+        assert_eq!(kilo.acp_args, &["acp"]);
+        assert!(
+            kilo.extra_env
+                .contains(&("KILO_ENABLE_QUESTION_TOOL", "false"))
+        );
+        assert!(!kilo.supports_agy_background_observer);
+        assert!(!kilo.supports_agy_gemini_rules);
+        assert!(!kilo.supports_agy_quota_banner);
+        assert!(kilo.diff_null_old_text_is_new_file);
+        assert!(kilo.normalize_opencode_raw_output);
+        assert_eq!(kilo.default_interaction_mode, Some("code"));
+
+        let omp = AcpHarnessProfile::for_harness(HarnessKind::Omp).expect("omp profile");
+        assert_eq!(omp, &OMP_ACP_PROFILE);
+        assert_eq!(omp.kind, HarnessKind::Omp);
+        assert_eq!(omp.acp_args, &["acp"]);
+        assert!(omp.extra_env.contains(&("PI_NO_PTY", "1")));
+        assert!(!omp.supports_agy_background_observer);
+        assert!(!omp.supports_agy_gemini_rules);
+        assert!(!omp.supports_agy_quota_banner);
+        assert!(omp.diff_null_old_text_is_new_file);
+        assert!(!omp.normalize_opencode_raw_output);
+        assert_eq!(omp.default_interaction_mode, Some("default"));
+
+        let cline = AcpHarnessProfile::for_harness(HarnessKind::Cline).expect("cline profile");
+        assert_eq!(cline, &CLINE_ACP_PROFILE);
+        assert_eq!(cline.kind, HarnessKind::Cline);
+        assert_eq!(cline.acp_args, &["--acp"]);
+        assert!(
+            cline
+                .extra_env
+                .contains(&("CLINE_SESSION_BACKEND_MODE", "local"))
+        );
+        assert!(!cline.supports_agy_background_observer);
+        assert!(!cline.supports_agy_gemini_rules);
+        assert!(!cline.supports_agy_quota_banner);
+        assert!(cline.diff_null_old_text_is_new_file);
+        assert!(!cline.normalize_opencode_raw_output);
+        assert_eq!(cline.default_interaction_mode, Some("act"));
+    }
+
+    #[test]
+    fn wo205_harness_kind_roundtrip_and_acp_flags() {
+        use crate::model::{display_harness_name, short_harness_badge};
+
+        assert_eq!(HarnessKind::ALL.len(), 8);
+        assert!(HarnessKind::ALL.contains(&HarnessKind::QwenCode));
+        assert!(HarnessKind::ALL.contains(&HarnessKind::Kilo));
+        assert!(HarnessKind::ALL.contains(&HarnessKind::Omp));
+        assert!(HarnessKind::ALL.contains(&HarnessKind::Cline));
+
+        // QwenCode
+        assert_eq!(HarnessKind::QwenCode.code(), "qwen");
+        assert_eq!(HarnessKind::QwenCode.label(), "Qwen Code");
+        assert_eq!(display_harness_name(HarnessKind::QwenCode), "Qwen Code");
+        assert_eq!(short_harness_badge(HarnessKind::QwenCode), "Qwen");
+        for alias in ["qwen", "qwen-code", "qwencode", "QwenCode", " QWEN-CODE "] {
+            assert_eq!(HarnessKind::from_code(alias), Some(HarnessKind::QwenCode));
+        }
+        assert!(HarnessKind::QwenCode.is_acp());
+        assert!(!HarnessKind::QwenCode.is_agy_native());
+
+        // Kilo
+        assert_eq!(HarnessKind::Kilo.code(), "kilo");
+        assert_eq!(HarnessKind::Kilo.label(), "Kilo");
+        assert_eq!(display_harness_name(HarnessKind::Kilo), "Kilo");
+        assert_eq!(short_harness_badge(HarnessKind::Kilo), "Kilo");
+        for alias in ["kilo", "kilo-code", "kilocode", "KiloCode"] {
+            assert_eq!(HarnessKind::from_code(alias), Some(HarnessKind::Kilo));
+        }
+        assert!(HarnessKind::Kilo.is_acp());
+        assert!(!HarnessKind::Kilo.is_agy_native());
+
+        // Omp
+        assert_eq!(HarnessKind::Omp.code(), "omp");
+        assert_eq!(HarnessKind::Omp.label(), "OMP");
+        assert_eq!(display_harness_name(HarnessKind::Omp), "OMP");
+        assert_eq!(short_harness_badge(HarnessKind::Omp), "OMP");
+        for alias in ["omp", "oh-my-pi", "OH-MY-PI"] {
+            assert_eq!(HarnessKind::from_code(alias), Some(HarnessKind::Omp));
+        }
+        assert!(HarnessKind::Omp.is_acp());
+        assert!(!HarnessKind::Omp.is_agy_native());
+
+        // Cline
+        assert_eq!(HarnessKind::Cline.code(), "cline");
+        assert_eq!(HarnessKind::Cline.label(), "Cline");
+        assert_eq!(display_harness_name(HarnessKind::Cline), "Cline");
+        assert_eq!(short_harness_badge(HarnessKind::Cline), "Cline");
+        assert_eq!(HarnessKind::from_code("cline"), Some(HarnessKind::Cline));
+        assert_eq!(HarnessKind::from_code("Cline"), Some(HarnessKind::Cline));
+        assert!(HarnessKind::Cline.is_acp());
+        assert!(!HarnessKind::Cline.is_agy_native());
+
+        // Native Agy vs non-ACP
+        assert!(HarnessKind::Agy.is_acp());
+        assert!(HarnessKind::Agy.is_agy_native());
+        assert!(!HarnessKind::Codex.is_acp());
+        assert!(!HarnessKind::Pi.is_acp());
+    }
+
+    #[test]
+    fn wo205_per_harness_mode_catalog_and_draft_mode_isolation() {
+        use crate::model::{
+            AGY_MODE_ACCEPT_EDITS, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption,
+            WorkbenchStore, acp_default_mode_id, acp_mode_catalog,
+        };
+
+        let expected_catalogs: &[(HarnessKind, &str, &[&str])] = &[
+            (HarnessKind::OpenCode, "build", &["build", "plan"]),
+            (
+                HarnessKind::QwenCode,
+                "default",
+                &["default", "plan", "auto-edit", "auto", "yolo"],
+            ),
+            (
+                HarnessKind::Kilo,
+                "code",
+                &["code", "plan", "ask", "debug", "orchestrator"],
+            ),
+            (HarnessKind::Omp, "default", &["default", "plan"]),
+            (HarnessKind::Cline, "act", &["act", "plan"]),
+        ];
+
+        for &(harness, default_mode, expected_ids) in expected_catalogs {
+            assert_eq!(acp_default_mode_id(harness), Some(default_mode));
+            let catalog = acp_mode_catalog(harness);
+            let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, expected_ids, "mode catalog mismatch for {harness:?}");
+            assert!(
+                catalog
+                    .iter()
+                    .all(|m| !AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id)),
+                "{harness:?} must never expose agy dangerously-skip-permissions"
+            );
+        }
+
+        let mut store = WorkbenchStore::empty_state();
+        store.start_new_thread_with_harness(None, HarnessKind::Agy);
+        store
+            .set_agy_new_thread_mode_pref(AGY_MODE_ACCEPT_EDITS)
+            .expect("agy draft pref");
+
+        // All non-Agy ACP harnesses must reject dangerously-skip-permissions.
+        for &(harness, _, _) in expected_catalogs {
+            assert!(
+                store
+                    .set_acp_new_thread_mode_pref(harness, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+                    .is_err(),
+                "{harness:?} must reject agy skip-permissions"
+            );
+        }
+
+        // Set distinct non-default modes across all 5 non-Agy ACP harnesses and verify isolation.
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::OpenCode, "plan")
+            .unwrap();
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::QwenCode, "auto-edit")
+            .unwrap();
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::Kilo, "debug")
+            .unwrap();
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::Omp, "plan")
+            .unwrap();
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::Cline, "plan")
+            .unwrap();
+
+        assert_eq!(
+            store.agy_new_thread_mode_pref.as_deref(),
+            Some(AGY_MODE_ACCEPT_EDITS)
+        );
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::OpenCode), Some("plan"));
+        assert_eq!(
+            store.acp_new_thread_mode_pref(HarnessKind::QwenCode),
+            Some("auto-edit")
+        );
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Kilo), Some("debug"));
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Omp), Some("plan"));
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Cline), Some("plan"));
+
+        // Active mode views reflect each harness cleanly without cross-leak.
+        for (harness, expected_mode) in [
+            (HarnessKind::QwenCode, "auto-edit"),
+            (HarnessKind::Kilo, "debug"),
+            (HarnessKind::Omp, "plan"),
+            (HarnessKind::Cline, "plan"),
+        ] {
+            store.set_new_thread_harness(harness);
+            let view = store
+                .active_acp_mode_view(harness)
+                .expect("active non-agy ACP mode view");
+            assert_eq!(view.mode_id, expected_mode);
+            assert!(
+                view.available_modes
+                    .iter()
+                    .all(|m| !AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id))
+            );
+        }
+
+        // Consuming Kilo's pref does not disturb QwenCode, Omp, Cline, OpenCode, or Agy.
+        assert_eq!(
+            store.take_acp_new_thread_mode_pref(HarnessKind::Kilo).as_deref(),
+            Some("debug")
+        );
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Kilo), None);
+        assert_eq!(
+            store.acp_new_thread_mode_pref(HarnessKind::QwenCode),
+            Some("auto-edit")
+        );
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Cline), Some("plan"));
+        assert_eq!(
+            store.agy_new_thread_mode_pref.as_deref(),
+            Some(AGY_MODE_ACCEPT_EDITS)
+        );
+
+        // Resetting a harness to its default mode clears the stored pref.
+        store
+            .set_acp_new_thread_mode_pref(HarnessKind::Cline, "act")
+            .unwrap();
+        assert_eq!(store.acp_new_thread_mode_pref(HarnessKind::Cline), None);
+        assert_eq!(store.take_acp_new_thread_mode_pref(HarnessKind::Cline), None);
+    }
+
+    #[test]
+    fn wo205_harness_aware_initial_mode_gate_and_skip_permissions_rejection() {
+        use crate::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig, UiCommand};
+        use crate::model::{
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption, SubmitOrigin, WorkbenchStore,
+        };
+
+        // 1. P1: Qwen Code `auto` is allowed as an initial mode, while Agy `auto` remains blocked.
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "auto"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "auto-edit"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::QwenCode,
+            "yolo"
+        ));
+        assert!(!AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::Agy,
+            "auto"
+        ));
+        assert!(AgyModeOption::is_safe_initial_mode_id_for(
+            HarnessKind::Agy,
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+        ));
+        for non_agy in [
+            HarnessKind::OpenCode,
+            HarnessKind::QwenCode,
+            HarnessKind::Kilo,
+            HarnessKind::Omp,
+            HarnessKind::Cline,
+        ] {
+            assert!(
+                !AgyModeOption::is_safe_initial_mode_id_for(
+                    non_agy,
+                    AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+                ),
+                "{non_agy:?} must reject dangerously-skip-permissions as initial mode"
+            );
+            assert!(!AgyModeOption::is_safe_initial_mode_id_for(non_agy, "   "));
+        }
+
+        // 2. P2-1: Non-Agy `AgyClient::session_set_mode` explicitly rejects dangerously-skip-permissions.
+        {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+            let mut qwen_client =
+                AgyClient::from_io_for_harness(HarnessKind::QwenCode, s2c_read, c2s_write);
+            let skip_err = qwen_client
+                .session_set_mode("ses-qwen-1", AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+                .expect_err("non-Agy client must reject dangerously-skip-permissions");
+            assert!(skip_err.message.contains("Qwen Code"));
+            drop(s2c_write);
+            drop(c2s_read);
+            let _ = qwen_client.shutdown(Duration::from_secs(1));
+        }
+
+        // 3. P1 + P2-1 + P2-2: CoreWorker StageNewAgyThreadPermission + SubmitPrompt + SetAgySessionMode
+        //    and `WorkbenchStore` hydration defense against dirty persisted skip-permissions.
+        let mut cfg = CoreRuntimeConfig::default();
+        cfg.enable_control_pipe = false;
+        let runtime = CoreRuntime::spawn_in_memory(cfg);
+        let ws_dir =
+            std::env::temp_dir().join(format!("p4d-wo205-mode-gate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws_dir);
+        runtime
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_dir.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait WorkspaceOpened")
+                .event
+            {
+                CoreEvent::WorkspaceOpened { project, .. } => break project.id,
+                _ => continue,
+            }
+        };
+
+        // Qwen Code `auto` stages cleanly and persists onto the new QwenCode thread.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::QwenCode,
+                mode_id: Some("auto".into()),
+            })
+            .unwrap();
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "qwen auto initial mode".into(),
+                harness: HarnessKind::QwenCode,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let (qwen_thread, qwen_user_item) = loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait Qwen PromptSubmitted")
+                .event
+            {
+                CoreEvent::PromptSubmitted {
+                    thread, user_item, ..
+                } if thread.harness == HarnessKind::QwenCode => {
+                    assert_eq!(thread.permission_mode.as_deref(), Some("auto"));
+                    break (thread, user_item);
+                }
+                CoreEvent::Error { operation, message }
+                    if operation == "StageNewAgyThreadPermission" =>
+                {
+                    panic!("Qwen Code auto must not be rejected: {message}");
+                }
+                _ => continue,
+            }
+        };
+        let qwen_tid = qwen_thread.id.clone();
+
+        // P2-1: `hydrate_agy_mode_from_summary` rejects persisted dangerously-skip-permissions on non-Agy threads.
+        let mut store = WorkbenchStore::empty_state();
+        let mut dirty_qwen_thread = qwen_thread;
+        dirty_qwen_thread.id = "thr-qwen-dirty".to_string();
+        dirty_qwen_thread.permission_mode = Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string());
+        store.apply_prompt_submitted(
+            dirty_qwen_thread,
+            qwen_user_item,
+            true,
+            &SubmitOrigin::default(),
+        );
+        assert_eq!(store.agy_confirmed_mode_for("thr-qwen-dirty"), None);
+        let view = store
+            .active_acp_mode_view(HarnessKind::QwenCode)
+            .expect("qwen mode view");
+        assert_eq!(view.mode_id, "default");
+
+        // SetAgySessionMode on QwenCode MUST explicitly reject dangerously-skip-permissions.
+        runtime
+            .try_send(UiCommand::SetAgySessionMode {
+                thread_id: qwen_tid,
+                mode_id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+            })
+            .unwrap();
+        let mut saw_skip_rejected = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(seq) = runtime.receiver().recv_timeout(Duration::from_millis(200))
+                && let CoreEvent::Error { operation, message } = seq.event
+                && operation == "SetAgySessionMode"
+            {
+                assert!(message.contains("Qwen Code"));
+                saw_skip_rejected = true;
+                break;
+            }
+        }
+        assert!(
+            saw_skip_rejected,
+            "SetAgySessionMode must reject dangerously-skip-permissions for QwenCode"
+        );
+
+        // Kilo default mode (`code`) is treated as default and NOT persisted as an explicit override.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::Kilo,
+                mode_id: Some("code".into()),
+            })
+            .unwrap();
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                request_next_prompts: false,
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "kilo default mode".into(),
+                harness: HarnessKind::Kilo,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            match runtime
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait Kilo PromptSubmitted")
+                .event
+            {
+                CoreEvent::PromptSubmitted { thread, .. }
+                    if thread.harness == HarnessKind::Kilo =>
+                {
+                    assert_eq!(thread.permission_mode, None);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        // Native Agy `auto` is still rejected at StageNewAgyThreadPermission with harness label.
+        runtime
+            .try_send(UiCommand::StageNewAgyThreadPermission {
+                harness: HarnessKind::Agy,
+                mode_id: Some("auto".into()),
+            })
+            .unwrap();
+        let mut saw_agy_auto_rejected = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(seq) = runtime.receiver().recv_timeout(Duration::from_millis(200))
+                && let CoreEvent::Error { operation, message } = seq.event
+                && operation == "StageNewAgyThreadPermission"
+            {
+                assert!(message.contains("agy"));
+                saw_agy_auto_rejected = true;
+                break;
+            }
+        }
+        assert!(saw_agy_auto_rejected, "Agy auto must still be rejected");
+
+        runtime.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn wo205_discover_acp_binaries_precedence_and_launch_configs() {
+        use crate::process::discovery::{AcpBinarySource, discover_acp_binary_with_inputs};
+
+        let cases: &[(HarnessKind, &str, &str, &[&str])] = &[
+            (
+                HarnessKind::QwenCode,
+                "WORKBENCH_QWEN_PATH",
+                if cfg!(windows) { "qwen.cmd" } else { "qwen" },
+                &["--acp"],
+            ),
+            (
+                HarnessKind::Kilo,
+                "WORKBENCH_KILO_PATH",
+                if cfg!(windows) { "kilo.cmd" } else { "kilo" },
+                &["acp"],
+            ),
+            (
+                HarnessKind::Omp,
+                "WORKBENCH_OMP_PATH",
+                if cfg!(windows) { "omp.exe" } else { "omp" },
+                &["acp"],
+            ),
+            (
+                HarnessKind::Cline,
+                "WORKBENCH_CLINE_PATH",
+                if cfg!(windows) { "cline.exe" } else { "cline" },
+                &["--acp"],
+            ),
+        ];
+
+        let root = std::env::temp_dir().join(format!(
+            "p4d-wo205-acp-disc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        for &(harness, env_var, bin_name, expected_args) in cases {
+            let sub = root.join(harness.code());
+            let override_dir = sub.join("override");
+            let env_dir = sub.join("env");
+            let path_dir = sub.join("path");
+            let appdata_dir = sub.join("appdata");
+            let npm_dir = appdata_dir.join("npm");
+            let profile_dir = sub.join("home");
+            let local_bin_dir = profile_dir.join(".local").join("bin");
+            for d in [
+                &override_dir,
+                &env_dir,
+                &path_dir,
+                &npm_dir,
+                &local_bin_dir,
+            ] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+
+            let make_bin = |dir: &std::path::Path| -> PathBuf {
+                let p = dir.join(bin_name);
+                std::fs::write(&p, "@echo off\r\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&p, perms).unwrap();
+                }
+                p
+            };
+
+            let b_override = make_bin(&override_dir);
+            let b_env = make_bin(&env_dir);
+            let b_path = make_bin(&path_dir);
+            let b_npm = make_bin(&npm_dir);
+            let b_local = make_bin(&local_bin_dir);
+            let path_os = path_dir.as_os_str();
+
+            let r1 = discover_acp_binary_with_inputs(
+                harness,
+                Some(&b_override),
+                Some(&b_env),
+                Some(path_os),
+                Some(&appdata_dir),
+                Some(&profile_dir),
+            )
+            .unwrap();
+            assert_eq!(r1.source, AcpBinarySource::ExplicitOverride);
+            assert_eq!(r1.path, b_override);
+
+            let r2 = discover_acp_binary_with_inputs(
+                harness,
+                None,
+                Some(&b_env),
+                Some(path_os),
+                Some(&appdata_dir),
+                Some(&profile_dir),
+            )
+            .unwrap();
+            assert_eq!(r2.source, AcpBinarySource::EnvOverride(env_var));
+            assert_eq!(r2.source.as_str(), env_var);
+            assert_eq!(r2.path, b_env);
+
+            let r3 = discover_acp_binary_with_inputs(
+                harness,
+                None,
+                None,
+                Some(path_os),
+                Some(&appdata_dir),
+                Some(&profile_dir),
+            )
+            .unwrap();
+            assert_eq!(r3.source, AcpBinarySource::PathLookup);
+            assert_eq!(r3.path, b_path);
+
+            let r4 = discover_acp_binary_with_inputs(
+                harness,
+                None,
+                None,
+                None,
+                Some(&appdata_dir),
+                Some(&profile_dir),
+            )
+            .unwrap();
+            assert_eq!(r4.source, AcpBinarySource::AppDataNpm);
+            assert_eq!(r4.path, b_npm);
+
+            let r5 = discover_acp_binary_with_inputs(
+                harness,
+                None,
+                None,
+                None,
+                None,
+                Some(&profile_dir),
+            )
+            .unwrap();
+            assert_eq!(r5.source, AcpBinarySource::UserLocalBin);
+            assert_eq!(r5.path, b_local);
+
+            assert!(
+                discover_acp_binary_with_inputs(harness, None, None, None, None, None).is_none()
+            );
+
+            let cfg = AgyLaunchConfig::discover_for_harness(harness, Some(&b_override))
+                .expect("discover_for_harness with explicit override");
+            assert_eq!(cfg.harness, harness);
+            assert_eq!(cfg.program, b_override);
+            assert_eq!(
+                cfg.args,
+                expected_args
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wo205_load_local_magpie_provider() -> (String, String) {
+        let home = std::env::home_dir().expect("resolve user home dir");
+        let models_json_path = home.join(".pi").join("agent").join("models.json");
+        let models_raw = std::fs::read_to_string(&models_json_path)
+            .expect("read local ~/.pi/agent/models.json");
+        let models_val: Value =
+            serde_json::from_str(&models_raw).expect("parse ~/.pi/agent/models.json");
+        let magpie = models_val
+            .get("providers")
+            .and_then(|p| p.get("magpie"))
+            .expect("providers.magpie entry in ~/.pi/agent/models.json");
+        let base_url = magpie
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .expect("providers.magpie.baseUrl must be present")
+            .to_string();
+        let api_key = magpie
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .expect("providers.magpie.apiKey must be present")
+            .to_string();
+        (base_url, api_key)
+    }
+
+    fn wo205_discover_or_probe_launch(kind: HarnessKind) -> AgyLaunchConfig {
+        if let Ok(cfg) = AgyLaunchConfig::discover_for_harness(kind, None) {
+            return cfg;
+        }
+        let probe_root = std::env::temp_dir().join("p4d-orca-probe");
+        let candidates: Vec<PathBuf> = match kind {
+            HarnessKind::QwenCode => vec![
+                probe_root.join("qwen").join("node_modules").join(".bin").join("qwen.cmd"),
+                probe_root.join("qwen").join("node_modules").join(".bin").join("qwen"),
+            ],
+            HarnessKind::Kilo => vec![
+                probe_root
+                    .join("kilo")
+                    .join("node_modules")
+                    .join("@kilocode")
+                    .join("cli-windows-x64")
+                    .join("bin")
+                    .join("kilo.exe"),
+                probe_root.join("kilo").join("node_modules").join(".bin").join("kilo.cmd"),
+                probe_root.join("kilo").join("node_modules").join(".bin").join("kilo"),
+            ],
+            HarnessKind::Omp => vec![
+                probe_root.join("omp").join("node_modules").join(".bin").join("omp.cmd"),
+                probe_root.join("omp").join("node_modules").join(".bin").join("omp"),
+            ],
+            HarnessKind::Cline => vec![
+                probe_root
+                    .join("cline")
+                    .join("node_modules")
+                    .join("@cline")
+                    .join("cli-windows-x64")
+                    .join("bin")
+                    .join("cline.exe"),
+                probe_root.join("cline").join("node_modules").join(".bin").join("cline.cmd"),
+                probe_root.join("cline").join("node_modules").join(".bin").join("cline"),
+            ],
+            _ => Vec::new(),
+        };
+        let fallback = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "could not discover {} binary via PATH/user bins or %TEMP%\\p4d-orca-probe",
+                    kind.label()
+                )
+            });
+        AgyLaunchConfig::discover_for_harness(kind, Some(&fallback))
+            .expect("build launch config from probe fallback binary")
+    }
+
+    fn wo205_run_live_acp_roundtrip<F>(
+        tag: &str,
+        launch_cfg: AgyLaunchConfig,
+        work_cwd: &Path,
+        cleanup_root: &Path,
+        expected_token: &str,
+        after_session_new: F,
+    ) where
+        F: FnOnce(&mut AgyClient, &AgySessionOpenResult),
+    {
+        eprintln!(
+            "[WO-205 LIVE {tag}] spawning {} args={:?}",
+            launch_cfg.program.display(),
+            launch_cfg.args
+        );
+        let cwd_str = work_cwd.to_string_lossy().to_string();
+        let mut client =
+            AgyClient::spawn(&launch_cfg).unwrap_or_else(|e| panic!("spawn {tag} ACP failed: {e}"));
+        let job = client.job().expect("ManagedProcessTree Job Object");
+        let root_pid = client.root_pid();
+        eprintln!("[WO-205 LIVE {tag}] spawned (root_pid={root_pid:?})");
+
+        let init = client
+            .initialize_with_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{tag} ACP initialize failed: {e}"));
+        assert_eq!(init.protocol_version, 1);
+        eprintln!(
+            "[WO-205 LIVE {tag}] initialize ok: agent={:?} version={:?} loadSession={} image={:?}",
+            init.agent_name,
+            init.agent_version,
+            init.supports_load_session,
+            init.supports_image_prompt
+        );
+
+        let opened = client
+            .session_new(&cwd_str, &[])
+            .unwrap_or_else(|e| panic!("{tag} ACP session/new failed: {e}"));
+        eprintln!(
+            "[WO-205 LIVE {tag}] session/new ok: session_id={} current_model={:?} available_models={} current_mode={:?} config_options={}",
+            opened.session_id,
+            opened.current_model_id,
+            opened.available_models.len(),
+            opened
+                .modes
+                .as_ref()
+                .and_then(|m| m.current_mode_id.as_deref()),
+            opened.config_options.len()
+        );
+
+        after_session_new(&mut client, &opened);
+
+        let prompt_text = format!("Reply with exactly: {expected_token}");
+        let req_id = client
+            .session_prompt_async(&opened.session_id, &prompt_text)
+            .unwrap_or_else(|e| panic!("{tag} ACP session/prompt dispatch failed: {e}"));
+
+        let mut assistant_text = String::new();
+        let mut final_stop_reason: Option<String> = None;
+        let mut final_error: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(90);
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match client
+                .event_receiver()
+                .recv_timeout(remaining.min(Duration::from_secs(2)))
+            {
+                Ok(AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::AgentText { text, .. },
+                    ..
+                }) => {
+                    assistant_text.push_str(&text);
+                }
+                Ok(AgyEvent::ServerRequestRejected { method, reason, .. }) => {
+                    eprintln!("[WO-205 LIVE {tag}] server request rejected: {method} ({reason})");
+                }
+                Ok(AgyEvent::PromptCompleted {
+                    request_id,
+                    stop_reason,
+                    error,
+                    usage,
+                    ..
+                }) if request_id == req_id => {
+                    eprintln!(
+                        "[WO-205 LIVE {tag}] PromptCompleted: stop_reason={stop_reason} error={:?} usage={:?}",
+                        error.as_ref().map(|e| &e.message),
+                        usage
+                    );
+                    final_stop_reason = Some(stop_reason);
+                    final_error = error.map(|e| e.message);
+                    break;
+                }
+                Ok(AgyEvent::TransportClosed {
+                    reason,
+                    recent_stderr,
+                }) => {
+                    let _ = client.shutdown(Duration::from_secs(5));
+                    let _ = std::fs::remove_dir_all(cleanup_root);
+                    panic!(
+                        "{tag} ACP transport closed prematurely: {reason} | stderr={recent_stderr:?}"
+                    );
+                }
+                Ok(_) => {}
+                Err(flume::RecvTimeoutError::Timeout) => continue,
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    let _ = client.shutdown(Duration::from_secs(5));
+                    let _ = std::fs::remove_dir_all(cleanup_root);
+                    panic!("{tag} ACP event channel disconnected before PromptCompleted");
+                }
+            }
+        }
+
+        eprintln!(
+            "[WO-205 LIVE {tag}] assistant_reply={:?}",
+            assistant_text.trim()
+        );
+
+        let shutdown_res = client.shutdown(Duration::from_secs(5));
+        let surviving_client_pids = client.alive_pids().expect("query client alive_pids");
+        let surviving_job_pids = job.alive_pids().expect("query Job Object alive_pids");
+        eprintln!(
+            "[WO-205 LIVE {tag}] shutdown={shutdown_res:?} surviving_client_pids={surviving_client_pids:?} surviving_job_pids={surviving_job_pids:?}"
+        );
+        let _ = std::fs::remove_dir_all(cleanup_root);
+
+        shutdown_res.unwrap_or_else(|e| panic!("clean {tag} ACP shutdown failed: {e}"));
+        assert!(
+            surviving_client_pids.is_empty(),
+            "expected 0 surviving {tag} client PIDs after shutdown, found {surviving_client_pids:?}"
+        );
+        assert!(
+            surviving_job_pids.is_empty(),
+            "expected 0 surviving {tag} Job Object PIDs after shutdown, found {surviving_job_pids:?}"
+        );
+        assert!(
+            final_error.is_none(),
+            "unexpected {tag} ACP prompt error: {final_error:?}"
+        );
+        assert_eq!(
+            final_stop_reason.as_deref(),
+            Some("end_turn"),
+            "expected {tag} stopReason == end_turn"
+        );
+        assert!(
+            assistant_text.contains(expected_token),
+            "expected {tag} assistant reply to contain {expected_token}, got: {:?}",
+            assistant_text
+        );
+    }
+
+    #[test]
+    #[ignore = "Live Qwen Code ACP + pi-deepseek (magpie) end-to-end verification (WO-205)"]
+    fn wo205_live_qwen_acp_pi_deepseek_roundtrip() {
+        let (base_url, api_key) = wo205_load_local_magpie_provider();
+        eprintln!("[WO-205 LIVE QWEN] magpie loaded (baseUrl={base_url}, apiKey=<redacted>)");
+
+        let root = std::env::temp_dir().join(format!("p4d-wo205-live-qwen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime_dir = root.join("runtime");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&runtime_dir).expect("create qwen runtime dir");
+        std::fs::create_dir_all(&work_dir).expect("create qwen work dir");
+
+        let launch_cfg = wo205_discover_or_probe_launch(HarnessKind::QwenCode)
+            .with_cwd(&work_dir)
+            .with_env("QWEN_HOME", root.to_string_lossy().to_string())
+            .with_env("QWEN_RUNTIME_DIR", runtime_dir.to_string_lossy().to_string())
+            .with_env("OPENAI_API_KEY", api_key)
+            .with_env("OPENAI_BASE_URL", base_url)
+            .with_env("OPENAI_MODEL", "group/deepseek-flash")
+            .with_env("QWEN_MODEL", "group/deepseek-flash");
+
+        wo205_run_live_acp_roundtrip(
+            "QWEN",
+            launch_cfg,
+            &work_dir,
+            &root,
+            "P4D_WO205_QWEN_OK",
+            |_client, _opened| {},
+        );
+    }
+
+    #[test]
+    #[ignore = "Live Kilo ACP + pi-deepseek (magpie) end-to-end verification (WO-205)"]
+    fn wo205_live_kilo_acp_pi_deepseek_roundtrip() {
+        let (base_url, api_key) = wo205_load_local_magpie_provider();
+        eprintln!("[WO-205 LIVE KILO] magpie loaded (baseUrl={base_url}, apiKey=<redacted>)");
+
+        let root = std::env::temp_dir().join(format!("p4d-wo205-live-kilo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let config_dir = root.join("config");
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        for d in [&data_dir, &config_dir, &cache_dir, &state_dir, &work_dir] {
+            std::fs::create_dir_all(d).expect("create isolated kilo dir");
+        }
+
+        let target_model = "magpie/group/deepseek-flash";
+        let kilo_config = json!({
+            "$schema": "https://opencode.ai/config.json",
+            "model": target_model,
+            "provider": {
+                "magpie": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Magpie",
+                    "options": {
+                        "baseURL": base_url,
+                        "apiKey": api_key
+                    },
+                    "models": {
+                        "group/deepseek-flash": {
+                            "name": "DeepSeek Flash"
+                        }
+                    }
+                }
+            }
+        });
+        let kilo_cfg_dir = config_dir.join("kilo");
+        std::fs::create_dir_all(&kilo_cfg_dir).expect("create config/kilo dir");
+        std::fs::write(
+            kilo_cfg_dir.join("kilo.json"),
+            serde_json::to_string_pretty(&kilo_config).unwrap(),
+        )
+        .expect("write isolated kilo.json");
+
+        let launch_cfg = wo205_discover_or_probe_launch(HarnessKind::Kilo)
+            .with_cwd(&work_dir)
+            .with_env("XDG_DATA_HOME", data_dir.to_string_lossy().to_string())
+            .with_env("XDG_CONFIG_HOME", config_dir.to_string_lossy().to_string())
+            .with_env("XDG_CACHE_HOME", cache_dir.to_string_lossy().to_string())
+            .with_env("XDG_STATE_HOME", state_dir.to_string_lossy().to_string())
+            .with_env("KILO_CONFIG_CONTENT", kilo_config.to_string());
+
+        wo205_run_live_acp_roundtrip(
+            "KILO",
+            launch_cfg,
+            &work_dir,
+            &root,
+            "P4D_WO205_KILO_OK",
+            |client, opened| {
+                if opened.current_model_id.as_deref() != Some(target_model) {
+                    let _ = client.session_set_config_option(
+                        &opened.session_id,
+                        "model",
+                        target_model,
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "Live OMP ACP + pi-deepseek (magpie) end-to-end verification (WO-205)"]
+    fn wo205_live_omp_acp_pi_deepseek_roundtrip() {
+        let (base_url, api_key) = wo205_load_local_magpie_provider();
+        eprintln!("[WO-205 LIVE OMP] magpie loaded (baseUrl={base_url}, apiKey=<redacted>)");
+
+        let root = std::env::temp_dir().join(format!("p4d-wo205-live-omp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sessions_dir = root.join("sessions");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&sessions_dir).expect("create omp sessions dir");
+        std::fs::create_dir_all(&work_dir).expect("create omp work dir");
+
+        let models_yml = format!(
+            concat!(
+                "providers:\n",
+                "  magpie:\n",
+                "    baseUrl: \"{base_url}\"\n",
+                "    api: openai-completions\n",
+                "    apiKey: \"{api_key}\"\n",
+                "    authHeader: true\n",
+                "    compat:\n",
+                "      supportsStore: false\n",
+                "      supportsDeveloperRole: false\n",
+                "      supportsReasoningEffort: true\n",
+                "      thinkingFormat: openai\n",
+                "      supportsUsageInStreaming: true\n",
+                "    models:\n",
+                "      - id: \"group/deepseek-flash\"\n",
+                "        name: \"DeepSeek Flash\"\n",
+                "        reasoning: true\n",
+                "        input: [text, image]\n",
+                "        contextWindow: 1000000\n",
+                "        maxTokens: 100000\n"
+            ),
+            base_url = base_url,
+            api_key = api_key
+        );
+        std::fs::write(root.join("models.yml"), models_yml).expect("write isolated omp models.yml");
+
+        let mut launch_cfg = wo205_discover_or_probe_launch(HarnessKind::Omp)
+            .with_cwd(&work_dir)
+            .with_env("PI_CODING_AGENT_DIR", root.to_string_lossy().to_string());
+        launch_cfg.args.push("--model".to_string());
+        launch_cfg.args.push("magpie/group/deepseek-flash".to_string());
+        launch_cfg.args.push("--session-dir".to_string());
+        launch_cfg
+            .args
+            .push(sessions_dir.to_string_lossy().to_string());
+
+        wo205_run_live_acp_roundtrip(
+            "OMP",
+            launch_cfg,
+            &work_dir,
+            &root,
+            "P4D_WO205_OMP_OK",
+            |_client, _opened| {},
+        );
+    }
+
+    #[test]
+    #[ignore = "Live Cline ACP + pi-deepseek (magpie) end-to-end verification (WO-205)"]
+    fn wo205_live_cline_acp_pi_deepseek_roundtrip() {
+        let (base_url, api_key) = wo205_load_local_magpie_provider();
+        eprintln!("[WO-205 LIVE CLINE] magpie loaded (baseUrl={base_url}, apiKey=<redacted>)");
+
+        let root =
+            std::env::temp_dir().join(format!("p4d-wo205-live-cline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings_dir = root.join("data").join("settings");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&settings_dir).expect("create isolated cline settings dir");
+        std::fs::create_dir_all(&work_dir).expect("create isolated cline work dir");
+
+        let providers_json = json!({
+            "version": 1,
+            "lastUsedProvider": "openai-compatible",
+            "modes": {},
+            "providers": {
+                "openai-compatible": {
+                    "settings": {
+                        "provider": "openai-compatible",
+                        "apiKey": api_key,
+                        "model": "group/deepseek-flash",
+                        "baseUrl": base_url
+                    },
+                    "updatedAt": "2027-01-01T00:00:00.000Z",
+                    "tokenSource": "manual"
+                }
+            }
+        });
+        std::fs::write(
+            settings_dir.join("providers.json"),
+            serde_json::to_string_pretty(&providers_json).unwrap(),
+        )
+        .expect("write isolated cline providers.json");
+
+        let launch_cfg = wo205_discover_or_probe_launch(HarnessKind::Cline)
+            .with_cwd(&work_dir)
+            .with_env("CLINE_DIR", root.to_string_lossy().to_string())
+            .with_env("CLINE_PROVIDER", "openai-compatible")
+            .with_env("CLINE_API_KEY", api_key)
+            .with_env("CLINE_BASE_URL", &base_url)
+            .with_env("OPENAI_BASE_URL", &base_url);
+
+        wo205_run_live_acp_roundtrip(
+            "CLINE",
+            launch_cfg,
+            &work_dir,
+            &root,
+            "P4D_WO205_CLINE_OK",
+            |client, opened| {
+                let updated = client
+                    .session_set_config_option(
+                        &opened.session_id,
+                        "model",
+                        "group/deepseek-flash",
+                    )
+                    .expect("override Cline model to group/deepseek-flash via session/set_config_option");
+                eprintln!(
+                    "[WO-205 LIVE CLINE] session_set_config_option(model, group/deepseek-flash) ok (configOptions={})",
+                    updated.len()
+                );
+            },
         );
     }
 }

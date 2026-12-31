@@ -481,8 +481,8 @@ impl CoreWorker {
         match harness {
             HarnessKind::Codex => self.codex_factory.is_some(),
             HarnessKind::Pi => self.pi_factory.is_some(),
-            HarnessKind::Agy => self.agy_factory.is_some(),
-            HarnessKind::OpenCode => self.opencode_factory.is_some(),
+            h if h.is_acp() => self.acp_factory_for(h).is_some(),
+            _ => false,
         }
     }
 
@@ -1165,7 +1165,12 @@ impl CoreWorker {
                         HarnessKind::Agy => {
                             Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string())
                         }
-                        HarnessKind::Pi | HarnessKind::OpenCode => None,
+                        HarnessKind::Pi
+                        | HarnessKind::OpenCode
+                        | HarnessKind::QwenCode
+                        | HarnessKind::Kilo
+                        | HarnessKind::Omp
+                        | HarnessKind::Cline => None,
                     }
                 })
             }
@@ -1192,11 +1197,24 @@ impl CoreWorker {
                             Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string())
                         }
                         HarnessKind::Agy => Some(mode.to_string()),
-                        HarnessKind::Pi | HarnessKind::OpenCode => None,
+                        HarnessKind::Pi
+                        | HarnessKind::OpenCode
+                        | HarnessKind::QwenCode
+                        | HarnessKind::Kilo
+                        | HarnessKind::Omp
+                        | HarnessKind::Cline => None,
                     }
                 })
             }
-            Some(HarnessKind::Pi | HarnessKind::OpenCode) | None => None,
+            Some(
+                HarnessKind::Pi
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline,
+            )
+            | None => None,
         };
 
         let origin = SubmitOrigin::Delegation {

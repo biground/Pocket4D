@@ -743,8 +743,8 @@ impl CoreWorker {
     pub(super) fn acp_factory_for(&self, harness: HarnessKind) -> Option<&AgyClientFactory> {
         match harness {
             HarnessKind::Agy => self.agy_factory.as_ref(),
-            HarnessKind::OpenCode => self.opencode_factory.as_ref(),
-            HarnessKind::Codex | HarnessKind::Pi => None,
+            h if h.is_acp() => self.acp_factories.get(&h),
+            _ => None,
         }
     }
 
@@ -773,10 +773,9 @@ impl CoreWorker {
         }
         self.agy_quota_worker = None;
         self.agy_quota_in_flight = false;
-        self.session_credentials
-            .revoke_for_harness(HarnessKind::Agy);
-        self.session_credentials
-            .revoke_for_harness(HarnessKind::OpenCode);
+        for harness in HarnessKind::ALL.into_iter().filter(|h| h.is_acp()) {
+            self.session_credentials.revoke_for_harness(harness);
+        }
         let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);
         for (_, rx) in rxs {
             let _ = rx.recv_timeout(Duration::from_secs(4));
@@ -1467,7 +1466,9 @@ impl CoreWorker {
                     .insert(local_tid.to_string(), confirmed);
             }
         } else if let Some(ref persisted_mode) = saved_mode {
-            if AgyModeOption::is_dangerously_skip_permissions_mode_id(persisted_mode) {
+            if is_agy_native
+                && AgyModeOption::is_dangerously_skip_permissions_mode_id(persisted_mode)
+            {
                 // Case A (WO-026): persisted local `--dangerously-skip-permissions` mode.
                 // Never downgrade back to `"default"` when `session/load` / `session/new` reports default.
                 if reported_is_default_or_none
@@ -1508,10 +1509,10 @@ impl CoreWorker {
                         mode_id: acp_mode,
                     });
                 }
-            } else if !persisted_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT) {
-                // Case B (WO-026): persisted non-default ACP mode (`auto` / `accept-edits` / `plan`).
-                // When ACP `session/load` or fresh `session/new` falls back to `"default"` / None,
-                // automatically re-apply `session/set_mode` instead of downgrading.
+            } else if !persisted_mode.eq_ignore_ascii_case(default_mode_id) {
+                // Case B (WO-026 / WO-205): persisted non-default ACP mode.
+                // Compare against `profile.default_interaction_mode` (`default_mode_id`) so
+                // non-Agy ACP harnesses do not redundantly call `session_set_mode` on their default mode.
                 if reported_is_default_or_none {
                     match client.session_set_mode(&sid, persisted_mode) {
                         Ok(()) => {
