@@ -1370,6 +1370,7 @@ async fn dispatch_server_request(
             let sub_id = next_sub_id.fetch_add(1, Ordering::Relaxed);
             let target_thread_id = snapshot_bundle.thread.thread_id.clone();
             let target_shared_workspace_id = snapshot_bundle.thread.shared_workspace_id.clone();
+            let initial_active_watch_count = snapshot_bundle.thread.active_watch_count;
             let target_project_id = snapshot_bundle.project_id.clone();
             let grant_expires_at_ms = snapshot_bundle.grant_expires_at_ms;
             let host_id = snapshot_bundle.host_id.clone();
@@ -1409,6 +1410,7 @@ async fn dispatch_server_request(
                     target_thread_id,
                     target_shared_workspace_id,
                     target_project_id,
+                    initial_active_watch_count,
                     grant_expires_at_ms,
                     event_sub,
                     resync_rx,
@@ -1778,6 +1780,7 @@ fn spawn_thread_view_forwarder(
     target_thread_id: String,
     target_shared_workspace_id: String,
     target_project_id: String,
+    initial_active_watch_count: u32,
     grant_expires_at_ms: Option<i64>,
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
@@ -1791,6 +1794,7 @@ fn spawn_thread_view_forwarder(
             tokio::time::Instant::now() + Duration::from_millis(remaining_ms)
         });
         let mut coalescer = RemoteDeltaCoalescer::default();
+        let mut current_active_watch_count = initial_active_watch_count;
 
         loop {
             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
@@ -1890,9 +1894,20 @@ fn spawn_thread_view_forwarder(
                                     coalescer.clear();
                                     break;
                                 }
+                                CoreEvent::ThreadWatchCountUpdated {
+                                    thread_id,
+                                    active_watch_count,
+                                } if thread_id == &target_thread_id => {
+                                    current_active_watch_count =
+                                        u32::try_from(*active_watch_count).unwrap_or(u32::MAX);
+                                }
                                 _ => {}
                             }
-                            if let Some(update) = project_event_for_thread(&target_thread_id, seq_ev.event) {
+                            if let Some(update) = project_event_for_thread(
+                                &target_thread_id,
+                                seq_ev.event,
+                                current_active_watch_count,
+                            ) {
                                 let ready = coalescer.push_update(update, tokio::time::Instant::now());
                                 if !send_thread_view_updates(
                                     &out_tx,
@@ -1963,6 +1978,7 @@ fn spawn_thread_view_forwarder(
 fn project_event_for_thread(
     target_thread_id: &str,
     event: CoreEvent,
+    active_watch_count: u32,
 ) -> Option<RemoteThreadViewUpdate> {
     match event {
         CoreEvent::TranscriptItemAppended { thread_id, item } if thread_id == target_thread_id => {
@@ -2022,6 +2038,7 @@ fn project_event_for_thread(
         } if thread_id == target_thread_id => Some(RemoteThreadViewUpdate::ThreadStateUpdated {
             state,
             turn_metrics,
+            active_watch_count,
         }),
         CoreEvent::ThreadTitleUpdated { thread_id, title } if thread_id == target_thread_id => {
             Some(RemoteThreadViewUpdate::ThreadTitleUpdated { title })

@@ -13094,6 +13094,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let r2 = RemoteThreadSummary {
             shared_workspace_id: "sws-frontend".into(),
@@ -13377,6 +13378,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let remote_child = RemoteThreadSummary {
             thread_id: "r-lab-child".into(),
@@ -13443,6 +13445,7 @@ mod tests {
                     scheduled_task_id: None,
                     scheduled_task_name: None,
                     archived_at_ms: None,
+                    active_watch_count: 0,
                 }],
                 ..Default::default()
             },
@@ -13653,6 +13656,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
 
         // Non-active (completed/idle) remote threads stay inside the expanded remote host group.
@@ -13807,6 +13811,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let child1 = RemoteThreadSummary {
             thread_id: "r-child-1".into(),
@@ -14088,6 +14093,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
 
         // Chaos has: 1 active parent + child, and 1 recent 2-level parent -> child family
@@ -14490,6 +14496,7 @@ mod tests {
                         scheduled_task_id: None,
                         scheduled_task_name: None,
                         archived_at_ms: None,
+                        active_watch_count: 0,
                     },
                     RemoteThreadSummary {
                         host_id: "chaos".into(),
@@ -14511,6 +14518,7 @@ mod tests {
                         scheduled_task_id: None,
                         scheduled_task_name: None,
                         archived_at_ms: None,
+                        active_watch_count: 0,
                     },
                 ],
                 pending_interactions: vec![RemotePendingInteraction {
@@ -14671,6 +14679,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let r_c1 = RemoteThreadSummary {
             thread_id: "r-c1".into(),
@@ -15096,6 +15105,7 @@ mod tests {
                     scheduled_task_id: None,
                     scheduled_task_name: None,
                     archived_at_ms: None,
+                    active_watch_count: 0,
                 }],
                 ..Default::default()
             },
@@ -16392,6 +16402,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
 
         let mut store = WorkbenchStore::empty_state();
@@ -17379,6 +17390,7 @@ mod tests {
                     scheduled_task_id: None,
                     scheduled_task_name: None,
                     archived_at_ms: None,
+                    active_watch_count: 0,
                 }],
                 pending_interactions: vec![RemotePendingInteraction {
                     host_id: "chaos".into(),
@@ -18042,6 +18054,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
 
         let mut store = WorkbenchStore::empty_state();
@@ -18447,6 +18460,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let remote_threads = vec![
             make_remote("r-root", None),
@@ -18609,6 +18623,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             }
         };
         let rem_pin_root = make_remote("rem-pin-root", None, ThreadRunState::Completed);
@@ -18839,6 +18854,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             }
         };
 
@@ -19004,6 +19020,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let sched_thread = RemoteThreadSummary {
             host_id: "ubuntu-lab".into(),
@@ -19025,6 +19042,7 @@ mod tests {
             scheduled_task_id: Some("rtask-daily".into()),
             scheduled_task_name: Some("每日代码巡检".into()),
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let orphan_sched_thread = RemoteThreadSummary {
             host_id: "ubuntu-lab".into(),
@@ -19048,6 +19066,7 @@ mod tests {
             scheduled_task_id: Some("rtask-night".into()),
             scheduled_task_name: Some("夜间构建".into()),
             archived_at_ms: None,
+            active_watch_count: 0,
         };
 
         let task_daily = RemoteScheduledTaskSummary {
@@ -19264,6 +19283,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             }],
             next_cursor: None,
             has_more: false,
@@ -19299,6 +19319,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             }],
             next_cursor: None,
             has_more: false,
@@ -19384,6 +19405,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         store.remote_host_states.insert(
             "ubuntu-lab".into(),

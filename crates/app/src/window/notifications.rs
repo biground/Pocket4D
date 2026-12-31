@@ -2397,6 +2397,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             });
         }
 
@@ -2593,6 +2594,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             });
         }
         let summary = compute_todo_attention_summary(&store);

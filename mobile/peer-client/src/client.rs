@@ -905,12 +905,13 @@ impl MobilePeerBridge {
                     .unwrap_or(&[]);
                 let suppress_fallback =
                     !concrete.is_empty() || summary.pending_interaction_count > 0;
-                produced.extend(tracker.seed_thread_state_with_options(
+                produced.extend(tracker.seed_thread_state_with_watch_count(
                     host_id,
                     &host_name,
                     &summary.thread_id,
                     &summary.title,
                     &summary.state,
+                    summary.active_watch_count,
                     concrete,
                     suppress_fallback,
                     now_ms,
@@ -972,12 +973,13 @@ impl MobilePeerBridge {
                         .collect();
                     let suppress_fallback =
                         !concrete.is_empty() || row.summary.pending_interaction_count > 0;
-                    produced.extend(tracker.seed_thread_state_with_options(
+                    produced.extend(tracker.seed_thread_state_with_watch_count(
                         host_id,
                         &host_name,
                         &row.summary.thread_id,
                         &row.summary.title,
                         &row.summary.state,
+                        row.summary.active_watch_count,
                         &concrete,
                         suppress_fallback,
                         now_ms,
@@ -987,12 +989,13 @@ impl MobilePeerBridge {
                     // generic fallback when concrete interactions exist so a subsequent
                     // `view=attention` poll delivers exact `QuestionRequired` / `ApprovalRequired` (`P1-05`).
                     let suppress_fallback = row.summary.pending_interaction_count > 0;
-                    produced.extend(tracker.seed_thread_state_with_options(
+                    produced.extend(tracker.seed_thread_state_with_watch_count(
                         host_id,
                         &host_name,
                         &row.summary.thread_id,
                         &row.summary.title,
                         &row.summary.state,
+                        row.summary.active_watch_count,
                         &[],
                         suppress_fallback,
                         now_ms,
@@ -1157,13 +1160,15 @@ impl MobilePeerBridge {
                 .notifications
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tracker.seed_thread_state(
+            tracker.seed_thread_state_with_watch_count(
                 trimmed,
                 &host_name,
                 &resp.thread.thread_id,
                 &resp.thread.title,
                 &resp.thread.state,
+                resp.thread.active_watch_count,
                 &resp.pending_interactions,
+                false,
                 now_ms,
             )
         };

@@ -18,6 +18,7 @@ mod wo175_agy_rules_isolation;
 mod wo181_remote_parity;
 mod wo192_async_schedule_wake;
 mod wo195_remote_upload;
+mod wo197_watch_notify;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle
