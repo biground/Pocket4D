@@ -70,8 +70,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.data.InteractionCard
 import com.pocket4d.mobile.data.RemoteFileTransfer
+import com.pocket4d.mobile.data.RemoteImageAttachment
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
+import com.pocket4d.mobile.data.formatUploadByteSize
 import com.pocket4d.mobile.ui.theme.P4dSpace
 import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
@@ -119,6 +121,7 @@ private fun extractCitations(content: String): List<String> {
 @Composable
 internal fun UserMessageBubble(
     content: String,
+    images: List<RemoteImageAttachment> = emptyList(),
     searchHighlight: EntrySearchHighlight? = null,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
 ) {
@@ -160,17 +163,57 @@ internal fun UserMessageBubble(
                         .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 11.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = buildInlineMarkdownString(
-                            text = content,
-                            p4d = p4d,
-                            highlightSkills = true,
-                            searchHighlight = searchHighlight,
-                        ),
-                        fontSize = P4dTypeScale.primary,
-                        lineHeight = 24.sp,
-                        color = p4d.t1,
-                    )
+                    if (content.isNotBlank()) {
+                        Text(
+                            text = buildInlineMarkdownString(
+                                text = content,
+                                p4d = p4d,
+                                highlightSkills = true,
+                                searchHighlight = searchHighlight,
+                            ),
+                            fontSize = P4dTypeScale.primary,
+                            lineHeight = 24.sp,
+                            color = p4d.t1,
+                        )
+                    }
+
+                    if (images.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            images.forEach { img ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(p4d.fill)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = P4dIcons.Image,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = p4d.accent,
+                                    )
+                                    Text(
+                                        text = img.displayName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = p4d.t1,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (img.byteLen > 0L) {
+                                        Text(
+                                            text = formatUploadByteSize(img.byteLen),
+                                            fontSize = 11.sp,
+                                            color = p4d.t3,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     if (imagePaths.isNotEmpty() && onOpenFile != null) {
                         Row(

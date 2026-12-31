@@ -19,12 +19,16 @@ use serde_json::{Value, json};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use workbench_core::model::{HarnessKind, PeerTransportKind, PendingInteractionRef, ThinkingLevel};
+use workbench_core::model::{
+    FilePathAttachment, HarnessKind, ImageAttachment, PeerTransportKind, PendingInteractionRef,
+    ThinkingLevel,
+};
 use workbench_core::peer::{
     GetThreadPathParams, GetThreadPathResponse, HostIdentity, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
     ListThreadIndexResponse, LivePeerTrustStore, MAX_REMOTE_FILE_BYTES_TOTAL,
-    MAX_REMOTE_FILE_CHUNK_BYTES, PeerDialTarget, PeerError, PeerMtlsConnector, PeerPushEvent,
+    MAX_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_UPLOAD_CHUNK_BASE64_LEN,
+    MAX_REMOTE_UPLOAD_CHUNK_BYTES, PeerDialTarget, PeerError, PeerMtlsConnector, PeerPushEvent,
     PeerRpcClient, PeerRpcError, RelayTlsConfig, RemoteCapabilitiesResponse,
     RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteGetCapabilitiesParams,
     RemoteInteractionAction, RemoteListChangesParams, RemoteListChangesResponse,
@@ -32,6 +36,9 @@ use workbench_core::peer::{
     RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
     RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
     RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteUploadAttachmentBeginParams, RemoteUploadAttachmentBeginResponse,
+    RemoteUploadAttachmentChunkParams, RemoteUploadAttachmentChunkResponse,
+    RemoteUploadAttachmentCommitParams, RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
     SubscribeThreadIndexResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
     ThreadIndexView, ThreadOriginGroup, ThreadStatusFilter, ThreadTranscriptSnapshotParams,
     TrustedPeer, connect_peer_with_fallback, decode_pairing_v2_code,
@@ -408,6 +415,32 @@ pub enum BridgeCommand {
         message: String,
         #[serde(default)]
         shared_workspace_id: Option<String>,
+        #[serde(default)]
+        image_attachments: Vec<ImageAttachment>,
+        #[serde(default)]
+        file_attachments: Vec<FilePathAttachment>,
+    },
+    UploadAttachmentBegin {
+        host_id: String,
+        shared_workspace_id: String,
+        purpose: RemoteUploadPurpose,
+        file_name: String,
+        #[serde(default)]
+        mime_type: Option<String>,
+        total_bytes: u64,
+    },
+    UploadAttachmentChunk {
+        host_id: String,
+        shared_workspace_id: String,
+        upload_id: String,
+        offset: u64,
+        data_base64: String,
+    },
+    UploadAttachmentCommit {
+        host_id: String,
+        shared_workspace_id: String,
+        upload_id: String,
+        expected_sha256: String,
     },
     StopThread {
         host_id: String,
@@ -1250,14 +1283,128 @@ impl MobilePeerBridge {
         message: &str,
         shared_workspace_id: Option<String>,
     ) -> Result<Value, BridgeError> {
+        self.send_message_with_attachments(
+            host_id,
+            thread_id,
+            message,
+            shared_workspace_id,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    pub fn send_message_with_attachments(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        message: &str,
+        shared_workspace_id: Option<String>,
+        image_attachments: Vec<ImageAttachment>,
+        file_attachments: Vec<FilePathAttachment>,
+    ) -> Result<Value, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = RemoteThreadSendParams {
             shared_workspace_id,
             thread_id: thread_id.to_string(),
             message: message.to_string(),
             annotations: Vec::new(),
+            image_attachments,
+            file_attachments,
         };
         let resp = self.runtime.block_on(client.thread_send(&params))?;
+        Ok(resp)
+    }
+
+    pub fn upload_attachment_begin(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        purpose: RemoteUploadPurpose,
+        file_name: &str,
+        mime_type: Option<String>,
+        total_bytes: u64,
+    ) -> Result<RemoteUploadAttachmentBeginResponse, BridgeError> {
+        let max_bytes = purpose.max_total_bytes();
+        if purpose == RemoteUploadPurpose::Image && total_bytes == 0 {
+            return Err(BridgeError::new(
+                "invalid_payload",
+                "image upload must not be empty",
+            ));
+        }
+        if total_bytes > max_bytes {
+            return Err(BridgeError::new(
+                "file_too_large",
+                format!(
+                    "{} upload size {total_bytes} exceeds limit {max_bytes}",
+                    purpose.as_str()
+                ),
+            ));
+        }
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteUploadAttachmentBeginParams {
+            shared_workspace_id: shared_workspace_id.trim().to_string(),
+            purpose,
+            file_name: file_name.to_string(),
+            mime_type,
+            total_bytes,
+        };
+        let resp = self
+            .runtime
+            .block_on(client.upload_attachment_begin(&params))?;
+        Ok(resp)
+    }
+
+    pub fn upload_attachment_chunk(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        upload_id: &str,
+        offset: u64,
+        data_base64: &str,
+    ) -> Result<RemoteUploadAttachmentChunkResponse, BridgeError> {
+        if data_base64.is_empty() {
+            return Err(BridgeError::new(
+                "invalid_payload",
+                "upload chunk data_base64 must not be empty",
+            ));
+        }
+        if data_base64.len() > MAX_REMOTE_UPLOAD_CHUNK_BASE64_LEN {
+            return Err(BridgeError::new(
+                "chunk_too_large",
+                format!(
+                    "upload chunk exceeds maximum chunk size ({MAX_REMOTE_UPLOAD_CHUNK_BYTES} bytes)"
+                ),
+            ));
+        }
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteUploadAttachmentChunkParams {
+            shared_workspace_id: shared_workspace_id.trim().to_string(),
+            upload_id: upload_id.trim().to_string(),
+            offset,
+            data_base64: data_base64.to_string(),
+        };
+        let resp = self
+            .runtime
+            .block_on(client.upload_attachment_chunk(&params))?;
+        Ok(resp)
+    }
+
+    pub fn upload_attachment_commit(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        upload_id: &str,
+        expected_sha256: &str,
+    ) -> Result<RemoteUploadAttachmentCommitResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteUploadAttachmentCommitParams {
+            shared_workspace_id: shared_workspace_id.trim().to_string(),
+            upload_id: upload_id.trim().to_string(),
+            expected_sha256: expected_sha256.trim().to_string(),
+        };
+        let resp = self
+            .runtime
+            .block_on(client.upload_attachment_commit(&params))?;
         Ok(resp)
     }
 
@@ -1589,7 +1736,55 @@ impl MobilePeerBridge {
                 thread_id,
                 message,
                 shared_workspace_id,
-            } => wrap_res(self.send_message(&host_id, &thread_id, &message, shared_workspace_id)),
+                image_attachments,
+                file_attachments,
+            } => wrap_res(self.send_message_with_attachments(
+                &host_id,
+                &thread_id,
+                &message,
+                shared_workspace_id,
+                image_attachments,
+                file_attachments,
+            )),
+            BridgeCommand::UploadAttachmentBegin {
+                host_id,
+                shared_workspace_id,
+                purpose,
+                file_name,
+                mime_type,
+                total_bytes,
+            } => wrap_res(self.upload_attachment_begin(
+                &host_id,
+                &shared_workspace_id,
+                purpose,
+                &file_name,
+                mime_type,
+                total_bytes,
+            )),
+            BridgeCommand::UploadAttachmentChunk {
+                host_id,
+                shared_workspace_id,
+                upload_id,
+                offset,
+                data_base64,
+            } => wrap_res(self.upload_attachment_chunk(
+                &host_id,
+                &shared_workspace_id,
+                &upload_id,
+                offset,
+                &data_base64,
+            )),
+            BridgeCommand::UploadAttachmentCommit {
+                host_id,
+                shared_workspace_id,
+                upload_id,
+                expected_sha256,
+            } => wrap_res(self.upload_attachment_commit(
+                &host_id,
+                &shared_workspace_id,
+                &upload_id,
+                &expected_sha256,
+            )),
             BridgeCommand::StopThread {
                 host_id,
                 thread_id,

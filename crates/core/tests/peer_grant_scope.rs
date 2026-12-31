@@ -455,6 +455,8 @@ fn wo_119a_multi_peer_isolation_and_default_deny_enforcement() {
                 thread_id: thr_w1_codex_m1.clone(),
                 message: "should be denied".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect_err("read_only A cannot send");
@@ -492,6 +494,8 @@ fn wo_119a_multi_peer_isolation_and_default_deny_enforcement() {
                 thread_id: thr_w2_pi_m2.clone(),
                 message: "hello from peer B".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect("B sends to W2/Pi/M2");
@@ -503,6 +507,8 @@ fn wo_119a_multi_peer_isolation_and_default_deny_enforcement() {
                 thread_id: thr_w1_codex_m1.clone(),
                 message: "cross workspace send".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect_err("B sending to W1 must fail with not_found");
@@ -903,6 +909,8 @@ fn wo_119a_update_peer_grant_optimistic_lock_shrink_revoke_and_workspace_cascade
                 thread_id: thr_w1.clone(),
                 message: "allowed before shrink".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect("A send before shrink");
@@ -930,6 +938,8 @@ fn wo_119a_update_peer_grant_optimistic_lock_shrink_revoke_and_workspace_cascade
                 thread_id: thr_w1.clone(),
                 message: "blocked after shrink".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect_err("A send must fail immediately after shrink");
@@ -3017,6 +3027,8 @@ fn wo177_online_grant_edit_toggles_allow_all_workspaces_and_capabilities_immedia
                 thread_id: thr_w1.clone(),
                 message: "denied in v1".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect_err("v1 read_only must reject send");
@@ -3042,6 +3054,8 @@ fn wo177_online_grant_edit_toggles_allow_all_workspaces_and_capabilities_immedia
                 thread_id: thr_w2.clone(),
                 message: "allowed in v2".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect("v2 allow_all_workspaces + full caps must allow send on W2");
@@ -3079,6 +3093,8 @@ fn wo177_online_grant_edit_toggles_allow_all_workspaces_and_capabilities_immedia
                 thread_id: thr_w1.clone(),
                 message: "denied again in v3".into(),
                 annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
             })
             .await
             .expect_err("v3 read_only must immediately deny send");

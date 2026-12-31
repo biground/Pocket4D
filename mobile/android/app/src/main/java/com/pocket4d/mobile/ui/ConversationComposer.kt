@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -75,11 +76,43 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.data.PendingLocalAttachment
+import com.pocket4d.mobile.data.RemoteUploadPurpose
+import com.pocket4d.mobile.data.formatUploadByteSize
 import com.pocket4d.mobile.ui.theme.P4dSpace
 import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 
 private val WriterEase = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
+
+internal data class ComposerSendState(
+    val hasContent: Boolean,
+    val hasUploadingAttachments: Boolean,
+    val canSend: Boolean,
+    val showStop: Boolean,
+)
+
+internal fun computeComposerSendState(
+    text: String,
+    attachedSkills: List<String>,
+    pendingAttachments: List<PendingLocalAttachment>,
+    enabled: Boolean,
+    canStop: Boolean,
+    isRunning: Boolean,
+    isSending: Boolean,
+): ComposerSendState {
+    val hasUploading = pendingAttachments.any { it.isUploading }
+    val hasReadyAttachments = pendingAttachments.any { it.isUploaded }
+    val hasContent = text.isNotBlank() || attachedSkills.isNotEmpty() || hasReadyAttachments
+    val canSend = hasContent && !hasUploading && enabled && !isSending
+    val showStop = isRunning && canStop && !hasContent && !hasUploading
+    return ComposerSendState(
+        hasContent = hasContent,
+        hasUploadingAttachments = hasUploading,
+        canSend = canSend,
+        showStop = showStop,
+    )
+}
 
 /**
  * 1:1 with `.dock` + `.composer` + `.attach-menu` in `wo188-mobile-redesign-opus.html`:
@@ -94,6 +127,8 @@ private val WriterEase = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
 internal fun OpusComposerDock(
     text: String,
     attachedSkills: List<String>,
+    pendingAttachments: List<PendingLocalAttachment> = emptyList(),
+    attachmentError: String? = null,
     pendingStripState: PendingStripState,
     enabled: Boolean,
     canStop: Boolean,
@@ -104,6 +139,10 @@ internal fun OpusComposerDock(
     onTextChange: (String) -> Unit,
     onAddSkill: (String) -> Unit,
     onRemoveSkill: (String) -> Unit,
+    onPickImage: () -> Unit = {},
+    onPickFile: () -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
+    onDismissAttachmentError: () -> Unit = {},
     onOpenPendingSheet: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenControls: () -> Unit,
@@ -114,9 +153,17 @@ internal fun OpusComposerDock(
     val p4d = p4dColors()
     var attachMenuOpen by remember { mutableStateOf(false) }
     val plusAngle by animateFloatAsState(if (attachMenuOpen) 45f else 0f, tween(280, easing = WriterEase), label = "plus-rot")
-    val hasContent = text.isNotBlank() || attachedSkills.isNotEmpty()
-    val canSend = hasContent && enabled && !isSending
-    val showStop = isRunning && canStop && !hasContent
+    val sendState = computeComposerSendState(
+        text = text,
+        attachedSkills = attachedSkills,
+        pendingAttachments = pendingAttachments,
+        enabled = enabled,
+        canStop = canStop,
+        isRunning = isRunning,
+        isSending = isSending,
+    )
+    val canSend = sendState.canSend
+    val showStop = sendState.showStop
 
     Column(
         modifier = Modifier
@@ -137,11 +184,29 @@ internal fun OpusComposerDock(
                 onExpand = onOpenPendingSheet,
             )
 
+            // Inline attachment upload / size-cap error banner
+            if (!attachmentError.isNullOrBlank()) {
+                ComposerAttachmentErrorBanner(
+                    message = attachmentError,
+                    onDismiss = onDismissAttachmentError,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
+
             // Attached /skill teal chips row
             if (attachedSkills.isNotEmpty()) {
                 SkillChipsRow(
                     skills = attachedSkills,
                     onRemove = onRemoveSkill,
+                    modifier = Modifier.padding(start = 48.dp, bottom = 8.dp),
+                )
+            }
+
+            // Pending local image/file attachment chips row
+            if (pendingAttachments.isNotEmpty()) {
+                PendingAttachmentChipsRow(
+                    attachments = pendingAttachments,
+                    onRemove = onRemoveAttachment,
                     modifier = Modifier.padding(start = 48.dp, bottom = 8.dp),
                 )
             }
@@ -178,6 +243,26 @@ internal fun OpusComposerDock(
                         containerColor = p4d.elev,
                         shape = RoundedCornerShape(14.dp),
                     ) {
+                        AttachPopoverItem(
+                            icon = P4dIcons.Image,
+                            label = "上传图片",
+                            iconTint = p4d.accent,
+                            onClick = {
+                                attachMenuOpen = false
+                                onPickImage()
+                            },
+                        )
+                        P4dHairline(modifier = Modifier.padding(start = 48.dp), color = p4d.sep)
+                        AttachPopoverItem(
+                            icon = P4dIcons.File,
+                            label = "上传本地文件",
+                            iconTint = p4d.t2,
+                            onClick = {
+                                attachMenuOpen = false
+                                onPickFile()
+                            },
+                        )
+                        P4dHairline(modifier = Modifier.padding(start = 48.dp), color = p4d.sep)
                         AttachPopoverItem(
                             icon = P4dIcons.Slash,
                             label = "插入 Skill",
@@ -374,6 +459,168 @@ internal fun SkillChipsRow(
     }
 }
 
+@Composable
+internal fun ComposerAttachmentErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(p4d.redTint)
+            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = P4dIcons.Info,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = p4d.red,
+        )
+        Text(
+            text = message,
+            modifier = Modifier.weight(1f),
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            color = p4d.red,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = P4dIcons.X,
+                contentDescription = "关闭错误提示",
+                modifier = Modifier.size(14.dp),
+                tint = p4d.red.copy(alpha = 0.8f),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PendingAttachmentChipsRow(
+    attachments: List<PendingLocalAttachment>,
+    onRemove: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        attachments.forEach { att ->
+            val chipShape = RoundedCornerShape(10.dp)
+            val isImage = att.purpose == RemoteUploadPurpose.IMAGE
+            val badgeBg = when {
+                att.isFailed -> p4d.redTint
+                isImage -> p4d.accentTint
+                else -> p4d.fill2
+            }
+            val badgeFg = when {
+                att.isFailed -> p4d.red
+                isImage -> p4d.accent
+                else -> p4d.t2
+            }
+            val sizeLabel = when {
+                att.isUploading && att.byteLen > 0L -> {
+                    val pct = ((att.uploadedBytes * 100L) / att.byteLen).coerceIn(0L, 100L)
+                    "$pct% · ${formatUploadByteSize(att.byteLen)}"
+                }
+                att.isUploading -> "上传中…"
+                att.byteLen > 0L -> formatUploadByteSize(att.byteLen)
+                else -> att.purpose.badge
+            }
+
+            Row(
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(chipShape)
+                    .background(if (att.isFailed) p4d.redTint else p4d.fill)
+                    .border(P4dSpace.hairline, if (att.isFailed) p4d.red.copy(alpha = 0.45f) else p4d.sep, chipShape)
+                    .padding(start = 8.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                when {
+                    att.isUploading -> DeliveryLoadingMark(14, p4d.accent)
+                    att.isFailed -> Icon(
+                        imageVector = P4dIcons.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = p4d.red,
+                    )
+                    else -> Icon(
+                        imageVector = if (isImage) P4dIcons.Image else P4dIcons.File,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = if (isImage) p4d.accent else p4d.t2,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(badgeBg)
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = att.purpose.badge,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = badgeFg,
+                        maxLines = 1,
+                    )
+                }
+
+                Text(
+                    text = att.displayName,
+                    modifier = Modifier.widthIn(max = 132.dp),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (att.isFailed) p4d.red else p4d.t1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Text(
+                    text = sizeLabel,
+                    fontSize = 11.sp,
+                    color = if (att.isFailed) p4d.red else p4d.t3,
+                    maxLines = 1,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) { onRemove(att.localId) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = P4dIcons.X,
+                        contentDescription = "移除 ${att.displayName}",
+                        modifier = Modifier.size(14.dp),
+                        tint = p4d.t3,
+                    )
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fullscreen Markdown Writer Overlay (1:1 with `#writerLayer`)
 // ---------------------------------------------------------------------------
@@ -391,12 +638,14 @@ internal fun FullscreenMarkdownWriterOverlay(
     visible: Boolean,
     draftText: String,
     attachedSkills: List<String>,
+    pendingAttachments: List<PendingLocalAttachment> = emptyList(),
     harness: String,
     modelDisplayLabel: String,
     canSend: Boolean,
     onDraftChange: (String) -> Unit,
     onAddSkill: (String) -> Unit,
     onRemoveSkill: (String) -> Unit,
+    onRemoveAttachment: (String) -> Unit = {},
     onOpenModelPicker: () -> Unit,
     onSend: () -> Unit,
     onCollapse: () -> Unit,
@@ -428,7 +677,16 @@ internal fun FullscreenMarkdownWriterOverlay(
         }
 
         val charCount = remember(fieldValue.text) { fieldValue.text.count { !it.isWhitespace() } }
-        val sendEnabled = canSend && (fieldValue.text.isNotBlank() || attachedSkills.isNotEmpty())
+        val writerSendState = computeComposerSendState(
+            text = fieldValue.text,
+            attachedSkills = attachedSkills,
+            pendingAttachments = pendingAttachments,
+            enabled = canSend,
+            canStop = false,
+            isRunning = false,
+            isSending = false,
+        )
+        val sendEnabled = writerSendState.canSend
 
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -497,6 +755,14 @@ internal fun FullscreenMarkdownWriterOverlay(
                         skills = attachedSkills,
                         onRemove = onRemoveSkill,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                    )
+                }
+
+                if (pendingAttachments.isNotEmpty()) {
+                    PendingAttachmentChipsRow(
+                        attachments = pendingAttachments,
+                        onRemove = onRemoveAttachment,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
                 }
 

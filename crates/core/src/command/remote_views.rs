@@ -194,6 +194,8 @@ impl CoreWorker {
             thread_id: tid.clone(),
             message,
             annotations,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
