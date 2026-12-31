@@ -9,10 +9,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台（原 SchrodingerBox）。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.17"><img alt="Latest Release · v0.1.17" src="https://img.shields.io/badge/Release-v0.1.17-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.17/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.17/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.17/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.2.0"><img alt="Latest Release · v0.2.0" src="https://img.shields.io/badge/Release-v0.2.0-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.0/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.2.0/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.0/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -117,17 +117,17 @@ flowchart LR
 
 ## 安装
 
-> **v0.1.17 亮点**：重构会话媒体库卡片视觉与交互，支持原比例 `scale-down` 不放大、480 px Lanczos3 缩略图、明暗透明棋盘格、整卡点击系统默认应用打开、内置灯箱小图标与单行路径截断（WO-171）；新增 LaTeX 中文 CJK 公式原生混合渲染（复用 `latex-rust` SVG + `resvg` 系统 CJK 字体，纯 ASCII 公式零开销快路径不变，WO-172）；输入框上线原位原子 `InlineToken` 玉青 Skill 胶囊，配 Zap 闪电图标、不再抽离附件栏、防双空格不破 Undo、三引擎原位展开与用户气泡同源高亮（WO-173）；对话区右侧升级为「同高实景回溯」并配隐形右侧 1/3 宽度宽容退出、零延迟进入、单击锁定 + `↩` 原处书签 + `Esc` 秒回及按正文→Skill→批注→附件名智能兜底（WO-174）；Antigravity（`agy`）落地按模型族独立规则目录隔离（`~/.p4d-rules/gemini` + 原生 `additionalDirectories` / `--add-dir`，跨族切换自动重建干净原生会话且零 `systemPrompt` 改动，WO-175）；「必留」全面升级为「固定事实」，固定按钮从消息底部迁入选区悬浮批注浮条且已固定事实原地编辑后下一轮同步生效（WO-176）；远程配对升级至 Schema v25（`allow_all_workspaces`），完全动态自动纳入新建工作区（`INSERT OR IGNORE` 自动共享不覆盖显式关闭）并支持已配对设备权限随时在线调整立即生效（WO-177）。从旧版 SchrodingerBox（`v0.1.11` 及更早版本）原地升级时，桌面端与 Android 端仍会自动保留并平滑迁移本地 SQLite 数据库（`~/.sb` → `~/.p4d`）、Ed25519 设备身份、配对主机与偏好设置。
+> **v0.2.0 亮点**：**Android Mobile 2.0 像素级全面重构**（Telegram 扁平全宽会话列表与阻尼左滑、46 枚 `1.75dp` 矢量图标 + 原版 Orca Harness 图标、全宽 Markdown 阅读器与横屏宽表、底栏会话内搜索、自动弹出可收起的审批与多轮提问底抽屉、三段式 Harness→模型→思考选择器、全屏 Markdown 编辑器，WO-188）；**远端工作区与会话本地对等体验**（Schema v26 实时发现新建共享工作区 + 8 项重命名/归档/置顶/分叉/远端定时任务 RPC，WO-181/182）；**300+ 轮超长会话零卡顿与秒开**（Schema v27 复合索引 + O(1) 指纹 + O(visible) 高亮 + 消除 N+1，WO-183/186）；**桌面端 `Ctrl+F` 会话内搜索 + 极简虚拟化右侧提问导航**（SQLite 历史穿透 + 零缝隙防抖热区 + 双向智能避让，WO-178/184/185）；**Typora 级展开 Markdown 编辑器**（`Ctrl+Shift+E` 写作/分栏/预览三态零损同步，WO-189）；**AI 输出多条置顶胶囊**（Schema v28 滚动感知自动切换下一条 + 3→2→1 循环跳转，WO-190）；**额度面板电焊火花消散 / 粒子复原动效与 5h/7d 外显切换**（WO-191）；**异步非阻塞会话内定时唤醒 `p4d-cli schedule wake`**（Schema v29 零轮询非抢占投递，WO-192）；**外置本机媒体统一缩略图与侧栏一键标子会话已读 `✓✓`**（WO-179/180）。建议同步升级桌面端（主控与被控端）及全新打包的 Android 2.0 APK 以获得完整能力。
 
-| 平台 | [v0.1.17 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.17) | 安装方式 |
+| 平台 | [v0.2.0 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.2.0) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-windows-x64-v0.1.17-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-windows-x64-v0.1.17.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d_0.1.17_amd64.deb) | `sudo apt install ./p4d_0.1.17_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-linux-x64-v0.1.17.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-macos-arm64-v0.1.17.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-macos-arm64-v0.1.17.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/p4d-android-arm64-v0.1.17.apk) | 下载 APK 直接安装（兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-windows-x64-v0.2.0-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-windows-x64-v0.2.0.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d_0.2.0_amd64.deb) | `sudo apt install ./p4d_0.2.0_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-linux-x64-v0.2.0.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-macos-arm64-v0.2.0.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-macos-arm64-v0.2.0.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-android-arm64-v0.2.0.apk) | 下载 APK 直接安装（Mobile 2.0 全新重构，兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.17/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 
