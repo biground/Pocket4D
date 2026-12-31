@@ -2,6 +2,15 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/Pocket4D/releases)
 
+## [v0.2.3] - 2026-12-31
+
+| 简体中文 | English |
+| --- | --- |
+| **修复 `agy` 后台观察器历史回复倒灌（WO-201）** — 修复 `parse_native_transcript` 跨越新用户回合（`USER_INPUT` / `USER_EXPLICIT`）未清空旧轮次自主唤醒候选，以及 `AgyWakeObserver` 缺少随前台回合单调推进的步号水位线，导致长后台任务结束后把更早轮次的历史回复一次性重放至当前对话末尾的 P0 缺陷；同步将 `poll_agy_observers` 去重改为循环前一次性快照当前回合全部助手回复。 | **Prevent `agy` wake observer from replaying historical turn replies (WO-201)** — Fixed `parse_native_transcript` failing to clear prior-turn wake candidates across `USER_INPUT`/`USER_EXPLICIT` boundaries and added a monotonic `wake_baseline_step` watermark to `AgyWakeObserver` advanced across foreground turn submissions, steers, completions, and stops so old replies are never replayed onto later turns; upgraded `poll_agy_observers` dedup to snapshot all current-turn assistant replies once before the loop. |
+| **全链路修复远端流式输出卡在思考态与积压恢复缺陷（WO-202）** — 补齐 `agy` 与 `Pi` 首个可见正文/思考增量的初始 `TranscriptItemUpserted` 落库与广播（首段零重复）及进入正文时的运行摘要更新；桌面远端（`ActiveRemoteThreadView` / `ActiveRemoteThreadState`）与 Android 端收到未知 `item_id` 的流式增量时自动创建隔离临时流式项（绝不污染补拉游标），兼容旧宿主；桌面端 `ThreadViewLagged` 与重连补拉改用 `after_seq - 1` 重叠追平（覆盖原地更新项）并将默认远程订阅队列容量由 `64` 提升至 `256`；修复 Android 已完成思考卡继续误标「正在思考」及工具详情弹窗不随实时增量刷新的问题；修复手动停止 `TurnStopped` 未同步推送新线程状态的缺陷。 | **Fix remote streaming stuck in thinking state & lag recovery (WO-202)** — Added initial `TranscriptItemUpserted` emission before the first visible body/thought delta in `agy` and `Pi` (zero duplication) plus live action-summary updates; enabled automatic provisional streaming item creation on orphan deltas across Desktop remote views and Android (with isolated provisional seqs that never pollute resync cursors); switched desktop `ThreadViewLagged`/reconnect resync to `after_seq - 1` overlap with multi-page catch-up and raised default remote view subscription queues from `64` to `256`; fixed Android labeling completed thought cards as "thinking" and freezing opened tool detail sheets on stale snapshots; and forwarded `ThreadStateUpdated` alongside `TurnStopped`. |
+
+[v0.2.3]: https://github.com/biground/Pocket4D/releases/tag/v0.2.3
+
 ## [v0.2.2] - 2026-12-31
 
 | 简体中文 | English |

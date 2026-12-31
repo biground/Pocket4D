@@ -13,10 +13,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.2"><img alt="Latest Release · v0.2.2" src="https://img.shields.io/badge/Release-v0.2.2-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.2/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/tree/v0.2.2/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.2/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.3"><img alt="Latest Release · v0.2.3" src="https://img.shields.io/badge/Release-v0.2.3-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/tree/v0.2.3/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -121,17 +121,17 @@ flowchart LR
 
 ## 安装
 
-> **v0.2.2 亮点**：**Android 应用内一键下载更新与 SHA-256 强制校验（WO-199）** — 手机端支持启动静默检查 GitHub Releases 最新版本并在「电脑」Tab 显示红点，内置 HTTPS 流式下载（带实时进度与取消）、强制对照 `SHA256SUMS.txt` 常时校验及独立 `FileProvider` 一键拉起系统安装器完成原地覆盖升级；**品牌精简为「四次元口袋 · Pocket4D」、上线新 Slogan 并正式迁库至 [`biground/Pocket4D`](https://github.com/biground/Pocket4D)（WO-200）**，桌面端与手机端更新源同步切换且完整兼容旧版原地升级。
+> **v0.2.3 亮点**：**修复 `agy` 后台观察器游标滞后导致历史回复倒灌（WO-201）** — 按用户轮次边界清空旧唤醒候选并随前台回合单调推进水位线，彻底杜绝历史回复穿越重放；**全链路修复远端流式输出卡在思考态与积压恢复缺陷（WO-202）** — 补齐 `agy`/`Pi` 首段可见正文/思考初始消息、桌面与手机远端孤立增量自动建条、桌面 `after_seq - 1` 重叠追平与 256 默认订阅队列、Android 思考态准确展示与详情弹窗实时刷新，以及手动停止同步推状态。
 
-| 平台 | [v0.2.2 预构建包](https://github.com/biground/Pocket4D/releases/tag/v0.2.2) | 安装方式 |
+| 平台 | [v0.2.3 预构建包](https://github.com/biground/Pocket4D/releases/tag/v0.2.3) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-windows-x64-v0.2.2-setup.exe) · [便携包](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-windows-x64-v0.2.2.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d_0.2.2_amd64.deb) | `sudo apt install ./p4d_0.2.2_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-linux-x64-v0.2.2.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-macos-arm64-v0.2.2.zip) · [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-macos-arm64-v0.2.2.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
-| Android · ARM64 | [APK 安装包](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-android-arm64-v0.2.2.apk) | 下载 APK 直接安装（支持应用内一键检查与校验更新，兼容旧版 `applicationId` 原地升级），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
+| Windows x64 | [安装程序](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe) · [便携包](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d_0.2.3_amd64.deb) | `sudo apt install ./p4d_0.2.3_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-linux-x64-v0.2.3.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-macos-arm64-v0.2.3.zip) · [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-macos-arm64-v0.2.3.tar.gz) | 解压 ZIP，将 `Pocket4D.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Android · ARM64 | [APK 安装包](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-android-arm64-v0.2.3.apk) | 下载 APK 直接安装（v0.2.2+ 已支持应用内一键检查与校验更新），或在本地运行 [`./scripts/build-android.ps1`](./scripts/build-android.ps1) 构建。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/Pocket4D/releases/download/v0.2.2/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 

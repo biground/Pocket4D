@@ -13,10 +13,10 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.2"><img alt="Latest Release · v0.2.2" src="https://img.shields.io/badge/Release-v0.2.2-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.2/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/tree/v0.2.2/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.2/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.3"><img alt="Latest Release · v0.2.3" src="https://img.shields.io/badge/Release-v0.2.3-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/tree/v0.2.3/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -121,17 +121,17 @@ The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [
 
 ## Install
 
-> **What's new in v0.2.2:** **Android in-app one-tap self-update with SHA-256 verification (WO-199)** — Silently checks GitHub Releases on startup with a subtle dot on the **Computers** tab, downloads APKs over HTTPS with real-time progress and cancellation, enforces constant-time SHA-256 verification against `SHA256SUMS.txt`, and launches the Android system installer via an isolated `FileProvider` for seamless in-place upgrades; **brand refresh to Pocket4D (`四次元口袋`), new slogan, and repository rename to [`biground/Pocket4D`](https://github.com/biground/Pocket4D) (WO-200)** with full backward compatibility for legacy in-place upgrades.
+> **What's new in v0.2.3:** **Prevent `agy` wake observer from replaying historical turn replies (WO-201)** — Clears prior-turn wake candidates at `USER_INPUT`/`USER_EXPLICIT` boundaries and tracks a monotonic `wake_baseline_step` watermark across foreground turns; **fix remote streaming stuck in thinking state & lag recovery (WO-202)** — Emits initial `TranscriptItemUpserted` before the first visible body/thought delta in `agy` and `Pi`, auto-creates provisional streaming items on orphan deltas in Desktop and Android, upgrades desktop lag recovery to `after_seq - 1` overlap with `256` default subscription queues, fixes Android completed-thought status & live tool detail sheet, and forwards `ThreadStateUpdated` on `TurnStopped`.
 
-| Platform | [v0.2.2 prebuilt downloads](https://github.com/biground/Pocket4D/releases/tag/v0.2.2) | Installation |
+| Platform | [v0.2.3 prebuilt downloads](https://github.com/biground/Pocket4D/releases/tag/v0.2.3) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-windows-x64-v0.2.2-setup.exe) · [Portable ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-windows-x64-v0.2.2.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d_0.2.2_amd64.deb) | `sudo apt install ./p4d_0.2.2_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-linux-x64-v0.2.2.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-macos-arm64-v0.2.2.zip) · [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-macos-arm64-v0.2.2.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
-| Android · ARM64 | [APK](https://github.com/biground/Pocket4D/releases/download/v0.2.2/p4d-android-arm64-v0.2.2.apk) | Download and install the APK directly (includes in-app one-tap verified updates; preserves legacy `applicationId` for in-place upgrades), or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1). |
+| Windows x64 | [Installer](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3-setup.exe) · [Portable ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-windows-x64-v0.2.3.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d_0.2.3_amd64.deb) | `sudo apt install ./p4d_0.2.3_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-linux-x64-v0.2.3.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-macos-arm64-v0.2.3.zip) · [tar.gz](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-macos-arm64-v0.2.3.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Android · ARM64 | [APK](https://github.com/biground/Pocket4D/releases/download/v0.2.3/p4d-android-arm64-v0.2.3.apk) | Download and install the APK directly (v0.2.2+ supports in-app one-tap verified updates), or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1). |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/Pocket4D/releases/download/v0.2.2/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/Pocket4D/releases/download/v0.2.3/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
