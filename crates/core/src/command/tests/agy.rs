@@ -13440,3 +13440,195 @@ fn staged_agy_new_thread_permission_blocks_auto_drains_on_failure_and_applies_pl
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo193_wake_reply_dedup_skips_duplicate_of_latest_turn_assistant_and_allows_distinct_or_new_turn() {
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    let tid = thread.id.clone();
+    let sid = "native-agy-final";
+    let _writer = wo149_attach_client(&mut worker, &tid);
+    let home = std::env::temp_dir().join(format!(
+        "wo193-wake-dedup-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    write_native_agy_summary_status(&home, sid, "CASCADE_RUN_STATUS_IDLE", "");
+    worker.agy_native_reader = Arc::new(FsAgyNativeStateReader::with_home(&home));
+    worker.agy_wake_poll_interval = Duration::ZERO;
+    worker.agy_wake_expect_timeout = Duration::ZERO;
+
+    // 1. Live foreground turn already persisted `agy-msg-...` with the final reply text, then ended.
+    let report_text = "完整检查报告：所有 12 项用例全部通过。";
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::assistant("agy-msg-304", report_text, "10:01", false),
+            now,
+        )
+        .unwrap();
+    complete_agy_prompt(&mut worker, &tid);
+
+    // 2. Native transcript has a SYSTEM_MESSAGE + PLANNER_RESPONSE with identical trimmed text
+    //    (repro of `seq 304` `agy-msg-...` vs `seq 306` `agy-wake-reply-...`).
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 4,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-1\nTask id \"{sid}/task-1\" finished with result: Command exited with code 0\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "thinking": "Duplicate wake thinking that must not leak after agy-msg",
+            "content": format!("  {report_text}\n  ")
+        }),
+    );
+    worker
+        .agy_wake_observers
+        .entry(tid.clone())
+        .or_default()
+        .observe_activity(Duration::from_secs(30), Instant::now());
+
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(64),
+    };
+    worker.tick_agy_background_and_wake_observers(now + 10);
+
+    let emitted_after_dup = events.drain_ready();
+    assert!(
+        !emitted_after_dup.iter().any(|e| matches!(
+            &e.event,
+            CoreEvent::TranscriptItemUpserted { thread_id, item }
+                if thread_id == &tid
+                    && (item.item.id().starts_with("agy-wake-reply-")
+                        || item.item.id().starts_with("agy-wake-thought-"))
+        )),
+        "duplicate wake reply (and its wake thought) must NOT be emitted when latest turn assistant text matches"
+    );
+    let tail_after_dup = worker.db.load_transcript_tail(&tid, 50).unwrap();
+    let assistant_ids: Vec<&str> = tail_after_dup
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::AssistantMessage { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_ids,
+        vec!["agy-msg-304"],
+        "duplicate agy-wake-reply must NOT be persisted in SQLite"
+    );
+
+    // 3. A genuinely distinct wake reply in the SAME turn MUST still be persisted & emitted.
+    let followup_text = "补充确认：工作区干净，已推送完成。";
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 6,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": followup_text
+        }),
+    );
+    worker
+        .agy_wake_observers
+        .entry(tid.clone())
+        .or_default()
+        .observe_activity(Duration::from_secs(30), Instant::now());
+    worker.tick_agy_background_and_wake_observers(now + 20);
+
+    let expected_step6_id = wake_reply_item_id(sid, 6);
+    let tail_after_distinct = worker.db.load_transcript_tail(&tid, 50).unwrap();
+    let assistant_ids_after_distinct: Vec<&str> = tail_after_distinct
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::AssistantMessage { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_ids_after_distinct,
+        vec!["agy-msg-304", expected_step6_id.as_str()]
+    );
+
+    // 4. After a NEW UserMessage starts a new turn, a wake reply whose text happens to match
+    //    the PREVIOUS turn's final reply MUST NOT be suppressed!
+    worker
+        .db
+        .upsert_transcript_item(
+            &tid,
+            &TranscriptItem::user("u-turn-2", "再次确认一次状态", "10:05"),
+            now + 30,
+        )
+        .unwrap();
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 7,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "再次确认一次状态"
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={sid}/task-2\nTask id \"{sid}/task-2\" finished with result: Command exited with code 0\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &home,
+        sid,
+        &serde_json::json!({
+            "step_index": 9,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": followup_text
+        }),
+    );
+    worker
+        .agy_wake_observers
+        .entry(tid.clone())
+        .or_default()
+        .observe_activity(Duration::from_secs(30), Instant::now());
+    worker.tick_agy_background_and_wake_observers(now + 40);
+
+    let expected_step9_id = wake_reply_item_id(sid, 9);
+    let tail_after_turn2 = worker.db.load_transcript_tail(&tid, 50).unwrap();
+    let assistant_ids_turn2: Vec<&str> = tail_after_turn2
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::AssistantMessage { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_ids_turn2,
+        vec![
+            "agy-msg-304",
+            expected_step6_id.as_str(),
+            expected_step9_id.as_str(),
+        ],
+        "identical reply text in a NEW turn must not be suppressed by a previous turn's assistant message"
+    );
+
+    let _ = std::fs::remove_dir_all(home);
+}
