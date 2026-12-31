@@ -5556,6 +5556,41 @@ impl WorkbenchDb {
         })
     }
 
+    /// Returns the content of the latest persisted `AssistantMessage` after the most recent
+    /// `UserMessage` (i.e. within the current turn) for `thread_id` (`WO-193`).
+    pub fn latest_turn_assistant_message_content(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let turn_start_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(item_seq), 0)
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_kind = 'user'",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        let payload_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'assistant' AND item_seq > ?2
+                 ORDER BY item_seq DESC
+                 LIMIT 1",
+                params![thread_id, turn_start_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = payload_json else {
+            return Ok(None);
+        };
+        let item: TranscriptItem = serde_json::from_str(&json)?;
+        Ok(match item {
+            TranscriptItem::AssistantMessage { content, .. } => Some(content),
+            _ => None,
+        })
+    }
+
     /// Reads one exact pinned user or finalized (`is_streaming == false`) assistant message at
     /// `item_seq` for `thread_id`, returning its full-content SHA-256 digest (`content_sha256`)
     /// computed prior to any `max_bytes` truncation (`V3-05`).

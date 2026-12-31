@@ -4852,6 +4852,15 @@ impl CoreWorker {
 
             // 4. Persist & emit autonomous wake replies idempotently via deterministic item IDs.
             for reply in outcome.wake_replies {
+                let body = sanitize_complete(&reply.content, None).visible_text;
+                let latest_turn_assistant = self
+                    .db
+                    .latest_turn_assistant_message_content(&local_tid)
+                    .ok()
+                    .flatten();
+                if is_duplicate_wake_reply_content(latest_turn_assistant.as_deref(), &body) {
+                    continue;
+                }
                 had_meaningful_activity = true;
                 if let Some(thought) = reply
                     .thinking
@@ -4888,7 +4897,6 @@ impl CoreWorker {
                 }
                 let reply_id = wake_reply_item_id(&native_sid, reply.step_index);
                 let ts = crate::store::format_transcript_timestamp_label(now, now);
-                let body = sanitize_complete(&reply.content, None).visible_text;
                 if body.trim().is_empty() {
                     continue;
                 }

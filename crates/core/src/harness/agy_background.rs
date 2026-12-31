@@ -1946,6 +1946,23 @@ pub fn wake_reply_item_id(native_session_id: &str, step_index: u64) -> String {
     format!("agy-wake-reply-{native_session_id}-s{step_index}")
 }
 
+/// Returns `true` when an incoming autonomous wake reply's sanitized content duplicates the
+/// latest persisted `AssistantMessage` in the same turn (ignoring leading/trailing whitespace),
+/// such as when a reply was already streamed and persisted via `agy-msg-...` right before wake
+/// backfill (`WO-193`).
+pub fn is_duplicate_wake_reply_content(
+    latest_turn_assistant_content: Option<&str>,
+    incoming_reply_content: &str,
+) -> bool {
+    let incoming = incoming_reply_content.trim();
+    if incoming.is_empty() {
+        return false;
+    }
+    latest_turn_assistant_content
+        .map(str::trim)
+        .is_some_and(|existing| existing == incoming)
+}
+
 /// Deterministic idempotent SQLite `item_id` for an autonomous wake thinking card.
 pub fn wake_thought_item_id(native_session_id: &str, step_index: u64) -> String {
     format!("agy-wake-thought-{native_session_id}-s{step_index}")
@@ -3079,5 +3096,19 @@ mod tests {
         assert!(tracker.kill_task("sess-1/task-3").is_some());
         assert!(tracker.take_pending_idle_confirm());
         assert!(!tracker.has_pending_idle_confirm());
+    }
+
+    #[test]
+    fn wo193_duplicate_wake_reply_content_trims_and_ignores_empty() {
+        assert!(is_duplicate_wake_reply_content(
+            Some("  全部测试已通过。\n"),
+            "\n全部测试已通过。  "
+        ));
+        assert!(!is_duplicate_wake_reply_content(
+            Some("第一段报告"),
+            "第二段补充"
+        ));
+        assert!(!is_duplicate_wake_reply_content(None, "首次回复"));
+        assert!(!is_duplicate_wake_reply_content(Some("   "), "   "));
     }
 }
