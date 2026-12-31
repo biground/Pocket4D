@@ -2,6 +2,15 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/Pocket4D/releases)
 
+## [v0.2.2] - 2026-12-31
+
+| 简体中文 | English |
+| --- | --- |
+| **Android 应用内一键下载更新与 SHA-256 强制校验（WO-199）** — 新增 Android 客户端应用内更新器：启动时静默检查 GitHub Releases 最新版本并在底栏「电脑」Tab 显示强调色红点；在「电脑」页新增「应用更新」分组卡片，支持手动检查更新、HTTPS-only 流式下载（64 KiB 分块 + 实时进度条 + 取消清理）、强制对照 `SHA256SUMS.txt` 执行常量时间 SHA-256 校验，并通过独立 `FileProvider`（`apk-updates/`）一键拉起系统安装器完成原地覆盖升级（未开启未知来源安装权限时自动跳转授权页，返回后无需重下直接安装）。 | **Android in-app one-tap self-update with SHA-256 verification (WO-199)** — Added an in-app updater to the Android client: silently checks GitHub Releases on startup and surfaces a subtle dot on the **Computers** tab; adds an **App Update** card with manual check, HTTPS-only streaming download (64 KiB chunks, real-time progress, cancellable with `.part` cleanup), mandatory constant-time SHA-256 verification against `SHA256SUMS.txt`, and one-tap system installer launch via an isolated `FileProvider` (`apk-updates/`) with automatic Unknown Sources permission handoff. |
+| **品牌精简为「四次元口袋 · Pocket4D」、全新 Slogan 与仓库迁移（WO-200）** — 中文品牌名统一精简为「四次元口袋」，上线全新 Slogan（「给我一点 Token，我给你看个宝贝。」/ *Spare me a few tokens, I'll show you a treasure.*），GitHub 仓库正式更名为 [`biground/Pocket4D`](https://github.com/biground/Pocket4D)，同步刷新桌面端与 Android 端应用内更新源地址，完整保留旧版 `applicationId`、Inno `AppId`、`sbpair2:` 与 `~/.sb` 平滑原地升级兼容。 | **Brand refresh to Pocket4D, new slogan & repository rename (WO-200)** — Simplified the Chinese brand name to **四次元口袋**, launched the new slogan (*Spare me a few tokens, I'll show you a treasure.*), renamed the GitHub repository to [`biground/Pocket4D`](https://github.com/biground/Pocket4D), and updated both desktop and Android in-app updaters while preserving all legacy in-place upgrade identifiers (`applicationId`, Inno `AppId`, `sbpair2:`, `~/.sb`). |
+
+[v0.2.2]: https://github.com/biground/Pocket4D/releases/tag/v0.2.2
+
 ## [v0.2.1] - 2026-12-31
 
 | 简体中文 | English |
