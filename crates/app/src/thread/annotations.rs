@@ -33,6 +33,17 @@ use crate::thread::rich_markdown::{
 
 use crate::right_panel::files::{GitGroup, git_base, git_patch};
 
+/// Multi-match in-thread `Ctrl+F` highlights passed into [`TranscriptTextViewCache`] (`WO-184`).
+///
+/// Strictly O(visible): `matches_by_item` provides O(1) lookup per mounted `TextViewState` entry,
+/// layering ordinary matches (`kind = 6`, soft amber) strictly beneath the currently active match
+/// (`kind = 7`, bright amber).
+pub struct InThreadSearchHighlights<'a> {
+    pub matches_by_item: &'a HashMap<String, Vec<usize>>,
+    pub all_matches: &'a [crate::thread::find_bar::ThreadFindMatch],
+    pub active_index: Option<usize>,
+}
+
 /// Reachability classification for a draft annotation (`005` / C5):
 /// cleanly separates unloaded history pages (`NeedPage`) from genuinely mutated/stale quotes (`Stale`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2569,6 +2580,37 @@ impl TranscriptTextViewCache {
         theme: &GpuiTheme,
         cx: &mut App,
     ) {
+        self.sync_range_highlights_with_skills_and_find(
+            thread,
+            draft_annotations,
+            focused_annotation_id,
+            search_highlight,
+            None,
+            known_skill_names,
+            theme,
+            cx,
+        );
+    }
+
+    /// Extends [`Self::sync_range_highlights_with_skills`] with O(visible) multi-match in-thread
+    /// `Ctrl+F` amber highlights (`WO-184`):
+    /// - Ordinary matches in a mounted visible message paint in soft amber (`kind = 6`);
+    /// - The currently active match paints last in bright amber (`kind = 7`), strictly overriding
+    ///   ordinary matches, annotations, and inline skill highlights;
+    /// - Closing the find bar passes `find_highlights = None`, clearing all search highlights on
+    ///   mounted views immediately without touching offscreen transcript entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_range_highlights_with_skills_and_find(
+        &mut self,
+        thread: &ThreadSummary,
+        draft_annotations: &[DraftAnnotation],
+        focused_annotation_id: Option<&str>,
+        search_highlight: Option<(&str, Range<usize>)>,
+        find_highlights: Option<&InThreadSearchHighlights<'_>>,
+        known_skill_names: &BTreeSet<String>,
+        theme: &GpuiTheme,
+        cx: &mut App,
+    ) {
         if self.active_thread_id.as_deref() != Some(thread.id.as_str()) {
             return;
         }
@@ -2579,7 +2621,9 @@ impl TranscriptTextViewCache {
         // Painted in insertion order so later entries override earlier ones:
         // kind: 4/5 = low-priority UserMessage inline Skill highlight (Dark/Light, WO-173),
         //       0 = submitted annotation, 1 = draft annotation, 2 = focused annotation jump,
-        //       3 = full-text search jump.
+        //       3 = full-text search jump (Ctrl+K),
+        //       6 = in-thread Ctrl+F ordinary match (soft amber, WO-184),
+        //       7 = in-thread Ctrl+F active match (bright amber, highest priority, WO-184).
         type PendingHighlight = (Range<usize>, u8, Hsla);
         let skill_bg = theme.inline_skill_token_colors().bg;
         let skill_kind: u8 = if theme.mode == workbench_core::theme::ThemeMode::Dark {
@@ -2590,7 +2634,8 @@ impl TranscriptTextViewCache {
         let skill_names_sig = hash_skill_names(known_skill_names);
 
         // Reconcile LRU protection strictly from cached streaming IDs, active drafts,
-        // focused submitted annotation target(s), and search highlight (all O(1) / O(drafts)).
+        // focused submitted annotation target(s), active search jump, and active Ctrl+F hit
+        // (all O(1) / O(drafts)).
         self.protected_items.clear();
         let mut draft_by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
         for ann in draft_annotations {
@@ -2617,6 +2662,15 @@ impl TranscriptTextViewCache {
         {
             self.protected_items.insert(target_item_id.to_owned());
         }
+        let active_find_match = find_highlights.and_then(|fh| {
+            let active_idx = fh.active_index?;
+            fh.all_matches
+                .get(active_idx)
+                .filter(|m| m.is_text_view_body && m.byte_range.start < m.byte_range.end)
+        });
+        if let Some(active_hit) = active_find_match {
+            self.protected_items.insert(active_hit.item_id.clone());
+        }
 
         let index_ref = self.transcript_index.borrow();
         let Some(index) = index_ref.as_ref() else {
@@ -2633,6 +2687,8 @@ impl TranscriptTextViewCache {
             }
         }
 
+        let find_ordinary_bg = theme.find_match_highlight();
+        let find_active_bg = theme.find_active_match_highlight();
         let mut desired: Vec<PendingHighlight> = Vec::new();
         let mut next_sig: Vec<(usize, usize, u8)> = Vec::new();
 
@@ -2695,12 +2751,36 @@ impl TranscriptTextViewCache {
                 desired.extend(drafts.iter().cloned());
             }
 
-            // Layer 4 (highest visual priority): active full-text search jump highlight.
+            // Layer 4: active full-text search jump highlight (Ctrl+K / sidebar search).
             if let Some((target_item_id, ref range)) = search_highlight
                 && target_item_id == item_id.as_str()
                 && range.start < range.end
             {
                 desired.push((range.clone(), 3, theme.search_match_highlight()));
+            }
+
+            // Layer 5: ordinary in-thread Ctrl+F matches in this mounted visible message (O(1) lookup).
+            if let Some(fh) = find_highlights
+                && let Some(match_indices) = fh.matches_by_item.get(item_id.as_str())
+            {
+                for &match_idx in match_indices {
+                    if fh.active_index == Some(match_idx) {
+                        continue;
+                    }
+                    if let Some(hit) = fh.all_matches.get(match_idx)
+                        && hit.is_text_view_body
+                        && hit.byte_range.start < hit.byte_range.end
+                    {
+                        desired.push((hit.byte_range.clone(), 6, find_ordinary_bg));
+                    }
+                }
+            }
+
+            // Layer 6 (highest visual priority): currently active in-thread Ctrl+F match.
+            if let Some(active_hit) = active_find_match
+                && active_hit.item_id == item_id.as_str()
+            {
+                desired.push((active_hit.byte_range.clone(), 7, find_active_bg));
             }
 
             next_sig.clear();
@@ -6962,5 +7042,150 @@ mod tests {
         // Steady-state resumes O(1) hit immediately.
         assert!(cache.has_user_message_slash(thread));
         assert_eq!(cache.index_rebuild_count(), 3);
+    }
+
+    #[test]
+    fn wo184_text_view_multi_match_amber_highlights_active_priority_and_clear_on_close() {
+        use std::sync::{Arc, Mutex};
+        use crate::thread::find_bar::ThreadFindState;
+
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let theme = GpuiTheme::new(ThemeMode::Dark, FontConfig::detect(cx));
+            let mut cache = TranscriptTextViewCache::default();
+
+            let mut store = workbench_core::model::WorkbenchStore::empty_state();
+            let mut items = Vec::with_capacity(900);
+            for turn in 0..300usize {
+                let u_text = if turn == 0 {
+                    "GPUI 第一问与 gpui 再问".to_string()
+                } else {
+                    format!("第 {turn} 轮 GPUI 提问")
+                };
+                let a_text = if turn == 0 {
+                    "GPUI 渲染 GPUI 管线 gpui 校验".to_string()
+                } else {
+                    format!("第 {turn} 轮 GPUI 回复")
+                };
+                items.push(TranscriptItem::user(format!("u-{turn}"), u_text, "10:00"));
+                items.push(TranscriptItem::system_notice(
+                    format!("n-{turn}"),
+                    format!("步骤 {turn}"),
+                    "10:00",
+                ));
+                items.push(TranscriptItem::assistant(
+                    format!("a-{turn}"),
+                    a_text,
+                    "10:01",
+                    false,
+                ));
+            }
+            let thread = sample_thread("thr-wo184-hl", items);
+            store.threads.push(thread);
+            store.active_thread_id = Some("thr-wo184-hl".into());
+            let active_thread = store.active_display_thread().unwrap();
+
+            // Mount ONLY 2 visible items (`u-0`, `a-0`); 898 offscreen items stay unmounted.
+            if let TranscriptItem::UserMessage { id, content, .. } = &active_thread.transcript[0] {
+                let _ = cache.ensure_user_message(&active_thread.id, id, content, cx);
+            }
+            if let TranscriptItem::AssistantMessage {
+                id,
+                content,
+                is_streaming,
+                ..
+            } = &active_thread.transcript[2]
+            {
+                let _ = cache.ensure_message(&active_thread.id, id, content, *is_streaming, 0, cx);
+            }
+            assert_eq!(cache.len(), 2);
+
+            let mut find = ThreadFindState::default();
+            find.open_for_thread("thr-wo184-hl", None);
+            find.set_query("GPUI".into());
+            assert!(find.ensure_synced(&store, None));
+            // u-0 has 2 hits (indices 0, 1); a-0 has 3 hits (indices 2, 3, 4).
+            assert_eq!(find.matches()[2].item_id, "a-0");
+            assert_eq!(find.matches()[3].item_id, "a-0");
+            assert_eq!(find.matches()[4].item_id, "a-0");
+
+            // Focus the 2nd match inside `a-0` (global match index 3).
+            find.active_index = Some(3);
+            let known_skills = BTreeSet::new();
+            cache.sync_range_highlights_with_skills_and_find(
+                active_thread,
+                &[],
+                None,
+                None,
+                find.as_highlights().as_ref(),
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert_eq!(
+                cache.len(),
+                2,
+                "O(visible) highlight sync must NEVER mount offscreen entries"
+            );
+
+            // `a-0` must have 2 ordinary matches (`kind = 6`) followed by the active match (`kind = 7`) LAST.
+            let a0_sig = &cache.get("a-0").unwrap().applied_highlight_sig;
+            assert_eq!(a0_sig.len(), 3);
+            assert_eq!(a0_sig[0].2, 6, "first non-active match uses soft amber (kind=6)");
+            assert_eq!(a0_sig[1].2, 6, "second non-active match uses soft amber (kind=6)");
+            assert_eq!(a0_sig[2].2, 7, "active match paints last with bright amber (kind=7)");
+            assert_eq!(
+                a0_sig[2].0..a0_sig[2].1,
+                find.matches()[3].byte_range,
+                "active highlight byte range must match global index 3"
+            );
+
+            // `u-0` must have 2 ordinary matches (`kind = 6`) and no active match.
+            let u0_sig = &cache.get("u-0").unwrap().applied_highlight_sig;
+            assert_eq!(u0_sig.len(), 2);
+            assert!(u0_sig.iter().all(|s| s.2 == 6));
+
+            // Step to the 3rd match inside `a-0` (global index 4) -> active priority shifts cleanly.
+            find.step(1);
+            assert_eq!(find.active_index, Some(4));
+            cache.sync_range_highlights_with_skills_and_find(
+                active_thread,
+                &[],
+                None,
+                None,
+                find.as_highlights().as_ref(),
+                &known_skills,
+                &theme,
+                cx,
+            );
+            let a0_sig_next = &cache.get("a-0").unwrap().applied_highlight_sig;
+            assert_eq!(a0_sig_next.len(), 3);
+            assert_eq!(a0_sig_next[2].2, 7);
+            assert_eq!(a0_sig_next[2].0..a0_sig_next[2].1, find.matches()[4].byte_range);
+
+            // Closing the find bar clears all highlights immediately on mounted TextViews.
+            let _ = find.close();
+            assert!(find.as_highlights().is_none());
+            cache.sync_range_highlights_with_skills_and_find(
+                active_thread,
+                &[],
+                None,
+                None,
+                find.as_highlights().as_ref(),
+                &known_skills,
+                &theme,
+                cx,
+            );
+            assert!(cache.get("a-0").unwrap().applied_highlight_sig.is_empty());
+            assert!(cache.get("u-0").unwrap().applied_highlight_sig.is_empty());
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(*verified.lock().unwrap(), "headless GPUI highlight test must complete");
     }
 }

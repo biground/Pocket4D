@@ -223,13 +223,27 @@ pub struct PromptNavigatorGeometry {
 impl PromptNavigatorGeometry {
     /// Computes exact collapsed handle, expanded zero-dead-seam drawer hot zone, and optional
     /// left preview card + horizontal bridge geometry for `vp`.
-    ///
-    /// `preview_anchor_vp_y_and_height`: when `Some((anchor_center_vp_y, estimated_height))`,
-    /// computes the clamped preview card and seamless bridge if horizontal room suffices.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compute(
         vp: ViewportRect,
         preview_anchor_vp_y_and_height: Option<(f32, f32)>,
         painted_preview_override: Option<PromptNavRect>,
+    ) -> Option<Self> {
+        Self::compute_with_top_clearance(
+            vp,
+            preview_anchor_vp_y_and_height,
+            painted_preview_override,
+            0.0,
+        )
+    }
+
+    /// Variant of [`Self::compute`] that respects an upper clearance budget (DIP from `vp.top`,
+    /// e.g. from the floating `Ctrl+F` find bar) when clamping `preview_rect` (`WO-184` × `WO-185`).
+    pub fn compute_with_top_clearance(
+        vp: ViewportRect,
+        preview_anchor_vp_y_and_height: Option<(f32, f32)>,
+        painted_preview_override: Option<PromptNavRect>,
+        preview_top_clearance_px: f32,
     ) -> Option<Self> {
         if !vp.is_valid() {
             return None;
@@ -280,15 +294,17 @@ impl PromptNavigatorGeometry {
             && available_left >= PROMPT_PREVIEW_MIN_WIDTH
         {
             let preview_w = PROMPT_PREVIEW_WIDTH.min(available_left);
-            let max_preview_h = PROMPT_PREVIEW_MAX_HEIGHT
-                .min((drawer_bottom - drawer_top).max(120.0));
+            let min_local_top = if preview_top_clearance_px.is_finite() {
+                PROMPT_DRAWER_VERTICAL_INSET.max(preview_top_clearance_px)
+            } else {
+                PROMPT_DRAWER_VERTICAL_INSET
+            };
+            let max_avail_h = (vp.height - min_local_top - PROMPT_DRAWER_VERTICAL_INSET).max(120.0);
+            let max_preview_h = PROMPT_PREVIEW_MAX_HEIGHT.min(max_avail_h);
             let preview_h = est_h.clamp(88.0, max_preview_h);
-            let clamped_local_top = clamp_preview_card_top(
-                anchor_vp_y,
-                preview_h,
-                vp.height,
-                PROMPT_DRAWER_VERTICAL_INSET,
-            );
+            let max_local_top =
+                (vp.height - PROMPT_DRAWER_VERTICAL_INSET - preview_h).max(min_local_top);
+            let clamped_local_top = (anchor_vp_y - preview_h * 0.5).clamp(min_local_top, max_local_top);
             let preview_right = drawer_visual_left - PROMPT_PREVIEW_GAP;
             let computed_preview = PromptNavRect {
                 left: (preview_right - preview_w).max(vp.left + 8.0),
@@ -350,6 +366,30 @@ pub fn should_show_prompt_anchor_rail(
         && main_width.is_finite()
         && viewport_width >= PROMPT_RAIL_MIN_VIEWPORT_WIDTH
         && main_width >= PROMPT_RAIL_MIN_MAIN_WIDTH
+}
+
+/// Computes the horizontal right-edge inset (DIP) reserved for the expanded prompt collection
+/// drawer so the floating `Ctrl+F` find bar shifts left cleanly without overlap (`WO-184` × `WO-185`).
+/// Returns `0.0` when collapsed or when the navigator is not shown.
+pub fn prompt_nav_find_bar_reserved_right_px(
+    is_open: bool,
+    viewport_width: f32,
+    main_width: f32,
+    anchor_count: usize,
+) -> f32 {
+    if !is_open || !should_show_prompt_anchor_rail(anchor_count, viewport_width, main_width) {
+        return 0.0;
+    }
+    let max_drawer_w =
+        (main_width - PROMPT_DRAWER_RIGHT_INSET - 16.0).max(PROMPT_DRAWER_MIN_WIDTH);
+    let drawer_w = PROMPT_DRAWER_WIDTH.min(max_drawer_w).min(main_width);
+    let desired = PROMPT_DRAWER_RIGHT_INSET + drawer_w + PROMPT_PREVIEW_GAP;
+    // Keep at least 280px + 16px margin for the find bar on very narrow panes.
+    if main_width - desired >= 296.0 {
+        desired
+    } else {
+        0.0
+    }
 }
 
 /// Computes the legacy rail's right inset (DIP) retained for `WO-009` / `WO-060` / `WO-063`
@@ -649,6 +689,7 @@ pub(crate) fn mix_hsla(base: Hsla, accent: Hsla, accent_ratio: f32, target_alpha
 
 /// Clamps the floating preview card's `top` coordinate (DIP) so neither its top nor bottom edge
 /// overflows the conversation stream viewport (`[margin, viewport_height - card_height - margin]`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn clamp_preview_card_top(
     tick_center_y: f32,
     card_height: f32,
@@ -940,6 +981,7 @@ pub struct PromptNavigatorState {
     pub preview_anchor_idx: Option<usize>,
     pub preview_anchor_vp_y: Option<f32>,
     pub preview_estimated_height: f32,
+    pub preview_top_clearance_px: f32,
     pub show_scroll_to_bottom: bool,
     pub list_state: ListState,
     painted_preview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -968,6 +1010,7 @@ impl Default for PromptNavigatorState {
             preview_anchor_idx: None,
             preview_anchor_vp_y: None,
             preview_estimated_height: PROMPT_PREVIEW_DEFAULT_HEIGHT,
+            preview_top_clearance_px: 0.0,
             show_scroll_to_bottom: false,
             list_state,
             painted_preview_bounds: Rc::new(Cell::new(None)),
@@ -1005,7 +1048,12 @@ impl PromptNavigatorState {
         let painted = self
             .preview_anchor_idx
             .and_then(|_| self.painted_preview_rect());
-        PromptNavigatorGeometry::compute(vp, preview_hint, painted)
+        PromptNavigatorGeometry::compute_with_top_clearance(
+            vp,
+            preview_hint,
+            painted,
+            self.preview_top_clearance_px,
+        )
     }
 
     /// Resets transient open/hover/search/preview state on thread switch (preserving nothing stale).
@@ -1525,6 +1573,9 @@ pub struct PromptNavigatorProps<'a> {
     pub nav_state: &'a PromptNavigatorState,
     pub search_input: &'a Entity<InputState>,
     pub transcript_vp: ViewportRect,
+    /// Upper vertical clearance (DIP from top of transcript viewport, e.g. from open `Ctrl+F`
+    /// find bar) so `prompt-nav-preview-card` clamps cleanly below it (`WO-184` × `WO-185`).
+    pub preview_top_clearance_px: f32,
     pub viewport_width: f32,
     pub main_width: f32,
     pub shell: WeakEntity<WorkbenchShell>,
@@ -1737,8 +1788,13 @@ pub fn render_prompt_navigator_overlays(
         .preview_anchor_idx
         .and_then(|ix| props.anchors.get(ix).map(|a| (ix, a)));
 
+    let effective_min_preview_top = if props.preview_top_clearance_px.is_finite() {
+        PROMPT_DRAWER_VERTICAL_INSET.max(props.preview_top_clearance_px)
+    } else {
+        PROMPT_DRAWER_VERTICAL_INSET
+    };
     let max_preview_h = PROMPT_PREVIEW_MAX_HEIGHT
-        .min((vp.height - 2.0 * PROMPT_DRAWER_VERTICAL_INSET).max(120.0));
+        .min((vp.height - effective_min_preview_top - PROMPT_DRAWER_VERTICAL_INSET).max(120.0));
     let preview_est_h = preview_anchor
         .map(|(anchor_ix, anchor)| {
             let loaded_item = props
@@ -1750,10 +1806,11 @@ pub fn render_prompt_navigator_overlays(
         })
         .unwrap_or(PROMPT_PREVIEW_DEFAULT_HEIGHT);
 
-    let geom = PromptNavigatorGeometry::compute(
+    let geom = PromptNavigatorGeometry::compute_with_top_clearance(
         vp,
         preview_anchor.map(|_| (live_preview_vp_y, preview_est_h)),
         None,
+        props.preview_top_clearance_px,
     )?;
 
     let drawer_w = geom.drawer_visual_rect.width();
@@ -1768,7 +1825,7 @@ pub fn render_prompt_navigator_overlays(
             .and_then(|indices| indices.get(preview_anchor_ix).copied().flatten())
             .and_then(|raw_ix| props.thread.transcript.get(raw_ix))
             .filter(|item| item.id() == anchor.item_id);
-        let pv_top_local = (pv_rect.top - vp.top).max(PROMPT_DRAWER_VERTICAL_INSET);
+        let pv_top_local = (pv_rect.top - vp.top).max(effective_min_preview_top);
         let pv_right_offset = PROMPT_DRAWER_RIGHT_INSET + drawer_w + PROMPT_PREVIEW_GAP;
         let pv_w = pv_rect.width();
         let painted_bounds_cell = props.nav_state.painted_preview_bounds.clone();
@@ -4060,5 +4117,157 @@ mod tests {
             280.0 - card_h * 0.5
         );
         assert_eq!(clamp_preview_card_top(60.0, card_h, 120.0, margin), margin);
+    }
+
+    #[test]
+    fn wo185_wo184_find_bar_coexistence_inset_preview_clearance_and_esc() {
+        use crate::thread::find_bar::{
+            DEFAULT_FIND_BAR_RIGHT_INSET_PX, FIND_BAR_TOP_INSET_PX, PendingFindJump,
+            ThreadFindState, compute_find_bar_right_inset_px, find_bar_bottom_clearance_px,
+        };
+
+        // 1) FindBar horizontal right inset linkage:
+        //    - Collapsed drawer -> returns 0 reserved -> FindBar sits cleanly at top-right (`32px`
+        //      clearing flush 24px hover handle + 8px breathing gap, or `16px` when no anchors).
+        //    - Expanded drawer -> reserves `12 + 332 + 12 = 356px`, shifting FindBar left with a
+        //      12px gap from `drawer_visual_rect.left` and zero horizontal overlap.
+        //    - Very narrow pane (`main_width < 652px`) -> reserves `0.0` so FindBar keeps >= 280px.
+        assert_eq!(prompt_nav_find_bar_reserved_right_px(false, 1440.0, 1100.0, 20), 0.0);
+        assert_eq!(
+            compute_find_bar_right_inset_px(0.0, false, 0.0),
+            DEFAULT_FIND_BAR_RIGHT_INSET_PX
+        );
+        assert_eq!(
+            compute_find_bar_right_inset_px(0.0, true, 0.0),
+            PROMPT_HANDLE_HOVER_WIDTH + 8.0
+        );
+
+        let expanded_reserved = prompt_nav_find_bar_reserved_right_px(true, 1440.0, 1100.0, 20);
+        assert_eq!(
+            expanded_reserved,
+            PROMPT_DRAWER_RIGHT_INSET + PROMPT_DRAWER_WIDTH + PROMPT_PREVIEW_GAP
+        );
+        assert_eq!(
+            compute_find_bar_right_inset_px(expanded_reserved, true, 0.0),
+            356.0
+        );
+        assert_eq!(
+            prompt_nav_find_bar_reserved_right_px(true, 1000.0, 560.0, 20),
+            0.0,
+            "narrow pane must not squish FindBar below 280px"
+        );
+
+        // 2) Preview card vertical clearance below open FindBar (with and without status sub-pill)
+        //    while preserving zero-dead-seam anti-jitter handle & bridge invariants.
+        let mut find_state = ThreadFindState::default();
+        assert_eq!(find_bar_bottom_clearance_px(&find_state), 0.0);
+
+        find_state.open_for_thread("thr-coexist", None);
+        let clearance_basic = find_bar_bottom_clearance_px(&find_state);
+        let basic_find_bottom = FIND_BAR_TOP_INSET_PX + 36.0;
+        assert!(
+            clearance_basic >= basic_find_bottom + 8.0,
+            "basic FindBar clearance ({clearance_basic}) must clear bar bottom ({basic_find_bottom})"
+        );
+
+        find_state.pending_jump = Some(PendingFindJump {
+            thread_id: "thr-coexist".into(),
+            item_id: "u-1".into(),
+            item_seq: 1,
+            byte_range: 0..4,
+        });
+        let clearance_sub_pill = find_bar_bottom_clearance_px(&find_state);
+        assert!(
+            clearance_sub_pill >= basic_find_bottom + 28.0 + 8.0,
+            "sub-pill FindBar clearance ({clearance_sub_pill}) must clear status sub-pill too"
+        );
+
+        let vp = ViewportRect {
+            left: 260.0,
+            top: 48.0,
+            width: 1100.0,
+            height: 760.0,
+        };
+        let geom_basic = PromptNavigatorGeometry::compute_with_top_clearance(
+            vp,
+            Some((20.0, 220.0)),
+            None,
+            clearance_basic,
+        )
+        .expect("geometry with basic FindBar clearance");
+        let pv_basic = geom_basic.preview_rect.expect("preview rect");
+        assert!(
+            pv_basic.top >= vp.top + clearance_basic,
+            "preview card top ({}) must stay strictly below FindBar ({})",
+            pv_basic.top,
+            vp.top + clearance_basic
+        );
+        // Right edge of FindBar (`vp.right() - 356`) aligns cleanly with `pv_basic.right` and clears drawer.
+        let find_bar_right_x = vp.right() - expanded_reserved;
+        assert!(
+            find_bar_right_x <= geom_basic.drawer_visual_rect.left - PROMPT_PREVIEW_GAP + 0.01,
+            "FindBar right edge ({find_bar_right_x}) must stay >=12px left of drawer ({})",
+            geom_basic.drawer_visual_rect.left
+        );
+        assert!(
+            geom_basic.contains_expanded_point(vp.right(), geom_basic.handle_rect.top + 10.0),
+            "flush right edge anti-jitter invariant must remain intact with FindBar open"
+        );
+        assert!(
+            geom_basic.contains_expanded_point(
+                geom_basic.drawer_visual_rect.left - PROMPT_PREVIEW_GAP * 0.5,
+                pv_basic.top + 24.0
+            ),
+            "drawer-to-preview bridge must stay seamless with FindBar open"
+        );
+
+        let geom_sub = PromptNavigatorGeometry::compute_with_top_clearance(
+            vp,
+            Some((20.0, 220.0)),
+            None,
+            clearance_sub_pill,
+        )
+        .expect("geometry with sub-pill FindBar clearance");
+        let pv_sub = geom_sub.preview_rect.expect("preview rect with sub-pill");
+        assert!(
+            pv_sub.top >= vp.top + clearance_sub_pill,
+            "preview card top ({}) must shift further down when FindBar sub-pill is visible ({})",
+            pv_sub.top,
+            vp.top + clearance_sub_pill
+        );
+
+        // 3) Esc coexistence state machine: pinned PromptNavigator never swallows/deadlocks FindBar.
+        let mut nav = PromptNavigatorState::default();
+        nav.open_panel();
+        nav.toggle_pinned();
+        nav.set_preview(0, 0, Some(180.0), 220.0);
+        // First Esc on pinned panel with preview clears preview only.
+        assert_eq!(
+            nav.on_escape(false, false),
+            PromptNavEscapeOutcome::ClearedPreview
+        );
+        assert!(nav.is_open() && nav.is_pinned());
+        // Second Esc on pinned panel without preview returns Unhandled -> falls through to close FindBar!
+        assert_eq!(
+            nav.on_escape(false, false),
+            PromptNavEscapeOutcome::Unhandled
+        );
+        assert!(nav.is_open() && nav.is_pinned());
+
+        // Unpinned panel: Esc clears focused non-empty search first, then collapses panel,
+        // allowing subsequent Esc to close FindBar cleanly.
+        nav.toggle_pinned();
+        nav.set_query("gpu".into());
+        assert_eq!(
+            nav.on_escape(true, true),
+            PromptNavEscapeOutcome::ClearSearch
+        );
+        assert!(nav.is_open());
+        assert_eq!(nav.on_escape(false, true), PromptNavEscapeOutcome::Collapsed);
+        assert!(!nav.is_open());
+        assert_eq!(
+            nav.on_escape(false, false),
+            PromptNavEscapeOutcome::Unhandled
+        );
     }
 }

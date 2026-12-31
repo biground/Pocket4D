@@ -5538,6 +5538,12 @@ impl WorkbenchShell {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            && !(self.find_bar.open
+                && self
+                    .find_bar_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             && self.step_prompt_nav_focus(-1, cx)
         {
             cx.stop_propagation();
@@ -5571,6 +5577,12 @@ impl WorkbenchShell {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            && !(self.find_bar.open
+                && self
+                    .find_bar_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             && self.step_prompt_nav_focus(1, cx)
         {
             cx.stop_propagation();
@@ -5626,6 +5638,20 @@ impl WorkbenchShell {
                 && self.palette.active_item_count() > 0
             {
                 self.accept_palette_row(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.find_bar.open
+            && self
+                .find_bar_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if !self.find_bar_input.read(cx).is_composing() && !action.secondary {
+                let delta = if action.shift { -1 } else { 1 };
+                self.step_find_match(delta, window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -5719,7 +5745,7 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        if self.cancel_prompt_nav_on_escape(window, cx) {
+        if self.handle_find_and_prompt_nav_escape(window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -5935,6 +5961,19 @@ impl WorkbenchShell {
             cx.stop_propagation();
             return;
         }
+        // F3 / Shift+F3: step in-thread Ctrl+F matches while the find bar is open (`WO-184`).
+        if self.find_bar.open
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && event.keystroke.key.eq_ignore_ascii_case("f3")
+            && !self.has_blocking_modal_overlay(cx)
+        {
+            let delta = if mods.shift { -1 } else { 1 };
+            self.step_find_match(delta, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         match decide_global_shell_shortcut(&event.keystroke.key, mods, guard) {
             GlobalShortcutDecision::Trigger(action) => {
                 cx.stop_propagation();
@@ -5947,6 +5986,9 @@ impl WorkbenchShell {
                     }
                     GlobalShellShortcut::ToggleCommandPalette => {
                         self.toggle_command_palette(window, cx);
+                    }
+                    GlobalShellShortcut::OpenInThreadSearch => {
+                        self.open_or_focus_find_bar(window, cx);
                     }
                     GlobalShellShortcut::NewThread => {
                         self.start_new_thread(None, window, cx);

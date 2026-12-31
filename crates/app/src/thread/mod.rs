@@ -5,6 +5,7 @@
 
 pub mod annotations;
 pub mod context_proposals;
+pub mod find_bar;
 pub mod handoff;
 pub mod math;
 pub mod prompt_rail;
@@ -2470,6 +2471,11 @@ pub struct ThreadSheetProps<'a> {
     pub active_prompt_anchor_index: Option<usize>,
     pub prompt_nav: &'a prompt_rail::PromptNavigatorState,
     pub prompt_nav_search_input: &'a Entity<InputState>,
+    pub find_bar_state: &'a find_bar::ThreadFindState,
+    pub find_bar_input: &'a Entity<InputState>,
+    /// External right-edge horizontal inset (DIP) reserved for an expanded right-side prompt
+    /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184` × `WO-185`).
+    pub find_bar_right_inset_px: f32,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -2752,6 +2758,9 @@ pub fn render_thread_sheet(
                     window,
                     props.prompt_nav,
                     props.prompt_nav_search_input,
+                    props.find_bar_state,
+                    props.find_bar_input,
+                    props.find_bar_right_inset_px,
                     props.shell.clone(),
                     cx,
                 ))
@@ -4837,6 +4846,9 @@ fn render_thread_transcript_body(
     window: &mut Window,
     prompt_nav: &prompt_rail::PromptNavigatorState,
     prompt_nav_search_input: &Entity<InputState>,
+    find_bar_state: &find_bar::ThreadFindState,
+    find_bar_input: &Entity<InputState>,
+    find_bar_right_inset_px: f32,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -4896,6 +4908,7 @@ fn render_thread_transcript_body(
             })
             .map_or(0, |last_blocking_ix| last_blocking_ix + 1)
     });
+    let preview_top_clearance_px = find_bar::find_bar_bottom_clearance_px(find_bar_state);
     let prompt_nav_overlays = prompt_rail::render_prompt_navigator_overlays(
         prompt_rail::PromptNavigatorProps {
             thread,
@@ -4905,6 +4918,7 @@ fn render_thread_transcript_body(
             nav_state: prompt_nav,
             search_input: prompt_nav_search_input,
             transcript_vp,
+            preview_top_clearance_px,
             viewport_width,
             main_width,
             shell: shell_weak.clone(),
@@ -4919,6 +4933,32 @@ fn render_thread_transcript_body(
         focus_rings,
         cx,
     );
+    let find_bar_overlay = find_bar_state.open.then(|| {
+        let rail_visible = prompt_rail::should_show_prompt_anchor_rail(
+            prompt_anchors.len(),
+            viewport_width,
+            main_width,
+        );
+        // WO-185 collapsed handle sits flush at `right: 0` (width 22..24px), so base inset uses
+        // `rail_right_px = 0.0`; expanded drawer width flows via `find_bar_right_inset_px`.
+        let right_inset_px = find_bar::compute_find_bar_right_inset_px(
+            find_bar_right_inset_px,
+            rail_visible,
+            0.0,
+        );
+        find_bar::render_thread_find_bar(
+            theme,
+            find_bar::FindBarProps {
+                state: find_bar_state,
+                input: find_bar_input,
+                right_inset_px,
+                available_width_px: main_width,
+                shell: shell_weak.clone(),
+            },
+            window,
+            cx,
+        )
+    });
 
     div()
         .id("workbench-thread-transcript-shell")
@@ -5242,7 +5282,11 @@ fn render_thread_transcript_body(
                                 .as_ref()
                                 .is_some_and(|jump| {
                                     jump.thread_id == active_thread.id && jump.item_id == item.id()
-                                });
+                                })
+                                || shell_ref
+                                    .find_bar_state()
+                                    .active_card_target_item_id(&active_thread.id)
+                                    == Some(item.id());
                             let is_anchor_jump_target = shell_ref
                                 .is_anchor_jump_highlighted(&active_thread.id, item.id());
                             let user_edit_state = match item {
@@ -5406,11 +5450,17 @@ fn render_thread_transcript_body(
                                 .active_search_jump
                                 .as_ref()
                                 .filter(|jump| jump.thread_id == active_thread.id)
-                                .and_then(|jump| {
+                                .map(|jump| jump.item_id.as_str())
+                                .or_else(|| {
+                                    shell_ref
+                                        .find_bar_state()
+                                        .active_card_target_item_id(&active_thread.id)
+                                })
+                                .and_then(|target_id| {
                                     records
                                         .iter()
-                                        .any(|rec| rec.id == jump.item_id)
-                                        .then(|| jump.item_id.clone())
+                                        .any(|rec| rec.id == target_id)
+                                        .then(|| target_id.to_string())
                                 });
                             RowRenderSnapshot::ToolGroup {
                                 thread_id: active_thread.id.clone(),
@@ -5462,7 +5512,12 @@ fn render_thread_transcript_body(
                                 .active_search_jump
                                 .as_ref()
                                 .filter(|jump| jump.thread_id == active_thread.id)
-                                .map(|jump| jump.item_id.as_str());
+                                .map(|jump| jump.item_id.as_str())
+                                .or_else(|| {
+                                    shell_ref
+                                        .find_bar_state()
+                                        .active_card_target_item_id(&active_thread.id)
+                                });
                             let has_search_hit = active_search_id
                                 .is_some_and(|jid| slice.iter().any(|it| it.id() == jid));
                             let mut children = Vec::new();
@@ -6229,7 +6284,8 @@ fn render_thread_transcript_body(
                     container
                         .when_some(overlays.preview_card, |el, preview| el.child(preview))
                         .child(overlays.main_element)
-                }),
+                })
+                .when_some(find_bar_overlay, |container, bar| container.child(bar)),
         )
         // Completed-turn caption strip strictly BELOW `workbench-thread-transcript-viewport` so it
         // never shifts overlay bounds relative to `list_state.viewport_bounds()` (`WO-185` R-1 P1-2).

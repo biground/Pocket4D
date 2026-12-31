@@ -39,8 +39,8 @@ use crate::model::{
     SequencedTranscriptItem, SessionUsageSnapshot, SlashPromptTemplate, StitchedEpisodeData,
     StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadHandoffEdge,
     ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
-    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    ThreadSummary, ThreadTranscriptMatch, ThreadWorktreeInfo, TranscriptItem, TranscriptPage,
+    TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
@@ -500,6 +500,15 @@ pub enum UiCommand {
         thread_id: String,
         target_seq: i64,
         before_seq: i64,
+    },
+    /// Searches the full persisted transcript of one local thread for in-thread `Ctrl+F` search,
+    /// including unloaded historical pages (`WO-184`).
+    SearchThreadTranscript {
+        thread_id: String,
+        query: String,
+        case_sensitive: bool,
+        user_only: bool,
+        request_id: u64,
     },
     /// Loads the lightweight full list of real user-prompt anchors for `thread_id` (`WO-028`).
     LoadThreadPromptAnchors {
@@ -1253,6 +1262,7 @@ impl UiCommand {
             Self::LoadOlderTranscriptPage { .. } => "LoadOlderTranscriptPage",
             Self::LoadNewerTranscriptPage { .. } => "LoadNewerTranscriptPage",
             Self::LoadTranscriptUntilSeq { .. } => "LoadTranscriptUntilSeq",
+            Self::SearchThreadTranscript { .. } => "SearchThreadTranscript",
             Self::LoadThreadPromptAnchors { .. } => "LoadThreadPromptAnchors",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
             Self::SaveDraft { .. } => "SaveDraft",
@@ -1526,6 +1536,15 @@ pub enum CoreEvent {
     ThreadPromptAnchorsLoaded {
         thread_id: String,
         anchors: Vec<ThreadPromptAnchor>,
+    },
+    /// Full-thread occurrence matches returned by [`UiCommand::SearchThreadTranscript`] (`WO-184`).
+    ThreadTranscriptSearchResults {
+        thread_id: String,
+        request_id: u64,
+        query: String,
+        case_sensitive: bool,
+        user_only: bool,
+        matches: Vec<ThreadTranscriptMatch>,
     },
     PayloadChunkLoaded(PayloadSlice),
     DraftSaved {
