@@ -445,6 +445,16 @@ object P4dIcons {
         strokeIcon("Clock", circleD(12f, 12f, 9f), "M12 7.5V12L15 14")
     }
 
+    // Extended 1.75dp-stroke download icon for WO-199 in-app self-update
+    val Download: ImageVector by lazy {
+        strokeIcon(
+            "Download",
+            "M12 4.5V15",
+            "M7.5 10.5L12 15L16.5 10.5",
+            "M4.5 16.5V18A2 2 0 0 0 6.5 20H17.5A2 2 0 0 0 19.5 18V16.5",
+        )
+    }
+
     /** Authoritative registry of all 46 unified 1.75dp-stroke vector icons. */
     val all: List<ImageVector> by lazy {
         listOf(

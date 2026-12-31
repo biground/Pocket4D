@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocket4d.mobile.data.AndroidReleaseInfo
+import com.pocket4d.mobile.data.AppUpdater
 import com.pocket4d.mobile.data.CachedRemoteFile
 import com.pocket4d.mobile.data.HostConnectionStatus
 import com.pocket4d.mobile.data.InvitePreview
@@ -46,6 +48,7 @@ import com.pocket4d.mobile.data.ThreadStatusFilter
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
 import com.pocket4d.mobile.data.TranscriptItem
+import com.pocket4d.mobile.data.UpdateCheckResult
 import com.pocket4d.mobile.service.P4dNotificationHelper
 import com.pocket4d.mobile.service.P4dRelayForegroundService
 import com.pocket4d.mobile.ui.MobileMessageQueueState
@@ -69,10 +72,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 
 sealed class P4dRoute {
     data object Home : P4dRoute()
@@ -250,6 +258,29 @@ data class FileViewerUiState(
     val isSharing: Boolean = false,
     val savedResult: SavedDownloadResult? = null,
 )
+
+sealed class AppUpdateUiState {
+    data object Idle : AppUpdateUiState()
+    data object Checking : AppUpdateUiState()
+    data object UpToDate : AppUpdateUiState()
+    data class Available(val release: AndroidReleaseInfo) : AppUpdateUiState()
+    data class Downloading(
+        val release: AndroidReleaseInfo,
+        val progress: Float,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+    ) : AppUpdateUiState()
+    data class Verifying(val release: AndroidReleaseInfo) : AppUpdateUiState()
+    data class ReadyToInstall(
+        val release: AndroidReleaseInfo,
+        val apkFile: File,
+        val needsUnknownSourcesPermission: Boolean,
+    ) : AppUpdateUiState()
+    data class Error(
+        val message: String,
+        val failedRelease: AndroidReleaseInfo? = null,
+    ) : AppUpdateUiState()
+}
 
 data class ThreadDetailUiState(
     val hostId: String = "",
@@ -445,6 +476,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _toast = MutableStateFlow<P4dToast?>(null)
     val toast: StateFlow<P4dToast?> = _toast.asStateFlow()
 
+    // WO-199: Android in-app one-tap self-update state
+    val currentAppVersion: String = AppUpdater.readCurrentVersionName(app)
+    private val _appUpdateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+    val appUpdateState: StateFlow<AppUpdateUiState> = _appUpdateState.asStateFlow()
+    private val appUpdateOpGen = AtomicLong(0L)
+    private var appUpdateJob: Job? = null
+
     // P1-R2-11 / P1-R3-02 / P1-R5-02: Capabilities strictly isolated by (hostId, epoch, capGen, wsId)
     // so same-epoch disconnect events (`connected=false, epoch=last_epoch`) still invalidate in-flight caps!
     private data class CapabilityScopeKey(
@@ -601,6 +639,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         }
         observeServiceEvents()
         observeDroppedEvents()
+        // WO-199: One non-blocking silent update check on startup
+        checkForAppUpdate(manual = false)
     }
 
     // -----------------------------------------------------------------------
@@ -1605,6 +1645,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
 
     fun onAppForegrounded() {
+        refreshAppUpdateInstallPermission()
         if (hostStore.currentHosts().isEmpty()) return
         P4dRelayForegroundService.startOrSync(app)
         when (val current = _route.value) {
@@ -8880,7 +8921,194 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    // -----------------------------------------------------------------------
+    // Android In-App Self-Update (`WO-199`)
+    // -----------------------------------------------------------------------
+
+    fun checkForAppUpdate(manual: Boolean = true) {
+        val current = _appUpdateState.value
+        if (current is AppUpdateUiState.Downloading || current is AppUpdateUiState.Verifying) {
+            return
+        }
+        if (manual && current is AppUpdateUiState.Checking) {
+            return
+        }
+
+        val previousReady = current as? AppUpdateUiState.ReadyToInstall
+        val gen = appUpdateOpGen.incrementAndGet()
+        appUpdateJob?.cancel()
+        if (manual) {
+            _appUpdateState.value = AppUpdateUiState.Checking
+        }
+
+        appUpdateJob = viewModelScope.launch {
+            try {
+                when (val result = AppUpdater.checkLatestRelease(currentAppVersion)) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        if (appUpdateOpGen.get() != gen) return@launch
+                        val release = result.release
+                        if (previousReady != null &&
+                            previousReady.release.tagName == release.tagName &&
+                            previousReady.apkFile.isFile
+                        ) {
+                            _appUpdateState.value = previousReady.copy(
+                                needsUnknownSourcesPermission = !AppUpdater.canInstallPackages(app),
+                            )
+                        } else {
+                            _appUpdateState.value = AppUpdateUiState.Available(release)
+                        }
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        if (appUpdateOpGen.get() != gen) return@launch
+                        if (manual) {
+                            _appUpdateState.value = AppUpdateUiState.UpToDate
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (appUpdateOpGen.get() != gen) return@launch
+                if (manual) {
+                    _appUpdateState.value = AppUpdateUiState.Error(
+                        message = formatAppUpdateError(t),
+                        failedRelease = null,
+                    )
+                }
+            }
+        }
+    }
+
+    fun startAppUpdateDownload(release: AndroidReleaseInfo) {
+        val gen = appUpdateOpGen.incrementAndGet()
+        appUpdateJob?.cancel()
+        _appUpdateState.value = AppUpdateUiState.Downloading(
+            release = release,
+            progress = 0f,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSize.coerceAtLeast(0L),
+        )
+
+        appUpdateJob = viewModelScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadAndVerifyApk(
+                    context = app,
+                    release = release,
+                    onProgress = { downloaded, total ->
+                        if (appUpdateOpGen.get() != gen) return@downloadAndVerifyApk
+                        val resolvedTotal = if (total > 0L) total else release.apkSize.coerceAtLeast(0L)
+                        val progress = if (resolvedTotal > 0L) {
+                            (downloaded.toFloat() / resolvedTotal.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        _appUpdateState.value = AppUpdateUiState.Downloading(
+                            release = release,
+                            progress = progress,
+                            downloadedBytes = downloaded,
+                            totalBytes = resolvedTotal,
+                        )
+                    },
+                    onVerifying = {
+                        if (appUpdateOpGen.get() != gen) return@downloadAndVerifyApk
+                        _appUpdateState.value = AppUpdateUiState.Verifying(release)
+                    },
+                )
+                if (appUpdateOpGen.get() != gen) return@launch
+                _appUpdateState.value = AppUpdateUiState.ReadyToInstall(
+                    release = release,
+                    apkFile = apkFile,
+                    needsUnknownSourcesPermission = !AppUpdater.canInstallPackages(app),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (appUpdateOpGen.get() != gen) return@launch
+                _appUpdateState.value = AppUpdateUiState.Error(
+                    message = formatAppUpdateError(t),
+                    failedRelease = release,
+                )
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        val current = _appUpdateState.value
+        appUpdateOpGen.incrementAndGet()
+        appUpdateJob?.cancel()
+        appUpdateJob = null
+        when (current) {
+            is AppUpdateUiState.Downloading -> {
+                _appUpdateState.value = AppUpdateUiState.Available(current.release)
+            }
+            is AppUpdateUiState.Verifying -> {
+                _appUpdateState.value = AppUpdateUiState.Available(current.release)
+            }
+            else -> Unit
+        }
+    }
+
+    fun retryAppUpdate() {
+        val current = _appUpdateState.value
+        if (current is AppUpdateUiState.Error && current.failedRelease != null) {
+            startAppUpdateDownload(current.failedRelease)
+        } else {
+            checkForAppUpdate(manual = true)
+        }
+    }
+
+    fun installReadyApk(context: Context) {
+        val ready = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+        if (!ready.apkFile.isFile) {
+            _appUpdateState.value = AppUpdateUiState.Available(ready.release)
+            showToast("安装包缓存已被清理，请重新下载", P4dToastKind.Warning)
+            return
+        }
+
+        if (!AppUpdater.canInstallPackages(context)) {
+            _appUpdateState.value = ready.copy(needsUnknownSourcesPermission = true)
+            val opened = runCatching {
+                context.startActivity(AppUpdater.createUnknownSourcesSettingsIntent(context))
+            }.isSuccess
+            if (!opened) {
+                showToast("无法打开安装未知应用设置，请在系统设置中手动开启", P4dToastKind.Warning)
+            }
+            return
+        }
+
+        if (ready.needsUnknownSourcesPermission) {
+            _appUpdateState.value = ready.copy(needsUnknownSourcesPermission = false)
+        }
+        val launched = runCatching {
+            context.startActivity(AppUpdater.createInstallIntent(context, ready.apkFile))
+        }.isSuccess
+        if (!launched) {
+            showToast("无法调起系统安装器，请稍后重试", P4dToastKind.Error)
+        }
+    }
+
+    fun refreshAppUpdateInstallPermission() {
+        val ready = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+        if (!ready.apkFile.isFile) {
+            _appUpdateState.value = AppUpdateUiState.Available(ready.release)
+            return
+        }
+        val needsPerm = !AppUpdater.canInstallPackages(app)
+        if (ready.needsUnknownSourcesPermission != needsPerm) {
+            _appUpdateState.value = ready.copy(needsUnknownSourcesPermission = needsPerm)
+        }
+    }
+
+    private fun formatAppUpdateError(t: Throwable): String = when (t) {
+        is UnknownHostException, is ConnectException -> "网络连接失败，请检查网络后重试"
+        is SocketTimeoutException -> "连接超时，请检查网络后重试"
+        is SSLException -> "安全连接失败，请检查网络或系统时间"
+        else -> t.message?.trim()?.takeIf { it.isNotEmpty() } ?: "检查或下载更新失败，请重试"
+    }
+
     override fun onCleared() {
+        appUpdateJob?.cancel()
+        appUpdateJob = null
         flushPersistedScrollAnchors()
         cancelAllFileJobsAndClearSaf()
         _fileViewerState.value.cachedFile?.let { RemoteFileTransfer.releasePreviewRef(app, it) }

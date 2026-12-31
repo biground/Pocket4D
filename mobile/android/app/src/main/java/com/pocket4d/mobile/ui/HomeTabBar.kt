@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
@@ -52,6 +53,7 @@ private data class OpusTabItem(
     val selected: Boolean,
     val badgeCount: Int = 0,
     val badgeExact: Boolean = true,
+    val showDot: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -66,6 +68,7 @@ internal fun HomeTabBar(
     attentionCount: Int,
     attentionCountIsExact: Boolean = true,
     offlineHostCount: Int = 0,
+    hasAppUpdate: Boolean = false,
     onSelect: (P4dHomeTab) -> Unit,
     onOpenReader: () -> Unit = {},
 ) {
@@ -93,6 +96,7 @@ internal fun HomeTabBar(
             icon = P4dIcons.Monitor,
             selected = selection == P4dHomeTab.Hosts,
             badgeCount = 0,
+            showDot = hasAppUpdate,
             onClick = { onSelect(P4dHomeTab.Hosts) },
         ),
     )
@@ -136,7 +140,13 @@ internal fun HomeTabBar(
                         modifier = Modifier
                             .widthIn(min = 84.dp)
                             .fillMaxHeight()
-                            .semantics { if (tab.badgeCount > 0) stateDescription = badgeText }
+                            .semantics {
+                                if (tab.badgeCount > 0) {
+                                    stateDescription = badgeText
+                                } else if (tab.showDot) {
+                                    stateDescription = "有可用更新"
+                                }
+                            }
                             .selectable(
                                 selected = tab.selected,
                                 interactionSource = remember(tab.id) { MutableInteractionSource() },
@@ -180,6 +190,19 @@ internal fun HomeTabBar(
                                         style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                                     )
                                 }
+                            } else if (tab.showDot) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 3.dp, y = (-1).dp)
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(p4d.bg)
+                                        .padding(1.5.dp)
+                                        .clip(CircleShape)
+                                        .background(p4d.accent)
+                                        .clearAndSetSemantics {},
+                                )
                             }
                         }
                         Text(
