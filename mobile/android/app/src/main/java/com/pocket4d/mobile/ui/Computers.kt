@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,6 +49,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.AppUpdateUiState
+import com.pocket4d.mobile.data.AndroidReleaseInfo
 import com.pocket4d.mobile.data.HostConnectionStatus
 import com.pocket4d.mobile.data.P4dThemePreference
 import com.pocket4d.mobile.data.PairedHostRecord
@@ -57,6 +60,7 @@ import com.pocket4d.mobile.ui.theme.p4dColors
 import com.pocket4d.mobile.ui.theme.p4dIsDark
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private fun inferHostOsIcon(displayName: String): ImageVector {
     val lower = displayName.lowercase(Locale.ROOT)
@@ -97,11 +101,18 @@ internal fun ComputersTabScreen(
     hostStatuses: Map<String, HostConnectionStatus>,
     capabilities: RemoteCapabilities?,
     themePreference: P4dThemePreference = P4dThemePreference.SYSTEM,
+    currentAppVersion: String = "0.2.1",
+    appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
     onSelectTheme: (P4dThemePreference) -> Unit = {},
     onSelectHost: (String) -> Unit,
     onReconnectHost: (String) -> Unit,
     onRemoveHost: (String) -> Unit,
     onAddHost: () -> Unit,
+    onCheckForUpdate: () -> Unit = {},
+    onDownloadUpdate: (AndroidReleaseInfo) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
+    onRetryUpdate: () -> Unit = {},
 ) {
     val p4d = p4dColors()
     val isDark = p4dIsDark()
@@ -423,6 +434,18 @@ internal fun ComputersTabScreen(
                     Icon(P4dIcons.ChevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.t4)
                 }
             }
+
+            // WO-199: Mobile 2.0 iOS-grouped App Self-Update card
+            SectionLabel("应用更新", top = 24)
+            AppUpdateCard(
+                currentVersion = currentAppVersion,
+                state = appUpdateState,
+                onCheckForUpdate = onCheckForUpdate,
+                onDownloadUpdate = onDownloadUpdate,
+                onCancelDownload = onCancelUpdateDownload,
+                onInstallUpdate = onInstallUpdate,
+                onRetryUpdate = onRetryUpdate,
+            )
         }
     }
 
@@ -481,6 +504,424 @@ internal fun ComputersTabScreen(
                 }
             },
         )
+    }
+}
+
+private fun formatUpdateMb(bytes: Long): String =
+    String.format(Locale.US, "%.1f", bytes.coerceAtLeast(0L) / (1024.0 * 1024.0))
+
+@Composable
+private fun AppUpdateCard(
+    currentVersion: String,
+    state: AppUpdateUiState,
+    onCheckForUpdate: () -> Unit,
+    onDownloadUpdate: (AndroidReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallUpdate: () -> Unit,
+    onRetryUpdate: () -> Unit,
+) {
+    val p4d = p4dColors()
+    val displayVersion = currentVersion.trim().removePrefix("v").removePrefix("V").ifEmpty { "0.2.1" }
+    val checkEnabled = state !is AppUpdateUiState.Checking &&
+        state !is AppUpdateUiState.Downloading &&
+        state !is AppUpdateUiState.Verifying
+
+    InsetCard {
+        // Primary version row: current version + 检查更新 action
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 58.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (state) {
+                    is AppUpdateUiState.Checking -> DeliveryLoadingMark(20, color = p4d.accent)
+                    is AppUpdateUiState.Verifying -> WorkingMark(20.dp, color = p4d.accent)
+                    is AppUpdateUiState.UpToDate,
+                    is AppUpdateUiState.ReadyToInstall -> Icon(
+                        imageVector = P4dIcons.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = p4d.green,
+                    )
+                    is AppUpdateUiState.Available,
+                    is AppUpdateUiState.Downloading -> Icon(
+                        imageVector = P4dIcons.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = p4d.accent,
+                    )
+                    is AppUpdateUiState.Error -> Icon(
+                        imageVector = P4dIcons.XCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = p4d.red,
+                    )
+                    is AppUpdateUiState.Idle -> Icon(
+                        imageVector = P4dIcons.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = p4d.t2,
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "v$displayVersion",
+                    fontSize = P4dTypeScale.primary,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+                val statusText = when (state) {
+                    is AppUpdateUiState.Idle -> "当前版本"
+                    is AppUpdateUiState.Checking -> "正在检查更新..."
+                    is AppUpdateUiState.UpToDate -> "已是最新版本"
+                    is AppUpdateUiState.Available -> "有新版本可更新"
+                    is AppUpdateUiState.Downloading -> "正在下载 v${state.release.normalizedVersion}"
+                    is AppUpdateUiState.Verifying -> "正在校验 SHA-256..."
+                    is AppUpdateUiState.ReadyToInstall -> "v${state.release.normalizedVersion} 已下载并校验通过"
+                    is AppUpdateUiState.Error -> "更新检查或下载未完成"
+                }
+                val statusColor = when (state) {
+                    is AppUpdateUiState.UpToDate,
+                    is AppUpdateUiState.ReadyToInstall -> p4d.green
+                    is AppUpdateUiState.Available,
+                    is AppUpdateUiState.Verifying -> p4d.accent
+                    is AppUpdateUiState.Error -> p4d.red
+                    else -> p4d.t3
+                }
+                Text(
+                    text = statusText,
+                    fontSize = P4dTypeScale.secondary,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clickable(enabled = checkEnabled, role = Role.Button, onClick = onCheckForUpdate),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(if (checkEnabled) p4d.fill2 else p4d.fill)
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (state is AppUpdateUiState.Checking) "检查中" else "检查更新",
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (checkEnabled) p4d.t1 else p4d.t4,
+                    )
+                }
+            }
+        }
+
+        // Secondary action/status panel for active update states
+        when (state) {
+            is AppUpdateUiState.Available -> {
+                P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(p4d.accent),
+                        )
+                        Text(
+                            text = "发现新版本 v${state.release.normalizedVersion}",
+                            modifier = Modifier.weight(1f),
+                            fontSize = P4dTypeScale.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.t1,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                        if (state.release.apkSize > 0L) {
+                            Text(
+                                text = "${formatUpdateMb(state.release.apkSize)} MB",
+                                fontSize = P4dTypeScale.secondary,
+                                color = p4d.t3,
+                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p4d.accent)
+                            .clickable(role = Role.Button) { onDownloadUpdate(state.release) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = P4dIcons.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = p4d.onAccent,
+                        )
+                        Text(
+                            text = "一键下载更新",
+                            fontSize = P4dTypeScale.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.onAccent,
+                        )
+                    }
+                }
+            }
+
+            is AppUpdateUiState.Downloading -> {
+                val animatedProgress by animateFloatAsState(
+                    targetValue = state.progress.coerceIn(0f, 1f),
+                    animationSpec = tween(140),
+                    label = "apk-update-progress",
+                )
+                val percent = (state.progress * 100f).roundToInt().coerceIn(0, 100)
+                val progressLabel = if (state.totalBytes > 0L) {
+                    "$percent% · ${formatUpdateMb(state.downloadedBytes)} / ${formatUpdateMb(state.totalBytes)} MB"
+                } else {
+                    "已下载 ${formatUpdateMb(state.downloadedBytes)} MB"
+                }
+
+                P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(p4d.fill2),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(animatedProgress)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(p4d.accent),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = progressLabel,
+                            modifier = Modifier.weight(1f),
+                            fontSize = P4dTypeScale.secondary,
+                            color = p4d.t2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .clickable(role = Role.Button, onClick = onCancelDownload),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(p4d.fill2)
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "取消",
+                                    fontSize = P4dTypeScale.secondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = p4d.t1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            is AppUpdateUiState.Verifying -> {
+                P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    WorkingMark(16.dp, color = p4d.accent)
+                    Text(
+                        text = "正在校验 SHA-256...",
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.t2,
+                    )
+                }
+            }
+
+            is AppUpdateUiState.ReadyToInstall -> {
+                P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.needsUnknownSourcesPermission) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p4d.accentTint)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = P4dIcons.Info,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(16.dp),
+                                tint = p4d.accent,
+                            )
+                            Text(
+                                text = "请先允许「安装未知应用」权限；授权后返回再次点击「立即安装」即可直接安装，无需重新下载。",
+                                fontSize = P4dTypeScale.secondary,
+                                lineHeight = 19.sp,
+                                color = p4d.t2,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p4d.accent)
+                            .clickable(role = Role.Button, onClick = onInstallUpdate)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = P4dIcons.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = p4d.onAccent,
+                        )
+                        Text(
+                            text = "立即安装",
+                            fontSize = P4dTypeScale.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.onAccent,
+                        )
+                    }
+                }
+            }
+
+            is AppUpdateUiState.Error -> {
+                P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p4d.redTint)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = P4dIcons.XCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = p4d.red,
+                        )
+                        Text(
+                            text = state.message,
+                            fontSize = P4dTypeScale.secondary,
+                            lineHeight = 19.sp,
+                            color = p4d.red,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .clickable(role = Role.Button, onClick = onRetryUpdate),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(p4d.accentTint)
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "重试",
+                                fontSize = P4dTypeScale.secondary,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p4d.accent,
+                            )
+                        }
+                    }
+                }
+            }
+
+            AppUpdateUiState.Idle,
+            AppUpdateUiState.Checking,
+            AppUpdateUiState.UpToDate -> Unit
+        }
     }
 }
 

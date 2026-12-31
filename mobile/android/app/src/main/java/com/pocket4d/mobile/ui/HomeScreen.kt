@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -90,6 +91,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.AppUpdateUiState
 import com.pocket4d.mobile.HomeBoardScope
 import com.pocket4d.mobile.HomeScrollAnchor
 import com.pocket4d.mobile.HomeUiState
@@ -132,9 +134,13 @@ fun HomeScreen(viewModel: P4dViewModel) {
     val subSessionsState by viewModel.subSessionsState.collectAsState()
     val filesState by viewModel.filesState.collectAsState()
     val themePref by viewModel.themePreference.collectAsState()
+    val appUpdateState by viewModel.appUpdateState.collectAsState()
+    val context = LocalContext.current
 
     val currentHost = hosts.firstOrNull { it.hostId == selectedHostId } ?: hosts.firstOrNull()
     val currentStatus = currentHost?.let { hostStatuses[it.hostId] }
+    val hasAppUpdate = appUpdateState is AppUpdateUiState.Available ||
+        appUpdateState is AppUpdateUiState.ReadyToInstall
 
     var showNewSessionSheet by remember { mutableStateOf(false) }
 
@@ -153,6 +159,7 @@ fun HomeScreen(viewModel: P4dViewModel) {
                 selection = activeTab,
                 attentionCount = homeState.attentionThreadCount,
                 attentionCountIsExact = homeState.attentionCountIsExact,
+                hasAppUpdate = hasAppUpdate,
                 onSelect = { viewModel.selectHomeTab(it) },
                 onOpenReader = { viewModel.openLatestReadableThread() },
             )
@@ -171,11 +178,18 @@ fun HomeScreen(viewModel: P4dViewModel) {
                     hostStatuses = hostStatuses,
                     capabilities = homeState.capabilities,
                     themePreference = themePref,
+                    currentAppVersion = viewModel.currentAppVersion,
+                    appUpdateState = appUpdateState,
                     onSelectTheme = { viewModel.setThemePreference(it) },
                     onSelectHost = { viewModel.selectHost(it) },
                     onReconnectHost = { viewModel.reconnectHost(it) },
                     onRemoveHost = { viewModel.removeHost(it) },
                     onAddHost = { viewModel.openPairing() },
+                    onCheckForUpdate = { viewModel.checkForAppUpdate(manual = true) },
+                    onDownloadUpdate = { viewModel.startAppUpdateDownload(it) },
+                    onCancelUpdateDownload = { viewModel.cancelAppUpdateDownload() },
+                    onInstallUpdate = { viewModel.installReadyApk(context) },
+                    onRetryUpdate = { viewModel.retryAppUpdate() },
                 )
                 else -> TelegramSessionsPage(
                     hosts = hosts,

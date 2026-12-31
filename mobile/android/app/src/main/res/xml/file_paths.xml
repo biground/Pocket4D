@@ -4,4 +4,8 @@
     <cache-path
         name="peer_share"
         path="peer-share/" />
+    <!-- Strictly expose verified APK update packages isolated from remote file preview/share caches. -->
+    <cache-path
+        name="apk_updates"
+        path="apk-updates/" />
 </paths>
