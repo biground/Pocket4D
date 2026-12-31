@@ -1413,11 +1413,20 @@ impl WorkbenchShell {
             };
         let supports_long_session =
             !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
+        let has_active_timers = !self.store.is_remote_composer_target()
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(|tid| !self.store.active_timers_for(tid).is_empty());
         if (self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
             && !supports_quota)
             || (self.composer_menu
                 == Some(ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp))
                 && !supports_long_session)
+            || (self.composer_menu
+                == Some(ComposerPopupMenu::Usage(UsagePopoverKind::ThreadTimers))
+                && !has_active_timers)
         {
             self.composer_menu = None;
             true
@@ -2481,11 +2490,18 @@ impl WorkbenchShell {
         let supports_quota = is_agy_local || is_codex_local_with_quota;
         let supports_long_session =
             !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
-        let next = crate::composer::usage_bar::next_menu_after_usage_trigger_with_long_session(
+        let has_active_timers = !self.store.is_remote_composer_target()
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(|tid| !self.store.active_timers_for(tid).is_empty());
+        let next = crate::composer::usage_bar::next_menu_after_usage_trigger_with_timers(
             self.composer_menu,
             kind,
             supports_quota,
             supports_long_session,
+            has_active_timers,
         );
         if next.is_some() && next != self.composer_menu {
             self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
@@ -2516,6 +2532,37 @@ impl WorkbenchShell {
             self.context_facts_tab = tab;
             cx.notify();
         }
+    }
+
+    /// Cancels a single pending in-session wake timer from the desktop compact popover (`WO-192`).
+    pub(crate) fn cancel_thread_timer(
+        &mut self,
+        thread_id: String,
+        timer_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_core_command(UiCommand::CancelThreadTimer {
+            thread_id,
+            timer_id,
+        });
+        cx.notify();
+    }
+
+    /// Synchronizes the UI-side queued follow-up message count for a local thread into `CoreWorker`
+    /// so user-first timer wake delivery waits until UI-queued user messages have drained (`WO-192`).
+    pub(super) fn sync_local_queued_message_count_to_core(&mut self, thread_key: &str) {
+        if self.core_handle.is_none() || thread_key.starts_with("remote:") {
+            return;
+        }
+        let queued_count = self
+            .queued_messages
+            .queues
+            .get(thread_key)
+            .map_or(0, std::collections::VecDeque::len);
+        let _ = self.try_dispatch_core_command(UiCommand::SetThreadQueuedMessageCount {
+            thread_id: thread_key.to_string(),
+            queued_count,
+        });
     }
 
     /// Pins the exact trimmed text excerpt from a selection as a durable thread-scoped fixed fact
@@ -3890,6 +3937,7 @@ impl WorkbenchShell {
                 self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
                 return;
             };
+            self.sync_local_queued_message_count_to_core(&key);
             Some(cleared)
         } else {
             if has_stale_annotations(annotations) {
@@ -4683,6 +4731,7 @@ impl WorkbenchShell {
         let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
             return;
         };
+        self.sync_local_queued_message_count_to_core(&thread_key);
         let restored_text = item.text.clone();
         let restored_tokens = item.inline_tokens.clone();
         let restored_payload = restore_queued_message_to_store_draft(
@@ -4719,6 +4768,7 @@ impl WorkbenchShell {
             .remove_by_id(&thread_key, msg_id)
             .is_some()
         {
+            self.sync_local_queued_message_count_to_core(&thread_key);
             self.sync_composer_placeholder(window, cx);
             cx.notify();
         }
@@ -4807,6 +4857,7 @@ impl WorkbenchShell {
 
         if dispatch_res.is_ok() {
             let _ = self.queued_messages.remove_by_id(&thread_key, msg_id);
+            self.sync_local_queued_message_count_to_core(&thread_key);
         }
         self.sync_composer_placeholder(window, cx);
         cx.notify();
@@ -4963,6 +5014,7 @@ impl WorkbenchShell {
             self.queued_messages
                 .restore_front_batch(&thread_key, queued_batch);
         }
+        self.sync_local_queued_message_count_to_core(&thread_key);
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -4989,6 +5041,7 @@ impl WorkbenchShell {
         }) {
             self.queued_messages.push_front(thread_id, item);
         }
+        self.sync_local_queued_message_count_to_core(thread_id);
         self.sync_composer_placeholder(window, cx);
     }
 

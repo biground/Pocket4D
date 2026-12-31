@@ -661,6 +661,82 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                 "additionalProperties": false
             }),
         ),
+        CodexDynamicToolSpec::function(
+            "schedule_wake",
+            "Register an asynchronous, non-blocking in-session wake timer for the current thread and return immediately. ALWAYS use this (and finish your turn immediately) instead of blocking waits when delaying follow-up checks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "after_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2592000,
+                        "description": "Delay in seconds from now before waking the thread (mutually exclusive with 'at')."
+                    },
+                    "at": {
+                        "type": "string",
+                        "description": "Target wake timestamp in RFC3339 (e.g. 2026-12-31T14:30:00+08:00), local datetime (YYYY-MM-DD HH:MM[:SS]), or local wall-clock HH:MM[:SS] (mutually exclusive with 'after_seconds')."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Task reminder delivered to this thread when the timer fires."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Optional local thread ID (defaults to the caller thread)."
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Optional thread-scoped idempotency key."
+                    }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "schedule_list",
+            "List in-session wake timers registered for the current (or authorized) local thread.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Optional local thread ID (defaults to the caller thread)."
+                    },
+                    "include_terminal": {
+                        "type": "boolean",
+                        "description": "When true, include delivered, missed, undeliverable, and cancelled timers."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of timers to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "schedule_cancel",
+            "Cancel a pending in-session wake timer by timer_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "timer_id": {
+                        "type": "string",
+                        "description": "ID of the wake timer to cancel."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional cancellation reason."
+                    }
+                },
+                "required": ["timer_id"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -6340,6 +6416,12 @@ mod tests {
                 "thread_read",
                 "thread_watch",
                 "thread_watches",
+                "brief_read",
+                "review_submit_verdict",
+                "context_propose",
+                "schedule_wake",
+                "schedule_list",
+                "schedule_cancel",
             ]
         );
 

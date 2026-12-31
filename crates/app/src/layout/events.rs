@@ -1058,6 +1058,21 @@ impl WorkbenchShell {
                     .apply_thread_watch_count_updated(thread_id, active_watch_count);
                 true
             }
+            CoreEvent::ThreadTimersUpdated { thread_id, timers } => {
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                let is_empty = timers.iter().all(|t| !t.state.is_active_badge());
+                self.store.apply_thread_timers_updated(thread_id, timers);
+                if is_active
+                    && is_empty
+                    && self.composer_menu
+                        == Some(crate::composer::ComposerPopupMenu::Usage(
+                            crate::composer::UsagePopoverKind::ThreadTimers,
+                        ))
+                {
+                    self.composer_menu = None;
+                }
+                true
+            }
             CoreEvent::AgyPlanUpdated { thread_id, plan } => {
                 self.store.apply_agy_plan_updated(thread_id, plan)
             }
@@ -3259,6 +3274,8 @@ impl WorkbenchShell {
                         .rekey(&previous_head_thread_id, &new_head_id);
                     self.queued_messages
                         .rekey_thread(&previous_head_thread_id, &new_head_id);
+                    self.sync_local_queued_message_count_to_core(&previous_head_thread_id);
+                    self.sync_local_queued_message_count_to_core(&new_head_id);
                     self.predictions
                         .rekey(&previous_head_thread_id, &new_head_id);
                 }

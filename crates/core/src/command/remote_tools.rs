@@ -45,7 +45,10 @@ impl CoreWorker {
             | SessionControlCommand::ScheduleRun
             | SessionControlCommand::ScheduleList
             | SessionControlCommand::ScheduleStatus
-            | SessionControlCommand::ScheduleSync => {
+            | SessionControlCommand::ScheduleSync
+            | SessionControlCommand::ScheduleWake
+            | SessionControlCommand::ScheduleWakeList
+            | SessionControlCommand::ScheduleCancel => {
                 return Some(reply_tx);
             }
         };

@@ -478,6 +478,7 @@ impl CoreWorker {
 
     pub(super) fn is_thread_busy_for_watch_wake(&self, thread_id: &str, harness: HarnessKind) -> bool {
         if self.in_flight_watch_wakes.contains_key(thread_id)
+            || self.in_flight_timer_wakes.contains_key(thread_id)
             || self.active_turns.contains_key(thread_id)
             || self.pending_turn_launches.has_pending(thread_id)
             || self.interrupting_turns.contains_key(thread_id)
@@ -584,6 +585,7 @@ impl CoreWorker {
         };
         if claimed.is_empty() {
             self.drain_pending_stall_notices_for_parent(notify_thread_id, now);
+            self.drain_pending_timers_for_thread(notify_thread_id, now);
             return;
         }
         self.emit_thread_watch_count_updated(notify_thread_id);
@@ -687,6 +689,7 @@ impl CoreWorker {
         evidence: &NativeAcceptanceEvidence,
         now: i64,
     ) {
+        self.complete_in_flight_timer_wake_delivered(parent_thread_id, now);
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
             return;
         };
@@ -729,8 +732,10 @@ impl CoreWorker {
         reason: &str,
         now: i64,
     ) -> WatchWakeFailureAction {
+        let timer_action =
+            self.revert_in_flight_timer_wake_to_pending(parent_thread_id, reason, now);
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
-            return WatchWakeFailureAction::NotAWatchWake;
+            return timer_action;
         };
         let action = match record_watch_delivery_failure(
             &mut self.db,
@@ -756,6 +761,12 @@ impl CoreWorker {
         reason: &str,
         now: i64,
     ) {
+        self.handle_in_flight_timer_wake_on_disconnect(
+            parent_thread_id,
+            harness_label,
+            reason,
+            now,
+        );
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
             return;
         };
@@ -785,6 +796,7 @@ impl CoreWorker {
         reason: &str,
         now: i64,
     ) {
+        self.fail_in_flight_timer_wake_undeliverable(parent_thread_id, reason, now);
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
             return;
         };
@@ -813,7 +825,60 @@ impl CoreWorker {
         self.remove_pending_stall_notice_for_child(thread_id);
         self.watchdog.codex_tools.remove(thread_id);
         self.watchdog.interrupts.remove(thread_id);
+        self.watchdog.agy_native_schedule_waits.remove(thread_id);
         self.cancel_observation(thread_id);
+    }
+
+    /// Registers a foreground blocking `agy` native `schedule` / `Run schedule` tool call carrying
+    /// an explicit `DurationSeconds` so the watchdog honors `duration + grace` before alerting
+    /// (`WO-192` belt-and-suspenders guard). Returns `true` on first observation of `wire_tool_id`.
+    pub(super) fn register_agy_native_schedule_wait(
+        &mut self,
+        thread_id: &str,
+        wire_tool_id: &str,
+        duration: Duration,
+        started_at: Instant,
+    ) -> bool {
+        let per_thread = self
+            .watchdog
+            .agy_native_schedule_waits
+            .entry(thread_id.to_string())
+            .or_default();
+        if per_thread.contains_key(wire_tool_id) {
+            return false;
+        }
+        let expected_deadline = started_at
+            .checked_add(duration)
+            .and_then(|d| d.checked_add(AGY_NATIVE_SCHEDULE_WATCHDOG_GRACE))
+            .unwrap_or(started_at);
+        per_thread.insert(
+            wire_tool_id.to_string(),
+            ActiveAgyNativeScheduleWait {
+                duration,
+                expected_deadline,
+            },
+        );
+        true
+    }
+
+    pub(super) fn clear_agy_native_schedule_wait(&mut self, thread_id: &str, wire_tool_id: &str) {
+        if let Some(per_thread) = self.watchdog.agy_native_schedule_waits.get_mut(thread_id) {
+            per_thread.remove(wire_tool_id);
+            if per_thread.is_empty() {
+                self.watchdog.agy_native_schedule_waits.remove(thread_id);
+            }
+        }
+    }
+
+    pub(super) fn has_unexpired_agy_native_schedule_wait(
+        &self,
+        thread_id: &str,
+        tick: Instant,
+    ) -> bool {
+        self.watchdog
+            .agy_native_schedule_waits
+            .get(thread_id)
+            .is_some_and(|waits| waits.values().any(|w| tick < w.expected_deadline))
     }
 
     fn remove_pending_stall_notice_for_child(&mut self, child_thread_id: &str) {
@@ -922,7 +987,19 @@ impl CoreWorker {
             }
     }
 
-    fn parent_has_active_tool(&self, id: &str) -> bool {
+    fn parent_has_active_tool_at(&self, id: &str, tick: Instant) -> bool {
+        let agy_has_non_expired_tool = self
+            .agy_inflight_tools_by_wire_id
+            .get(id)
+            .is_some_and(|tools| {
+                let schedule_waits = self.watchdog.agy_native_schedule_waits.get(id);
+                tools.keys().any(|wire_id| {
+                    match schedule_waits.and_then(|waits| waits.get(wire_id)) {
+                        Some(wait) => tick < wait.expected_deadline,
+                        None => true,
+                    }
+                })
+            });
         self.watchdog
             .codex_tools
             .get(id)
@@ -934,10 +1011,7 @@ impl CoreWorker {
                 .active_pi_turns
                 .get(id)
                 .is_some_and(|turn| !turn.in_flight_tools.is_empty())
-            || self
-                .agy_inflight_tools_by_wire_id
-                .get(id)
-                .is_some_and(|tools| !tools.is_empty())
+            || agy_has_non_expired_tool
             || self
                 .active_background_tasks
                 .get(id)
@@ -993,12 +1067,17 @@ impl CoreWorker {
                 || self.pi_compacting_threads.contains(&id)
                 || self.is_long_session_auto_compacting(&id)
                 || (is_parent
-                    && (!self.watchdog.auto_wake_parent || self.parent_has_active_tool(&id)))
+                    && (!self.watchdog.auto_wake_parent
+                        || self.parent_has_active_tool_at(&id, tick)))
                 || self.is_listening(&id, is_parent)
                 || !matches!(self.db.get_thread_archived_at_ms(&id), Ok(None))
             {
                 self.cancel_observation(&id);
                 self.child_turn_last_activity_at.insert(id, tick);
+                continue;
+            }
+            if self.has_unexpired_agy_native_schedule_wait(&id, tick) {
+                self.cancel_observation(&id);
                 continue;
             }
             let Some(last) = self.child_turn_last_activity_at.get(&id).copied() else {
@@ -1565,6 +1644,17 @@ pub(super) enum WatchdogObservationState {
     },
 }
 
+/// Short grace window added after a foreground `agy` native `schedule` / `Run schedule`
+/// tool's declared `DurationSeconds` before the watchdog resumes normal stall alerting (`WO-192`).
+pub(crate) const AGY_NATIVE_SCHEDULE_WATCHDOG_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActiveAgyNativeScheduleWait {
+    #[allow(dead_code)]
+    pub duration: Duration,
+    pub expected_deadline: Instant,
+}
+
 pub(super) struct Watchdog {
     pub(super) timeout: Option<Duration>,
     pub(super) window: Duration,
@@ -1578,6 +1668,7 @@ pub(super) struct Watchdog {
     pending_stall_notices: HashMap<String, Vec<PendingStallNotice>>,
     codex_tools: HashMap<String, HashSet<String>>,
     interrupts: HashMap<String, (String, WatchdogAlertEntry, Instant)>,
+    pub(super) agy_native_schedule_waits: HashMap<String, HashMap<String, ActiveAgyNativeScheduleWait>>,
 }
 
 impl Watchdog {
@@ -1595,6 +1686,7 @@ impl Watchdog {
             pending_stall_notices: HashMap::new(),
             codex_tools: HashMap::new(),
             interrupts: HashMap::new(),
+            agy_native_schedule_waits: HashMap::new(),
         }
     }
 

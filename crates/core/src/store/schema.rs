@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 28;
+pub const CURRENT_SCHEMA_VERSION: i64 = 29;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -807,6 +807,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 28;
     }
 
+    if current < 29 {
+        let tx = conn.transaction()?;
+        apply_migration_029_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![29_i64, "029_thread_timers", now_ms],
+        )?;
+        tx.commit()?;
+        current = 29;
+    }
+
     Ok(current)
 }
 
@@ -1479,6 +1490,45 @@ CREATE INDEX IF NOT EXISTS idx_thread_pinned_outputs_thread_seq
 /// idempotently inside `tx` (`WO-190`) for per-thread local AI output reading bookmarks.
 pub fn apply_migration_028_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(MIGRATION_028_SQL)
+}
+
+pub const MIGRATION_029_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS thread_timers (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    request_id TEXT,
+    message TEXT NOT NULL,
+    next_fire_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (
+        state IN (
+            'armed',
+            'pending_delivery',
+            'delivering',
+            'delivered',
+            'missed',
+            'undeliverable',
+            'cancelled'
+        )
+    ),
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_after_ms INTEGER,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_thread_timers_thread_request
+    ON thread_timers (thread_id, request_id)
+    WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_timers_state_fire
+    ON thread_timers (state, next_fire_at_ms);
+CREATE INDEX IF NOT EXISTS idx_thread_timers_thread_state
+    ON thread_timers (thread_id, state);
+"#;
+
+/// Applies Schema v29 `thread_timers` table and indexes idempotently inside `tx` (`WO-192`)
+/// for asynchronous non-blocking in-session wake timers.
+pub fn apply_migration_029_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(MIGRATION_029_SQL)
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {

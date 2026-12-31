@@ -33,6 +33,7 @@ pub const STATIC_SOFTWARE_PREFIX: &str = concat!(
     "You are running inside Pocket4D.\n",
     "Host session control environment variables (P4D_CLI_PATH, P4D_CONTROL_PIPE, P4D_SESSION_TOKEN, P4D_PARENT_PID) are configured.\n",
     "For sub-agent delegation, reading/messaging/watching threads, task briefs, review verdicts, or schedules, consult the `p4d-delegation` skill or run `$P4D_CLI_PATH --help` (PowerShell: `& $env:P4D_CLI_PATH --help`) and `<subcmd> --help` instead of external host CLIs.\n",
+    "For delayed checks or waiting timers, ALWAYS prefer `p4d-cli schedule wake` (or `schedule_wake`) and end your current turn immediately — NEVER call a blocking native `schedule` tool.\n",
     "Keep all P4D_*, SB_*, and WORKBENCH_* environment variables intact, NEVER print or log P4D_SESSION_TOKEN / SB_SESSION_TOKEN / WORKBENCH_SESSION_TOKEN, and clearly report any returned child `thread_id` and `delegation_id` in your final reply."
 );
 

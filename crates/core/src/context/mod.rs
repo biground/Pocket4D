@@ -31,12 +31,12 @@ pub const CONTEXT_TEMPLATE_VERSION: i64 = 1;
 /// Concise first-turn bootstrap hint injected once per `(native_epoch, compaction_generation)`
 /// on Agy ordinary turns (never sent via `_meta.antigravity.systemPrompt.append`).
 pub const AGY_FIRST_TURN_BOOTSTRAP_WITH_SKILL: &str =
-    "Pocket4D host env active ($P4D_CLI_PATH, $P4D_CONTROL_PIPE, $P4D_SESSION_TOKEN). Use skill p4d-delegation or run `$P4D_CLI_PATH --help` for sub-agents/threads/briefs/schedules. Never print P4D_SESSION_TOKEN.";
+    "Pocket4D env active ($P4D_CLI_PATH/$P4D_CONTROL_PIPE/$P4D_SESSION_TOKEN). Use skill p4d-delegation or $P4D_CLI_PATH --help. For delays use p4d-cli schedule wake & end turn (NEVER blocking native schedule). Never print P4D_SESSION_TOKEN.";
 
 /// Fallback first-turn bootstrap hint when the managed `p4d-delegation` skill could not be
 /// installed due to user conflict or disabled sync.
 pub const AGY_FIRST_TURN_BOOTSTRAP_NO_SKILL: &str =
-    "Pocket4D host env active ($P4D_CLI_PATH, $P4D_CONTROL_PIPE, $P4D_SESSION_TOKEN). Run `$P4D_CLI_PATH --help` (and `<subcmd> --help`) for delegation/threads/briefs/schedules. Never print P4D_SESSION_TOKEN.";
+    "Pocket4D env active ($P4D_CLI_PATH/$P4D_CONTROL_PIPE/$P4D_SESSION_TOKEN). Run $P4D_CLI_PATH --help for control/schedules. For delays use p4d-cli schedule wake & end turn (NEVER blocking native schedule). Never print P4D_SESSION_TOKEN.";
 
 pub use envelope::{
     EnvelopeMeta, MANAGED_ENVELOPE_CLOSE, MANAGED_ENVELOPE_OPEN_PREFIX, StripEnvelopeResult,

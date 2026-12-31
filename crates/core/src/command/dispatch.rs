@@ -917,6 +917,9 @@ impl CoreWorker {
             self.dismiss_watchdog_alert(id);
             self.active_delegations_by_child.remove(id);
             self.in_flight_watch_wakes.remove(id);
+            self.in_flight_timer_wakes.remove(id);
+            self.last_posted_timer_wake_digests.remove(id);
+            self.ui_queued_message_counts.remove(id);
             self.last_completed_turn_ids.remove(id);
             self.cancelled_codex_turns.remove(id);
             self.codex_cancelled_unconfirmed_launches.remove(id);
@@ -1844,6 +1847,23 @@ impl CoreWorker {
                     })
                 })
                 .map_err(|e| e.to_string()),
+            UiCommand::CancelThreadTimer {
+                thread_id,
+                timer_id,
+            } => self.handle_cancel_thread_timer_ui(&thread_id, &timer_id, now),
+            UiCommand::SetThreadQueuedMessageCount {
+                thread_id,
+                queued_count,
+            } => {
+                if queued_count == 0 {
+                    self.ui_queued_message_counts.remove(&thread_id);
+                    self.drain_pending_timers_for_thread(&thread_id, now);
+                } else {
+                    self.ui_queued_message_counts
+                        .insert(thread_id, queued_count);
+                }
+                Ok(None)
+            }
             UiCommand::LoadPayloadChunk {
                 thread_id,
                 item_id,
@@ -3783,6 +3803,13 @@ impl CoreWorker {
                         "被通知父会话已归档，未触发新回合",
                         now,
                     );
+                    self.in_flight_timer_wakes.remove(&meta.id);
+                    self.last_posted_timer_wake_digests.remove(&meta.id);
+                    self.ui_queued_message_counts.remove(&meta.id);
+                    self.emit(CoreEvent::ThreadTimersUpdated {
+                        thread_id: meta.id.clone(),
+                        timers: Vec::new(),
+                    });
                     let synced = match meta.harness {
                         HarnessKind::Codex => self.best_effort_codex_archive_thread(
                             &meta.id,

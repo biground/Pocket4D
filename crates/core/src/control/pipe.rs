@@ -1194,6 +1194,7 @@ pub fn handle_pipe_request_line_with_guard(
             SessionControlCommand::ThreadRead
                 | SessionControlCommand::ThreadStatus
                 | SessionControlCommand::ThreadWatches
+                | SessionControlCommand::ScheduleWakeList
                 | SessionControlCommand::BriefRead
                 | SessionControlCommand::ReviewSubmitVerdict
         )

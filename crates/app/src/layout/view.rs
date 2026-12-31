@@ -724,6 +724,20 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn build_composer_thread_timers_state(
+        &self,
+    ) -> crate::composer::ComposerThreadTimersState {
+        if self.store.is_remote_composer_target() {
+            return crate::composer::ComposerThreadTimersState::default();
+        }
+        let thread_id = self.store.active_thread_id.clone();
+        let timers = thread_id
+            .as_deref()
+            .map(|tid| self.store.active_timers_for(tid).to_vec())
+            .unwrap_or_default();
+        crate::composer::ComposerThreadTimersState { thread_id, timers }
+    }
+
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
         self.right_files.lightbox.read(cx).is_open()
             || self.table_lightbox.read(cx).is_open()
@@ -3814,6 +3828,7 @@ impl Render for WorkbenchShell {
         // Synchronize the session-bottom usage/quota/perf/cache/cost & per-thread maintenance snapshot (`WO-007`, `WO-091`, `WO-127`).
         cx.set_global(self.build_composer_usage_metrics_state());
         cx.set_global(self.build_composer_long_session_state());
+        cx.set_global(self.build_composer_thread_timers_state());
         let ctx_facts_state = self.build_composer_context_facts_state();
         let active_tray_visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
         let active_tray = ctx_facts_state

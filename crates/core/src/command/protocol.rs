@@ -530,6 +530,17 @@ pub enum UiCommand {
     ClearThreadPinnedOutputs {
         thread_id: String,
     },
+    /// Cancels one active (`armed` / `pending_delivery`) in-session wake timer from desktop UI (`WO-192`).
+    CancelThreadTimer {
+        thread_id: String,
+        timer_id: String,
+    },
+    /// Synchronizes the UI composer's pending user-queued message count for `thread_id` so
+    /// background timer wakes strictly yield to queued user messages (`WO-192`).
+    SetThreadQueuedMessageCount {
+        thread_id: String,
+        queued_count: usize,
+    },
     LoadPayloadChunk {
         thread_id: String,
         item_id: String,
@@ -1283,6 +1294,8 @@ impl UiCommand {
             Self::PinThreadOutput { .. } => "PinThreadOutput",
             Self::UnpinThreadOutput { .. } => "UnpinThreadOutput",
             Self::ClearThreadPinnedOutputs { .. } => "ClearThreadPinnedOutputs",
+            Self::CancelThreadTimer { .. } => "CancelThreadTimer",
+            Self::SetThreadQueuedMessageCount { .. } => "SetThreadQueuedMessageCount",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
             Self::SaveDraft { .. } => "SaveDraft",
             Self::UpdateThreadConfig { .. } => "UpdateThreadConfig",
@@ -1719,6 +1732,12 @@ pub enum CoreEvent {
     ThreadWatchCountUpdated {
         thread_id: String,
         active_watch_count: usize,
+    },
+    /// Authoritative list of active (`armed` / `pending_delivery`) in-session wake timers for
+    /// `thread_id`, sorted by earliest `next_fire_at_ms ASC` (`WO-192`).
+    ThreadTimersUpdated {
+        thread_id: String,
+        timers: Vec<crate::store::ThreadTimerRecord>,
     },
     /// Incremental elapsed-time or token-usage update for the 11 DIP composer status row.
     TurnMetricsUpdated {

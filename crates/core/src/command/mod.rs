@@ -231,6 +231,7 @@ mod remote_tools;
 mod remote_views;
 mod schedule;
 mod session;
+mod timer;
 mod watch;
 
 use driver::run_worker_loop;
@@ -403,6 +404,13 @@ impl SharedChannelState {
         if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
             guard.entry(thread_id).or_default().push_back(prompt);
         }
+    }
+
+    fn has_deferred_codex_prompts(&self, thread_id: &str) -> bool {
+        self.codex_deferred_prompts
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.get(thread_id).is_some_and(|q| !q.is_empty()))
     }
 
     fn pop_deferred_codex_prompt(&self, thread_id: &str) -> Option<QueuedCodexPrompt> {
@@ -1949,6 +1957,14 @@ struct CoreWorker {
     /// Tracks in-flight `SubmitOrigin::WatchWake` dispatches keyed by parent `notify_thread_id`
     /// awaiting native Harness acceptance proof before transitioning `Delivering -> Delivered` (`M5-02`).
     in_flight_watch_wakes: HashMap<String, InFlightWatchWake>,
+    /// Tracks in-flight `SubmitOrigin::TimerWake` dispatches keyed by target `thread_id` (`WO-192`).
+    in_flight_timer_wakes: HashMap<String, timer::InFlightTimerWake>,
+    /// Last posted `[workbench timer wake]` SHA-256 digest per thread to prevent duplicate
+    /// transcript messages across finite pre-dispatch retries (`WO-192`).
+    last_posted_timer_wake_digests: HashMap<String, String>,
+    /// Per-thread pending UI composer queued user message counts so timer wakes strictly yield to
+    /// queued human prompts (`WO-192`).
+    ui_queued_message_counts: HashMap<String, usize>,
     watchdog: Watchdog,
     child_turn_last_activity_at: HashMap<String, Instant>,
     /// Local host Ed25519 identity + self-signed X.509 certificate (`M6-01`).

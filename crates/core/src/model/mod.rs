@@ -158,10 +158,11 @@ pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
     InlineStyleKind, MarkdownBlock, MarkdownListItem, ScrollAnchorState, ScrollCommand,
     SelectionBlockKey, StreamBatchFlush, StreamDeltaBatcher, StyledRange, TranscriptItem,
-    TranscriptSelection, WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX,
-    find_interaction_item_index, is_child_stall_check_user_message, is_system_watch_wake_message,
-    is_watch_wake_user_message, merge_highlight_spans, parse_inline_spans, parse_markdown_blocks,
-    snap_to_char_boundary, word_range_at,
+    TranscriptSelection, WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_TIMER_WAKE_PREFIX,
+    WORKBENCH_WATCH_WAKE_PREFIX, find_interaction_item_index, is_child_stall_check_user_message,
+    is_system_watch_wake_message, is_timer_wake_user_message, is_watch_wake_user_message,
+    merge_highlight_spans, parse_inline_spans, parse_markdown_blocks, snap_to_char_boundary,
+    word_range_at,
 };
 pub use usage::{
     AgyQuotaSnapshot, CostSource, QUOTA_WINDOW_ROLLOVER_TOLERANCE_MS, QuotaBucket,
@@ -631,8 +632,8 @@ pub struct ThreadPromptAnchor {
     pub timestamp: String,
 }
 
-/// Returns `true` when `content` is a system-injected `thread watch` wake or child stall check
-/// message rather than a real user prompt (`WO-028`).
+/// Returns `true` when `content` is a system-injected `thread watch` wake, child stall check,
+/// or `[workbench timer wake]` message rather than a real user prompt (`WO-028`/`WO-192`).
 pub fn is_watch_wake_prompt_text(content: &str) -> bool {
     let trimmed = content.trim_start();
     const WORKBENCH_PREFIX: &str = "[workbench thread watch]";
@@ -640,6 +641,7 @@ pub fn is_watch_wake_prompt_text(content: &str) -> bool {
         .get(..WORKBENCH_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WORKBENCH_PREFIX))
         || is_child_stall_check_user_message(trimmed)
+        || is_timer_wake_user_message(trimmed)
 }
 
 /// Returns `true` when `item` is a real user / parent-session prompt message (covering ordinary
@@ -1384,6 +1386,10 @@ pub struct InitialStoreSnapshot {
     /// Active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
     #[serde(default)]
     pub active_watch_counts: BTreeMap<String, usize>,
+    /// Active in-session wake timers (`armed` / `pending_delivery`) keyed by `thread_id`, sorted
+    /// by `next_fire_at_ms ASC` (`Schema v29`, `WO-192`).
+    #[serde(default)]
+    pub thread_timers: BTreeMap<String, Vec<crate::store::ThreadTimerRecord>>,
     /// Live status snapshot of the Pocket4D external MCP Gateway (`WO-137A`).
     #[serde(default)]
     pub mcp_bridge: crate::mcp_bridge::McpBridgeStatusSnapshot,
@@ -2971,6 +2977,8 @@ pub struct WorkbenchStore {
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
     /// Per-thread active Watch counts (`Armed` / `PendingDelivery`) keyed by `notify_thread_id` (`WO-151`).
     pub active_watch_counts: BTreeMap<String, usize>,
+    /// Per-thread active in-session wake timers (`armed` / `pending_delivery`) keyed by `thread_id` (`WO-192`).
+    pub thread_timers: BTreeMap<String, Vec<crate::store::ThreadTimerRecord>>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
     /// Last real prompt, retained even while its plan panel is empty.
@@ -3175,6 +3183,7 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             active_watch_counts: BTreeMap::new(),
+            thread_timers: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -3277,6 +3286,7 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             active_watch_counts: BTreeMap::new(),
+            thread_timers: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -4000,6 +4010,7 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             active_watch_counts: BTreeMap::new(),
+            thread_timers: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
             agy_plan_prompt_seqs: BTreeMap::new(),
             stopped_thread_ids: BTreeSet::new(),
@@ -5599,6 +5610,10 @@ impl WorkbenchStore {
             .into_iter()
             .filter(|(_, count)| *count > 0)
             .collect();
+        self.thread_timers.clear();
+        for (tid, timers) in snapshot.thread_timers {
+            self.apply_thread_timers_updated(tid, timers);
+        }
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
@@ -5661,6 +5676,38 @@ impl WorkbenchStore {
     /// Returns `true` when `thread_id` holds at least one active Watch (`WO-151`).
     pub fn has_active_watches_for(&self, thread_id: &str) -> bool {
         self.active_watch_count_for(thread_id) > 0
+    }
+
+    /// Replaces the cached active in-session wake timers (`armed` / `pending_delivery`) for
+    /// `thread_id` without altering `ThreadRunState` (`WO-192`).
+    pub fn apply_thread_timers_updated(
+        &mut self,
+        thread_id: String,
+        timers: Vec<crate::store::ThreadTimerRecord>,
+    ) {
+        let mut active: Vec<crate::store::ThreadTimerRecord> = timers
+            .into_iter()
+            .filter(|t| t.state.is_active_badge())
+            .collect();
+        active.sort_by(|a, b| {
+            a.next_fire_at_ms
+                .cmp(&b.next_fire_at_ms)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if active.is_empty() {
+            self.thread_timers.remove(&thread_id);
+        } else {
+            self.thread_timers.insert(thread_id, active);
+        }
+    }
+
+    /// Returns the sorted active in-session wake timers for `thread_id` (`WO-192`).
+    pub fn active_timers_for(&self, thread_id: &str) -> &[crate::store::ThreadTimerRecord] {
+        self.thread_timers
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Replaces the cached per-harness default model & thinking map after Core persistence (`WO-012`).
@@ -8235,8 +8282,10 @@ impl WorkbenchStore {
         prompt: &SequencedTranscriptItem,
         origin: &SubmitOrigin,
     ) {
-        if matches!(origin, SubmitOrigin::WatchWake { .. })
-            || !is_user_or_parent_prompt_item(&prompt.item)
+        if matches!(
+            origin,
+            SubmitOrigin::WatchWake { .. } | SubmitOrigin::TimerWake { .. }
+        ) || !is_user_or_parent_prompt_item(&prompt.item)
         {
             return;
         }
@@ -8826,6 +8875,7 @@ impl WorkbenchStore {
         self.disconnect_banners.remove(id);
         self.agy_background_statuses.remove(id);
         self.active_watch_counts.remove(id);
+        self.thread_timers.remove(id);
         self.agy_plans.remove(id);
         self.agy_plan_prompt_seqs.remove(id);
         self.stopped_thread_ids.remove(id);
@@ -12881,6 +12931,7 @@ mod tests {
             long_session_policy: LongSessionPolicyConfig::default(),
             long_session_enabled_threads: Vec::new(),
             active_watch_counts: BTreeMap::new(),
+            thread_timers: BTreeMap::new(),
             mcp_bridge: Default::default(),
             scheduled_tasks: Vec::new(),
             scheduled_task_runs: BTreeMap::new(),

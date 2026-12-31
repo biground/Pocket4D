@@ -952,6 +952,9 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
+            if let Some(wake) = self.in_flight_timer_wakes.get_mut(&thread.id) {
+                wake.dispatch_attempted = true;
+            }
             // WO-166: Never append legacy `[SB1:<nonce>]` suffix to new user turns.
             let prompt_res = client
                 .prompt_with_images_detailed(
@@ -1020,7 +1023,9 @@ impl CoreWorker {
                 if let Some(acceptance) = self.pi_acceptance_evidence(&thread.id, now) {
                     self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
                     self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
-                } else if self.in_flight_watch_wakes.contains_key(&thread.id) {
+                } else if self.in_flight_watch_wakes.contains_key(&thread.id)
+                    || self.in_flight_timer_wakes.contains_key(&thread.id)
+                {
                     self.fail_in_flight_watch_wake_undeliverable(
                         &thread.id,
                         "Pi RPC 已返回成功但缺少完整 session_id/session_file 原生受理证据，已标为 Undeliverable（未自动重发）",

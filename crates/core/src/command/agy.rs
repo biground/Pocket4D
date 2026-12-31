@@ -1,11 +1,86 @@
 //! agy client lifecycle, catalog/config overrides, prompt dispatch, disconnect handling, event stream processing, and background/wake observation.
 
 use super::*;
-use crate::harness::agy::{AgyModeEntry, extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
+use crate::harness::agy::{
+    AgyModeEntry, compact_tool_name, extract_agy_plan_from_tool_call, is_agy_plan_tool_call,
+};
 use crate::model::{
     AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyModeOption, AgyPlanSnapshot,
     InteractionResolution, WorktreePolicy,
 };
+
+const MAX_AGY_NATIVE_SCHEDULE_EXEMPT_SECS: f64 = 86_400.0;
+
+fn unwrap_agy_schedule_args(
+    value: Option<&serde_json::Value>,
+    depth: u8,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if depth > 6 {
+        return None;
+    }
+    let val = value?;
+    if let Some(s) = val.as_str() {
+        let parsed = serde_json::from_str::<serde_json::Value>(s).ok()?;
+        return unwrap_agy_schedule_args(Some(&parsed), depth + 1);
+    }
+    let obj = val.as_object()?;
+    for wrapper in ["input", "arguments", "params", "parameters"] {
+        if let Some(inner) = obj.get(wrapper)
+            && let Some(unwrapped) = unwrap_agy_schedule_args(Some(inner), depth + 1)
+        {
+            return Some(unwrapped);
+        }
+    }
+    Some(obj.clone())
+}
+
+/// Detects an `agy` native blocking `schedule` / `Run schedule` tool call carrying an explicit
+/// positive `DurationSeconds` (and no `CronExpression`) for WO-192 belt-and-suspenders watchdog
+/// false-alarm exemption.
+pub(crate) fn extract_agy_native_schedule_duration(
+    update: &AgyToolCallUpdate,
+) -> Option<Duration> {
+    let is_native_schedule_tool = if let Some(name) =
+        update.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        matches!(compact_tool_name(name).as_str(), "schedule" | "runschedule")
+    } else if let Some(title) =
+        update.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let compact = compact_tool_name(title);
+        let lower = title.to_ascii_lowercase();
+        matches!(compact.as_str(), "schedule" | "runschedule")
+            || lower == "run schedule"
+            || lower.starts_with("run schedule ")
+            || lower.starts_with("run schedule:")
+    } else {
+        false
+    };
+    if !is_native_schedule_tool {
+        return None;
+    }
+    let args = unwrap_agy_schedule_args(update.args.as_ref(), 0)?;
+    for cron_key in ["CronExpression", "cronExpression", "cron_expression"] {
+        if matches!(
+            args.get(cron_key),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty()
+        ) {
+            return None;
+        }
+    }
+    let raw_duration = ["DurationSeconds", "durationSeconds", "duration_seconds"]
+        .into_iter()
+        .find_map(|key| args.get(key).filter(|v| !v.is_null()))?;
+    let secs = match raw_duration {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs.min(MAX_AGY_NATIVE_SCHEDULE_EXEMPT_SECS)).ok()
+}
 
 pub(super) struct AgyUnfinishedFrame {
     request_id: i64,
@@ -1979,6 +2054,9 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
+            if let Some(wake) = self.in_flight_timer_wakes.get_mut(&thread.id) {
+                wake.dispatch_attempted = true;
+            }
             let executed_model_id = effective_model.clone().or_else(|| {
                 self.db
                     .get_thread_metadata(&thread.id, now)
@@ -3391,10 +3469,39 @@ impl CoreWorker {
                         }
                     }
                     if record.status.is_running() {
-                        if !finishing_tool || self.agy_tool_is_tracked(&local_tid, &record.id) {
-                            self.update_agy_running_action_summary(
+                        let native_schedule_duration =
+                            extract_agy_native_schedule_duration(merged_update);
+                        let first_schedule_hint = if let Some(dur) = native_schedule_duration {
+                            self.register_agy_native_schedule_wait(
                                 &local_tid,
-                                merged_update.running_action_summary(),
+                                &wire_id,
+                                dur,
+                                state.started_at,
+                            )
+                        } else {
+                            false
+                        };
+                        if !finishing_tool || self.agy_tool_is_tracked(&local_tid, &record.id) {
+                            let summary = if let Some(dur) = native_schedule_duration {
+                                format!(
+                                    "等待原生 schedule 定时（{}s）· 建议改用 p4d-cli schedule wake 异步定时唤醒",
+                                    dur.as_secs().max(1)
+                                )
+                            } else {
+                                merged_update.running_action_summary()
+                            };
+                            self.update_agy_running_action_summary(&local_tid, summary, now);
+                        }
+                        if first_schedule_hint
+                            && let Some(dur) = native_schedule_duration
+                        {
+                            self.persist_and_emit_notice(
+                                &local_tid,
+                                "agy-native-schedule-hint",
+                                format!(
+                                    "检测到 agy 原生阻塞式 schedule 定时（{}s）；倒计时宽限期内已免除看门狗误报，建议改用 Pocket4D 异步定时唤醒（p4d-cli schedule wake）。",
+                                    dur.as_secs().max(1)
+                                ),
                                 now,
                             );
                         }
@@ -3407,6 +3514,7 @@ impl CoreWorker {
                             .or_default()
                             .insert(wire_id, state);
                     } else {
+                        self.clear_agy_native_schedule_wait(&local_tid, &wire_id);
                         if self
                             .agy_inflight_tools_by_wire_id
                             .get(&local_tid)

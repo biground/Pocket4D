@@ -21,7 +21,8 @@ pub use handoff::{
 };
 pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerContextFactsState,
-    ComposerLongSessionState, ComposerUsageMetricsState, ContextFactsPopoverTab, UsagePopoverKind,
+    ComposerLongSessionState, ComposerThreadTimersState, ComposerUsageMetricsState,
+    ContextFactsPopoverTab, UsagePopoverKind,
 };
 
 /// Per-render marker indicating whether the desktop expanded Markdown composer overlay is open
@@ -1630,6 +1631,9 @@ fn menu_button(
         ComposerPopupMenu::Usage(UsagePopoverKind::ContextFacts) => {
             "查看固定事实与本轮上下文".to_string()
         }
+        ComposerPopupMenu::Usage(UsagePopoverKind::ThreadTimers) => {
+            "查看并管理待触发的定时唤醒".to_string()
+        }
         _ => label.to_string(),
     };
     div()
@@ -2273,6 +2277,10 @@ pub fn render_composer_card(
         .try_global::<ComposerContextFactsState>()
         .cloned()
         .unwrap_or_default();
+    let thread_timers_state = cx
+        .try_global::<ComposerThreadTimersState>()
+        .cloned()
+        .unwrap_or_default();
     let readonly_review_locked =
         context_facts_state.is_readonly_review_locked(usage_metrics_state.is_remote);
     let agy_mode_open = !readonly_review_locked
@@ -2284,10 +2292,11 @@ pub fn render_composer_card(
                 .and_then(|g| g.pending.clone())
         })
         .flatten();
-    let active_usage_popover = usage_bar::resolve_active_usage_popover_with_long_session(
+    let active_usage_popover = usage_bar::resolve_active_usage_popover_with_timers(
         props.open_menu,
         usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
         long_session_state.is_visible(usage_metrics_state.is_remote),
+        thread_timers_state.is_visible(usage_metrics_state.is_remote),
     );
     let popover_viewport = cx
         .try_global::<ComposerPopoverViewportState>()
