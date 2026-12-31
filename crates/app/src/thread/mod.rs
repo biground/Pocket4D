@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Context, CursorStyle, Entity,
     FocusHandle, FollowMode, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
+    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
     div, img, list, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
@@ -2244,99 +2243,6 @@ impl TranscriptController {
         }
     }
 
-    /// Resolves the virtualized display row index currently owning raw `transcript_index` (`WO-174`).
-    pub fn display_row_for_transcript_index(
-        &self,
-        thread: &ThreadSummary,
-        transcript_index: usize,
-    ) -> Option<usize> {
-        self.grouping.sync_with_thread(&self.list_state, thread);
-        self.grouping
-            .cache
-            .borrow()
-            .projection
-            .display_row_for_transcript_index(transcript_index)
-    }
-
-    /// Computes a bounded pixel delta toward `origin` when the target is already measured nearby
-    /// so exiting Scrub-Peek can glide smoothly before snapping to exact anchor (`WO-174`).
-    pub fn resolve_scrub_origin_pixel_delta(
-        &self,
-        thread: Option<&ThreadSummary>,
-        origin: &prompt_rail::ScrubOriginSnapshot,
-    ) -> Option<f32> {
-        let vp = self.list_state.viewport_bounds();
-        let vp_h = f32::from(vp.size.height);
-        if vp_h <= 40.0 {
-            return None;
-        }
-        if origin.was_at_bottom {
-            let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y);
-            let cur_y = -f32::from(self.list_state.scroll_px_offset_for_scrollbar().y);
-            let delta = max_y - cur_y;
-            return (max_y > 0.0 && delta.abs() > 4.0 && delta.abs() <= vp_h * 2.5)
-                .then_some(delta);
-        }
-        let target_row_ix = thread
-            .and_then(|t| {
-                let id = origin.top_item_id.as_deref()?;
-                let raw_ix = t.find_transcript_item_index(id)?;
-                self.display_row_for_transcript_index(t, raw_ix)
-            })
-            .unwrap_or(origin.logical_item_ix);
-        let target_offset = if origin.top_item_id.is_some() {
-            origin.top_item_offset_px.max(0.0)
-        } else {
-            origin.logical_offset_px.max(0.0)
-        };
-        let item_bounds = self.list_state.bounds_for_item(target_row_ix)?;
-        let delta = (f32::from(item_bounds.top()) - f32::from(vp.top())) + target_offset;
-        (delta.abs() > 4.0 && delta.abs() <= vp_h * 2.5).then_some(delta)
-    }
-
-    /// Restores the exact scroll position captured before entering Scrub-Peek (`WO-174`).
-    pub fn restore_scrub_origin(
-        &mut self,
-        thread: Option<&ThreadSummary>,
-        origin: &prompt_rail::ScrubOriginSnapshot,
-    ) {
-        if let Some(t) = thread {
-            self.sync_with_thread(t);
-        }
-        if origin.was_at_bottom {
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            if self.list_state.item_count() > 0 {
-                self.list_state.scroll_to_end();
-            }
-            self.scroll_anchor = ScrollAnchorState::AtBottom;
-            self.detached_updates.clear();
-            return;
-        }
-        let count = self.list_state.item_count();
-        if count == 0 {
-            return;
-        }
-        let (target_row_ix, target_offset) = thread
-            .and_then(|t| {
-                let id = origin.top_item_id.as_deref()?;
-                let raw_ix = t.find_transcript_item_index(id)?;
-                let row_ix = self.display_row_for_transcript_index(t, raw_ix)?;
-                Some((row_ix, origin.top_item_offset_px.max(0.0)))
-            })
-            .unwrap_or_else(|| {
-                (
-                    origin.logical_item_ix.min(count.saturating_sub(1)),
-                    origin.logical_offset_px.max(0.0),
-                )
-            });
-        self.list_state.pause_following_tail();
-        self.list_state.scroll_to(ListOffset {
-            item_ix: target_row_ix,
-            offset_in_item: px(target_offset),
-        });
-        self.sync_scroll_anchor(thread);
-    }
-
     /// Remeasures the virtual list row containing raw `index` after height-changing state updates
     /// (e.g. expanding/collapsing a tool card or resolving an inline interaction card).
     pub fn remeasure_item(&mut self, index: usize) {
@@ -2562,19 +2468,13 @@ pub struct ThreadSheetProps<'a> {
     pub core_error: Option<&'a str>,
     pub prompt_anchors: &'a [ThreadPromptAnchor],
     pub prompt_anchor_raw_indices: Option<&'a [Option<usize>]>,
-    pub active_prompt_anchor_id: Option<&'a str>,
-    // Retained for the WO-036 shell constructor. Hover and scrolling are local to the rail.
-    #[allow(dead_code)]
-    pub hovered_prompt_anchor_index: Option<usize>,
-    pub pending_prompt_anchor_jump_item_id: Option<&'a str>,
-    pub prompt_scrub: &'a prompt_rail::PromptScrubState,
-    pub prompt_scrub_target_display_row_ix: Option<usize>,
-    #[allow(dead_code)]
-    pub prompt_rail_scroll: &'a ScrollHandle,
+    pub active_prompt_anchor_index: Option<usize>,
+    pub prompt_nav: &'a prompt_rail::PromptNavigatorState,
+    pub prompt_nav_search_input: &'a Entity<InputState>,
     pub find_bar_state: &'a find_bar::ThreadFindState,
     pub find_bar_input: &'a Entity<InputState>,
     /// External right-edge horizontal inset (DIP) reserved for an expanded right-side prompt
-    /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184`).
+    /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184` × `WO-185`).
     pub find_bar_right_inset_px: f32,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
@@ -2854,11 +2754,10 @@ pub fn render_thread_sheet(
                     props.focus_rings,
                     props.prompt_anchors,
                     props.prompt_anchor_raw_indices,
-                    props.active_prompt_anchor_id,
+                    props.active_prompt_anchor_index,
                     window,
-                    props.pending_prompt_anchor_jump_item_id,
-                    props.prompt_scrub,
-                    props.prompt_scrub_target_display_row_ix,
+                    props.prompt_nav,
+                    props.prompt_nav_search_input,
                     props.find_bar_state,
                     props.find_bar_input,
                     props.find_bar_right_inset_px,
@@ -4943,11 +4842,10 @@ fn render_thread_transcript_body(
     focus_rings: &crate::theme::FocusRingRegistry,
     prompt_anchors: &[ThreadPromptAnchor],
     prompt_anchor_raw_indices: Option<&[Option<usize>]>,
-    active_prompt_anchor_id: Option<&str>,
+    active_prompt_anchor_index: Option<usize>,
     window: &mut Window,
-    pending_prompt_anchor_jump_item_id: Option<&str>,
-    prompt_scrub: &prompt_rail::PromptScrubState,
-    prompt_scrub_target_display_row_ix: Option<usize>,
+    prompt_nav: &prompt_rail::PromptNavigatorState,
+    prompt_nav_search_input: &Entity<InputState>,
     find_bar_state: &find_bar::ThreadFindState,
     find_bar_input: &Entity<InputState>,
     find_bar_right_inset_px: f32,
@@ -4982,37 +4880,17 @@ fn render_thread_transcript_body(
         && matches!(thread.state, ThreadRunState::Completed))
     .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
-    let list_viewport_h = f32::from(list_state.viewport_bounds().size.height);
-    let transcript_viewport_height = if list_viewport_h > 80.0 {
-        list_viewport_h
+    let raw_list_vp = prompt_rail::ViewportRect::from_bounds(list_state.viewport_bounds());
+    let transcript_vp = if raw_list_vp.is_valid() {
+        raw_list_vp
     } else {
-        (viewport_height - 190.0).max(240.0)
+        prompt_rail::ViewportRect {
+            left: 0.0,
+            top: 0.0,
+            width: main_width.max(480.0),
+            height: (viewport_height - 190.0).max(240.0),
+        }
     };
-    let is_prompt_scrub_peeking = prompt_scrub.active_for_thread(&thread.id).is_some();
-    let prompt_scrub_target_turn_range: Option<Range<usize>> = prompt_scrub
-        .active_for_thread(&thread.id)
-        .filter(|scrub| scrub.target_loaded)
-        .and_then(|scrub| {
-            let start = prompt_anchor_raw_indices
-                .and_then(|indices| indices.get(scrub.target_anchor_index).copied().flatten())
-                .filter(|&ix| {
-                    thread
-                        .transcript
-                        .get(ix)
-                        .is_some_and(|it| it.id() == scrub.target_item_id)
-                })
-                .or_else(|| {
-                    thread
-                        .transcript
-                        .iter()
-                        .position(|item| item.id() == scrub.target_item_id)
-                })?;
-            let end = thread.transcript[start + 1..]
-                .iter()
-                .position(workbench_core::model::is_user_or_parent_prompt_item)
-                .map_or(thread.transcript.len(), |offset| start + 1 + offset);
-            Some(start..end)
-        });
     let live_turn_min_end: Option<usize> = is_thread_turn_active(thread).then(|| {
         thread
             .transcript
@@ -5030,20 +4908,19 @@ fn render_thread_transcript_body(
             })
             .map_or(0, |last_blocking_ix| last_blocking_ix + 1)
     });
-    let prompt_scrub_overlays = prompt_rail::render_prompt_scrub_overlays(
-        prompt_rail::PromptAnchorRailProps {
+    let preview_top_clearance_px = find_bar::find_bar_bottom_clearance_px(find_bar_state);
+    let prompt_nav_overlays = prompt_rail::render_prompt_navigator_overlays(
+        prompt_rail::PromptNavigatorProps {
             thread,
             anchors: prompt_anchors,
             anchor_raw_indices: prompt_anchor_raw_indices,
-            active_anchor_id: active_prompt_anchor_id,
-            pending_jump_item_id: pending_prompt_anchor_jump_item_id,
-            scrub_state: prompt_scrub,
-            list_state: list_state.clone(),
-            target_display_row_ix: prompt_scrub_target_display_row_ix,
+            active_anchor_index: active_prompt_anchor_index,
+            nav_state: prompt_nav,
+            search_input: prompt_nav_search_input,
+            transcript_vp,
+            preview_top_clearance_px,
             viewport_width,
             main_width,
-            content_width,
-            transcript_viewport_height,
             shell: shell_weak.clone(),
         },
         window,
@@ -5062,10 +4939,12 @@ fn render_thread_transcript_body(
             viewport_width,
             main_width,
         );
+        // WO-185 collapsed handle sits flush at `right: 0` (width 22..24px), so base inset uses
+        // `rail_right_px = 0.0`; expanded drawer width flows via `find_bar_right_inset_px`.
         let right_inset_px = find_bar::compute_find_bar_right_inset_px(
             find_bar_right_inset_px,
             rail_visible,
-            prompt_rail::rail_right(main_width, content_width),
+            0.0,
         );
         find_bar::render_thread_find_bar(
             theme,
@@ -5091,9 +4970,9 @@ fn render_thread_transcript_body(
         .flex()
         .flex_col()
         .track_focus(&transcript_focus)
-        .on_hover(cx.listener(|this, over: &bool, _, cx| {
+        .on_hover(cx.listener(|this, over: &bool, window, cx| {
             if !*over {
-                this.on_transcript_viewport_leave(cx);
+                this.on_transcript_viewport_leave(window, cx);
             }
         }))
         .on_scroll(cx.listener(|this, event, _, cx| {
@@ -5184,9 +5063,21 @@ fn render_thread_transcript_body(
                 )
             })
         })
-        // Virtualized variable-height list: only builds elements around the visible viewport
+        // Dedicated viewport container shared by the virtualized `list` and floating overlays
+        // (strictly excluding `completed_label` footer) so `prompt_nav_overlays` coordinates and
+        // `list_state.viewport_bounds()` coincide 100% with zero bottom offset (`WO-185` R-1 P1-2).
         .child(
-            list(list_state, move |ix, _window, cx| {
+            div()
+                .id("workbench-thread-transcript-viewport")
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    list(list_state, move |ix, _window, cx| {
                 let Some(shell_entity) = list_shell.upgrade() else {
                     return div().into_any_element();
                 };
@@ -5292,7 +5183,6 @@ fn render_thread_transcript_body(
                 )> = Vec::new();
                 let mut tail_rate_limit: Option<(handoff::RateLimitCardProjection, bool, bool)> =
                     None;
-                let mut scrub_dim_row = false;
                 let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
@@ -5303,19 +5193,6 @@ fn render_thread_transcript_body(
                     else {
                         return div().into_any_element();
                     };
-                    let active_scrub = shell_ref
-                        .prompt_scrub_state()
-                        .active_for_thread(&active_thread.id);
-                    if let Some(scrub) = active_scrub {
-                        if scrub.target_loaded {
-                            let first_raw_ix = display_row.first_transcript_index();
-                            scrub_dim_row = !prompt_scrub_target_turn_range
-                                .as_ref()
-                                .is_some_and(|range| range.contains(&first_raw_ix));
-                        } else {
-                            scrub_dim_row = true;
-                        }
-                    }
                     let next_row_kind = shell_ref
                         .transcript_display_row_at(active_thread, ix + 1)
                         .map(|(next_row, _)| {
@@ -5411,10 +5288,7 @@ fn render_thread_transcript_body(
                                     .active_card_target_item_id(&active_thread.id)
                                     == Some(item.id());
                             let is_anchor_jump_target = shell_ref
-                                .is_anchor_jump_highlighted(&active_thread.id, item.id())
-                                || active_scrub.is_some_and(|scrub| {
-                                    scrub.target_loaded && scrub.target_item_id == item.id()
-                                });
+                                .is_anchor_jump_highlighted(&active_thread.id, item.id());
                             let user_edit_state = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
                                     let is_remote = remote_host_label.is_some();
@@ -6177,15 +6051,7 @@ fn render_thread_transcript_body(
                     && trailing_handoff_dividers.is_empty()
                     && tail_rate_limit.is_none()
                 {
-                    return if scrub_dim_row {
-                        div()
-                            .w_full()
-                            .opacity(prompt_rail::SCRUB_DIM_OPACITY)
-                            .child(row)
-                            .into_any_element()
-                    } else {
-                        row
-                    };
+                    return row;
                 }
                 let mut col = div().w_full().min_w(px(0.)).flex().flex_col();
                 if let Some((ref edge, expanded)) = leading_handoff_divider {
@@ -6293,20 +6159,136 @@ fn render_thread_transcript_body(
                             ),
                     );
                 }
-                if scrub_dim_row {
-                    col.opacity(prompt_rail::SCRUB_DIM_OPACITY)
-                        .into_any_element()
-                } else {
-                    col.into_any_element()
-                }
+                col.into_any_element()
             })
             .flex_1()
             .min_h(px(0.))
             .min_w(px(0.))
             .w_full(),
+                )
+                // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
+                .when(show_load_earlier, |container| {
+                    container.child(
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("btn-load-earlier-history")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.floating)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .shadow(theme.sh_floating.clone())
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_earlier_history(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(12.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(format!(
+                                                "加载更早历史（还有 {archived_pages_remaining} 页）"
+                                            )),
+                                    ),
+                            ),
+                    )
+                })
+                // Bottom-center floating tail bubble: watchdog alert strictly supersedes "回到底部" when scrolled away (`WO-121`).
+                .when_some(
+                    match watchdog::resolve_floating_tail_bubble(
+                        watchdog_alerts,
+                        show_jump_to_bottom,
+                        &jump_to_bottom_label,
+                    ) {
+                        watchdog::FloatingTailBubble::None => None,
+                        watchdog::FloatingTailBubble::WatchdogAlert { tone, label, count } => Some(
+                            watchdog::render_floating_watchdog_bubble(
+                                theme,
+                                tone,
+                                label,
+                                count,
+                                shell_weak.clone(),
+                            ),
+                        ),
+                        watchdog::FloatingTailBubble::JumpToBottom { label } => Some(
+                            div()
+                                .absolute()
+                                .bottom(px(12.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("btn-jump-to-bottom")
+                                        .h(px(32.))
+                                        .px(px(13.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .shadow(theme.sh_floating.clone())
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_transcript_to_bottom(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::ArrowDown.path())
+                                                .size(px(13.))
+                                                .text_color(theme.text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(label),
+                                        ),
+                                )
+                                .into_any_element(),
+                        ),
+                    },
+                    |container, bubble| container.child(bubble),
+                )
+                .children(main_content_resizers)
+                .when_some(prompt_nav_overlays, |container, overlays| {
+                    container
+                        .when_some(overlays.preview_card, |el, preview| el.child(preview))
+                        .child(overlays.main_element)
+                })
+                .when_some(find_bar_overlay, |container, bar| container.child(bar)),
         )
-        // Completed-turn caption strip above the composer dock. Active running/waiting states
-        // are rendered inside the Scheme A Unified Dock top cap (`WO-104`) to avoid duplication.
+        // Completed-turn caption strip strictly BELOW `workbench-thread-transcript-viewport` so it
+        // never shifts overlay bounds relative to `list_state.viewport_bounds()` (`WO-185` R-1 P1-2).
         .when_some(completed_label.clone(), |col, label| {
             col.child(
                 div()
@@ -6324,134 +6306,6 @@ fn render_thread_transcript_body(
                     ),
             )
         })
-        // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
-        .when(show_load_earlier && !is_prompt_scrub_peeking, |container| {
-            container.child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("btn-load-earlier-history")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(theme.r_control)
-                            .bg(theme.floating)
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .shadow(theme.sh_floating.clone())
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_earlier_history(cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::RotateCcw.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(format!(
-                                        "加载更早历史（还有 {archived_pages_remaining} 页）"
-                                    )),
-                            ),
-                    ),
-            )
-        })
-        // Bottom-center floating tail bubble: watchdog alert strictly supersedes "回到底部" when scrolled away (`WO-121`).
-        .when_some(
-            if is_prompt_scrub_peeking {
-                None
-            } else {
-                match watchdog::resolve_floating_tail_bubble(
-                    watchdog_alerts,
-                    show_jump_to_bottom,
-                    &jump_to_bottom_label,
-                ) {
-                    watchdog::FloatingTailBubble::None => None,
-                    watchdog::FloatingTailBubble::WatchdogAlert { tone, label, count } => Some(
-                        watchdog::render_floating_watchdog_bubble(
-                            theme,
-                            tone,
-                            label,
-                            count,
-                            shell_weak.clone(),
-                        ),
-                    ),
-                    watchdog::FloatingTailBubble::JumpToBottom { label } => Some(
-                        div()
-                            .absolute()
-                            .bottom(px(12.))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("btn-jump-to-bottom")
-                                    .h(px(32.))
-                                    .px(px(13.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.floating)
-                                    .border_1()
-                                    .border_color(theme.line_strong)
-                                    .shadow(theme.sh_floating.clone())
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .hover(|s| s.bg(theme.hover))
-                                    .active(|s| s.bg(theme.active))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.jump_transcript_to_bottom(cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path(IconName::ArrowDown.path())
-                                            .size(px(13.))
-                                            .text_color(theme.text),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.text)
-                                            .child(label),
-                                    ),
-                            )
-                            .into_any_element(),
-                    ),
-                }
-            },
-            |container, bubble| container.child(bubble),
-        )
-        .children(main_content_resizers)
-        .when_some(prompt_scrub_overlays, |container, overlays| {
-            container
-                .when_some(overlays.beam_canvas, |el, beam| el.child(beam))
-                .when_some(overlays.forgiving_catcher, |el, catcher| el.child(catcher))
-                .when_some(overlays.unloaded_preview, |el, preview| el.child(preview))
-                .when_some(overlays.top_badge, |el, badge| el.child(badge))
-                .when_some(overlays.return_bookmark, |el, bm| el.child(bm))
-                .child(overlays.rail)
-        })
-        .when_some(find_bar_overlay, |container, bar| container.child(bar))
         .child(viewer)
 }
 

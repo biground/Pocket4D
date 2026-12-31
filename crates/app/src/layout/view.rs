@@ -1113,6 +1113,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .prompt_nav_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .workspace_path_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1464,10 +1469,6 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if self.cancel_prompt_scrub_on_escape(cx) {
-                cx.stop_propagation();
-                return;
-            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -1480,7 +1481,7 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
-            match decide_main_window_esc_action_with_find(
+            let esc_action = decide_main_window_esc_action_with_find(
                 self.is_any_input_composing(cx),
                 self.palette.open,
                 self.is_mention_menu_open(cx),
@@ -1500,7 +1501,22 @@ impl WorkbenchShell {
                 drawer_open,
                 self.toast.is_visible(),
                 has_clearable_selection,
-            ) {
+            );
+            // Only let FindBar × PromptNavigator handle Esc once IME and all higher-priority
+            // modals/menus/popovers are clear (`WO-184` × `WO-185`).
+            if matches!(
+                esc_action,
+                MainWindowEscAction::CloseFindBar
+                    | MainWindowEscAction::CloseResponsiveDrawer
+                    | MainWindowEscAction::DismissToast
+                    | MainWindowEscAction::ClearTextSelection
+                    | MainWindowEscAction::None
+            ) && self.handle_find_and_prompt_nav_escape(window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            match esc_action {
                 MainWindowEscAction::PassThroughIme | MainWindowEscAction::None => {}
                 MainWindowEscAction::CloseCommandPalette => {
                     self.close_command_palette(true, window, cx);
@@ -1663,7 +1679,7 @@ impl WorkbenchShell {
             return;
         }
         if !self.resizing_right {
-            self.handle_prompt_scrub_mouse_move(event.position, window, cx);
+            self.handle_prompt_nav_mouse_move(event.position, window, cx);
             return;
         }
         let vw = f32::from(window.viewport_size().width);
@@ -4202,37 +4218,14 @@ impl Render for WorkbenchShell {
         let transcript_focus = self.transcript.focus_handle.clone();
         let prompt_anchors = self.cached_prompt_anchors.anchors();
         let prompt_anchor_raw_indices = self.cached_prompt_anchors.anchor_raw_indices();
-        let active_prompt_anchor_id = self.store.active_display_thread().and_then(|thread| {
+        let active_prompt_anchor_index = self.store.active_display_thread().and_then(|thread| {
             let top_ix = self.transcript.top_visible_transcript_index(thread);
             let is_at_bottom = self.transcript.scroll_anchor.is_at_bottom();
             self.cached_prompt_anchors
-                .active_anchor_id(top_ix, is_at_bottom)
+                .active_anchor_index(top_ix, is_at_bottom)
         });
-        let hovered_prompt_anchor_index = self.hovered_prompt_anchor_index;
-        let pending_prompt_anchor_jump_item_id = self
-            .pending_prompt_anchor_jump
-            .as_ref()
-            .filter(|(tid, _, _)| self.store.active_thread_id.as_deref() == Some(tid.as_str()))
-            .map(|(_, item_id, _)| item_id.as_str());
-        let prompt_scrub = &self.prompt_scrub;
-        let prompt_scrub_target_display_row_ix =
-            self.store.active_display_thread().and_then(|thread| {
-                let scrub = prompt_scrub.active_for_thread(&thread.id)?;
-                if !scrub.target_loaded {
-                    return None;
-                }
-                let raw_ix = self
-                    .cached_prompt_anchors
-                    .raw_index_for_anchor(scrub.target_anchor_index)
-                    .or_else(|| {
-                        self.transcript
-                            .text_views
-                            .find_item_index(thread, &scrub.target_item_id)
-                    })?;
-                self.transcript
-                    .display_row_for_transcript_index(thread, raw_ix)
-            });
-        let prompt_rail_scroll = &self.prompt_rail_scroll;
+        let prompt_nav = &self.prompt_nav;
+        let prompt_nav_search_input = &self.prompt_nav_search_input;
 
         let ui_prefs = crate::theme::current_ui_preferences(cx);
         let is_tabs_mode = ui_prefs.session_nav_mode == SessionNavMode::Tabs;
@@ -4517,15 +4510,18 @@ impl Render for WorkbenchShell {
                     focus_rings,
                     prompt_anchors,
                     prompt_anchor_raw_indices: Some(prompt_anchor_raw_indices),
-                    active_prompt_anchor_id: active_prompt_anchor_id.as_deref(),
-                    hovered_prompt_anchor_index,
-                    pending_prompt_anchor_jump_item_id,
-                    prompt_scrub,
-                    prompt_scrub_target_display_row_ix,
-                    prompt_rail_scroll,
+                    active_prompt_anchor_index,
+                    prompt_nav,
+                    prompt_nav_search_input,
                     find_bar_state: &self.find_bar,
                     find_bar_input: &self.find_bar_input,
-                    find_bar_right_inset_px: 0.0,
+                    find_bar_right_inset_px:
+                        crate::thread::prompt_rail::prompt_nav_find_bar_reserved_right_px(
+                            prompt_nav.is_open(),
+                            vw,
+                            metrics.main_width,
+                            prompt_anchors.len(),
+                        ),
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },

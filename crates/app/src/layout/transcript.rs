@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, Entity, Pixels, Point, WeakEntity, Window, point, px,
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, Pixels, Point, WeakEntity,
+    Window, point, px,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -342,6 +343,7 @@ pub(crate) struct PromptAnchorsCache {
     loaded_positions: Vec<(usize, usize)>,
     loaded_positions_monotonic: bool,
     revision: u64,
+    data_revision: u64,
     rebuild_count: u64,
 }
 
@@ -353,6 +355,7 @@ impl PromptAnchorsCache {
         self.anchor_raw_indices.clear();
         self.loaded_positions.clear();
         self.loaded_positions_monotonic = true;
+        self.data_revision = self.data_revision.wrapping_add(1);
     }
 
     pub(crate) fn bump_revision(&mut self) {
@@ -360,8 +363,8 @@ impl PromptAnchorsCache {
         self.fingerprint = None;
     }
 
-    pub(crate) fn thread_id(&self) -> Option<&str> {
-        self.thread_id.as_deref()
+    pub(crate) fn anchors_revision(&self) -> u64 {
+        self.data_revision
     }
 
     pub(crate) fn anchors(&self) -> &[workbench_core::model::ThreadPromptAnchor] {
@@ -376,21 +379,21 @@ impl PromptAnchorsCache {
         self.anchor_raw_indices.get(anchor_index).copied().flatten()
     }
 
-    pub(crate) fn is_anchor_loaded(
+    pub(crate) fn active_anchor_index(
         &self,
-        anchor_index: usize,
-        anchor: &workbench_core::model::ThreadPromptAnchor,
-        thread: &workbench_core::model::ThreadSummary,
-    ) -> bool {
-        if self.raw_index_for_anchor(anchor_index).is_some() {
-            return true;
-        }
-        if let Some(earliest) = thread.earliest_loaded_seq {
-            return anchor.item_seq >= earliest;
-        }
-        thread.archived_history_pages.is_empty() && !thread.has_older_history
+        top_transcript_index: Option<usize>,
+        is_at_bottom: bool,
+    ) -> Option<usize> {
+        crate::thread::prompt_rail::compute_active_prompt_anchor_index_indexed(
+            &self.anchors,
+            &self.loaded_positions,
+            self.loaded_positions_monotonic,
+            top_transcript_index,
+            is_at_bottom,
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_anchor_id(
         &self,
         top_transcript_index: Option<usize>,
@@ -472,6 +475,7 @@ impl PromptAnchorsCache {
         self.anchor_raw_indices = anchor_raw_indices;
         self.loaded_positions = loaded_positions;
         self.loaded_positions_monotonic = monotonic;
+        self.data_revision = self.data_revision.wrapping_add(1);
         self.rebuild_count = self.rebuild_count.saturating_add(1);
 
         PromptAnchorsRefreshOutcome {
@@ -1082,11 +1086,12 @@ impl WorkbenchShell {
         self.annotation_popover = None;
         self.editing_user_message = None;
         self.editing_user_message_submitting = false;
-        self.hovered_prompt_anchor_index = None;
         self.pending_prompt_anchor_jump = None;
-        self.prompt_scrub.reset();
-        self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-        self.prompt_scrub_restore_task = None;
+        self.prompt_nav.reset_for_thread_switch();
+        self.prompt_nav_open_task = None;
+        self.prompt_nav_close_task = None;
+        self.prompt_nav_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.cached_prompt_anchors.clear();
         self.pending_newer_history_thread = None;
         self.pending_library_asset_jump = None;
@@ -2503,6 +2508,7 @@ impl WorkbenchShell {
         self.find_bar
             .ensure_synced(&self.store, preferred.as_deref());
         self.dispatch_sqlite_thread_search_if_needed();
+        self.sync_prompt_nav_preview_top_clearance();
         cx.notify();
     }
 
@@ -2519,6 +2525,7 @@ impl WorkbenchShell {
         }
         self.find_bar_debounce_task = None;
         let saved_focus = self.find_bar.close();
+        self.sync_prompt_nav_preview_top_clearance();
         if !self.find_bar_input.read(cx).value().is_empty() {
             self.find_bar_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -2545,6 +2552,7 @@ impl WorkbenchShell {
         let next_tid = self.store.active_display_thread().map(|t| t.id.clone());
         if self.find_bar.reset_for_thread_switch(next_tid.as_deref()) {
             self.find_bar_debounce_task = None;
+            self.sync_prompt_nav_preview_top_clearance();
             if !self.find_bar_input.read(cx).value().is_empty() {
                 self.find_bar_input.update(cx, |input, cx| {
                     input.set_value("", window, cx);
@@ -2988,22 +2996,12 @@ impl WorkbenchShell {
     }
 
     pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {
-        if self.prompt_scrub.is_peeking() {
-            return;
-        }
         self.transcript
             .sync_scroll_anchor(self.store.active_display_thread());
-        let top = self.transcript.list_state.logical_scroll_top();
-        let _ = self
-            .prompt_scrub
-            .on_manual_scroll(top.item_ix, f32::from(top.offset_in_item));
         cx.notify();
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.prompt_scrub.reset();
-        self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-        self.prompt_scrub_restore_task = None;
         if self.core_handle.is_some()
             && let Some(remote) = self.store.active_remote_thread.clone()
             && remote.thread.has_newer_history
@@ -3084,15 +3082,6 @@ impl WorkbenchShell {
         } else {
             self.transcript.scroll_to_item(row_ix);
         }
-        if self
-            .prompt_scrub
-            .bookmark_for_thread(thread_id)
-            .is_some_and(|bm| bm.locked_item_id == item_id)
-        {
-            let top = self.transcript.list_state.logical_scroll_top();
-            self.prompt_scrub
-                .record_locked_scroll_position(top.item_ix, f32::from(top.offset_in_item));
-        }
         let target_tid = thread_id.to_string();
         let target_id = item_id.to_string();
         self.anchor_jump_highlight = Some((target_tid.clone(), target_id.clone()));
@@ -3145,8 +3134,6 @@ impl WorkbenchShell {
             return;
         };
 
-        self.hovered_prompt_anchor_index = None;
-
         if already_loaded {
             self.pending_prompt_anchor_jump = None;
             let _ = self.reveal_and_highlight_prompt_anchor(&thread_id, &anchor.item_id, cx);
@@ -3192,26 +3179,38 @@ impl WorkbenchShell {
         }
     }
 
-    /// Synchronizes the cached prompt anchor slice for the active thread during render (`WO-174` /
-    /// `WO-183`) using an O(1) structural fingerprint so unchanged frames skip `prompt_anchors_for_thread`
-    /// allocations and deep comparisons completely.
-    pub(super) fn refresh_cached_prompt_anchors(&mut self) {
-        let outcome = self.cached_prompt_anchors.refresh(&self.store);
-        if self.store.active_display_thread().is_none() {
-            if self.prompt_scrub.reset() {
-                self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-                self.prompt_scrub_restore_task = None;
-            }
-            return;
-        }
-        if outcome.changed_thread || (outcome.changed_anchors && outcome.anchors_now_empty) {
-            self.prompt_scrub.reset();
-            self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-            self.prompt_scrub_restore_task = None;
-        }
+    #[inline]
+    pub(super) fn sync_prompt_nav_preview_top_clearance(&mut self) {
+        self.prompt_nav.preview_top_clearance_px =
+            crate::thread::find_bar::find_bar_bottom_clearance_px(&self.find_bar);
     }
 
-    fn has_prompt_scrub_blocking_ui(&self, cx: &gpui::App) -> bool {
+    /// Synchronizes the cached prompt anchor slice and virtualized prompt navigator filter/list
+    /// state for the active thread during render (`WO-183` / `WO-185`) using O(1) fingerprints.
+    pub(super) fn refresh_cached_prompt_anchors(&mut self) {
+        let outcome = self.cached_prompt_anchors.refresh(&self.store);
+        self.sync_prompt_nav_preview_top_clearance();
+        let Some(thread) = self.store.active_display_thread() else {
+            self.prompt_nav.reset_for_thread_switch();
+            self.prompt_nav_open_task = None;
+            self.prompt_nav_close_task = None;
+            return;
+        };
+        if outcome.changed_thread || (outcome.changed_anchors && outcome.anchors_now_empty) {
+            self.prompt_nav.collapse_panel(true);
+            self.prompt_nav_open_task = None;
+            self.prompt_nav_close_task = None;
+        }
+        self.prompt_nav.sync_with_anchors(
+            &thread.id,
+            self.cached_prompt_anchors.anchors_revision(),
+            self.cached_prompt_anchors.anchors(),
+            self.cached_prompt_anchors.anchor_raw_indices(),
+            &thread.transcript,
+        );
+    }
+
+    fn has_prompt_nav_blocking_ui(&self, cx: &gpui::App) -> bool {
         self.resizing_right
             || self.resizing_sidebar
             || self.resizing_main_content.is_some()
@@ -3227,270 +3226,281 @@ impl WorkbenchShell {
             || self.editing_user_message.is_some()
     }
 
-    fn capture_prompt_scrub_origin(
-        &self,
-        thread: &workbench_core::model::ThreadSummary,
-        anchors: &[workbench_core::model::ThreadPromptAnchor],
-    ) -> crate::thread::prompt_rail::ScrubOriginSnapshot {
-        let was_at_bottom = self.transcript.scroll_anchor.is_at_bottom()
-            || self.transcript.list_state.is_following_tail();
-        let top = self.transcript.list_state.logical_scroll_top();
-        let top_anchor = self.transcript.top_anchor_snapshot(thread);
-        let top_visible_ix = self.transcript.top_visible_transcript_index(thread);
-        let active_id = if self.cached_prompt_anchors.thread_id() == Some(thread.id.as_str())
-            && self.cached_prompt_anchors.anchors().len() == anchors.len()
-        {
-            self.cached_prompt_anchors
-                .active_anchor_id(top_visible_ix, was_at_bottom)
-        } else {
-            crate::thread::prompt_rail::compute_active_prompt_anchor_id(
-                anchors,
-                &thread.transcript,
-                top_visible_ix,
-                was_at_bottom,
-            )
-        };
-        let origin_anchor_index = active_id
-            .as_deref()
-            .and_then(|id| anchors.iter().position(|a| a.item_id == id));
-        crate::thread::prompt_rail::ScrubOriginSnapshot {
-            was_at_bottom,
-            logical_item_ix: top.item_ix,
-            logical_offset_px: f32::from(top.offset_in_item),
-            top_item_id: top_anchor.as_ref().map(|(id, _)| id.clone()),
-            top_item_offset_px: top_anchor.map_or(0.0, |(_, off)| off),
-            origin_anchor_index,
+    fn is_prompt_nav_hold_open(&self, window: Option<&Window>, cx: &gpui::App) -> bool {
+        if self.is_lightbox_open(cx) || self.prompt_nav_search_input.read(cx).is_composing() {
+            return true;
         }
+        window.is_some_and(|w| {
+            self.prompt_nav_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        })
     }
 
-    fn flash_prompt_anchor_highlight_only(
-        &mut self,
-        thread_id: &str,
-        item_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let target_tid = thread_id.to_string();
-        let target_id = item_id.to_string();
-        self.anchor_jump_highlight = Some((target_tid.clone(), target_id.clone()));
-        if let Some(thread) = self.store.active_display_thread()
-            && let Some(raw_ix) = thread.find_transcript_item_index(item_id)
-        {
-            self.transcript
-                .remeasure_transcript_item_in_thread(thread, raw_ix);
-        }
-        self.anchor_jump_highlight_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(ANCHOR_JUMP_HIGHLIGHT_DURATION)
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this
-                    .anchor_jump_highlight
-                    .as_ref()
-                    .is_some_and(|(tid, iid)| tid == &target_tid && iid == &target_id)
-                {
-                    this.anchor_jump_highlight = None;
-                    this.anchor_jump_highlight_task = None;
-                    cx.notify();
-                }
-            });
-        }));
+    fn prompt_nav_viewport_rect(&self) -> crate::thread::prompt_rail::ViewportRect {
+        crate::thread::prompt_rail::ViewportRect::from_bounds(
+            self.transcript.list_state.viewport_bounds(),
+        )
     }
 
-    fn restore_prompt_scrub_origin(
+    pub fn open_prompt_navigator(
         &mut self,
-        origin: crate::thread::prompt_rail::ScrubOriginSnapshot,
-        smooth: bool,
+        focus_search: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-        self.prompt_scrub_restore_task = None;
-        self.prompt_scrub.programmatic_scroll_guard = true;
-
-        let reduce_motion = cx.global::<crate::theme::GpuiTheme>().reduce_motion;
-        let smooth_delta = if smooth && !reduce_motion {
-            self.transcript
-                .resolve_scrub_origin_pixel_delta(self.store.active_display_thread(), &origin)
-        } else {
-            None
-        };
-
-        if let Some(total_delta) = smooth_delta {
-            // Smooth ~130ms cubic ease-out glide before locking exact origin anchor.
-            const STEPS: usize = 6;
-            const STEP_MS: u64 = 20;
-            let task = cx.spawn(async move |weak, cx| {
-                let mut applied = 0.0_f32;
-                for step in 1..=STEPS {
-                    let t = step as f32 / STEPS as f32;
-                    let eased = 1.0 - (1.0 - t).powi(3);
-                    let next_total = total_delta * eased;
-                    let inc = next_total - applied;
-                    applied = next_total;
-                    let keep_going = weak
-                        .update(cx, |this, cx| {
-                            if this.prompt_scrub.is_peeking() {
-                                return false;
-                            }
-                            this.transcript.list_state.scroll_by(px(inc));
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        return;
-                    }
-                    if step < STEPS {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(STEP_MS))
-                            .await;
-                    }
-                }
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.prompt_scrub.is_peeking() {
-                        this.transcript
-                            .restore_scrub_origin(this.store.active_display_thread(), &origin);
-                        this.prompt_scrub.programmatic_scroll_guard = false;
-                        this.prompt_scrub_restore_task = None;
-                        cx.notify();
-                    }
-                });
-            });
-            self.prompt_scrub_restore_task = Some(task);
+        self.prompt_nav_open_task = None;
+        self.prompt_nav_close_task = None;
+        self.refresh_cached_prompt_anchors();
+        let changed = self.prompt_nav.open_panel();
+        if focus_search && let Some(window) = window {
+            self.prompt_nav_search_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        if changed || focus_search {
             cx.notify();
-            return;
         }
+    }
 
-        self.transcript
-            .restore_scrub_origin(self.store.active_display_thread(), &origin);
-        self.prompt_scrub.programmatic_scroll_guard = false;
+    pub fn collapse_prompt_navigator(&mut self, force_unpin: bool, cx: &mut Context<Self>) {
+        self.prompt_nav_open_task = None;
+        self.prompt_nav_close_task = None;
+        if self.prompt_nav.collapse_panel(force_unpin) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_prompt_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_nav.is_open() {
+            self.collapse_prompt_navigator(true, cx);
+        } else {
+            self.open_prompt_navigator(true, Some(window), cx);
+        }
+    }
+
+    pub fn toggle_prompt_nav_pinned(&mut self, cx: &mut Context<Self>) {
+        self.prompt_nav_close_task = None;
+        let _ = self.prompt_nav.cancel_pending_hover_close();
+        let _ = self.prompt_nav.toggle_pinned();
         cx.notify();
     }
 
-    fn align_prompt_scrub_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((thread_id, target_item_id, cursor_vp_y, attempts)) =
-            self.prompt_scrub.active.as_ref().and_then(|s| {
-                s.target_loaded.then(|| {
-                    (
-                        s.thread_id.clone(),
-                        s.target_item_id.clone(),
-                        s.cursor_vp_y,
-                        s.alignment_attempts,
-                    )
-                })
-            })
-        else {
-            return;
-        };
-
-        let Some(display_row_ix) = self
-            .store
-            .active_display_thread()
-            .filter(|t| t.id == thread_id)
-            .and_then(|thread| {
-                let raw_ix = thread.find_transcript_item_index(&target_item_id)?;
-                self.transcript
-                    .display_row_for_transcript_index(thread, raw_ix)
-            })
-        else {
-            return;
-        };
-
-        let vp = self.transcript.list_state.viewport_bounds();
-        let vp_top = f32::from(vp.top());
-        let vp_h = f32::from(vp.size.height);
-        if vp_h <= 1.0 {
+    pub fn on_prompt_nav_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        if !self.prompt_nav.set_query(query) {
             return;
         }
-
-        self.prompt_scrub.programmatic_scroll_guard = true;
-        self.transcript.list_state.pause_following_tail();
-
-        // If the target row sits above `logical_scroll_top` or is not in current view bounds,
-        // jump to it first so `bounds_for_item` resolves immediately for previously measured rows
-        // (or triggers leading-overdraw measurement on the next frame for unmeasured cold rows).
-        if self
-            .transcript
-            .list_state
-            .bounds_for_item(display_row_ix)
-            .is_none()
-        {
-            self.transcript.list_state.scroll_to(gpui::ListOffset {
-                item_ix: display_row_ix,
-                offset_in_item: px(0.),
-            });
-        }
-
-        let mut needs_next_frame = false;
-        if let Some(item_bounds) = self.transcript.list_state.bounds_for_item(display_row_ix) {
-            let item_top_vp = f32::from(item_bounds.top()) - vp_top;
-            let item_h = f32::from(item_bounds.size.height);
-            let want_top = crate::thread::prompt_rail::compute_same_height_target_top(
-                cursor_vp_y,
-                item_h,
-                vp_h,
+        self.sync_prompt_nav_preview_top_clearance();
+        if let Some(thread) = self.store.active_display_thread() {
+            self.prompt_nav.sync_with_anchors(
+                &thread.id,
+                self.cached_prompt_anchors.anchors_revision(),
+                self.cached_prompt_anchors.anchors(),
+                self.cached_prompt_anchors.anchor_raw_indices(),
+                &thread.transcript,
             );
-            let delta = item_top_vp - want_top;
-            if delta.abs() <= 2.0 {
-                if let Some(s) = self.prompt_scrub.active.as_mut() {
-                    s.alignment_settled = true;
-                }
-            } else {
-                let before = self.transcript.list_state.logical_scroll_top();
-                self.transcript.list_state.scroll_by(px(delta));
-                let after = self.transcript.list_state.logical_scroll_top();
-                if after == before || attempts >= 5 {
-                    if let Some(s) = self.prompt_scrub.active.as_mut() {
-                        s.alignment_settled = true;
-                    }
-                } else {
-                    if let Some(s) = self.prompt_scrub.active.as_mut() {
-                        s.alignment_attempts = attempts.saturating_add(1);
-                    }
-                    needs_next_frame = true;
-                }
-            }
-        } else if attempts < 5 {
-            if let Some(s) = self.prompt_scrub.active.as_mut() {
-                s.alignment_attempts = attempts.saturating_add(1);
-            }
-            needs_next_frame = true;
         }
+        cx.notify();
+    }
 
-        if needs_next_frame {
-            self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-            let expected_gen = self.prompt_scrub_align_gen;
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.prompt_scrub_align_gen == expected_gen && this.prompt_scrub.is_peeking()
-                    {
-                        this.align_prompt_scrub_target(window, cx);
-                        cx.notify();
-                    }
-                });
-            });
+    pub fn clear_prompt_nav_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_nav_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.on_prompt_nav_query_changed(String::new(), cx);
+        self.prompt_nav_search_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+    }
+
+    pub fn on_prompt_nav_list_scrolled(&mut self, cx: &mut Context<Self>) {
+        let changed = self.prompt_nav.update_scroll_to_bottom_flag();
+        if changed || self.prompt_nav.preview_anchor_idx.is_some() {
+            cx.notify();
         }
     }
 
-    /// Hot-path pointer tracking for Scheme C right-edge live Scrub-Peek + invisible fixed-200 DIP
-    /// forgiving exit (`WO-174` / `WO-178`). Strictly O(1) with zero disk IO and zero transcript
-    /// rescans.
-    pub(super) fn handle_prompt_scrub_mouse_move(
+    pub fn scroll_prompt_nav_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.prompt_nav.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn on_prompt_nav_row_hover(
+        &mut self,
+        pool_ix: usize,
+        anchor_ix: usize,
+        fallback_vp_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_nav.is_open() {
+            return;
+        }
+        let vp = self.prompt_nav_viewport_rect();
+        let row_center_vp_y = self
+            .prompt_nav
+            .list_state
+            .bounds_for_item(pool_ix)
+            .map(|b| f32::from(b.top()) - vp.top + f32::from(b.size.height) * 0.5)
+            .unwrap_or(fallback_vp_y);
+        let changed = self.prompt_nav.set_preview(
+            pool_ix,
+            anchor_ix,
+            Some(row_center_vp_y),
+            crate::thread::prompt_rail::PROMPT_PREVIEW_DEFAULT_HEIGHT,
+        );
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_prompt_nav_anchor_index(&mut self, anchor_ix: usize, cx: &mut Context<Self>) {
+        let Some(anchor) = self.cached_prompt_anchors.anchors().get(anchor_ix).cloned() else {
+            return;
+        };
+        self.jump_to_prompt_anchor(anchor, cx);
+        if self.prompt_nav.on_item_jumped() {
+            self.prompt_nav_open_task = None;
+            self.prompt_nav_close_task = None;
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_focused_prompt_nav_item(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pool_ix) = self.prompt_nav.focused_pool_idx else {
+            return false;
+        };
+        let Some(anchor_ix) = self.prompt_nav.filter_cache.anchor_index_at(pool_ix) else {
+            return false;
+        };
+        self.jump_to_prompt_nav_anchor_index(anchor_ix, cx);
+        true
+    }
+
+    pub fn step_prompt_nav_focus(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if !self.prompt_nav.is_open() {
+            return false;
+        }
+        let vp = self.prompt_nav_viewport_rect();
+        let vp_top = vp.is_valid().then_some(vp.top);
+        if self.prompt_nav.step_focus(delta, vp_top).is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens an image attachment from the prompt preview card in the existing full-resolution Lightbox.
+    pub fn preview_prompt_image(
+        &mut self,
+        att: workbench_core::model::ImageAttachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_overlay_restore_focus(window, cx);
+        let fallback_img = self.ensure_thread_thumbnail(&att);
+        let disk_path = self.original_image_path(&att.rel_path);
+        let title = att.display_name();
+        let display_path = format!("{}×{} · {}", att.width, att.height, att.format_size());
+        self.right_files.lightbox.update(cx, |lb, cx| {
+            lb.open_draft_attachment(
+                att.id.clone(),
+                title,
+                display_path,
+                disk_path,
+                fallback_img,
+                window,
+                cx,
+            );
+        });
+        self.prompt_nav_close_task = None;
+        let _ = self.prompt_nav.cancel_pending_hover_close();
+        cx.notify();
+    }
+
+    fn apply_prompt_nav_pointer_action(
+        &mut self,
+        action: crate::thread::prompt_rail::PromptNavPointerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::thread::prompt_rail::{
+            PROMPT_NAV_HOVER_CLOSE_DELAY_MS, PROMPT_NAV_HOVER_OPEN_DELAY_MS,
+            PromptNavPointerAction,
+        };
+        match action {
+            PromptNavPointerAction::Noop => {}
+            PromptNavPointerAction::Redraw => {
+                cx.notify();
+            }
+            PromptNavPointerAction::CancelHoverOpen => {
+                self.prompt_nav_open_task = None;
+                cx.notify();
+            }
+            PromptNavPointerAction::CancelHoverClose => {
+                self.prompt_nav_close_task = None;
+            }
+            PromptNavPointerAction::ArmHoverOpen { token } => {
+                cx.notify();
+                self.prompt_nav_open_task = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(PROMPT_NAV_HOVER_OPEN_DELAY_MS))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.has_prompt_nav_blocking_ui(cx) {
+                            return;
+                        }
+                        if this.prompt_nav.on_hover_open_timer_fired(token) {
+                            this.prompt_nav_open_task = None;
+                            this.refresh_cached_prompt_anchors();
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            PromptNavPointerAction::ArmHoverClose { token } => {
+                self.prompt_nav_close_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(PROMPT_NAV_HOVER_CLOSE_DELAY_MS))
+                        .await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        let vp = this.prompt_nav_viewport_rect();
+                        let mouse_pos = window.mouse_position();
+                        let mx = f32::from(mouse_pos.x);
+                        let my = f32::from(mouse_pos.y);
+                        if let Some(geom) = this.prompt_nav.geometry_for_viewport(vp)
+                            && geom.contains_expanded_point(mx, my)
+                        {
+                            this.prompt_nav.pointer_in_expanded_zone = true;
+                            let _ = this.prompt_nav.cancel_pending_hover_close();
+                            this.prompt_nav_close_task = None;
+                            return;
+                        }
+                        let hold_open = this.is_prompt_nav_hold_open(Some(window), cx);
+                        if this.prompt_nav.on_hover_close_timer_fired(token, hold_open) {
+                            this.prompt_nav_close_task = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
+    /// Hot-path O(1) pointer tracking for the flush right-edge handle and zero-dead-seam unified
+    /// expanded hot zone (`WO-185`).
+    pub(super) fn handle_prompt_nav_mouse_move(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_prompt_scrub_blocking_ui(cx) {
-            if let Some(origin) = self.prompt_scrub.cancel_escape() {
-                self.restore_prompt_scrub_origin(origin, false, cx);
+        if self.has_prompt_nav_blocking_ui(cx) {
+            if !self.is_lightbox_open(cx) && !self.prompt_nav.is_pinned() {
+                self.collapse_prompt_navigator(false, cx);
             }
             return;
         }
 
-        let vp = crate::thread::prompt_rail::ViewportRect::from_bounds(
-            self.transcript.list_state.viewport_bounds(),
-        );
+        let vp = self.prompt_nav_viewport_rect();
         if !vp.is_valid() {
             return;
         }
@@ -3498,205 +3508,176 @@ impl WorkbenchShell {
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let metrics = super::view::shell_metrics(&self.layout, vw, vh);
-        let rail_inset =
-            crate::thread::prompt_rail::rail_right(metrics.main_width, metrics.main_content_width);
-        let px_x = f32::from(position.x);
-        let px_y = f32::from(position.y);
-
-        // Ultra-fast O(1) rejection for the 99% case outside the right-edge rail while resting
-        // (while preserving post-lock suppression until the pointer leaves the 200 DIP zone).
-        if self
-            .prompt_scrub
-            .should_skip_resting_pointer_move(vp, rail_inset, px_x, px_y)
-        {
-            return;
-        }
-
-        let Some(thread_id) = self
-            .store
-            .active_display_thread()
-            .map(|t| t.id.clone())
-        else {
-            if let Some(origin) = self.prompt_scrub.on_viewport_leave() {
-                self.restore_prompt_scrub_origin(origin, false, cx);
-            }
-            return;
-        };
-
-        if self.cached_prompt_anchors.thread_id() != Some(thread_id.as_str()) {
-            self.refresh_cached_prompt_anchors();
-        }
         if !crate::thread::prompt_rail::should_show_prompt_anchor_rail(
             self.cached_prompt_anchors.anchors().len(),
             vw,
             metrics.main_width,
         ) {
-            if let Some(origin) = self.prompt_scrub.on_viewport_leave() {
-                self.restore_prompt_scrub_origin(origin, false, cx);
+            if self.prompt_nav.is_open() {
+                self.collapse_prompt_navigator(true, cx);
             }
             return;
         }
 
-        let Some(thread) = self.store.active_display_thread() else {
-            return;
-        };
-        let anchors = self.cached_prompt_anchors.anchors();
-        let pre_origin = (!self.prompt_scrub.is_peeking())
-            .then(|| self.capture_prompt_scrub_origin(thread, anchors));
-        let anchor_cache = &self.cached_prompt_anchors;
-        let outcome = self.prompt_scrub.on_pointer_move(
-            &thread_id,
+        let hold_open = self.is_prompt_nav_hold_open(Some(window), cx);
+        self.sync_prompt_nav_preview_top_clearance();
+        let action = self.prompt_nav.on_pointer_move(
             vp,
-            rail_inset,
-            px_x,
-            px_y,
-            anchors,
-            |anchor| {
-                if let Some(ix) = anchors.iter().position(|a| a.item_id == anchor.item_id) {
-                    anchor_cache.is_anchor_loaded(ix, anchor, thread)
-                } else {
-                    crate::thread::prompt_rail::is_prompt_anchor_loaded(anchor, thread)
-                }
-            },
-            || {
-                pre_origin.unwrap_or(crate::thread::prompt_rail::ScrubOriginSnapshot {
-                    was_at_bottom: true,
-                    logical_item_ix: 0,
-                    logical_offset_px: 0.0,
-                    top_item_id: None,
-                    top_item_offset_px: 0.0,
-                    origin_anchor_index: None,
-                })
-            },
+            f32::from(position.x),
+            f32::from(position.y),
+            hold_open,
         );
-
-        match outcome {
-            crate::thread::prompt_rail::ScrubMoveOutcome::Noop => {}
-            crate::thread::prompt_rail::ScrubMoveOutcome::Entered { target_loaded, .. }
-            | crate::thread::prompt_rail::ScrubMoveOutcome::TargetChanged { target_loaded, .. } => {
-                self.prompt_scrub_restore_task = None;
-                self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-                if target_loaded {
-                    self.align_prompt_scrub_target(window, cx);
-                }
-                cx.notify();
-            }
-            crate::thread::prompt_rail::ScrubMoveOutcome::CursorMoved => {
-                if self
-                    .prompt_scrub
-                    .active
-                    .as_ref()
-                    .is_some_and(|s| s.target_loaded)
-                {
-                    self.align_prompt_scrub_target(window, cx);
-                }
-                cx.notify();
-            }
-            crate::thread::prompt_rail::ScrubMoveOutcome::ExitedAndRestore(origin) => {
-                self.restore_prompt_scrub_origin(origin, true, cx);
-            }
-        }
+        self.apply_prompt_nav_pointer_action(action, window, cx);
     }
 
-    pub fn on_prompt_scrub_wheel(
-        &mut self,
-        delta_steps: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.prompt_scrub.is_peeking() {
-            return false;
-        }
-        let Some(thread) = self.store.active_display_thread() else {
-            return false;
-        };
-        let anchors = self.cached_prompt_anchors.anchors();
-        let anchor_cache = &self.cached_prompt_anchors;
-        let stepped = self.prompt_scrub.on_wheel_step(delta_steps, anchors, |a| {
-            if let Some(ix) = anchors.iter().position(|cand| cand.item_id == a.item_id) {
-                anchor_cache.is_anchor_loaded(ix, a, thread)
-            } else {
-                crate::thread::prompt_rail::is_prompt_anchor_loaded(a, thread)
-            }
-        });
-        if let Some((_, _, loaded)) = stepped {
-            self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-            if loaded {
-                self.align_prompt_scrub_target(window, cx);
-            }
-            cx.notify();
-            true
-        } else {
-            // Consume wheel while scrubbing even at top/bottom ends so page doesn't drift away.
-            true
-        }
-    }
-
-    /// Commits/locks onto the currently peeked turn on click and displays the `↩ 原处` bookmark.
-    pub fn on_prompt_scrub_click(
+    /// Handles clicks outside the drawer container; ignores clicks inside the preview card,
+    /// bridge, or open Lightbox, and collapses unpinned drawer otherwise.
+    pub fn on_prompt_nav_mouse_down_out(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.prompt_scrub.is_peeking() {
-            self.handle_prompt_scrub_mouse_move(position, window, cx);
-        }
-        let Some(lock) = self.prompt_scrub.commit_lock() else {
+        if !self.prompt_nav.is_open() || self.prompt_nav.is_pinned() {
             return;
-        };
-        self.prompt_scrub_align_gen = self.prompt_scrub_align_gen.saturating_add(1);
-        self.prompt_scrub_restore_task = None;
-
-        if lock.loaded {
-            let top = self.transcript.list_state.logical_scroll_top();
-            self.prompt_scrub
-                .record_locked_scroll_position(top.item_ix, f32::from(top.offset_in_item));
-            self.transcript
-                .sync_scroll_anchor(self.store.active_display_thread());
-            self.prompt_scrub.programmatic_scroll_guard = false;
-            if let Some(tid) = self.store.active_display_thread().map(|t| t.id.clone()) {
-                self.flash_prompt_anchor_highlight_only(&tid, &lock.item_id, cx);
+        }
+        self.sync_prompt_nav_preview_top_clearance();
+        let vp = self.prompt_nav_viewport_rect();
+        if let Some(geom) = self.prompt_nav.geometry_for_viewport(vp)
+            && geom.contains_expanded_point(f32::from(position.x), f32::from(position.y))
+        {
+            return;
+        }
+        let lightbox_open = self.is_lightbox_open(cx);
+        if self.prompt_nav.on_outside_click(lightbox_open) {
+            self.prompt_nav_open_task = None;
+            self.prompt_nav_close_task = None;
+            if self
+                .prompt_nav_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                window.blur(cx);
             }
             cx.notify();
-            return;
         }
+    }
 
-        // Unloaded early history turn: pull intermediate history and jump cleanly while keeping
-        // the `↩ 原处` return bookmark intact.
-        self.prompt_scrub.programmatic_scroll_guard = false;
-        if let Some(anchor) = self
-            .cached_prompt_anchors
-            .anchors()
-            .get(lock.anchor_index)
-            .cloned()
+    /// Handles `Escape` for the prompt navigator: clears focused non-empty search first, closes
+    /// unpinned panel, or dismisses preview while pinned.
+    pub fn cancel_prompt_nav_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.prompt_nav.is_open() {
+            return false;
+        }
+        let search_focused = self
+            .prompt_nav_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let search_has_text = !self.prompt_nav.query.is_empty();
+        match self.prompt_nav.on_escape(search_has_text, search_focused) {
+            crate::thread::prompt_rail::PromptNavEscapeOutcome::Unhandled => false,
+            crate::thread::prompt_rail::PromptNavEscapeOutcome::ClearSearch => {
+                self.prompt_nav_search_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                self.sync_prompt_nav_preview_top_clearance();
+                if let Some(thread) = self.store.active_display_thread() {
+                    self.prompt_nav.sync_with_anchors(
+                        &thread.id,
+                        self.cached_prompt_anchors.anchors_revision(),
+                        self.cached_prompt_anchors.anchors(),
+                        self.cached_prompt_anchors.anchor_raw_indices(),
+                        &thread.transcript,
+                    );
+                }
+                cx.notify();
+                true
+            }
+            crate::thread::prompt_rail::PromptNavEscapeOutcome::Collapsed => {
+                self.prompt_nav_open_task = None;
+                self.prompt_nav_close_task = None;
+                if search_focused {
+                    window.blur(cx);
+                }
+                cx.notify();
+                true
+            }
+            crate::thread::prompt_rail::PromptNavEscapeOutcome::ClearedPreview => {
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Coordinated, deadlock-free `Escape` handler shared by capture and bubble paths when
+    /// `FindBar` (`WO-184`) and `PromptNavigator` (`WO-185`) coexist:
+    /// - Yields immediately if IME is composing or any higher-priority modal/menu/inline editor is active.
+    /// - If `FindBar` input is focused, closes `FindBar` first (leaving `PromptNavigator` intact).
+    /// - Otherwise gives `PromptNavigator` first chance (clear focused query -> collapse unpinned ->
+    ///   clear preview while pinned); if pinned with no preview, falls through cleanly to close `FindBar`.
+    pub(super) fn handle_find_and_prompt_nav_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_any_input_composing(cx)
+            || self.has_blocking_modal_overlay(cx)
+            || self.editing_user_message.is_some()
+            || self.inline_rename
+            || self.session_tab_menu.is_some()
+            || self.header_more_menu_open
+            || self.workspace_quick_menu.is_some()
+            || self.new_thread_menu_open
+            || self.add_workspace_menu_open
+            || self.workspace_context_menu.is_some()
+            || self.thread_context_menu.is_some()
+            || self.composer_menu.is_some()
+            || self.annotation_popover.is_some()
         {
-            self.jump_to_prompt_anchor(anchor, cx);
+            return false;
         }
+        let find_focused = self.find_bar.open
+            && self
+                .find_bar_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+        if find_focused {
+            self.close_find_bar(true, window, cx);
+            return true;
+        }
+        if self.cancel_prompt_nav_on_escape(window, cx) {
+            return true;
+        }
+        if self.find_bar.open {
+            self.close_find_bar(true, window, cx);
+            return true;
+        }
+        false
     }
 
-    /// Returns smoothly to the pre-scrub scroll position when clicking the `↩ 原处` bookmark.
-    pub fn return_to_prompt_scrub_origin(&mut self, cx: &mut Context<Self>) {
-        if let Some(origin) = self.prompt_scrub.return_to_origin() {
-            self.restore_prompt_scrub_origin(origin, true, cx);
-        }
-    }
-
-    /// Immediately cancels active Scrub-Peek on `Esc` and restores pre-scrub scroll position.
-    pub fn cancel_prompt_scrub_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(origin) = self.prompt_scrub.cancel_escape() {
-            self.restore_prompt_scrub_origin(origin, false, cx);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Cancels active Scrub-Peek and smoothly restores scroll when pointer leaves transcript viewport.
-    pub fn on_transcript_viewport_leave(&mut self, cx: &mut Context<Self>) {
-        if let Some(origin) = self.prompt_scrub.on_viewport_leave() {
-            self.restore_prompt_scrub_origin(origin, true, cx);
-        }
+    /// Arms the ~180ms leave hysteresis timer (or cancels hover-open) when pointer exits viewport,
+    /// guarding against false leave signals while the pointer is still inside the expanded hot zone
+    /// (`WO-185` R-1 P1-1).
+    pub fn on_transcript_viewport_leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_prompt_nav_preview_top_clearance();
+        let vp = self.prompt_nav_viewport_rect();
+        let mouse_pos = window.mouse_position();
+        let current_pointer = Some((f32::from(mouse_pos.x), f32::from(mouse_pos.y)));
+        let hold_open = self.is_prompt_nav_hold_open(Some(window), cx);
+        let action = self
+            .prompt_nav
+            .on_viewport_leave(vp, current_pointer, hold_open);
+        self.apply_prompt_nav_pointer_action(action, window, cx);
     }
 
     pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) {

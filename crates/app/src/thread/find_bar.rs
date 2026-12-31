@@ -604,15 +604,15 @@ impl ThreadFindState {
 }
 
 /// Computes the right-edge horizontal clearance (DIP) for the floating find bar so it avoids
-/// overlapping both the collapsed right-edge prompt rail and any future expanded right-side
-/// prompt navigator panel (`right_nav_reserved_px`, `WO-184`).
+/// overlapping both the collapsed right-edge prompt handle and the expanded right-side
+/// prompt navigator panel (`right_nav_reserved_px`, `WO-184` × `WO-185`).
 pub fn compute_find_bar_right_inset_px(
     right_nav_reserved_px: f32,
     prompt_rail_visible: bool,
     rail_right_px: f32,
 ) -> f32 {
     let base = if prompt_rail_visible {
-        rail_right_px.max(0.0) + crate::thread::prompt_rail::SCRUB_RAIL_WIDTH + 8.0
+        rail_right_px.max(0.0) + crate::thread::prompt_rail::PROMPT_HANDLE_HOVER_WIDTH + 8.0
     } else {
         DEFAULT_FIND_BAR_RIGHT_INSET_PX
     };
@@ -621,6 +621,22 @@ pub fn compute_find_bar_right_inset_px(
     } else {
         base
     }
+}
+
+/// Vertical clearance (DIP from top of transcript viewport) below the floating `Ctrl+F` find bar
+/// so adjacent overlays (e.g. `prompt-nav-preview-card`) never collide with the bar or its status
+/// sub-pill (`WO-184` × `WO-185`).
+pub fn find_bar_bottom_clearance_px(state: &ThreadFindState) -> f32 {
+    if !state.open {
+        return 0.0;
+    }
+    let has_query = !state.query.is_empty();
+    let has_sub_pill = state.pending_jump.is_some()
+        || (state.is_sqlite_searching() && has_query)
+        || state.active_match().is_some_and(|m| !m.is_loaded)
+        || (has_query && state.unloaded_hit_count() > 0);
+    let bar_bottom = FIND_BAR_TOP_INSET_PX + 36.0 + if has_sub_pill { 28.0 } else { 0.0 };
+    bar_bottom + 10.0
 }
 
 pub struct FindBarProps<'a> {
@@ -1351,7 +1367,7 @@ mod tests {
             DEFAULT_FIND_BAR_RIGHT_INSET_PX
         );
         let with_rail = compute_find_bar_right_inset_px(0.0, true, 10.0);
-        assert!(with_rail >= 10.0 + crate::thread::prompt_rail::SCRUB_RAIL_WIDTH + 8.0);
+        assert!(with_rail >= 10.0 + crate::thread::prompt_rail::PROMPT_HANDLE_HOVER_WIDTH + 8.0);
         let with_drawer = compute_find_bar_right_inset_px(356.0, true, 10.0);
         assert_eq!(with_drawer, 356.0);
     }
