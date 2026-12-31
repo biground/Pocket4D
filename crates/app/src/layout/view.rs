@@ -3707,9 +3707,13 @@ impl Render for WorkbenchShell {
         cx.set_global(crate::composer::ComposerCodexRateLimitsState {
             snapshot: self.codex_rate_limits.clone(),
         });
-        let quota_snap_elapsed = self.sync_quota_popover_effects(now, reduce_motion, cx);
+        let quota_particles_active = self.sync_quota_popover_effects(now, reduce_motion, cx);
+        let quota_external_window = crate::theme::quota_external_window_preference(cx);
         cx.set_global(crate::composer::usage_bar::ComposerQuotaVisualState {
-            snap_elapsed_secs: quota_snap_elapsed,
+            snap_elapsed_secs: None,
+            bar_frames: self.quota_particles.render_frames(),
+            bar_open_deltas: self.quota_particles.open_deltas(),
+            external_window: quota_external_window,
             backcalc_samples: self.quota_backcalc_cache.clone(),
         });
         let active_harness = self.store.active_harness();
@@ -3865,7 +3869,7 @@ impl Render for WorkbenchShell {
         if ignition_sample.active
             || self.button_sweep.is_active_at(now, reduce_motion)
             || self.turn_start_sweep.is_active_at(now, reduce_motion)
-            || quota_snap_elapsed.is_some()
+            || quota_particles_active
         {
             window.request_animation_frame();
         }

@@ -722,6 +722,38 @@ pub enum PinnedDropPlacement {
     After,
 }
 
+/// Which quota time window is displayed in the external session-bottom status capsule (`WO-191`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuotaExternalWindow {
+    #[default]
+    FiveHour,
+    SevenDay,
+}
+
+impl QuotaExternalWindow {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::FiveHour => "5h",
+            Self::SevenDay => "7d",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::FiveHour => "5h",
+            Self::SevenDay => "7d",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "5h" | "five_hour" | "fivehour" => Some(Self::FiveHour),
+            "7d" | "seven_day" | "sevenday" | "weekly" | "week" => Some(Self::SevenDay),
+            _ => None,
+        }
+    }
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -787,6 +819,11 @@ pub struct UiPreferences {
     pub peer_share_channel: String,
     /// Optional validated custom public `host:port` endpoint (`WO-136`).
     pub custom_public_addr: Option<String>,
+    /// Preferred quota time window (`5h` vs `7d`) shown on the external session-bottom capsule (`WO-191`).
+    pub quota_external_window: QuotaExternalWindow,
+    /// Persisted quota remaining percentages (in tenths of a percent, `0..=1000`) recorded when
+    /// the user last opened the quota popover, keyed by stable bucket/window ID (`WO-191`).
+    pub quota_last_opened_pct_x10: BTreeMap<String, u16>,
 }
 
 impl Default for UiPreferences {
@@ -831,11 +868,61 @@ impl Default for UiPreferences {
             remote_access_enabled: true,
             peer_share_channel: "relay".to_string(),
             custom_public_addr: None,
+            quota_external_window: QuotaExternalWindow::FiveHour,
+            quota_last_opened_pct_x10: BTreeMap::new(),
         }
     }
 }
 
 impl UiPreferences {
+    /// Returns the persisted remaining percentage (`0.0..=100.0`) recorded when the quota popover
+    /// was last opened for `key` (`WO-191`).
+    pub fn quota_last_opened_pct(&self, key: &str) -> Option<f32> {
+        self.quota_last_opened_pct_x10
+            .get(key)
+            .map(|&x10| f32::from(x10.min(1000)) / 10.0)
+    }
+
+    /// Updates a single persisted quota snapshot entry (clamped to `0.0..=100.0` in 0.1% steps).
+    /// Returns `true` when the stored value changed (`WO-191`).
+    pub fn set_quota_last_opened_pct(&mut self, key: String, pct: f32) -> bool {
+        if !pct.is_finite() {
+            return false;
+        }
+        let clean = sanitize_single_line(&key).replace('|', "");
+        if clean.is_empty() {
+            return false;
+        }
+        let x10 = (pct.clamp(0.0, 100.0) * 10.0).round().clamp(0.0, 1000.0) as u16;
+        if self.quota_last_opened_pct_x10.get(&clean) == Some(&x10) {
+            return false;
+        }
+        self.quota_last_opened_pct_x10.insert(clean, x10);
+        true
+    }
+
+    /// Batch-updates persisted quota snapshot entries recorded on opening the quota panel (`WO-191`).
+    /// Returns `true` if any entry changed.
+    pub fn record_quota_last_opened_snapshot(&mut self, entries: &[(String, f32)]) -> bool {
+        let mut changed = false;
+        for (key, pct) in entries {
+            if self.set_quota_last_opened_pct(key.clone(), *pct) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Updates which quota window (`5h` vs `7d`) is shown on the external status bar (`WO-191`).
+    pub fn set_quota_external_window(&mut self, window: QuotaExternalWindow) -> bool {
+        if self.quota_external_window == window {
+            false
+        } else {
+            self.quota_external_window = window;
+            true
+        }
+    }
+
     pub fn watchdog_config(&self) -> WatchdogConfig {
         WatchdogConfig {
             timeout_secs: self.watchdog_timeout_secs,
@@ -1658,6 +1745,16 @@ impl UiPreferences {
                 out.push('\n');
             }
         }
+        out.push_str("quota_external_window=");
+        out.push_str(self.quota_external_window.key());
+        out.push('\n');
+        for (key, &x10) in &self.quota_last_opened_pct_x10 {
+            let clean_key = sanitize_single_line(key).replace('|', "");
+            if !clean_key.is_empty() {
+                let pct = f32::from(x10.min(1000)) / 10.0;
+                out.push_str(&format!("quota_last_opened={clean_key}|{pct:.1}\n"));
+            }
+        }
         out
     }
 
@@ -1885,6 +1982,18 @@ impl UiPreferences {
                 "custom_public_addr" => {
                     let clean = sanitize_single_line(val);
                     prefs.custom_public_addr = (!clean.is_empty()).then_some(clean);
+                }
+                "quota_external_window" => {
+                    if let Some(win) = QuotaExternalWindow::from_key(val) {
+                        prefs.quota_external_window = win;
+                    }
+                }
+                "quota_last_opened" => {
+                    if let Some((k, raw_pct)) = val.rsplit_once('|')
+                        && let Ok(pct) = raw_pct.trim().parse::<f32>()
+                    {
+                        prefs.set_quota_last_opened_pct(k.to_string(), pct);
+                    }
                 }
                 _ => {}
             }
@@ -3090,6 +3199,58 @@ pub fn set_peer_share_channel_preference(channel: &str, cx: &mut App) {
 
 pub fn set_custom_public_addr_preference(addr: Option<String>, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.custom_public_addr = addr);
+}
+
+/// Reads the persisted external session-bottom quota window preference (`5h` / `7d`, `WO-191`).
+pub fn quota_external_window_preference(cx: &App) -> QuotaExternalWindow {
+    cx.try_global::<UiPreferencesState>()
+        .map_or(QuotaExternalWindow::FiveHour, |s| {
+            s.prefs.quota_external_window
+        })
+}
+
+/// Switches and immediately persists the external session-bottom quota window preference (`WO-191`).
+pub fn set_quota_external_window_preference(window: QuotaExternalWindow, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_quota_external_window(window))
+}
+
+/// Updates and atomically persists the last-opened quota percentage snapshot without forcing a
+/// redundant synchronous window refresh (`WO-191`).
+pub fn record_quota_last_opened_snapshot_preference(
+    entries: &[(String, f32)],
+    cx: &mut App,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let mut prefs = current_ui_preferences(cx);
+    if !prefs.record_quota_last_opened_snapshot(entries) {
+        return false;
+    }
+    let persist_path = if cx.has_global::<UiPreferencesState>() {
+        let state = cx.global_mut::<UiPreferencesState>();
+        state.prefs = prefs.clone();
+        state.persistence_path.clone()
+    } else {
+        cx.set_global(UiPreferencesState {
+            prefs: prefs.clone(),
+            persistence_path: None,
+            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
+            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
+            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            last_persist_error: None,
+        });
+        None
+    };
+    if let Some(path) = persist_path {
+        let write_err = persist_ui_preferences_to_path(&path, &prefs)
+            .err()
+            .map(|e| format!("已应用到当前会话，但写入磁盘失败：{e}"));
+        if cx.has_global::<UiPreferencesState>() {
+            cx.global_mut::<UiPreferencesState>().last_persist_error = write_err;
+        }
+    }
+    true
 }
 
 pub fn set_ui_density(density: UiDensity, cx: &mut App) {
@@ -6236,5 +6397,72 @@ mod tests {
             assert!(colors.border_hover.a > colors.border.a);
             assert!(colors.border_readonly.a < colors.border.a);
         }
+    }
+
+    #[test]
+    fn wo191_quota_snapshot_and_external_window_preferences_persistence_roundtrip() {
+        use crate::theme::motion::{QuotaTransitionKind, classify_quota_transition};
+
+        // 1. Default & legacy conf backward compatibility: defaults to FiveHour & empty snapshot.
+        let defaults = UiPreferences::default();
+        assert_eq!(defaults.quota_external_window, QuotaExternalWindow::FiveHour);
+        assert!(defaults.quota_last_opened_pct_x10.is_empty());
+
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=compact\n");
+        assert_eq!(legacy.quota_external_window, QuotaExternalWindow::FiveHour);
+        assert!(legacy.quota_last_opened_pct_x10.is_empty());
+
+        let unknown_win = UiPreferences::from_conf_str("quota_external_window=invalid_window\n");
+        assert_eq!(unknown_win.quota_external_window, QuotaExternalWindow::FiveHour);
+
+        // 2. Switching FiveHour <-> SevenDay & recording snapshot entries round-trips cleanly.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_quota_external_window(QuotaExternalWindow::SevenDay));
+        assert!(!prefs.set_quota_external_window(QuotaExternalWindow::SevenDay));
+        assert!(prefs.record_quota_last_opened_snapshot(&[
+            ("agy:0:gemini-5h:5h".to_string(), 82.0),
+            ("agy:0:gemini-weekly:weekly".to_string(), 74.5),
+            ("codex:primary".to_string(), 60.0),
+        ]));
+        assert!(!prefs.record_quota_last_opened_snapshot(&[
+            ("agy:0:gemini-5h:5h".to_string(), 82.0),
+        ]));
+
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("quota_external_window=7d\n"));
+        assert!(conf.contains("quota_last_opened=agy:0:gemini-5h:5h|82.0\n"));
+        assert!(conf.contains("quota_last_opened=agy:0:gemini-weekly:weekly|74.5\n"));
+
+        // 3. Simulated App close & restart via disk persistence file.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wo191-quota-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs)
+            .expect("persist ui-preferences.conf to disk");
+
+        let reloaded = load_persisted_ui_preferences(Some(&pref_path))
+            .expect("reload ui-preferences.conf after restart");
+        assert_eq!(reloaded, prefs);
+        assert_eq!(reloaded.quota_external_window, QuotaExternalWindow::SevenDay);
+        assert_eq!(reloaded.quota_last_opened_pct("agy:0:gemini-5h:5h"), Some(82.0));
+        assert_eq!(
+            reloaded.quota_last_opened_pct("agy:0:gemini-weekly:weekly"),
+            Some(74.5)
+        );
+
+        // 4. Cross-restart delta comparison against fresh live percentages.
+        let last_5h = reloaded.quota_last_opened_pct("agy:0:gemini-5h:5h").unwrap();
+        let last_7d = reloaded
+            .quota_last_opened_pct("agy:0:gemini-weekly:weekly")
+            .unwrap();
+        let last_codex = reloaded.quota_last_opened_pct("codex:primary").unwrap();
+        assert_eq!(classify_quota_transition(last_5h, 68.0), QuotaTransitionKind::Dissolve);
+        assert_eq!(classify_quota_transition(last_7d, 72.0), QuotaTransitionKind::None);
+        assert_eq!(classify_quota_transition(last_codex, 84.0), QuotaTransitionKind::Reassemble);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
