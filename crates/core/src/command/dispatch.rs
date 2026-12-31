@@ -477,8 +477,15 @@ impl CoreWorker {
         } else {
             None
         };
-        let staged_agy_permission = if thread_id.is_none() && harness == HarnessKind::Agy {
-            self.shared.take_staged_agy_thread_permission()
+        let staged_agy_permission = if thread_id.is_none() && harness.is_acp() {
+            self.shared.take_staged_agy_thread_permission().filter(|mode| {
+                if harness.is_agy_native() {
+                    true
+                } else {
+                    !crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(mode)
+                        && !mode.eq_ignore_ascii_case("build")
+                }
+            })
         } else {
             None
         };
@@ -656,7 +663,7 @@ impl CoreWorker {
                     thread.permission_mode = Some(staged_mode);
                 } else if origin.is_user()
                     && created_new_thread
-                    && thread.harness == HarnessKind::Agy
+                    && thread.harness.is_acp()
                     && let Some(staged_mode) = staged_agy_permission
                     && crate::model::AgyModeOption::is_safe_initial_mode_id(&staged_mode)
                     && !staged_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)

@@ -712,6 +712,9 @@ impl WorkbenchShell {
 
                 let is_new_local_agy =
                     created_new_thread && origin.is_user() && thread.harness == HarnessKind::Agy;
+                let is_new_local_opencode = created_new_thread
+                    && origin.is_user()
+                    && thread.harness == HarnessKind::OpenCode;
                 let is_new_local_codex =
                     created_new_thread && origin.is_user() && thread.harness == HarnessKind::Codex;
                 if let Some(ref temp_id) = optimistic_temp_id {
@@ -741,6 +744,8 @@ impl WorkbenchShell {
                 };
                 if is_new_local_agy {
                     let _ = self.store.take_safe_agy_new_thread_mode_pref();
+                } else if is_new_local_opencode {
+                    let _ = self.store.take_opencode_new_thread_mode_pref();
                 } else if is_new_local_codex {
                     let _ = self.store.take_codex_new_thread_permission_pref();
                 }

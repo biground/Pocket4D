@@ -50,7 +50,7 @@ use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
     AgyLaunchConfig, AgyModelFamily, AgyModesState, AgyPermissionRequest, AgySessionUpdate,
     AgyToolCallUpdate, agy_model_family_for_model, agy_model_switch_crosses_family,
-    build_agy_tool_call_record, extract_tool_output_text, is_agy_fork_unsupported_error,
+    extract_tool_output_text, is_agy_fork_unsupported_error,
     project_acp_config_options, resolve_agy_additional_dirs_for_model,
     resolve_agy_model_config_target, resolve_agy_thought_level_target,
 };

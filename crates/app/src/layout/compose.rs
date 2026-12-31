@@ -1404,12 +1404,13 @@ impl WorkbenchShell {
     pub(super) fn close_unsupported_usage_quota_popover_if_needed(&mut self) -> bool {
         let supports_quota = self.store.active_remote_thread.is_none()
             && match self.store.active_harness() {
-                HarnessKind::Agy => true,
+                h if h.is_acp() => workbench_core::harness::acp_profile::AcpHarnessProfile::for_harness(h)
+                    .is_some_and(|p| p.supports_agy_quota_banner),
                 HarnessKind::Codex => self
                     .codex_rate_limits
                     .as_ref()
                     .is_some_and(|snap| !snap.is_empty()),
-                HarnessKind::Pi | HarnessKind::OpenCode => false,
+                _ => false,
             };
         let supports_long_session =
             !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
@@ -3324,11 +3325,18 @@ impl WorkbenchShell {
                         self.store
                             .apply_session_mode_updated(&thread_id, normalized);
                     }
-                } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
-                    self.last_core_error = Some(msg.to_string());
-                } else if self.is_new_session_draft() {
-                    self.model_sync
-                        .mark_user_picked_mode_in_draft(active_harness, normalized);
+                } else {
+                    let set_res = if active_harness == HarnessKind::Agy {
+                        self.store.set_agy_new_thread_mode_pref(&normalized)
+                    } else {
+                        self.store.set_opencode_new_thread_mode_pref(&normalized)
+                    };
+                    if let Err(msg) = set_res {
+                        self.last_core_error = Some(msg.to_string());
+                    } else if self.is_new_session_draft() {
+                        self.model_sync
+                            .mark_user_picked_mode_in_draft(active_harness, normalized);
+                    }
                 }
             }
             HarnessKind::Codex => {
@@ -4426,6 +4434,10 @@ impl WorkbenchShell {
                     && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
                 {
                     self.store.apply_session_mode_updated(&new_tid, safe_mode);
+                } else if new_session_harness == HarnessKind::OpenCode
+                    && let Some(oc_mode) = self.store.take_opencode_new_thread_mode_pref()
+                {
+                    self.store.apply_session_mode_updated(&new_tid, oc_mode);
                 } else if new_session_harness == HarnessKind::Codex
                     && let Some(codex_mode) = self.store.take_codex_new_thread_permission_pref()
                 {
@@ -6645,7 +6657,7 @@ impl WorkbenchShell {
                 return;
             } else if k.eq_ignore_ascii_case("p")
                 && self.store.active_remote_thread.is_none()
-                && self.store.active_harness() == HarnessKind::Agy
+                && self.store.active_harness().is_acp()
             {
                 self.toggle_composer_menu(ComposerPopupMenu::AgyMode, cx);
                 cx.stop_propagation();

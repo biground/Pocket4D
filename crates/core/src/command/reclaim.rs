@@ -870,17 +870,24 @@ impl CoreWorker {
         auto_triggered: bool,
         now: i64,
     ) -> Result<bool, Vec<crate::lifecycle::ReclaimBlocker>> {
+        let harness = self.acp_harness_for_thread(local_tid, now);
+        let is_agy_native = harness.is_agy_native();
+        let supports_agy_observer =
+            crate::harness::acp_profile::AcpHarnessProfile::for_harness(harness)
+                .is_some_and(|p| p.supports_agy_background_observer);
+        let harness_label = harness.label();
         if self
             .agy_lifecycles
             .get(local_tid)
             .is_some_and(ProcessLifecycleQueue::is_reclaiming)
         {
             if !auto_triggered {
-                self.emit_agy_reclaim_report(
+                self.emit_acp_reclaim_report(
+                    harness,
                     Some(local_tid),
                     ReclaimPhase::Reclaiming,
                     Vec::new(),
-                    "agy 空闲回收正在进行中，等待旧进程树归零…".to_string(),
+                    format!("{harness_label} 空闲回收正在进行中，等待旧进程树归零…"),
                     false,
                 );
             }
@@ -900,7 +907,9 @@ impl CoreWorker {
             return Ok(false);
         }
         let (mut snapshot, mut native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
-        if native_status == AgyNativeStatus::Idle
+        if is_agy_native
+            && supports_agy_observer
+            && native_status == AgyNativeStatus::Idle
             && self.has_agy_target_watch(local_tid)
             && matches!(
                 evaluate_shared_process_reclaim(std::slice::from_ref(&snapshot)),
@@ -931,9 +940,6 @@ impl CoreWorker {
                 return Ok(false);
             }
         }
-        let harness = self.acp_harness_for_thread(local_tid, now);
-        let is_agy_native = harness.is_agy_native();
-        let harness_label = harness.label();
         if let Some(timer) = self.agy_last_activity_at.get_mut(local_tid) {
             timer.record_check(Instant::now(), native_status);
         }

@@ -1011,10 +1011,10 @@ pub fn resolve_draft_new_session_mode_for_record(
             .and_then(normalize_codex_permission_mode),
         HarnessKind::OpenCode => Some(
             store
-                .agy_new_thread_mode_pref
+                .opencode_new_thread_mode_pref
                 .as_deref()
                 .map(str::trim)
-                .filter(|m| m.eq_ignore_ascii_case("build") || m.eq_ignore_ascii_case("plan"))
+                .filter(|m| !m.is_empty())
                 .map(|m| m.to_ascii_lowercase())
                 .unwrap_or_else(|| "build".to_string()),
         ),
@@ -1076,18 +1076,18 @@ pub fn apply_new_session_default_mode_to_store(
             let target = prefs
                 .desired_new_session_mode(HarnessKind::OpenCode)
                 .map(str::trim)
-                .filter(|m| m.eq_ignore_ascii_case("build") || m.eq_ignore_ascii_case("plan"))
+                .filter(|m| !m.is_empty())
                 .unwrap_or("build");
             let current = store
-                .agy_new_thread_mode_pref
+                .opencode_new_thread_mode_pref
                 .as_deref()
                 .map(str::trim)
-                .filter(|m| m.eq_ignore_ascii_case("build") || m.eq_ignore_ascii_case("plan"))
+                .filter(|m| !m.is_empty())
                 .unwrap_or("build");
             if current.eq_ignore_ascii_case(target) {
                 return false;
             }
-            store.set_agy_new_thread_mode_pref(target).is_ok()
+            store.set_opencode_new_thread_mode_pref(target).is_ok()
         }
         HarnessKind::Pi => false,
     }
@@ -1165,7 +1165,7 @@ pub fn reconcile_new_session_mode_in_draft(
                 if target.is_empty() {
                     false
                 } else {
-                    store.set_agy_new_thread_mode_pref(target).is_ok()
+                    store.set_opencode_new_thread_mode_pref(target).is_ok()
                 }
             }
             HarnessKind::Pi => false,

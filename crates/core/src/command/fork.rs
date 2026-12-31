@@ -1371,7 +1371,7 @@ impl CoreWorker {
             .model_id
             .clone()
             .or_else(|| self.live_agy_current_model(&source.id));
-        let additional_dirs = if source.harness.is_agy_native() {
+        let additional_dirs = if client.profile().supports_agy_gemini_rules {
             resolve_agy_additional_dirs_for_model(target_model.as_deref())
         } else {
             Vec::new()

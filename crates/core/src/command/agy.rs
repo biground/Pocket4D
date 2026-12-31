@@ -1268,7 +1268,7 @@ impl CoreWorker {
         self.agy_prompt_image_support
             .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
-        let additional_dirs = if is_agy_native {
+        let additional_dirs = if client.profile().supports_agy_gemini_rules {
             resolve_agy_additional_dirs_for_model(target_model_id.as_deref())
         } else {
             Vec::new()
@@ -2782,14 +2782,20 @@ impl CoreWorker {
         let Some(tools) = self.agy_inflight_tools_by_wire_id.remove(local_tid) else {
             return;
         };
+        let diff_null_old_is_new = self
+            .agy_clients
+            .get(local_tid)
+            .map(|c| c.profile().diff_null_old_text_is_new_file)
+            .unwrap_or(true);
         let fallback_cwd = self.agy_tool_fallback_cwd(local_tid, now);
         for mut state in tools.into_values() {
             state.restore_for_merge(&mut self.db, local_tid, now, None);
-            let (mut record, _) = build_agy_tool_call_record(
+            let (mut record, _) = crate::harness::agy::build_acp_tool_call_record(
                 &state.item_id,
                 &state.update,
                 fallback_cwd.as_deref(),
                 Some(state.started_at.elapsed().as_millis() as u64),
+                diff_null_old_is_new,
             );
             // Idle confirms completion, but supplies neither an exit code nor a confirmed diff.
             record.status = ToolStatus::Succeeded;
@@ -3443,12 +3449,19 @@ impl CoreWorker {
                     let merged_update = &state.update;
                     let duration_ms = (!merged_update.tool_status().is_running())
                         .then(|| state.started_at.elapsed().as_millis() as u64);
-                    let (mut record, confirmed_changes) = build_agy_tool_call_record(
-                        &state.item_id,
-                        merged_update,
-                        fallback_cwd.as_deref(),
-                        duration_ms,
-                    );
+                    let diff_null_old_is_new = self
+                        .agy_clients
+                        .get(&local_tid)
+                        .map(|c| c.profile().diff_null_old_text_is_new_file)
+                        .unwrap_or(true);
+                    let (mut record, confirmed_changes) =
+                        crate::harness::agy::build_acp_tool_call_record(
+                            &state.item_id,
+                            merged_update,
+                            fallback_cwd.as_deref(),
+                            duration_ms,
+                            diff_null_old_is_new,
+                        );
 
                     // M3-03: Detect finite detached background tasks, `manage_task(kill)`,
                     // `invoke_subagent`, and `manage_subagents(kill)` on completed tools.
@@ -3947,7 +3960,7 @@ impl CoreWorker {
                     self.emit_agy_plan(local_tid, entries, turn_seq, now);
                 }
                 AgySessionUpdate::AvailableCommands { commands } => {
-                    if self.is_stale_agy_stream_event(&local_tid) {
+                    if self.is_stale_agy_stream_event(&local_tid) || !is_agy_native {
                         return;
                     }
                     let normalized = crate::model::normalize_agy_slash_commands(commands);
@@ -4562,6 +4575,9 @@ impl CoreWorker {
                     .filter(|&v| v > 0);
                 let host_speed_already_recorded =
                     committed_usage.session_timed_output_ms.unwrap_or(0) > prev_timed_ms;
+                let supports_agy_quota =
+                    crate::harness::acp_profile::AcpHarnessProfile::for_harness(harness)
+                        .is_some_and(|p| p.supports_agy_quota_banner);
                 if is_agy_native {
                     let obs = AgyTurnObservation {
                         active_model_id,
@@ -4577,6 +4593,8 @@ impl CoreWorker {
                         is_turn_completion: false,
                     };
                     self.schedule_agy_usage_collect(&local_tid, obs, now);
+                }
+                if supports_agy_quota {
                     self.trigger_agy_quota_refresh(false);
                 }
 

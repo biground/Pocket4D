@@ -860,12 +860,30 @@ pub fn build_agy_tool_call_record(
     fallback_cwd: Option<&str>,
     duration_ms: Option<u64>,
 ) -> (ToolCallRecord, Vec<UnifiedDiffFile>) {
+    build_acp_tool_call_record(
+        item_id,
+        tool,
+        fallback_cwd,
+        duration_ms,
+        crate::harness::acp_profile::AGY_ACP_PROFILE.diff_null_old_text_is_new_file,
+    )
+}
+
+/// Profile-aware variant of [`build_agy_tool_call_record`] honoring
+/// [`crate::harness::acp_profile::AcpHarnessProfile::diff_null_old_text_is_new_file`].
+pub fn build_acp_tool_call_record(
+    item_id: &str,
+    tool: &AgyToolCallUpdate,
+    fallback_cwd: Option<&str>,
+    duration_ms: Option<u64>,
+    diff_null_old_text_is_new_file: bool,
+) -> (ToolCallRecord, Vec<UnifiedDiffFile>) {
     let status = tool.tool_status();
     let confirmed = status.is_succeeded();
     let name = tool.display_name().to_string();
     let lower = compact_tool_name(&name);
     let output_text = extract_tool_output_text(tool.raw_output.as_ref(), &tool.content);
-    let diff_files = extract_acp_diff_files(&tool.content, confirmed);
+    let diff_files = extract_acp_diff_files(&tool.content, confirmed, diff_null_old_text_is_new_file);
 
     let cmd_line = extract_command_line(tool.args.as_ref());
     if tool.kind.as_deref() == Some("execute") || is_command_tool_name(&lower) || cmd_line.is_some()
@@ -3633,7 +3651,7 @@ fn parse_permission_request(request_id: &Value, params: &Value) -> AgyPermission
 
     let command = extract_command_line(input);
     let cwd = extract_cwd(input);
-    let diff_files = extract_acp_diff_files(&content, false);
+    let diff_files = extract_acp_diff_files(&content, false, true);
     let body_text = extract_content_body_text(&content);
     let description = if let Some(ref cmd) = command {
         Some(cmd.clone())
@@ -3959,7 +3977,11 @@ pub(crate) fn extract_tool_output_text(raw_output: Option<&Value>, content: &[Va
     extract_content_body_text(content)
 }
 
-fn extract_acp_diff_files(content: &[Value], confirmed: bool) -> Vec<UnifiedDiffFile> {
+fn extract_acp_diff_files(
+    content: &[Value],
+    confirmed: bool,
+    diff_null_old_text_is_new_file: bool,
+) -> Vec<UnifiedDiffFile> {
     let mut out = Vec::new();
     for entry in content {
         if str_field(entry, "type").as_deref() != Some("diff") {
@@ -3975,9 +3997,10 @@ fn extract_acp_diff_files(content: &[Value], confirmed: bool) -> Vec<UnifiedDiff
         let old_text = entry.get("oldText").and_then(Value::as_str);
         let new_text = entry.get("newText").and_then(Value::as_str);
         match (old_text, new_text) {
-            (None, Some(new)) => {
+            (None, Some(new)) if diff_null_old_text_is_new_file => {
                 out.push(UnifiedDiffFile::from_whole_file_change(path, new, true, confirmed));
             }
+            (None, Some(_)) => {}
             (Some(old), None) => {
                 out.push(UnifiedDiffFile::from_whole_file_change(path, old, false, confirmed));
             }
@@ -6698,6 +6721,7 @@ mod tests {
                 "newText": lf,
             })],
             true,
+            true,
         );
         assert!(
             extracted.is_empty(),
@@ -7798,6 +7822,101 @@ mod tests {
         assert!(saw_done);
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn wo204_profile_diff_flag_and_opencode_draft_mode_isolation() {
+        use crate::model::{
+            AGY_MODE_ACCEPT_EDITS, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption,
+            WorkbenchStore, opencode_mode_catalog,
+        };
+
+        // 1. `diff_null_old_text_is_new_file` controls whether `oldText: null` emits a whole-file diff.
+        let update = AgyToolCallUpdate {
+            tool_call_id: "diff-1".to_string(),
+            name: Some("write".to_string()),
+            title: Some("write".to_string()),
+            kind: Some("edit".to_string()),
+            status: Some("completed".to_string()),
+            args: None,
+            raw_output: None,
+            content: vec![json!({
+                "type": "diff",
+                "path": "src/new_file.rs",
+                "oldText": null,
+                "newText": "pub fn hi() {}\n"
+            })],
+            locations: vec!["src/new_file.rs".to_string()],
+        };
+        let (_, diffs_enabled) = build_acp_tool_call_record("item-1", &update, None, None, true);
+        assert_eq!(diffs_enabled.len(), 1);
+        assert_eq!(diffs_enabled[0].path, "src/new_file.rs");
+
+        let (_, diffs_disabled) = build_acp_tool_call_record("item-2", &update, None, None, false);
+        assert!(
+            diffs_disabled.is_empty(),
+            "profile with diff_null_old_text_is_new_file=false must not fabricate whole-file diff"
+        );
+
+        // 2. OpenCode catalog never contains Agy's skip-permissions option.
+        let oc_modes = opencode_mode_catalog();
+        assert_eq!(
+            oc_modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["build", "plan"]
+        );
+        assert!(
+            oc_modes
+                .iter()
+                .all(|m| !AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id))
+        );
+
+        // 3. Agy & OpenCode draft mode prefs are strictly isolated in `WorkbenchStore`.
+        let mut store = WorkbenchStore::empty_state();
+        store.start_new_thread_with_harness(None, HarnessKind::Agy);
+        store
+            .set_agy_new_thread_mode_pref(AGY_MODE_ACCEPT_EDITS)
+            .expect("set agy draft mode");
+        assert_eq!(
+            store.agy_new_thread_mode_pref.as_deref(),
+            Some(AGY_MODE_ACCEPT_EDITS)
+        );
+        assert_eq!(store.opencode_new_thread_mode_pref, None);
+
+        store.set_new_thread_harness(HarnessKind::OpenCode);
+        assert!(
+            store
+                .set_opencode_new_thread_mode_pref(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+                .is_err(),
+            "OpenCode must reject Agy skip-permissions mode"
+        );
+        store
+            .set_opencode_new_thread_mode_pref("plan")
+            .expect("set opencode draft mode");
+        assert_eq!(store.opencode_new_thread_mode_pref.as_deref(), Some("plan"));
+        assert_eq!(
+            store.agy_new_thread_mode_pref.as_deref(),
+            Some(AGY_MODE_ACCEPT_EDITS),
+            "setting OpenCode draft mode must not overwrite Agy draft mode"
+        );
+        let oc_view = store.active_opencode_mode_view().expect("opencode view");
+        assert_eq!(oc_view.mode_id, "plan");
+        assert!(
+            oc_view
+                .available_modes
+                .iter()
+                .all(|m| !AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id))
+        );
+
+        // Consuming OpenCode draft mode leaves Agy draft mode untouched.
+        assert_eq!(
+            store.take_opencode_new_thread_mode_pref().as_deref(),
+            Some("plan")
+        );
+        assert_eq!(store.opencode_new_thread_mode_pref, None);
+        assert_eq!(
+            store.agy_new_thread_mode_pref.as_deref(),
+            Some(AGY_MODE_ACCEPT_EDITS)
+        );
     }
 
     #[test]

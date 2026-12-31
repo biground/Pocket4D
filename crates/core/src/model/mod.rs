@@ -2161,6 +2161,22 @@ impl AgyModeOption {
     }
 }
 
+/// Canonical `OpenCode` interaction mode catalog (`build` / `plan`, Orca-aligned, `WO-204`).
+pub fn opencode_mode_catalog() -> Vec<AgyModeOption> {
+    vec![
+        AgyModeOption {
+            id: "build".to_string(),
+            name: "Build".to_string(),
+            description: Some("默认执行模式（允许编辑文件与运行工具）".to_string()),
+        },
+        AgyModeOption {
+            id: "plan".to_string(),
+            name: "Plan".to_string(),
+            description: Some("只读规划分析模式".to_string()),
+        },
+    ]
+}
+
 /// Human-readable label for known `agy` ACP and Codex permission mode IDs.
 pub fn agy_mode_label(mode_id: &str) -> &str {
     if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
@@ -3118,6 +3134,8 @@ pub struct WorkbenchStore {
     pub agy_available_modes: Vec<AgyModeOption>,
     /// Safe (strictly non-`auto`) preferred initial mode for an unconfirmed new `agy` thread draft (`V3-09`).
     pub agy_new_thread_mode_pref: Option<String>,
+    /// Preferred initial mode for an unconfirmed new `OpenCode` thread draft (`build` / `plan`, `WO-204`).
+    pub opencode_new_thread_mode_pref: Option<String>,
     /// Preferred initial Codex permission mode for a brand-new Codex thread draft (`WO-088`, `C-01`).
     pub codex_new_thread_permission_pref: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
@@ -3315,6 +3333,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -3418,6 +3437,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -4142,6 +4162,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -9662,6 +9683,34 @@ impl WorkbenchStore {
         }
     }
 
+    /// Sets the preferred initial interaction mode for an unconfirmed new `OpenCode` thread draft
+    /// (`build` / `plan`, `WO-204`), kept completely isolated from `agy_new_thread_mode_pref`.
+    pub fn set_opencode_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return Err("OpenCode 模式 ID 不能为空");
+        }
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+            return Err("OpenCode 不支持 agy 专属跳过权限模式");
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        if normalized == "build" {
+            self.opencode_new_thread_mode_pref = None;
+        } else {
+            self.opencode_new_thread_mode_pref = Some(normalized);
+        }
+        Ok(())
+    }
+
+    /// Consumes and returns a non-default initial mode preference for a newly created `OpenCode`
+    /// thread (`WO-204`). Returns `None` for the default `"build"` mode.
+    pub fn take_opencode_new_thread_mode_pref(&mut self) -> Option<String> {
+        self.opencode_new_thread_mode_pref
+            .take()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "build")
+    }
+
     /// Resolves the composer `OpenCode` interaction mode view model (`build` / `plan`, Orca-aligned).
     ///
     /// Strictly returns `None` for remote threads and for non-`OpenCode` harnesses.
@@ -9672,18 +9721,7 @@ impl WorkbenchStore {
         if self.active_harness() != HarnessKind::OpenCode {
             return None;
         }
-        let available_modes = vec![
-            AgyModeOption {
-                id: "build".to_string(),
-                name: "Build".to_string(),
-                description: Some("默认执行模式（允许编辑文件与运行工具）".to_string()),
-            },
-            AgyModeOption {
-                id: "plan".to_string(),
-                name: "Plan".to_string(),
-                description: Some("只读规划分析模式".to_string()),
-            },
-        ];
+        let available_modes = opencode_mode_catalog();
         if let Some(tid) = self
             .active_thread_id
             .as_deref()
@@ -9715,10 +9753,10 @@ impl WorkbenchStore {
             })
         } else {
             let draft_mode = self
-                .agy_new_thread_mode_pref
+                .opencode_new_thread_mode_pref
                 .as_deref()
                 .map(str::trim)
-                .filter(|m| m.eq_ignore_ascii_case("build") || m.eq_ignore_ascii_case("plan"))
+                .filter(|m| !m.is_empty())
                 .map(|m| m.to_ascii_lowercase())
                 .unwrap_or_else(|| "build".to_string());
             Some(AgyActiveModeView {
