@@ -1,5 +1,7 @@
 package com.pocket4d.mobile.bridge
 
+import org.json.JSONObject
+
 /**
  * Direct JNI entry point to Rust `mobile/peer-client` (`libp4d_mobile_peer_client.so`).
  *
@@ -12,4 +14,22 @@ object NativePeerBridge {
     }
 
     external fun nativeInvoke(commandJson: String): String?
+
+    fun steerMessage(
+        hostId: String,
+        threadId: String,
+        message: String,
+        sharedWorkspaceId: String? = null,
+    ): String? {
+        val cmd = JSONObject()
+            .put("cmd", "send_message")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+            .put("message", message)
+            .put("steer", true)
+        if (!sharedWorkspaceId.isNullOrBlank()) {
+            cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        return nativeInvoke(cmd.toString())
+    }
 }

@@ -7,8 +7,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -95,7 +97,10 @@ internal fun OpusComposerDock(
     text: String,
     attachedSkills: List<String>,
     pendingStripState: PendingStripState,
+    queuedMessages: List<QueuedMobileMessage> = emptyList(),
+    autoDequeuePaused: Boolean = false,
     enabled: Boolean,
+    canSteer: Boolean = false,
     canStop: Boolean,
     canReadFiles: Boolean,
     isRunning: Boolean,
@@ -104,6 +109,9 @@ internal fun OpusComposerDock(
     onTextChange: (String) -> Unit,
     onAddSkill: (String) -> Unit,
     onRemoveSkill: (String) -> Unit,
+    onSteerQueued: (String) -> Unit = {},
+    onRemoveQueued: (String) -> Unit = {},
+    onEditQueued: (String) -> Unit = {},
     onOpenPendingSheet: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenControls: () -> Unit,
@@ -115,8 +123,9 @@ internal fun OpusComposerDock(
     var attachMenuOpen by remember { mutableStateOf(false) }
     val plusAngle by animateFloatAsState(if (attachMenuOpen) 45f else 0f, tween(280, easing = WriterEase), label = "plus-rot")
     val hasContent = text.isNotBlank() || attachedSkills.isNotEmpty()
-    val canSend = hasContent && enabled && !isSending
+    val canSend = hasContent && enabled && (isRunning || !isSending)
     val showStop = isRunning && canStop && !hasContent
+    val steerBlockedByPending = pendingStripState.visible
 
     Column(
         modifier = Modifier
@@ -136,6 +145,25 @@ internal fun OpusComposerDock(
                 stripState = pendingStripState,
                 onExpand = onOpenPendingSheet,
             )
+
+            // Queued messages FIFO tray directly above composer input pill (`WO-198`): 0dp when empty!
+            AnimatedVisibility(
+                visible = queuedMessages.isNotEmpty(),
+                enter = expandVertically(tween(240, easing = WriterEase)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(200, easing = WriterEase)) + fadeOut(tween(140)),
+            ) {
+                QueuedMessagesTray(
+                    queuedMessages = queuedMessages,
+                    isRunning = isRunning,
+                    autoDequeuePaused = autoDequeuePaused,
+                    canSend = enabled && !isSending && !steerBlockedByPending,
+                    canSteer = canSteer,
+                    onSteer = onSteerQueued,
+                    onRemove = onRemoveQueued,
+                    onEdit = onEditQueued,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
 
             // Attached /skill teal chips row
             if (attachedSkills.isNotEmpty()) {
@@ -237,7 +265,7 @@ internal fun OpusComposerDock(
                         ),
                         cursorBrush = SolidColor(p4d.accent),
                         maxLines = 5,
-                        enabled = enabled && !isSending,
+                        enabled = enabled && (isRunning || !isSending),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                         decorationBox = { inner ->
                             Box {
@@ -298,9 +326,175 @@ internal fun OpusComposerDock(
                     contentAlignment = Alignment.Center,
                 ) {
                     when {
-                        isSending -> DeliveryLoadingMark(18, p4d.onAccent)
+                        isSending && !isRunning -> DeliveryLoadingMark(18, p4d.onAccent)
                         showStop -> Icon(P4dIcons.Stop, contentDescription = "停止生成", modifier = Modifier.size(20.dp), tint = btnFg)
-                        else -> Icon(P4dIcons.ArrowUp, contentDescription = "发送", modifier = Modifier.size(22.dp), tint = btnFg)
+                        else -> Icon(
+                            P4dIcons.ArrowUp,
+                            contentDescription = if (isRunning) "加入排队" else "发送",
+                            modifier = Modifier.size(22.dp),
+                            tint = btnFg,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuedMessagesTray(
+    queuedMessages: List<QueuedMobileMessage>,
+    isRunning: Boolean,
+    autoDequeuePaused: Boolean,
+    canSend: Boolean,
+    canSteer: Boolean,
+    onSteer: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onEdit: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    var expanded by remember { mutableStateOf(true) }
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(220, easing = WriterEase),
+        label = "queue-tray-chev",
+    )
+    val shape = RoundedCornerShape(12.dp)
+    val canAction = if (isRunning) canSend && canSteer else canSend
+    val actionLabel = if (isRunning) "插队" else "发送"
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(p4d.elev)
+            .border(P4dSpace.hairline, p4d.sep, shape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (autoDequeuePaused) p4d.t3 else p4d.accent),
+            )
+            Text(
+                text = "排队中（${queuedMessages.size}）",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p4d.t2,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            )
+            if (autoDequeuePaused) {
+                Text(
+                    text = "已暂停自动发送",
+                    fontSize = 11.5.sp,
+                    color = p4d.t3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Icon(
+                imageVector = P4dIcons.ChevronDown,
+                contentDescription = if (expanded) "收起排队列表" else "展开排队列表",
+                modifier = Modifier
+                    .size(16.dp)
+                    .rotate(chevronAngle),
+                tint = p4d.t3,
+            )
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(200, easing = WriterEase)) + fadeIn(tween(150)),
+            exit = shrinkVertically(tween(180, easing = WriterEase)) + fadeOut(tween(120)),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 152.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                queuedMessages.forEachIndexed { idx, msg ->
+                    P4dHairline(color = p4d.sep)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 40.dp)
+                            .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${idx + 1}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p4d.t3,
+                        )
+                        Text(
+                            text = msg.previewText(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(role = Role.Button) { onEdit(msg.id) }
+                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                            fontSize = 13.5.sp,
+                            color = p4d.t1,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (canAction) p4d.accentTint else p4d.fill)
+                                .clickable(
+                                    enabled = canSend,
+                                    role = Role.Button,
+                                    onClick = { onSteer(msg.id) },
+                                )
+                                .padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = P4dIcons.ArrowUp,
+                                contentDescription = actionLabel,
+                                modifier = Modifier.size(13.dp),
+                                tint = if (canAction) p4d.accent else p4d.t3,
+                            )
+                            Text(
+                                text = actionLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (canAction) p4d.accent else p4d.t3,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable(role = Role.Button) { onRemove(msg.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = P4dIcons.X,
+                                contentDescription = "删除排队消息",
+                                modifier = Modifier.size(14.dp),
+                                tint = p4d.t3,
+                            )
+                        }
                     }
                 }
             }
@@ -393,6 +587,7 @@ internal fun FullscreenMarkdownWriterOverlay(
     attachedSkills: List<String>,
     harness: String,
     modelDisplayLabel: String,
+    isRunning: Boolean = false,
     canSend: Boolean,
     onDraftChange: (String) -> Unit,
     onAddSkill: (String) -> Unit,
@@ -483,7 +678,7 @@ internal fun FullscreenMarkdownWriterOverlay(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "发送",
+                            text = if (isRunning) "加入排队" else "发送",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (sendEnabled) p4d.onAccent else p4d.t3,

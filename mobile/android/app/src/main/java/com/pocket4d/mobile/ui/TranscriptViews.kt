@@ -789,6 +789,362 @@ internal fun SystemNoticeRow(content: String) {
     )
 }
 
+/**
+ * Mobile 2.0 Opus event card replacing raw `[workbench thread watch]`, `[workbench child stall check]`,
+ * and `[workbench timer wake]` protocol user bubbles (`WO-198`).
+ */
+@Composable
+internal fun WorkbenchSystemNoticeCard(
+    notice: WorkbenchSystemNotice,
+    onOpenChild: (hostId: String?, threadId: String, title: String) -> Unit,
+) {
+    when (notice) {
+        is WatchWakeNotice -> WatchWakeNoticeCard(notice = notice, onOpenChild = onOpenChild)
+        is ChildStallCheckNotice -> ChildStallCheckCard(notice = notice, onOpenChild = onOpenChild)
+        is TimerWakeNotice -> TimerWakeNoticeCard(notice = notice)
+    }
+}
+
+@Composable
+internal fun WatchWakeNoticeCard(
+    notice: WatchWakeNotice,
+    onOpenChild: (hostId: String?, threadId: String, title: String) -> Unit,
+) {
+    val p4d = p4dColors()
+    val shape = RoundedCornerShape(12.dp)
+    val headerDotColor = when {
+        notice.hasError -> p4d.red
+        notice.hasWarning -> p4d.accent
+        notice.entries.all { it.outcome == WatchNoticeOutcome.CANCELLED } -> p4d.t3
+        else -> p4d.green
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(shape)
+            .background(p4d.subBg)
+            .border(P4dSpace.hairline, p4d.sep, shape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(headerDotColor),
+            )
+            Text(
+                text = notice.headline,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p4d.t2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            )
+            notice.attentionSuffix?.let { suffix ->
+                val pillBg = if (notice.hasError) p4d.redTint else p4d.accentTint
+                val pillFg = if (notice.hasError) p4d.red else p4d.accent
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = suffix,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pillFg,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        notice.entries.forEach { entry ->
+            P4dHairline(color = p4d.sep)
+            val iconVector = when (entry.outcome) {
+                WatchNoticeOutcome.SUCCEEDED, WatchNoticeOutcome.COMPLETED -> P4dIcons.CheckCircle
+                WatchNoticeOutcome.FAILED, WatchNoticeOutcome.DISCONNECTED -> P4dIcons.XCircle
+                WatchNoticeOutcome.TIMED_OUT -> P4dIcons.Clock
+                WatchNoticeOutcome.NEEDS_INPUT -> P4dIcons.Info
+                WatchNoticeOutcome.CANCELLED -> P4dIcons.SlashCircle
+            }
+            val statusColor = when (entry.outcome) {
+                WatchNoticeOutcome.SUCCEEDED, WatchNoticeOutcome.COMPLETED -> p4d.green
+                WatchNoticeOutcome.FAILED, WatchNoticeOutcome.DISCONNECTED -> p4d.red
+                WatchNoticeOutcome.TIMED_OUT, WatchNoticeOutcome.NEEDS_INPUT -> p4d.accent
+                WatchNoticeOutcome.CANCELLED -> p4d.t3
+            }
+            val pillBg = when (entry.outcome) {
+                WatchNoticeOutcome.SUCCEEDED, WatchNoticeOutcome.COMPLETED -> p4d.green.copy(alpha = 0.14f)
+                WatchNoticeOutcome.FAILED, WatchNoticeOutcome.DISCONNECTED -> p4d.redTint
+                WatchNoticeOutcome.TIMED_OUT, WatchNoticeOutcome.NEEDS_INPUT -> p4d.accentTint
+                WatchNoticeOutcome.CANCELLED -> p4d.fill
+            }
+            val navigable = !entry.threadId.isNullOrBlank()
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clickable(enabled = navigable, role = Role.Button) {
+                        entry.threadId?.let { tid ->
+                            onOpenChild(entry.remoteHostId, tid, entry.displayTitle)
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(
+                    imageVector = iconVector,
+                    contentDescription = entry.outcome.label,
+                    modifier = Modifier.size(17.dp),
+                    tint = statusColor,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = entry.displayTitle,
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.t1,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!entry.reason.isNullOrBlank()) {
+                        Text(
+                            text = entry.reason,
+                            fontSize = 12.sp,
+                            color = p4d.t3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = entry.outcome.label,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = statusColor,
+                        maxLines = 1,
+                    )
+                }
+                if (navigable) {
+                    Icon(
+                        imageVector = P4dIcons.ChevronRight,
+                        contentDescription = "查看子会话",
+                        modifier = Modifier.size(15.dp),
+                        tint = p4d.t3,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ChildStallCheckCard(
+    notice: ChildStallCheckNotice,
+    onOpenChild: (hostId: String?, threadId: String, title: String) -> Unit,
+) {
+    val p4d = p4dColors()
+    val shape = RoundedCornerShape(12.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(shape)
+            .background(p4d.subBg)
+            .border(P4dSpace.hairline, p4d.sep, shape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(p4d.accent),
+            )
+            Text(
+                text = notice.headline,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p4d.t2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        notice.entries.forEach { entry ->
+            P4dHairline(color = p4d.sep)
+            val navigable = !entry.threadId.isNullOrBlank()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clickable(enabled = navigable, role = Role.Button) {
+                        entry.threadId?.let { tid ->
+                            onOpenChild(entry.remoteHostId, tid, entry.displayTitle)
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(
+                    imageVector = P4dIcons.Clock,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                    tint = p4d.accent,
+                )
+                Text(
+                    text = entry.displayTitle,
+                    modifier = Modifier.weight(1f),
+                    fontSize = P4dTypeScale.secondary,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                entry.stalledSeconds?.let { secs ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p4d.accentTint)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "静默 ${secs}s",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.accent,
+                            maxLines = 1,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+                if (navigable) {
+                    Icon(
+                        imageVector = P4dIcons.ChevronRight,
+                        contentDescription = "查看子会话",
+                        modifier = Modifier.size(15.dp),
+                        tint = p4d.t3,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TimerWakeNoticeCard(
+    notice: TimerWakeNotice,
+) {
+    val p4d = p4dColors()
+    val shape = RoundedCornerShape(12.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(shape)
+            .background(p4d.subBg)
+            .border(P4dSpace.hairline, p4d.sep, shape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(p4d.teal),
+            )
+            Text(
+                text = notice.headline,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p4d.t2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        notice.entries.forEach { entry ->
+            P4dHairline(color = p4d.sep)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 42.dp)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(
+                    imageVector = P4dIcons.Clock,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                    tint = p4d.teal,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = entry.message.ifBlank { "定时任务已触发" },
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.t1,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!entry.scheduledFor.isNullOrBlank()) {
+                        Text(
+                            text = entry.scheduledFor,
+                            fontSize = 12.sp,
+                            color = p4d.t3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun ToolDetailSheet(
     record: ToolCallRecord,

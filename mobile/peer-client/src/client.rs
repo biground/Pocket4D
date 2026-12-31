@@ -408,6 +408,15 @@ pub enum BridgeCommand {
         message: String,
         #[serde(default)]
         shared_workspace_id: Option<String>,
+        #[serde(default)]
+        steer: bool,
+    },
+    SteerMessage {
+        host_id: String,
+        thread_id: String,
+        message: String,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
     },
     StopThread {
         host_id: String,
@@ -1250,15 +1259,53 @@ impl MobilePeerBridge {
         message: &str,
         shared_workspace_id: Option<String>,
     ) -> Result<Value, BridgeError> {
+        self.send_message_with_options(host_id, thread_id, message, shared_workspace_id, false)
+    }
+
+    pub fn steer_message(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        message: &str,
+        shared_workspace_id: Option<String>,
+    ) -> Result<Value, BridgeError> {
+        self.send_message_with_options(host_id, thread_id, message, shared_workspace_id, true)
+    }
+
+    pub fn send_message_with_options(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        message: &str,
+        shared_workspace_id: Option<String>,
+        steer: bool,
+    ) -> Result<Value, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = RemoteThreadSendParams {
-            shared_workspace_id,
+            shared_workspace_id: shared_workspace_id.clone(),
             thread_id: thread_id.to_string(),
             message: message.to_string(),
             annotations: Vec::new(),
+            steer,
         };
-        let resp = self.runtime.block_on(client.thread_send(&params))?;
-        Ok(resp)
+        match self.runtime.block_on(client.thread_send(&params)) {
+            Ok(resp) => Ok(resp),
+            Err(err) if steer && is_legacy_unknown_steer_field_error(&err) => {
+                // Backward compatibility with older desktop hosts that use `deny_unknown_fields`
+                // on `RemoteThreadSendParams` before WO-198 (older hosts already steer running
+                // turns when `thread_send` arrives).
+                let fallback = RemoteThreadSendParams {
+                    shared_workspace_id,
+                    thread_id: thread_id.to_string(),
+                    message: message.to_string(),
+                    annotations: Vec::new(),
+                    steer: false,
+                };
+                let resp = self.runtime.block_on(client.thread_send(&fallback))?;
+                Ok(resp)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn stop_thread(
@@ -1589,7 +1636,20 @@ impl MobilePeerBridge {
                 thread_id,
                 message,
                 shared_workspace_id,
-            } => wrap_res(self.send_message(&host_id, &thread_id, &message, shared_workspace_id)),
+                steer,
+            } => wrap_res(self.send_message_with_options(
+                &host_id,
+                &thread_id,
+                &message,
+                shared_workspace_id,
+                steer,
+            )),
+            BridgeCommand::SteerMessage {
+                host_id,
+                thread_id,
+                message,
+                shared_workspace_id,
+            } => wrap_res(self.steer_message(&host_id, &thread_id, &message, shared_workspace_id)),
             BridgeCommand::StopThread {
                 host_id,
                 thread_id,
@@ -2391,9 +2451,63 @@ fn transport_label(kind: PeerTransportKind) -> String {
     }
 }
 
+fn is_legacy_unknown_steer_field_error(err: &PeerRpcError) -> bool {
+    if err.status_code != 400 {
+        return false;
+    }
+    let code = err.code.trim().to_ascii_lowercase();
+    let msg = err.message.to_ascii_lowercase();
+    (code == "unknown_field" || code == "invalid_payload")
+        && msg.contains("unknown field")
+        && msg.contains("steer")
+}
+
 fn wrap_res<T: Serialize>(res: Result<T, BridgeError>) -> BridgeResponse {
     match res {
         Ok(data) => BridgeResponse::ok(data),
         Err(err) => BridgeResponse::err(err.code, err.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_198_bridge_command_parses_send_steer_and_legacy_fallback_matcher() {
+        let legacy_send: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"send_message","host_id":"h1","thread_id":"t1","message":"hi"}"#,
+        )
+        .expect("legacy send_message");
+        match legacy_send {
+            BridgeCommand::SendMessage { steer, .. } => assert!(!steer),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let explicit_steer_flag: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"send_message","host_id":"h1","thread_id":"t1","message":"hi","steer":true}"#,
+        )
+        .expect("send_message with steer=true");
+        match explicit_steer_flag {
+            BridgeCommand::SendMessage { steer, .. } => assert!(steer),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let steer_cmd: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"steer_message","host_id":"h1","thread_id":"t1","message":"pivot now"}"#,
+        )
+        .expect("steer_message command");
+        assert!(matches!(steer_cmd, BridgeCommand::SteerMessage { .. }));
+
+        assert!(is_legacy_unknown_steer_field_error(&PeerRpcError::new(
+            400,
+            "unknown_field",
+            "unknown field `steer`, expected one of `shared_workspace_id`, `thread_id`, `message`, `annotations`",
+        )));
+        assert!(!is_legacy_unknown_steer_field_error(&PeerRpcError::new(
+            403,
+            "permission_denied",
+            "caller peer grant lacks required capability 'allow_steer'",
+        )));
     }
 }

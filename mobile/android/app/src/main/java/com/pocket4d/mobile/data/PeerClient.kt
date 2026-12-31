@@ -367,6 +367,7 @@ object PeerClient {
         threadId: String,
         message: String,
         sharedWorkspaceId: String? = null,
+        steer: Boolean = false,
     ): JSONObject {
         val cmd = JSONObject()
             .put("cmd", "send_message")
@@ -374,8 +375,22 @@ object PeerClient {
             .put("thread_id", threadId)
             .put("message", message)
         if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        if (steer) cmd.put("steer", true)
         return invoke(cmd)
     }
+
+    suspend fun steerMessage(
+        hostId: String,
+        threadId: String,
+        message: String,
+        sharedWorkspaceId: String? = null,
+    ): JSONObject = sendMessage(
+        hostId = hostId,
+        threadId = threadId,
+        message = message,
+        sharedWorkspaceId = sharedWorkspaceId,
+        steer = true,
+    )
 
     suspend fun stopThread(
         hostId: String,
