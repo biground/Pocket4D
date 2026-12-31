@@ -398,6 +398,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                 action_summary: "Running tests".into(),
             },
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_100,
     );
@@ -411,6 +412,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_200,
     );
@@ -430,6 +432,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_250,
     );
@@ -447,6 +450,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_300,
     );
@@ -463,6 +467,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_350,
     );
@@ -552,6 +557,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                         action_summary: "Preparing next tool call".into(),
                     },
                     turn_metrics: TurnMetrics::default(),
+                    active_watch_count: 0,
                 },
                 1_380,
             )
@@ -608,6 +614,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_410,
     );
@@ -701,6 +708,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
                         action_summary: "Second run".into(),
                     },
                     turn_metrics: TurnMetrics::default(),
+                    active_watch_count: 0,
                 },
                 1_600,
             )
@@ -714,6 +722,7 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::Completed,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1_700,
     );
@@ -1559,6 +1568,7 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         1040,
     );
@@ -1632,6 +1642,7 @@ fn wo_142a_p1_05_and_p1_07_notification_and_file_bytes_integrity_unit_regression
         &RemoteThreadViewUpdate::ThreadStateUpdated {
             state: ThreadRunState::NeedsAttention,
             turn_metrics: TurnMetrics::default(),
+            active_watch_count: 0,
         },
         2000,
     );

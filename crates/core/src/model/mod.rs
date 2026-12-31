@@ -2766,8 +2766,10 @@ impl ActiveRemoteThreadState {
             RemoteThreadViewUpdate::ThreadStateUpdated {
                 state,
                 turn_metrics,
+                active_watch_count,
             } => {
                 self.summary.state = state.clone();
+                self.summary.active_watch_count = *active_watch_count;
                 self.thread.state = state.clone();
                 self.thread.turn_metrics = turn_metrics.clone();
                 None
@@ -12165,6 +12167,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let rt2 = RemoteThreadSummary {
             thread_id: "rthr-2".into(),
@@ -12282,6 +12285,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         store.apply_remote_thread_opened(
             "wb-lab".into(),
@@ -12417,6 +12421,7 @@ mod tests {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         };
         let r4 = make_remote("r-4", "最新会话 #4", 4_000);
         let r3 = make_remote("r-3", "较新会话 #3", 3_000);

@@ -11122,6 +11122,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             },
             TranscriptPage {
                 thread_id: local_tid,

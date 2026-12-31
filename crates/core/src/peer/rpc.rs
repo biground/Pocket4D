@@ -306,6 +306,10 @@ pub enum RemoteThreadViewUpdate {
     ThreadStateUpdated {
         state: ThreadRunState,
         turn_metrics: TurnMetrics,
+        /// Authoritative count of active (`armed` / `pending_delivery`) child watches waiting to
+        /// notify this thread (`WO-197`, matching desktop sidebar "监听中" source of truth).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        active_watch_count: u32,
     },
     ThreadTitleUpdated {
         title: String,
@@ -425,6 +429,10 @@ pub struct RemoteThreadSummary {
     /// Archive timestamp in Unix ms when archived (`None` for active threads, `WO-181`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<i64>,
+    /// Authoritative count of active (`armed` / `pending_delivery`) child watches waiting to
+    /// notify this thread (`WO-197`, matching desktop sidebar "监听中" source of truth).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub active_watch_count: u32,
 }
 
 impl RemoteThreadSummary {
@@ -453,6 +461,7 @@ impl RemoteThreadSummary {
             scheduled_task_id: None,
             scheduled_task_name: None,
             archived_at_ms: None,
+            active_watch_count: 0,
         }
     }
 
@@ -1091,6 +1100,10 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// One authorized row returned by Peer RPC `list_thread_index` (`WO-142A`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteThreadIndexRow {
@@ -1566,5 +1579,85 @@ mod tests {
         assert_eq!(legacy_decoded.thread_id, "thr-legacy");
         assert_eq!(legacy_decoded.message, "hi");
         assert!(legacy_decoded.annotations.is_empty());
+    }
+
+    #[test]
+    fn wo197_protocol_backward_compatible_active_watch_count() {
+        // 1. Legacy RemoteThreadSummary without `active_watch_count` defaults to 0.
+        let legacy_summary_json = json!({
+            "host_id": "wb-legacy",
+            "shared_workspace_id": "sws-1",
+            "thread_id": "thr-1",
+            "title": "Supervisor",
+            "harness": HarnessKind::Codex,
+            "state": ThreadRunState::Completed,
+            "updated_label": "刚刚",
+            "updated_at_ms": 1700000000000_i64,
+            "total_transcript_items": 3
+        });
+        let parsed_summary: RemoteThreadSummary =
+            serde_json::from_value(legacy_summary_json).expect("legacy RemoteThreadSummary");
+        assert_eq!(parsed_summary.active_watch_count, 0);
+        let serialized_zero =
+            serde_json::to_string(&parsed_summary).expect("serialize zero watch summary");
+        assert!(
+            !serialized_zero.contains("\"active_watch_count\""),
+            "zero active_watch_count should be omitted on the wire"
+        );
+
+        let mut watching_summary = parsed_summary.clone();
+        watching_summary.active_watch_count = 2;
+        let serialized_two =
+            serde_json::to_string(&watching_summary).expect("serialize watching summary");
+        assert!(serialized_two.contains("\"active_watch_count\":2"));
+        let roundtrip_summary: RemoteThreadSummary =
+            serde_json::from_str(&serialized_two).expect("roundtrip watching summary");
+        assert_eq!(roundtrip_summary.active_watch_count, 2);
+
+        // 2. Legacy PeerPushEvent::ThreadViewUpdate(ThreadStateUpdated) without `active_watch_count` defaults to 0.
+        let legacy_push_json = json!({
+            "event_type": "thread_view_update",
+            "subscription_id": 7,
+            "host_id": "wb-legacy",
+            "thread_id": "thr-1",
+            "update": {
+                "update_type": "thread_state_updated",
+                "state": "Completed",
+                "turn_metrics": TurnMetrics::default()
+            }
+        });
+        let parsed_push: PeerPushEvent =
+            serde_json::from_value(legacy_push_json).expect("legacy ThreadStateUpdated push");
+        match parsed_push {
+            PeerPushEvent::ThreadViewUpdate {
+                update:
+                    RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state,
+                        active_watch_count,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(state, ThreadRunState::Completed);
+                assert_eq!(active_watch_count, 0);
+            }
+            other => panic!("unexpected push event: {other:?}"),
+        }
+
+        let watching_push = PeerPushEvent::ThreadViewUpdate {
+            subscription_id: 7,
+            host_id: "wb-new".into(),
+            thread_id: "thr-1".into(),
+            update: RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::default(),
+                active_watch_count: 1,
+            },
+        };
+        let encoded_push = serde_json::to_string(&watching_push).expect("encode watching push");
+        assert!(encoded_push.contains("\"active_watch_count\":1"));
+        let decoded_push: PeerPushEvent =
+            serde_json::from_str(&encoded_push).expect("decode watching push");
+        assert_eq!(decoded_push, watching_push);
     }
 }

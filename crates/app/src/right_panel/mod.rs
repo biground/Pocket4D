@@ -4254,6 +4254,7 @@ mod tests {
                 scheduled_task_id: None,
                 scheduled_task_name: None,
                 archived_at_ms: None,
+                active_watch_count: 0,
             },
             items_by_seq: Default::default(),
             thread: ThreadSummary {

@@ -1270,7 +1270,7 @@ impl WorkbenchDb {
                 ThreadNodeCategory::Unclassified => "unclassified",
             };
             let record = format!(
-                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}:{}:{}:{}:{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
+                "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}:{}:{}:{}:{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
                 node.id,
                 node.shared_workspace_id,
                 node.harness.code(),
@@ -1298,6 +1298,7 @@ impl WorkbenchDb {
                 node.archived_at_ms
                     .map(|ts| ts.to_string())
                     .unwrap_or_default(),
+                node.active_watch_count,
             );
             hasher.update(&(record.len() as u64).to_le_bytes());
             hasher.update(record.as_bytes());
@@ -1318,6 +1319,41 @@ impl WorkbenchDb {
         grant: &PeerPermissionGrant,
         shared_workspace_id: &str,
         meta: &crate::model::ThreadSummary,
+    ) -> Result<RemoteThreadSummary, StoreError> {
+        self.build_safe_remote_thread_summary_inner(host_id, grant, shared_workspace_id, meta, None)
+    }
+
+    /// Batch-friendly variant of [`Self::build_safe_remote_thread_summary`] that reuses a
+    /// preloaded `notify_thread_id -> active_watch_count` map to avoid N+1 SQLite queries when
+    /// projecting multiple thread summaries (`WO-197`).
+    pub fn build_safe_remote_thread_summary_with_watch_counts(
+        &self,
+        host_id: &str,
+        grant: &PeerPermissionGrant,
+        shared_workspace_id: &str,
+        meta: &crate::model::ThreadSummary,
+        active_watch_counts: &BTreeMap<String, usize>,
+    ) -> Result<RemoteThreadSummary, StoreError> {
+        let count = active_watch_counts
+            .get(&meta.id)
+            .copied()
+            .map_or(0, |c| u32::try_from(c).unwrap_or(u32::MAX));
+        self.build_safe_remote_thread_summary_inner(
+            host_id,
+            grant,
+            shared_workspace_id,
+            meta,
+            Some(count),
+        )
+    }
+
+    fn build_safe_remote_thread_summary_inner(
+        &self,
+        host_id: &str,
+        grant: &PeerPermissionGrant,
+        shared_workspace_id: &str,
+        meta: &crate::model::ThreadSummary,
+        preloaded_active_watch_count: Option<u32>,
     ) -> Result<RemoteThreadSummary, StoreError> {
         let mut summary = RemoteThreadSummary::from_local_summary(host_id, shared_workspace_id, meta);
 
@@ -1411,6 +1447,10 @@ impl WorkbenchDb {
             summary.scheduled_task_name = Some(task_name);
         }
         summary.archived_at_ms = self.get_thread_archived_at_ms(&meta.id)?;
+        summary.active_watch_count = preloaded_active_watch_count.unwrap_or_else(|| {
+            let count = crate::watch::count_active_watches_for_notify_thread(self, &meta.id);
+            u32::try_from(count).unwrap_or(u32::MAX)
+        });
 
         Ok(summary)
     }
@@ -2295,6 +2335,8 @@ impl WorkbenchDb {
         }
         let pinned_ids = self.list_pinned_thread_ids()?;
         let scheduled_task_map = self.load_thread_scheduled_task_map()?;
+        let active_watch_counts =
+            crate::watch::list_active_watch_counts_by_notify_thread(self).unwrap_or_default();
         let mut stmt = self.conn.prepare(
             "SELECT
                 t.id,
@@ -2499,6 +2541,10 @@ impl WorkbenchDb {
                 .get(&id)
                 .map(|(tid, tname)| (Some(tid.clone()), Some(tname.clone())))
                 .unwrap_or((None, None));
+            let active_watch_count = active_watch_counts
+                .get(&id)
+                .copied()
+                .map_or(0, |c| u32::try_from(c).unwrap_or(u32::MAX));
 
             nodes.push(AuthorizedThreadNode {
                 id,
@@ -2524,6 +2570,7 @@ impl WorkbenchDb {
                 scheduled_task_id,
                 scheduled_task_name,
                 archived_at_ms,
+                active_watch_count,
             });
         }
 
@@ -2684,6 +2731,7 @@ struct AuthorizedThreadNode {
     scheduled_task_id: Option<String>,
     scheduled_task_name: Option<String>,
     archived_at_ms: Option<i64>,
+    active_watch_count: u32,
 }
 
 struct AuthorizedThreadGraph {
@@ -2913,6 +2961,8 @@ fn build_safe_remote_summary(
     summary.scheduled_task_id = node.scheduled_task_id.clone();
     summary.scheduled_task_name = node.scheduled_task_name.clone();
     summary.archived_at_ms = node.archived_at_ms;
+    // Authoritative active child watch count (`WO-197`).
+    summary.active_watch_count = node.active_watch_count;
     summary
 }
 

@@ -1013,13 +1013,20 @@ impl CoreWorker {
                         let mut truncated_by_budget = false;
                         let mut last_primary_cursor: Option<String> = None;
 
+                        let active_watch_counts =
+                            crate::watch::list_active_watch_counts_by_notify_thread(&self.db)
+                                .unwrap_or_default();
+
                         for (sw_id, summary) in page.threads {
-                            let thread_dto = match self.db.build_safe_remote_thread_summary(
-                                &local_host_id,
-                                &grant,
-                                &sw_id,
-                                &summary,
-                            ) {
+                            let thread_dto = match self
+                                .db
+                                .build_safe_remote_thread_summary_with_watch_counts(
+                                    &local_host_id,
+                                    &grant,
+                                    &sw_id,
+                                    &summary,
+                                    &active_watch_counts,
+                                ) {
                                 Ok(dto) => dto,
                                 Err(err) => {
                                     return PeerRpcControlReply::err(
@@ -1116,12 +1123,15 @@ impl CoreWorker {
                             ) else {
                                 continue;
                             };
-                            let anc_dto = match self.db.build_safe_remote_thread_summary(
-                                &local_host_id,
-                                &grant,
-                                &auth_ws.shared_workspace_id,
-                                &meta,
-                            ) {
+                            let anc_dto = match self
+                                .db
+                                .build_safe_remote_thread_summary_with_watch_counts(
+                                    &local_host_id,
+                                    &grant,
+                                    &auth_ws.shared_workspace_id,
+                                    &meta,
+                                    &active_watch_counts,
+                                ) {
                                 Ok(dto) => dto,
                                 Err(_) => continue,
                             };
@@ -3202,16 +3212,22 @@ impl CoreWorker {
                             _ => Vec::new(),
                         };
                         self.emit(ev);
+                        let active_watch_counts =
+                            crate::watch::list_active_watch_counts_by_notify_thread(&self.db)
+                                .unwrap_or_default();
                         let mut restored_summaries = Vec::with_capacity(restored_local.len());
                         for restored in &restored_local {
                             if let Ok((restored_meta, restored_ws)) =
                                 self.authorize_peer_thread(&grant, &restored.id, None, now)
-                                && let Ok(dto) = self.db.build_safe_remote_thread_summary(
-                                    &local_host_id,
-                                    &grant,
-                                    &restored_ws.shared_workspace_id,
-                                    &restored_meta,
-                                )
+                                && let Ok(dto) = self
+                                    .db
+                                    .build_safe_remote_thread_summary_with_watch_counts(
+                                        &local_host_id,
+                                        &grant,
+                                        &restored_ws.shared_workspace_id,
+                                        &restored_meta,
+                                        &active_watch_counts,
+                                    )
                             {
                                 restored_summaries.push(dto);
                             }

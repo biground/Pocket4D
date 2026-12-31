@@ -193,6 +193,7 @@ struct TrackedThreadMeta {
     host_name: String,
     thread_title: String,
     last_state: ThreadRunState,
+    active_watch_count: u32,
     run_epoch: u64,
     active_interaction_ids: HashSet<String>,
     needs_attention_notified_epoch: Option<u64>,
@@ -257,6 +258,34 @@ impl NotificationTracker {
         suppress_generic_attention_fallback: bool,
         now_ms: i64,
     ) -> Vec<MobileNotificationEvent> {
+        self.seed_thread_state_with_watch_count(
+            host_id,
+            host_name,
+            thread_id,
+            thread_title,
+            state,
+            0,
+            pending_interactions,
+            suppress_generic_attention_fallback,
+            now_ms,
+        )
+    }
+
+    /// Seeds or refreshes baseline metadata for a thread including its authoritative
+    /// `active_watch_count` (`WO-197`), suppressing `TaskCompleted` while watching child sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_thread_state_with_watch_count(
+        &mut self,
+        host_id: &str,
+        host_name: &str,
+        thread_id: &str,
+        thread_title: &str,
+        state: &ThreadRunState,
+        active_watch_count: u32,
+        pending_interactions: &[PendingInteractionRef],
+        suppress_generic_attention_fallback: bool,
+        now_ms: i64,
+    ) -> Vec<MobileNotificationEvent> {
         let map_key = (host_id.to_string(), thread_id.to_string());
         if let Some(meta) = self.threads.get_mut(&map_key) {
             if !host_name.trim().is_empty() {
@@ -265,6 +294,7 @@ impl NotificationTracker {
             if !thread_title.trim().is_empty() {
                 meta.thread_title = thread_title.to_string();
             }
+            meta.active_watch_count = active_watch_count;
             // Suppress the generic `NeedsAttention` fallback whenever concrete pending interactions
             // are provided (or known to exist via `view=attention`) so a specific `QuestionRequired`
             // / `ApprovalRequired` notification is never swallowed (`P1-05`).
@@ -287,6 +317,7 @@ impl NotificationTracker {
                 host_name: host_name.to_string(),
                 thread_title: thread_title.to_string(),
                 last_state: state.clone(),
+                active_watch_count,
                 run_epoch: initial_epoch,
                 active_interaction_ids: pending_interactions
                     .iter()
@@ -347,7 +378,17 @@ impl NotificationTracker {
                 }
                 Vec::new()
             }
-            RemoteThreadViewUpdate::ThreadStateUpdated { state, .. } => {
+            RemoteThreadViewUpdate::ThreadStateUpdated {
+                state,
+                active_watch_count,
+                ..
+            } => {
+                if let Some(meta) = self
+                    .threads
+                    .get_mut(&(host_id.to_string(), thread_id.to_string()))
+                {
+                    meta.active_watch_count = *active_watch_count;
+                }
                 self.apply_state_transition(host_id, thread_id, state, now_ms)
             }
             RemoteThreadViewUpdate::InteractionRequested {
@@ -474,6 +515,7 @@ impl NotificationTracker {
                     fallback_title.to_string()
                 },
                 last_state: ThreadRunState::Idle,
+                active_watch_count: 0,
                 run_epoch: 0,
                 active_interaction_ids: HashSet::new(),
                 needs_attention_notified_epoch: None,
@@ -513,22 +555,28 @@ impl NotificationTracker {
             meta.needs_attention_notified_epoch = None;
         }
         let run_epoch = meta.run_epoch;
+        let active_watch_count = meta.active_watch_count;
         let has_active_interactions = !meta.active_interaction_ids.is_empty();
         meta.last_state = next_state.clone();
 
         let mut out = Vec::new();
         if was_running && matches!(next_state, ThreadRunState::Completed) {
-            if let Some(ev) = self.emit_once(
-                host_id,
-                thread_id,
-                MobileNotificationKind::TaskCompleted,
-                format!("completed-epoch-{run_epoch}"),
-                "任务已完成".to_string(),
-                false,
-                None,
-                now_ms,
-            ) {
-                out.push(ev);
+            // WO-197: Suppress "任务已完成" whenever this thread is still actively watching
+            // delegated child session(s); a subsequent wake (`Completed -> Running -> Completed`)
+            // with `active_watch_count == 0` bumps `run_epoch` and emits `TaskCompleted` once.
+            if active_watch_count == 0 {
+                if let Some(ev) = self.emit_once(
+                    host_id,
+                    thread_id,
+                    MobileNotificationKind::TaskCompleted,
+                    format!("completed-epoch-{run_epoch}"),
+                    "任务已完成".to_string(),
+                    false,
+                    None,
+                    now_ms,
+                ) {
+                    out.push(ev);
+                }
             }
         } else if matches!(next_state, ThreadRunState::NeedsAttention)
             && !matches!(prev_state, ThreadRunState::NeedsAttention)
@@ -703,4 +751,301 @@ pub fn current_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use workbench_core::model::{HarnessKind, ThreadRunState, TurnMetrics};
+    use workbench_core::peer::{PeerPushEvent, RemoteThreadSummary, RemoteThreadViewUpdate};
+
+    use super::*;
+
+    #[test]
+    fn wo197_suppress_task_completed_while_watching_live_stream() {
+        let mut tracker = NotificationTracker::new();
+        let host_id = "wb-desktop";
+        let host_name = "Workstation";
+        let thread_id = "thr-supervisor";
+        let title = "Supervisor Thread";
+
+        // Seed parent while Running with 0 watches initially.
+        assert!(
+            tracker
+                .seed_thread_state_with_watch_count(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &ThreadRunState::Running {
+                        action_summary: "Delegating work".into(),
+                    },
+                    0,
+                    &[],
+                    false,
+                    1_000,
+                )
+                .is_empty()
+        );
+
+        // Parent finishes its turn while still actively watching 1 delegated child -> ZERO notification.
+        let suppressed = tracker.on_thread_view_update(
+            host_id,
+            host_name,
+            thread_id,
+            title,
+            &RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::default(),
+                active_watch_count: 1,
+            },
+            1_100,
+        );
+        assert!(
+            suppressed.is_empty(),
+            "Running -> Completed with active_watch_count == 1 must emit ZERO TaskCompleted notification"
+        );
+
+        // Intermediate wake while another child watch is still armed (2 -> 1) also stays suppressed.
+        assert!(
+            tracker
+                .on_thread_view_update(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Running {
+                            action_summary: "Checking child 1".into(),
+                        },
+                        turn_metrics: TurnMetrics::default(),
+                        active_watch_count: 1,
+                    },
+                    1_200,
+                )
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .on_thread_view_update(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        turn_metrics: TurnMetrics::default(),
+                        active_watch_count: 1,
+                    },
+                    1_300,
+                )
+                .is_empty()
+        );
+
+        // Subsequent wake after all watches settle (Completed -> Running -> Completed, active_watch_count == 0)
+        // MUST emit TaskCompleted exactly once.
+        assert!(
+            tracker
+                .on_thread_view_update(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Running {
+                            action_summary: "Finalizing summary".into(),
+                        },
+                        turn_metrics: TurnMetrics::default(),
+                        active_watch_count: 0,
+                    },
+                    1_400,
+                )
+                .is_empty()
+        );
+        let final_notifs = tracker.on_thread_view_update(
+            host_id,
+            host_name,
+            thread_id,
+            title,
+            &RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                turn_metrics: TurnMetrics::default(),
+                active_watch_count: 0,
+            },
+            1_500,
+        );
+        assert_eq!(final_notifs.len(), 1);
+        assert_eq!(final_notifs[0].kind, MobileNotificationKind::TaskCompleted);
+        assert_eq!(final_notifs[0].thread_id, thread_id);
+
+        // Replaying Completed with active_watch_count == 0 must not emit a duplicate.
+        assert!(
+            tracker
+                .on_thread_view_update(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &RemoteThreadViewUpdate::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        turn_metrics: TurnMetrics::default(),
+                        active_watch_count: 0,
+                    },
+                    1_600,
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wo197_suppress_task_completed_while_watching_polled_summaries() {
+        let mut tracker = NotificationTracker::new();
+        let host_id = "wb-desktop";
+        let host_name = "Workstation";
+        let thread_id = "thr-polled-parent";
+        let title = "Polled Parent";
+
+        // Poll 1: Running with 1 armed child watch.
+        assert!(
+            tracker
+                .seed_thread_state_with_watch_count(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &ThreadRunState::Running {
+                        action_summary: "Spawning worker".into(),
+                    },
+                    1,
+                    &[],
+                    false,
+                    2_000,
+                )
+                .is_empty()
+        );
+
+        // Poll 2: Completed while still watching (active_watch_count == 1) -> ZERO notification.
+        let suppressed = tracker.seed_thread_state_with_watch_count(
+            host_id,
+            host_name,
+            thread_id,
+            title,
+            &ThreadRunState::Completed,
+            1,
+            &[],
+            false,
+            2_100,
+        );
+        assert!(
+            suppressed.is_empty(),
+            "polled Running -> Completed with active_watch_count == 1 must suppress TaskCompleted"
+        );
+
+        // Poll 3: Woken by child watch callback (Completed -> Running, active_watch_count == 0).
+        assert!(
+            tracker
+                .seed_thread_state_with_watch_count(
+                    host_id,
+                    host_name,
+                    thread_id,
+                    title,
+                    &ThreadRunState::Running {
+                        action_summary: "Synthesizing results".into(),
+                    },
+                    0,
+                    &[],
+                    false,
+                    2_200,
+                )
+                .is_empty()
+        );
+
+        // Poll 4: Completed with active_watch_count == 0 -> emits TaskCompleted once.
+        let emitted = tracker.seed_thread_state_with_watch_count(
+            host_id,
+            host_name,
+            thread_id,
+            title,
+            &ThreadRunState::Completed,
+            0,
+            &[],
+            false,
+            2_300,
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].kind, MobileNotificationKind::TaskCompleted);
+        assert_eq!(emitted[0].thread_id, thread_id);
+    }
+
+    #[test]
+    fn wo197_backward_compatible_json_defaults_active_watch_count_to_zero() {
+        let legacy_summary: RemoteThreadSummary = serde_json::from_value(json!({
+            "host_id": "wb-old",
+            "shared_workspace_id": "sws-1",
+            "thread_id": "thr-legacy",
+            "title": "Legacy Thread",
+            "harness": HarnessKind::Codex,
+            "state": ThreadRunState::Completed,
+            "updated_label": "刚刚",
+            "updated_at_ms": 1_700_000_000_000_i64,
+            "total_transcript_items": 2
+        }))
+        .expect("legacy RemoteThreadSummary without active_watch_count must deserialize");
+        assert_eq!(legacy_summary.active_watch_count, 0);
+
+        let legacy_push: PeerPushEvent = serde_json::from_value(json!({
+            "event_type": "thread_view_update",
+            "subscription_id": 11,
+            "host_id": "wb-old",
+            "thread_id": "thr-legacy",
+            "update": {
+                "update_type": "thread_state_updated",
+                "state": "Completed",
+                "turn_metrics": TurnMetrics::default()
+            }
+        }))
+        .expect("legacy ThreadStateUpdated without active_watch_count must deserialize");
+
+        let PeerPushEvent::ThreadViewUpdate { update, .. } = legacy_push else {
+            panic!("expected ThreadViewUpdate");
+        };
+        assert!(matches!(
+            update,
+            RemoteThreadViewUpdate::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                active_watch_count: 0,
+                ..
+            }
+        ));
+
+        // Legacy host push (active_watch_count defaulted to 0) still fires TaskCompleted normally.
+        let mut tracker = NotificationTracker::new();
+        assert!(
+            tracker
+                .seed_thread_state_with_watch_count(
+                    "wb-old",
+                    "Legacy Host",
+                    "thr-legacy",
+                    "Legacy Thread",
+                    &ThreadRunState::Running {
+                        action_summary: "Working".into(),
+                    },
+                    legacy_summary.active_watch_count,
+                    &[],
+                    false,
+                    3_000,
+                )
+                .is_empty()
+        );
+        let notifs = tracker.on_thread_view_update(
+            "wb-old",
+            "Legacy Host",
+            "thr-legacy",
+            "Legacy Thread",
+            &update,
+            3_100,
+        );
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].kind, MobileNotificationKind::TaskCompleted);
+    }
 }
