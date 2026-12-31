@@ -2028,6 +2028,7 @@ rl.on('line', (line) => {{
     });
     let agy_factory: AgyClientFactory = Arc::new(move |_req| {
         AgyClient::spawn(&AgyLaunchConfig {
+            harness: HarnessKind::Agy,
             program: PathBuf::from("node"),
             args: vec![agy_script_c.to_string_lossy().to_string()],
             cwd: None,
@@ -2320,6 +2321,7 @@ rl.on('line', (line) => {{
     });
     let agy_factory: AgyClientFactory = Arc::new(move |_req| {
         AgyClient::spawn(&AgyLaunchConfig {
+            harness: HarnessKind::Agy,
             program: PathBuf::from("node"),
             args: vec![agy_s.to_string_lossy().to_string()],
             cwd: None,

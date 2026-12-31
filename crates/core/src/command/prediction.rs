@@ -341,6 +341,9 @@ pub(crate) fn resolve_prediction_cli_spec(
                 prompt_via_stdin: true,
             })
         }
+        HarnessKind::OpenCode => {
+            Err("OpenCode 暂不支持旁路输入框预测模式".to_string())
+        }
         HarnessKind::Agy => {
             let (program, mut extra_env) = match agy_mode {
                 CoreAgyMode::Disabled => {
@@ -761,6 +764,7 @@ pub(crate) fn parse_prediction_stdout(
         HarnessKind::Pi => parse_pi_prediction_output(stdout),
         HarnessKind::Codex => parse_codex_prediction_output(stdout),
         HarnessKind::Agy => parse_agy_prediction_output(stdout),
+        HarnessKind::OpenCode => ParsedPredictionOutput::default(),
     }
 }
 

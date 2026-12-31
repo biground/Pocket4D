@@ -858,11 +858,7 @@ impl WorkbenchDb {
                 params![prefix_hash],
                 |row| {
                     let harness_raw: String = row.get(1)?;
-                    let harness = match harness_raw.to_ascii_lowercase().as_str() {
-                        "pi" => HarnessKind::Pi,
-                        "agy" => HarnessKind::Agy,
-                        _ => HarnessKind::Codex,
-                    };
+                    let harness = HarnessKind::from_code(&harness_raw).unwrap_or(HarnessKind::Codex);
                     Ok(FrozenPrefixRecord {
                         prefix_hash: row.get(0)?,
                         harness,

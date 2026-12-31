@@ -197,9 +197,12 @@ impl CoreWorker {
                     );
                 }
             }
-        } else if effective_harness == HarnessKind::Agy {
-            self.advance_agy_wake_baseline(&submitted_thread.id);
-            if self.agy_factory.is_some() {
+        } else if effective_harness.is_acp() {
+            if effective_harness.is_agy_native() {
+                self.advance_agy_wake_baseline(&submitted_thread.id);
+            }
+            if self.acp_factory_for(effective_harness).is_some() {
+                let harness_label = effective_harness.label();
                 let queued_prompt = QueuedAgyPrompt {
                     thread: submitted_thread.clone(),
                     content: harness_prompt,
@@ -228,9 +231,9 @@ impl CoreWorker {
                     }
                     PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
                         let waiting_state = ThreadRunState::Running {
-                            action_summary:
-                                "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
-                                    .to_string(),
+                            action_summary: format!(
+                                "等待 {harness_label} 空闲进程回收完成，即将经 session/load 恢复原会话…"
+                            ),
                         };
                         let metrics = submitted_thread.turn_metrics.clone();
                         let _ = self.db.update_thread_state_and_metrics(
@@ -244,12 +247,13 @@ impl CoreWorker {
                             state: waiting_state,
                             turn_metrics: metrics,
                         });
-                        self.emit_agy_reclaim_report(
+                        self.emit_acp_reclaim_report(
+                            effective_harness,
                             Some(&submitted_thread.id),
                             ReclaimPhase::Reclaiming,
                             Vec::new(),
                             format!(
-                                "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
+                                "{harness_label} 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
                             ),
                             false,
                         );
@@ -473,8 +477,15 @@ impl CoreWorker {
         } else {
             None
         };
-        let staged_agy_permission = if thread_id.is_none() && harness == HarnessKind::Agy {
-            self.shared.take_staged_agy_thread_permission()
+        let staged_agy_permission = if thread_id.is_none() && harness.is_acp() {
+            self.shared.take_staged_agy_thread_permission().filter(|mode| {
+                if harness.is_agy_native() {
+                    true
+                } else {
+                    !crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(mode)
+                        && !mode.eq_ignore_ascii_case("build")
+                }
+            })
         } else {
             None
         };
@@ -539,8 +550,13 @@ impl CoreWorker {
                     &self.pi_catalog,
                     effective_model.as_deref(),
                 ),
-                HarnessKind::Agy => {
-                    let lookup_tid = thread_id.as_deref().unwrap_or(AGY_CATALOG_PROBE_KEY);
+                HarnessKind::Agy | HarnessKind::OpenCode => {
+                    let probe_key = if effective_harness == HarnessKind::OpenCode {
+                        "__opencode-catalog-probe__"
+                    } else {
+                        AGY_CATALOG_PROBE_KEY
+                    };
+                    let lookup_tid = thread_id.as_deref().unwrap_or(probe_key);
                     let prompt_cap = self
                         .agy_prompt_image_support
                         .get(lookup_tid)
@@ -548,7 +564,7 @@ impl CoreWorker {
                         .flatten()
                         .or_else(|| {
                             self.agy_prompt_image_support
-                                .get(AGY_CATALOG_PROBE_KEY)
+                                .get(probe_key)
                                 .copied()
                                 .flatten()
                         });
@@ -556,14 +572,14 @@ impl CoreWorker {
                         .agy_config_options
                         .get(lookup_tid)
                         .filter(|v| !v.is_empty())
-                        .or_else(|| self.agy_config_options.get(AGY_CATALOG_PROBE_KEY))
+                        .or_else(|| self.agy_config_options.get(probe_key))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let avail = self
                         .agy_available_models
                         .get(lookup_tid)
                         .filter(|v| !v.is_empty())
-                        .or_else(|| self.agy_available_models.get(AGY_CATALOG_PROBE_KEY))
+                        .or_else(|| self.agy_available_models.get(probe_key))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     crate::harness::validate_agy_supports_images(
@@ -647,7 +663,7 @@ impl CoreWorker {
                     thread.permission_mode = Some(staged_mode);
                 } else if origin.is_user()
                     && created_new_thread
-                    && thread.harness == HarnessKind::Agy
+                    && thread.harness.is_acp()
                     && let Some(staged_mode) = staged_agy_permission
                     && crate::model::AgyModeOption::is_safe_initial_mode_id(&staged_mode)
                     && !staged_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)
@@ -758,15 +774,19 @@ impl CoreWorker {
             if applied_live_pi {
                 self.touch_pi_activity(thread_id);
             }
-            let is_agy_thread = self.agy_session_ids.contains_key(thread_id)
+            let is_acp_thread = self.agy_session_ids.contains_key(thread_id)
                 || existing_meta
                     .as_ref()
-                    .is_some_and(|m| m.harness == HarnessKind::Agy);
+                    .is_some_and(|m| m.harness.is_acp());
+            let is_agy_native = existing_meta
+                .as_ref()
+                .map(|m| m.harness.is_agy_native())
+                .unwrap_or_else(|| self.acp_harness_for_thread(thread_id, now).is_agy_native());
             let has_pending_agy_interaction = self
                 .pending_agy_interactions
                 .values()
                 .any(|p| p.local_thread_id == thread_id);
-            if is_agy_thread
+            if is_acp_thread
                 && !self.active_agy_turns.contains_key(thread_id)
                 && !has_pending_agy_interaction
             {
@@ -786,8 +806,10 @@ impl CoreWorker {
                             let live_model = self.live_agy_current_model(thread_id);
                             agy_model_family_for_model(live_model.as_deref().or(saved_model))
                         });
-                    let crosses_family = next_model
-                        .is_some_and(|next| agy_model_family_for_model(Some(next)) != prev_family);
+                    let crosses_family = is_agy_native
+                        && next_model.is_some_and(|next| {
+                            agy_model_family_for_model(Some(next)) != prev_family
+                        });
                     if crosses_family {
                         if let Some(next_mid) = next_model {
                             self.validate_agy_model_against_live_catalog(thread_id, next_mid)
@@ -816,11 +838,12 @@ impl CoreWorker {
                         .map_err(|err| err.to_string())?;
                         self.touch_agy_activity(thread_id);
                     }
-                } else if let Some(persisted_sid) = existing_meta
-                    .as_ref()
-                    .and_then(|m| m.native_session_id.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                } else if is_agy_native
+                    && let Some(persisted_sid) = existing_meta
+                        .as_ref()
+                        .and_then(|m| m.native_session_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     && agy_model_switch_crosses_family(saved_model, next_model)
                 {
                     let prev_family = agy_model_family_for_model(saved_model);
@@ -1195,16 +1218,21 @@ impl CoreWorker {
                             }),
                         }
                     }
-                } else if harness == HarnessKind::Agy {
-                    if self
-                        .agy_lifecycles
-                        .values()
-                        .any(ProcessLifecycleQueue::is_reclaiming)
-                    {
-                        let msg =
-                            "agy 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
-                                .to_string();
-                        self.emit_agy_reclaim_report(
+                } else if harness.is_acp() {
+                    let harness_label = harness.label();
+                    let probe_key = if harness == HarnessKind::OpenCode {
+                        "__opencode-catalog-probe__"
+                    } else {
+                        AGY_CATALOG_PROBE_KEY
+                    };
+                    if self.agy_lifecycles.iter().any(|(tid, q)| {
+                        q.is_reclaiming() && self.acp_harness_for_thread(tid, now) == harness
+                    }) {
+                        let msg = format!(
+                            "{harness_label} 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
+                        );
+                        self.emit_acp_reclaim_report(
+                            harness,
                             None,
                             ReclaimPhase::Reclaiming,
                             Vec::new(),
@@ -1217,24 +1245,28 @@ impl CoreWorker {
                         });
                         return;
                     }
-                    let live_catalog = self.agy_clients.keys().find_map(|live_tid| {
-                        let opts = self
-                            .agy_config_options
-                            .get(live_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        let avail = self
-                            .agy_available_models
-                            .get(live_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        let (projected_models, _, _, _) =
-                            project_agy_config_options(&opts, &avail, None);
-                        (!projected_models.is_empty()).then_some((opts, avail))
-                    });
+                    let live_catalog = self
+                        .agy_clients
+                        .iter()
+                        .filter(|(_, client)| client.harness() == harness)
+                        .find_map(|(live_tid, _)| {
+                            let opts = self
+                                .agy_config_options
+                                .get(live_tid)
+                                .cloned()
+                                .unwrap_or_default();
+                            let avail = self
+                                .agy_available_models
+                                .get(live_tid)
+                                .cloned()
+                                .unwrap_or_default();
+                            let (projected_models, _, _, _) =
+                                project_acp_config_options(harness, &opts, &avail, None);
+                            (!projected_models.is_empty()).then_some((opts, avail))
+                        });
                     if let Some((opts, avail)) = live_catalog {
-                        let _ = self.emit_agy_catalog(&opts, &avail, None);
-                    } else if let Some(ref factory) = self.agy_factory {
+                        let _ = self.emit_acp_catalog(harness, &opts, &avail, None);
+                    } else if let Some(factory) = self.acp_factory_for(harness).cloned() {
                         let cwd = self
                             .db
                             .list_projects(now)
@@ -1251,109 +1283,114 @@ impl CoreWorker {
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|| ".".to_string());
                         let req = AgySessionLaunchRequest {
-                            local_thread_id: AGY_CATALOG_PROBE_KEY.to_string(),
-                            cwd,
+                            local_thread_id: probe_key.to_string(),
+                            cwd: cwd.clone(),
                             env: Vec::new(),
                             require_skip_permissions: false,
                         };
-                        match factory(&req) {
-                            Ok(mut probe) => {
-                                let res = probe.initialize().and_then(|init_res| {
-                                    probe.session_new(&cwd_str, &[]).map(|mut open_res| {
-                                        if open_res.config_options.is_empty() {
-                                            while let Ok(ev) = probe.event_receiver().try_recv() {
-                                                if let AgyEvent::SessionUpdate {
-                                                    update:
-                                                        AgySessionUpdate::ConfigUpdate {
-                                                            config_options,
-                                                        },
-                                                    ..
-                                                } = ev
-                                                    && !config_options.is_empty()
-                                                {
-                                                    open_res.config_options = config_options;
-                                                }
-                                            }
-                                        }
-                                        (init_res, open_res)
-                                    })
-                                });
-                                let _ = probe.shutdown(Duration::from_secs(2));
-                                match res {
-                                    Ok((init_res, open_res)) => {
-                                        let (projected_models, _, _, _) =
-                                            project_agy_config_options(
-                                                &open_res.config_options,
-                                                &open_res.available_models,
-                                                open_res.current_model_id.as_deref(),
-                                            );
-                                        if projected_models.is_empty() {
-                                            self.emit(CoreEvent::Error {
-                                                operation: op.to_string(),
-                                                message: "agy ACP 未返回可用模型列表".to_string(),
-                                            });
-                                        } else {
-                                            self.agy_prompt_image_support.insert(
-                                                AGY_CATALOG_PROBE_KEY.to_string(),
-                                                init_res.supports_image_prompt,
-                                            );
-                                            self.agy_config_options.insert(
-                                                AGY_CATALOG_PROBE_KEY.to_string(),
-                                                open_res.config_options.clone(),
-                                            );
-                                            self.agy_available_models.insert(
-                                                AGY_CATALOG_PROBE_KEY.to_string(),
-                                                open_res.available_models.clone(),
-                                            );
-                                            let _ = self.emit_agy_catalog(
-                                                &open_res.config_options,
-                                                &open_res.available_models,
-                                                open_res.current_model_id.as_deref(),
-                                            );
-                                            if let Some(ref modes) = open_res.modes
-                                                && !modes.available_modes.is_empty()
+                        let acp_probe_res = factory(&req).and_then(|mut probe| {
+                            let res = probe.initialize().and_then(|init_res| {
+                                probe.session_new(&cwd_str, &[]).map(|mut open_res| {
+                                    if open_res.config_options.is_empty() {
+                                        while let Ok(ev) = probe.event_receiver().try_recv() {
+                                            if let AgyEvent::SessionUpdate {
+                                                update:
+                                                    AgySessionUpdate::ConfigUpdate {
+                                                        config_options,
+                                                    },
+                                                ..
+                                            } = ev
+                                                && !config_options.is_empty()
                                             {
-                                                self.emit(CoreEvent::AgyModesLoaded {
-                                                    modes: crate::model::AgyModeOption::ensure_dangerously_skip_permissions(
-                                                        modes
-                                                            .available_modes
-                                                            .iter()
-                                                            .map(AgyModeEntry::to_mode_option)
-                                                            .collect(),
-                                                    ),
-                                                });
+                                                open_res.config_options = config_options;
                                             }
                                         }
                                     }
-                                    Err(err) => self.emit(CoreEvent::Error {
+                                    (init_res, open_res)
+                                })
+                            });
+                            let _ = probe.shutdown(Duration::from_secs(2));
+                            res
+                        });
+                        match acp_probe_res {
+                            Ok((init_res, open_res)) => {
+                                let (projected_models, _, _, _) = project_acp_config_options(
+                                    harness,
+                                    &open_res.config_options,
+                                    &open_res.available_models,
+                                    open_res.current_model_id.as_deref(),
+                                );
+                                if !projected_models.is_empty() {
+                                    self.agy_prompt_image_support.insert(
+                                        probe_key.to_string(),
+                                        init_res.supports_image_prompt,
+                                    );
+                                    self.agy_config_options.insert(
+                                        probe_key.to_string(),
+                                        open_res.config_options.clone(),
+                                    );
+                                    self.agy_available_models.insert(
+                                        probe_key.to_string(),
+                                        open_res.available_models.clone(),
+                                    );
+                                    let _ = self.emit_acp_catalog(
+                                        harness,
+                                        &open_res.config_options,
+                                        &open_res.available_models,
+                                        open_res.current_model_id.as_deref(),
+                                    );
+                                    if harness.is_agy_native()
+                                        && let Some(ref modes) = open_res.modes
+                                        && !modes.available_modes.is_empty()
+                                    {
+                                        self.emit(CoreEvent::AgyModesLoaded {
+                                            modes: crate::model::AgyModeOption::ensure_dangerously_skip_permissions(
+                                                modes
+                                                    .available_modes
+                                                    .iter()
+                                                    .map(AgyModeEntry::to_mode_option)
+                                                    .collect(),
+                                            ),
+                                        });
+                                    }
+                                } else if harness == HarnessKind::OpenCode {
+                                    self.try_emit_opencode_cli_models(
+                                        op,
+                                        cwd.as_deref(),
+                                        "OpenCode ACP 未返回可用模型列表",
+                                    );
+                                } else {
+                                    self.emit(CoreEvent::Error {
                                         operation: op.to_string(),
-                                        message: err.message,
-                                    }),
+                                        message: format!("{harness_label} ACP 未返回可用模型列表"),
+                                    });
                                 }
                             }
-                            Err(err) => self.emit(CoreEvent::Error {
-                                operation: op.to_string(),
-                                message: err.message,
-                            }),
+                            Err(err) => {
+                                if harness == HarnessKind::OpenCode {
+                                    self.try_emit_opencode_cli_models(
+                                        op,
+                                        cwd.as_deref(),
+                                        &err.message,
+                                    );
+                                } else {
+                                    self.emit(CoreEvent::Error {
+                                        operation: op.to_string(),
+                                        message: err.message,
+                                    });
+                                }
+                            }
                         }
                     } else {
                         self.emit(CoreEvent::Error {
                             operation: op.to_string(),
-                            message: "agy ACP 适配器未启用，无法查询模型列表".to_string(),
+                            message: format!("{harness_label} ACP 适配器未启用，无法查询模型列表"),
                         });
                     }
                 }
                 return;
             }
             UiCommand::SetAgySessionMode { thread_id, mode_id } => {
-                let normalized_mode = crate::model::AgyModeOption::normalize_mode_id(&mode_id);
-                if normalized_mode.is_empty() {
-                    self.emit(CoreEvent::Error {
-                        operation: op.to_string(),
-                        message: "agy 模式 ID 不能为空".to_string(),
-                    });
-                    return;
-                }
                 let Some(thread) = self
                     .db
                     .get_thread_metadata(&thread_id, now)
@@ -1366,25 +1403,37 @@ impl CoreWorker {
                     });
                     return;
                 };
-                if thread.harness != HarnessKind::Agy {
+                if !thread.harness.is_acp() {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
                         message: format!(
-                            "当前会话 Harness 为 {}，仅本地 agy 会话支持 4 档执行模式切换",
+                            "当前会话 Harness 为 {}，仅本地 ACP 会话（agy / OpenCode）支持执行模式切换",
                             thread.harness.label()
                         ),
                     });
                     return;
                 }
-                if self.agy_factory.is_none() {
+                let normalized_mode = if thread.harness.is_agy_native() {
+                    crate::model::AgyModeOption::normalize_mode_id(&mode_id)
+                } else {
+                    mode_id.trim().to_string()
+                };
+                if normalized_mode.is_empty() {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
-                        message: "agy ACP 适配器未启用，无法切换执行模式".to_string(),
+                        message: format!("{} 模式 ID 不能为空", thread.harness.label()),
                     });
                     return;
                 }
-                let wants_skip =
-                    crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                if self.acp_factory_for(thread.harness).is_none() {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!("{} ACP 适配器未启用，无法切换执行模式", thread.harness.label()),
+                    });
+                    return;
+                }
+                let wants_skip = thread.harness.is_agy_native()
+                    && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
                         &normalized_mode,
                     );
                 let res = self
@@ -1399,7 +1448,12 @@ impl CoreWorker {
                         let client = self
                             .agy_clients
                             .get(&thread.id)
-                            .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
+                            .ok_or_else(|| {
+                                HarnessError::new(format!(
+                                    "{} ACP 会话进程未就绪",
+                                    thread.harness.label()
+                                ))
+                            })?;
                         client.session_set_mode(&ensure.session_id, &normalized_mode)
                     });
                 match res {
@@ -3819,7 +3873,9 @@ impl CoreWorker {
                             meta.native_session_id.as_deref(),
                             now,
                         ),
-                        HarnessKind::Agy => self.best_effort_agy_archive_thread(&meta.id, now),
+                        HarnessKind::Agy | HarnessKind::OpenCode => {
+                            self.best_effort_agy_archive_thread(&meta.id, now)
+                        }
                         HarnessKind::Pi => self.best_effort_pi_archive_thread(&meta.id, now),
                     };
                     self.retire_thread_caches(&meta.id, false);
@@ -3963,7 +4019,7 @@ impl CoreWorker {
             .map_err(|e| e.to_string())?;
         let approval_rule_enabled = self.is_long_session_enabled_for_thread(thread_id);
         let context_proposal_tool_ready = match meta.harness {
-            HarnessKind::Pi | HarnessKind::Agy => true,
+            HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => true,
             HarnessKind::Codex => {
                 let live_sid = meta
                     .native_session_id
@@ -4303,7 +4359,7 @@ impl CoreWorker {
                         native_session_file: Some(session_file),
                     });
                 }
-                if thread.harness == HarnessKind::Agy
+                if thread.harness.is_acp()
                     && let Some(confirmed_mode) = self
                         .agy_current_modes
                         .get(&thread_id)

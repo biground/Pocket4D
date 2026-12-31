@@ -834,7 +834,7 @@ impl SettingsSnapshot {
 
     pub fn from_store(store: &WorkbenchStore, theme_mode: ThemeMode) -> Self {
         let mut process_reclaim = store.harness_reclaim_reports.clone();
-        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        for harness in HarnessKind::ALL {
             process_reclaim
                 .entry(harness)
                 .or_insert_with(|| store.process_reclaim_for(harness));

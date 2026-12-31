@@ -160,6 +160,7 @@ private val CODEX_DARK_INVERT_FILTER: ColorFilter = ColorFilter.colorMatrix(
 internal fun normalizeHarnessKey(harness: String?): String {
     val key = harness?.trim()?.lowercase(Locale.ROOT).orEmpty()
     return when {
+        key.contains("opencode") -> "opencode"
         key.contains("codex") || key.contains("openai") -> "codex"
         key == "pi" || key.contains("pi-") || key.startsWith("pi ") -> "pi"
         key.contains("agy") || key.contains("antigravity") -> "agy"
@@ -170,6 +171,7 @@ internal fun normalizeHarnessKey(harness: String?): String {
 internal fun resolveAgentMark(harness: String?): P4dAgentMark? {
     val key = harness?.trim()?.lowercase(Locale.ROOT) ?: return null
     return when {
+        key.contains("opencode") -> null
         key.contains("codex") || key.contains("openai") ->
             P4dAgentMark("codex", "codex", R.drawable.agent_codex, invertInDark = true)
         key == "pi" || key.contains("pi-") || key.startsWith("pi ") ->
@@ -183,6 +185,7 @@ internal fun resolveAgentMark(harness: String?): P4dAgentMark? {
 internal fun harnessDisplayName(harness: String?): String = when (normalizeHarnessKey(harness)) {
     "codex" -> "codex"
     "pi" -> "pi"
+    "opencode" -> "OpenCode"
     else -> harness?.takeIf { it.isNotBlank() && resolveAgentMark(it) == null } ?: "agy"
 }
 
@@ -209,6 +212,30 @@ internal fun AgentLogo(
     size: Int = 20,
     modifier: Modifier = Modifier,
 ) {
+    if (normalizeHarnessKey(harness) == "opencode") {
+        val p4d = p4dColors()
+        val isDark = p4dIsDark()
+        val tint = if (isDark) Color(0xFF7FD9A8) else Color(0xFF1F7A4D)
+        Box(
+            modifier = modifier
+                .size(size.dp)
+                .clip(RoundedCornerShape((size * 0.25f).dp))
+                .background(tint.copy(alpha = if (isDark) 0.18f else 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "OC",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = (size * 0.48f).coerceAtLeast(8f).sp,
+                lineHeight = (size * 0.52f).coerceAtLeast(9f).sp,
+                color = tint,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        return
+    }
     val mark = resolveAgentMark(harness) ?: P4dAgentMark("agy", "agy", R.drawable.agent_antigravity)
     val isDark = p4dIsDark()
     val effectiveSize = if (mark.isPixelArt) (size * 0.88f).dp else size.dp

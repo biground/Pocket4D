@@ -75,7 +75,7 @@ pub fn render_page(
                 ),
         );
 
-    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+    for harness in HarnessKind::ALL {
         engine_cards = engine_cards.child(render_engine_probe_row(
             harness,
             theme,
@@ -102,7 +102,7 @@ pub fn render_page(
                     snap.active_harness.label()
                 ))),
                 render_segmented_tray(theme).children(
-                    [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                    HarnessKind::ALL
                         .into_iter()
                         .enumerate()
                         .map(|(idx, harness)| {
@@ -236,6 +236,11 @@ fn render_composer_prediction_card(
             Some(HarnessKind::Agy),
             "agy",
             "settings-prediction-harness-agy",
+        ),
+        (
+            Some(HarnessKind::OpenCode),
+            "OpenCode",
+            "settings-prediction-harness-opencode",
         ),
     ];
 
@@ -729,7 +734,7 @@ fn render_delegation_routes_section(
         "执行模型（--route execute）",
         Some(SharedString::from("下次派工生效；切换引擎时自动清空下层不兼容模型")),
         render_segmented_tray(theme).children(
-            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+            HarnessKind::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(idx, harness)| {
@@ -1080,7 +1085,7 @@ fn render_new_session_default_model_card(
                 .flex_col()
                 .gap(px(6.))
                 .child(render_field_label(theme, "各引擎上一次选用模型（自动记录）"));
-            for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            for harness in HarnessKind::ALL {
                 let recorded = prefs
                     .last_used_model(harness)
                     .map(str::to_string)
@@ -1108,7 +1113,7 @@ fn render_new_session_default_model_card(
                         .flex_wrap()
                         .gap(px(6.))
                         .children(
-                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                            HarnessKind::ALL
                                 .into_iter()
                                 .enumerate()
                                 .map(|(idx, harness)| {
@@ -1342,7 +1347,7 @@ fn render_new_session_default_model_card(
             "各引擎默认思考档位（新会话与 delegate start 自动继承）",
         ));
 
-    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+    for harness in HarnessKind::ALL {
         let current_thinking = prefs.default_thinking_level(harness);
         let effective_model_summary = prefs
             .desired_new_session_model(harness)
@@ -1828,6 +1833,7 @@ fn render_slash_template_manager_card(
                                                 (Some(HarnessKind::Codex), "Codex"),
                                                 (Some(HarnessKind::Pi), "Pi"),
                                                 (Some(HarnessKind::Agy), "agy"),
+                                                (Some(HarnessKind::OpenCode), "OpenCode"),
                                             ]
                                             .into_iter()
                                             .enumerate()

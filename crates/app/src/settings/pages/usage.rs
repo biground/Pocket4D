@@ -1234,6 +1234,7 @@ fn harness_color(theme: &GpuiTheme, key: &str) -> Hsla {
     match key {
         "codex" => theme.category_color(ToolCategory::Exec),
         "agy" => theme.category_color(ToolCategory::Web),
+        "opencode" => theme.category_color(ToolCategory::Read),
         "pi" => theme.signal_idle,
         _ => theme.brand,
     }

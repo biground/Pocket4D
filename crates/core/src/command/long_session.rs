@@ -736,7 +736,7 @@ impl CoreWorker {
             HarnessKind::Pi => {
                 self.shutdown_pi_session_for_relay(thread_id, now);
             }
-            HarnessKind::Agy => {
+            HarnessKind::Agy | HarnessKind::OpenCode => {
                 self.shutdown_agy_session_for_relay(thread_id, now);
             }
         }
@@ -1193,6 +1193,7 @@ impl CoreWorker {
                             now,
                         );
                     }
+                    HarnessKind::OpenCode => {}
                 }
             }
         }
@@ -1606,10 +1607,12 @@ mod tests {
             codex_catalog: Vec::new(),
             pi_factory: None,
             agy_factory: None,
+            opencode_factory: None,
             agy_native_home: None,
             codex_mode: CoreCodexMode::Disabled,
             pi_mode: CorePiMode::Disabled,
             agy_quota_mode: CoreAgyMode::Disabled,
+            opencode_mode: CoreOpenCodeMode::Disabled,
             btw_tasks: HashMap::new(),
             btw_finished_workers: Vec::new(),
             composer_predictor: Default::default(),

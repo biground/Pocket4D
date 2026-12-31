@@ -70,6 +70,7 @@ impl ConfirmedSlashCommand {
                 HarnessKind::Codex => "Codex 指令",
                 HarnessKind::Pi => "Pi 指令",
                 HarnessKind::Agy => "agy 指令",
+                HarnessKind::OpenCode => "OpenCode 指令",
             },
             ConfirmedSlashKind::Skill { source, .. } => source.badge_label(),
             ConfirmedSlashKind::LocalTemplate { .. } => "模板",
@@ -1653,6 +1654,7 @@ pub fn render_slash_template_modal(
                                                         (Some(HarnessKind::Codex), "Codex"),
                                                         (Some(HarnessKind::Pi), "Pi"),
                                                         (Some(HarnessKind::Agy), "agy"),
+                                                        (Some(HarnessKind::OpenCode), "OpenCode"),
                                                     ]
                                                     .into_iter()
                                                     .enumerate()

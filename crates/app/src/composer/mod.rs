@@ -5957,6 +5957,7 @@ fn render_harness_popover(
         (HarnessKind::Codex, "Codex App Server"),
         (HarnessKind::Pi, "Pi RPC"),
         (HarnessKind::Agy, "agy ACP"),
+        (HarnessKind::OpenCode, "OpenCode ACP"),
     ];
     div()
         .id("composer-harness-popover")
@@ -6572,26 +6573,35 @@ fn render_agy_mode_popover(
         cx,
     );
     let is_codex = state.harness == HarnessKind::Codex;
+    let is_agy_native = state.harness.is_agy_native();
     let modes = if is_codex {
         if state.available_modes.is_empty() {
             codex_permission_catalog()
         } else {
             state.available_modes.clone()
         }
+    } else if is_agy_native {
+        if state.available_modes.is_empty() {
+            AgyModeOption::default_catalog()
+        } else {
+            AgyModeOption::ensure_dangerously_skip_permissions(state.available_modes.clone())
+        }
     } else if state.available_modes.is_empty() {
-        AgyModeOption::default_catalog()
+        workbench_core::model::opencode_mode_catalog()
     } else {
-        AgyModeOption::ensure_dangerously_skip_permissions(state.available_modes.clone())
+        state.available_modes.clone()
     };
     let current_is_skip_perms = if is_codex {
         is_codex_full_access_mode(&state.current_mode_id)
-    } else {
+    } else if is_agy_native {
         AgyModeOption::is_dangerously_skip_permissions_mode_id(&state.current_mode_id)
+    } else {
+        false
     };
     let header_title = if is_codex {
-        "Codex 权限模式"
+        "Codex 权限模式".to_string()
     } else {
-        "agy 执行模式"
+        format!("{} 执行模式", state.harness.label())
     };
     let status_badge = if is_codex {
         if state.pending_mode_id.is_some() {
@@ -6604,15 +6614,17 @@ fn render_agy_mode_popover(
     } else if state.pending_mode_id.is_some() {
         "等待 ACP 确认…"
     } else if state.is_confirmed {
-        if current_is_skip_perms {
+        if is_agy_native && current_is_skip_perms {
             "跳过权限已启用"
         } else {
             "ACP 已确认"
         }
-    } else if current_is_skip_perms {
+    } else if is_agy_native && current_is_skip_perms {
         "新会话预设 · 跳过权限"
-    } else {
+    } else if is_agy_native {
         "未确认 · 安全默认"
+    } else {
+        "新会话预设"
     };
 
     div()
@@ -6687,22 +6699,28 @@ fn render_agy_mode_popover(
                         normalize_codex_permission_mode(&opt.id)
                             .zip(normalize_codex_permission_mode(&state.current_mode_id))
                             .is_some_and(|(a, b)| a == b)
-                    } else {
+                    } else if is_agy_native {
                         opt.id.eq_ignore_ascii_case(&state.current_mode_id)
                             || (AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
                                 && current_is_skip_perms)
+                    } else {
+                        opt.id.eq_ignore_ascii_case(&state.current_mode_id)
                     };
                     let is_auto = if is_codex {
                         normalize_codex_permission_mode(&opt.id).as_deref() == Some(CODEX_MODE_AUTO)
-                    } else {
+                    } else if is_agy_native {
                         AgyModeOption::is_auto_mode_id(&opt.id)
+                    } else {
+                        false
                     };
                     let is_skip_perms = if is_codex {
                         is_codex_full_access_mode(&opt.id)
-                    } else {
+                    } else if is_agy_native {
                         AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
+                    } else {
+                        false
                     };
-                    let disabled = !is_codex && is_auto && !state.allow_auto;
+                    let disabled = is_agy_native && is_auto && !state.allow_auto;
                     let mode_id = opt.id.clone();
                     let label = opt.display_label().to_string();
                     let code_tag = opt.code_tag().to_string();

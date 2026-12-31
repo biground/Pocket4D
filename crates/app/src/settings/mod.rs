@@ -26,7 +26,8 @@ use workbench_core::model::{
 use workbench_core::peer::grant::PeerCapabilityKind;
 use workbench_core::peer::{IssuedPairingCode, SharedWorkspaceRecord};
 use workbench_core::process::{
-    discover_agy_binary_detailed, discover_codex_binary_detailed, discover_pi_binary_detailed,
+    discover_agy_binary_detailed, discover_codex_binary_detailed,
+    discover_opencode_binary_detailed, discover_pi_binary_detailed,
     sample_current_process_memory,
 };
 use workbench_core::store::unix_epoch_ms;
@@ -164,6 +165,13 @@ fn probe_engine_binary(harness: HarnessKind, custom_override: Option<&str>) -> E
             ),
             None => (None, None),
         },
+        HarnessKind::OpenCode => match discover_opencode_binary_detailed(override_path) {
+            Some(d) => (
+                Some(d.path.to_string_lossy().to_string()),
+                Some(d.source.as_str().to_string()),
+            ),
+            None => (None, None),
+        },
     };
     EngineBinaryProbe {
         harness,
@@ -179,7 +187,7 @@ fn probe_engine_binary(harness: HarnessKind, custom_override: Option<&str>) -> E
 fn collect_engine_probes(cx: &gpui::App) -> BTreeMap<HarnessKind, EngineBinaryProbe> {
     let prefs = current_ui_preferences(cx);
     let mut out = BTreeMap::new();
-    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+    for harness in HarnessKind::ALL {
         out.insert(
             harness,
             probe_engine_binary(harness, prefs.custom_binary_path(harness)),
@@ -285,6 +293,7 @@ pub struct SettingsWindow {
     codex_path_input: Entity<InputState>,
     pi_path_input: Entity<InputState>,
     agy_path_input: Entity<InputState>,
+    opencode_path_input: Entity<InputState>,
     default_model_harness: HarnessKind,
     manual_model_input: Entity<InputState>,
     prediction_model_search_input: Entity<InputState>,
@@ -505,6 +514,19 @@ impl SettingsWindow {
                 })
                 .clean_on_escape();
             if let Some(ref p) = prefs.agy_path {
+                state.set_value(p.clone(), window, cx);
+            }
+            state
+        });
+        let opencode_path_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(if cfg!(windows) {
+                    r"留空自动探测（如 C:\...\opencode.cmd）"
+                } else {
+                    "留空自动探测（如 /usr/local/bin/opencode）"
+                })
+                .clean_on_escape();
+            if let Some(ref p) = prefs.opencode_path {
                 state.set_value(p.clone(), window, cx);
             }
             state
@@ -802,6 +824,17 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &opencode_path_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_harness_binary_path(HarnessKind::OpenCode, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &manual_model_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| {
@@ -917,6 +950,7 @@ impl SettingsWindow {
             codex_path_input,
             pi_path_input,
             agy_path_input,
+            opencode_path_input,
             default_model_harness,
             manual_model_input,
             prediction_model_search_input,
@@ -1025,6 +1059,7 @@ impl SettingsWindow {
             HarnessKind::Codex => &self.codex_path_input,
             HarnessKind::Pi => &self.pi_path_input,
             HarnessKind::Agy => &self.agy_path_input,
+            HarnessKind::OpenCode => &self.opencode_path_input,
         }
     }
 
@@ -4010,7 +4045,7 @@ impl SettingsWindow {
         self.feedback = None;
         self.show_toast(
             crate::theme::ToastTone::Info,
-            "已重新探测本机 Codex / Pi / agy 可执行路径",
+            "已重新探测本机 Codex / Pi / agy / OpenCode 可执行路径",
             cx,
         );
     }
@@ -4641,6 +4676,7 @@ impl SettingsWindow {
             || self.codex_path_input.read(cx).is_composing()
             || self.pi_path_input.read(cx).is_composing()
             || self.agy_path_input.read(cx).is_composing()
+            || self.opencode_path_input.read(cx).is_composing()
             || self.manual_model_input.read(cx).is_composing()
             || self.tpl_name_input.read(cx).is_composing()
             || self.tpl_desc_input.read(cx).is_composing()
@@ -4685,7 +4721,7 @@ impl SettingsWindow {
             return true;
         }
         let prefs = current_ui_preferences(cx);
-        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        for harness in HarnessKind::ALL {
             let current = self.harness_path_input(harness).read(cx).value().to_string();
             let saved = prefs.custom_binary_path(harness).unwrap_or("");
             if current.trim() != saved.trim() {
@@ -4738,7 +4774,7 @@ impl SettingsWindow {
                 .update(cx, |inp, cx| inp.set_value(saved_port, window, cx));
         }
         let prefs = current_ui_preferences(cx);
-        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        for harness in HarnessKind::ALL {
             let saved = prefs
                 .custom_binary_path(harness)
                 .unwrap_or("")

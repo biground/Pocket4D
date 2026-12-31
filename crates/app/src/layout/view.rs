@@ -622,6 +622,7 @@ impl WorkbenchShell {
         let harness = self.store.active_harness();
         let view = match harness {
             HarnessKind::Agy => self.store.active_agy_mode_view(),
+            HarnessKind::OpenCode => self.store.active_opencode_mode_view(),
             HarnessKind::Codex => self.store.active_codex_permission_view(),
             HarnessKind::Pi => None,
         };
@@ -1955,7 +1956,7 @@ impl WorkbenchShell {
         };
         let worktree = store.thread_worktree_for(&thread.id);
         let fork = store.thread_fork_for(&thread.id);
-        let plan = (thread.harness == HarnessKind::Agy)
+        let plan = thread.harness.is_acp()
             .then(|| store.agy_plan_for(&thread.id))
             .flatten();
         worktree.is_some() || fork.is_some() || plan.is_some()
@@ -3198,6 +3199,7 @@ impl WorkbenchShell {
                 self.store.process_reclaim_for(HarnessKind::Codex),
                 self.store.process_reclaim_for(HarnessKind::Pi),
                 self.store.process_reclaim_for(HarnessKind::Agy),
+                self.store.process_reclaim_for(HarnessKind::OpenCode),
             ],
             self.last_memory_breakdown.as_ref(),
             self.last_process_tree_telemetry.as_ref(),

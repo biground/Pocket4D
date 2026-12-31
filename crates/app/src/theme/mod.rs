@@ -280,10 +280,18 @@ impl DefaultApprovalMode {
         }
     }
 
+    pub const fn opencode_mode_id(self) -> &'static str {
+        match self {
+            Self::PlanOnly => "plan",
+            Self::OnRequest | Self::AutoWorkspace | Self::FullAutoDangerous => "build",
+        }
+    }
+
     pub const fn mode_id_for_harness(self, harness: HarnessKind) -> Option<&'static str> {
         match harness {
             HarnessKind::Codex => Some(self.codex_mode_id()),
             HarnessKind::Agy => Some(self.agy_mode_id()),
+            HarnessKind::OpenCode => Some(self.opencode_mode_id()),
             HarnessKind::Pi => None,
         }
     }
@@ -787,6 +795,7 @@ pub struct UiPreferences {
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
     pub agy_path: Option<String>,
+    pub opencode_path: Option<String>,
     pub new_session_model_policy: NewSessionModelPolicy,
     pub manual_default_models: BTreeMap<HarnessKind, String>,
     pub last_used_models: BTreeMap<HarnessKind, String>,
@@ -852,6 +861,7 @@ impl Default for UiPreferences {
             codex_path: None,
             pi_path: None,
             agy_path: None,
+            opencode_path: None,
             new_session_model_policy: NewSessionModelPolicy::FollowLast,
             manual_default_models: BTreeMap::new(),
             last_used_models: BTreeMap::new(),
@@ -946,6 +956,7 @@ impl UiPreferences {
             HarnessKind::Codex => self.codex_path.as_deref(),
             HarnessKind::Pi => self.pi_path.as_deref(),
             HarnessKind::Agy => self.agy_path.as_deref(),
+            HarnessKind::OpenCode => self.opencode_path.as_deref(),
         }
     }
 
@@ -957,6 +968,7 @@ impl UiPreferences {
             HarnessKind::Codex => self.codex_path = cleaned,
             HarnessKind::Pi => self.pi_path = cleaned,
             HarnessKind::Agy => self.agy_path = cleaned,
+            HarnessKind::OpenCode => self.opencode_path = cleaned,
         }
     }
 
@@ -1052,7 +1064,7 @@ impl UiPreferences {
             .filter(|s| !s.is_empty())
             .filter(|s| match harness {
                 HarnessKind::Agy => AgyModeOption::is_safe_initial_mode_id(s),
-                HarnessKind::Codex | HarnessKind::Pi => true,
+                HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => true,
             })
     }
 
@@ -1137,6 +1149,12 @@ impl UiPreferences {
             changed = true;
         }
         if self.set_last_new_session_mode(HarnessKind::Agy, Some(mode.agy_mode_id().to_string())) {
+            changed = true;
+        }
+        if self.set_last_new_session_mode(
+            HarnessKind::OpenCode,
+            Some(mode.opencode_mode_id().to_string()),
+        ) {
             changed = true;
         }
         changed
@@ -1558,7 +1576,7 @@ impl UiPreferences {
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
     pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
         let mut out = BTreeMap::new();
-        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        for harness in HarnessKind::ALL {
             let cfg = HarnessDefaultConfig {
                 model_id: self.desired_new_session_model(harness).map(str::to_string),
                 thinking_level: self.default_thinking_level(harness),
@@ -1591,19 +1609,24 @@ impl UiPreferences {
                 "codex_path={}\n",
                 "pi_path={}\n",
                 "agy_path={}\n",
+                "opencode_path={}\n",
                 "new_session_model_policy={}\n",
                 "manual_model_codex={}\n",
                 "manual_model_pi={}\n",
                 "manual_model_agy={}\n",
+                "manual_model_opencode={}\n",
                 "last_model_codex={}\n",
                 "last_model_pi={}\n",
                 "last_model_agy={}\n",
+                "last_model_opencode={}\n",
                 "default_thinking_codex={}\n",
                 "default_thinking_pi={}\n",
                 "default_thinking_agy={}\n",
+                "default_thinking_opencode={}\n",
                 "last_new_session_mode_codex={}\n",
                 "last_new_session_mode_pi={}\n",
                 "last_new_session_mode_agy={}\n",
+                "last_new_session_mode_opencode={}\n",
                 "main_content_width={}\n",
                 "sidebar_width={}\n"
             ),
@@ -1625,13 +1648,16 @@ impl UiPreferences {
             sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.agy_path.as_deref().unwrap_or("")),
+            sanitize_single_line(self.opencode_path.as_deref().unwrap_or("")),
             self.new_session_model_policy.key(),
             sanitize_single_line(self.manual_default_model(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.manual_default_model(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.manual_default_model(HarnessKind::Agy).unwrap_or("")),
+            sanitize_single_line(self.manual_default_model(HarnessKind::OpenCode).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Agy).unwrap_or("")),
+            sanitize_single_line(self.last_used_model(HarnessKind::OpenCode).unwrap_or("")),
             self.default_thinking_level(HarnessKind::Codex)
                 .map(ThinkingLevel::code)
                 .unwrap_or(""),
@@ -1641,9 +1667,13 @@ impl UiPreferences {
             self.default_thinking_level(HarnessKind::Agy)
                 .map(ThinkingLevel::code)
                 .unwrap_or(""),
+            self.default_thinking_level(HarnessKind::OpenCode)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Agy).unwrap_or("")),
+            sanitize_single_line(self.last_new_session_mode(HarnessKind::OpenCode).unwrap_or("")),
             self.main_content_width
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
@@ -1877,6 +1907,9 @@ impl UiPreferences {
                 "agy_path" => {
                     prefs.agy_path = (!val.is_empty()).then(|| val.to_string());
                 }
+                "opencode_path" => {
+                    prefs.opencode_path = (!val.is_empty()).then(|| val.to_string());
+                }
                 "new_session_model_policy" => {
                     if let Some(policy) = NewSessionModelPolicy::from_key(val) {
                         prefs.new_session_model_policy = policy;
@@ -1891,6 +1924,9 @@ impl UiPreferences {
                 "manual_model_agy" => {
                     prefs.set_manual_default_model(HarnessKind::Agy, Some(val.to_string()));
                 }
+                "manual_model_opencode" => {
+                    prefs.set_manual_default_model(HarnessKind::OpenCode, Some(val.to_string()));
+                }
                 "last_model_codex" => {
                     prefs.set_last_used_model(HarnessKind::Codex, Some(val.to_string()));
                 }
@@ -1899,6 +1935,9 @@ impl UiPreferences {
                 }
                 "last_model_agy" => {
                     prefs.set_last_used_model(HarnessKind::Agy, Some(val.to_string()));
+                }
+                "last_model_opencode" => {
+                    prefs.set_last_used_model(HarnessKind::OpenCode, Some(val.to_string()));
                 }
                 "default_thinking_codex" => {
                     prefs.set_default_thinking_level(
@@ -1918,6 +1957,12 @@ impl UiPreferences {
                         ThinkingLevel::from_code(val),
                     );
                 }
+                "default_thinking_opencode" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::OpenCode,
+                        ThinkingLevel::from_code(val),
+                    );
+                }
                 "last_new_session_mode_codex" => {
                     prefs.set_last_new_session_mode(HarnessKind::Codex, Some(val.to_string()));
                 }
@@ -1926,6 +1971,9 @@ impl UiPreferences {
                 }
                 "last_new_session_mode_agy" => {
                     prefs.set_last_new_session_mode(HarnessKind::Agy, Some(val.to_string()));
+                }
+                "last_new_session_mode_opencode" => {
+                    prefs.set_last_new_session_mode(HarnessKind::OpenCode, Some(val.to_string()));
                 }
                 "main_content_width" => {
                     if val.is_empty() {
@@ -2063,7 +2111,7 @@ fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> 
                 Some(normalized)
             }
         }
-        HarnessKind::Codex | HarnessKind::Pi => Some(cleaned),
+        HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => Some(cleaned),
     }
 }
 
@@ -2886,6 +2934,7 @@ pub struct UiPreferencesState {
     startup_codex_env: Option<OsString>,
     startup_pi_env: Option<OsString>,
     startup_agy_env: Option<OsString>,
+    startup_opencode_env: Option<OsString>,
     pub last_persist_error: Option<String>,
 }
 
@@ -2897,6 +2946,7 @@ impl UiPreferencesState {
             HarnessKind::Codex => self.startup_codex_env.as_ref(),
             HarnessKind::Pi => self.startup_pi_env.as_ref(),
             HarnessKind::Agy => self.startup_agy_env.as_ref(),
+            HarnessKind::OpenCode => self.startup_opencode_env.as_ref(),
         }
     }
 }
@@ -2967,6 +3017,7 @@ const fn harness_env_var_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Codex => "WORKBENCH_CODEX_PATH",
         HarnessKind::Pi => "WORKBENCH_PI_PATH",
         HarnessKind::Agy => "WORKBENCH_AGY_PATH",
+        HarnessKind::OpenCode => "WORKBENCH_OPENCODE_PATH",
     }
 }
 
@@ -3012,6 +3063,7 @@ pub fn init_theme_preference(
     let startup_codex_env = std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty());
     let startup_pi_env = std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty());
     let startup_agy_env = std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty());
+    let startup_opencode_env = std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty());
 
     // Apply persisted custom binary overrides only when the parent environment did not already pin one.
     if startup_codex_env.is_none() && let Some(ref p) = ui_prefs.codex_path {
@@ -3022,6 +3074,9 @@ pub fn init_theme_preference(
     }
     if startup_agy_env.is_none() && let Some(ref p) = ui_prefs.agy_path {
         sync_harness_env_override(HarnessKind::Agy, Some(p), None);
+    }
+    if startup_opencode_env.is_none() && let Some(ref p) = ui_prefs.opencode_path {
+        sync_harness_env_override(HarnessKind::OpenCode, Some(p), None);
     }
 
     set_reduce_motion_preference(ui_prefs.motion.to_gpui_base(), cx);
@@ -3038,6 +3093,7 @@ pub fn init_theme_preference(
         startup_codex_env,
         startup_pi_env,
         startup_agy_env,
+        startup_opencode_env,
         last_persist_error: None,
     });
 }
@@ -3155,6 +3211,7 @@ fn update_ui_preferences(cx: &mut App, mutate: impl FnOnce(&mut UiPreferences, &
             startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
             startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
             startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
             last_persist_error: None,
         });
         None
@@ -3250,6 +3307,7 @@ pub fn record_quota_last_opened_snapshot_preference(
             startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
             startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
             startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
             last_persist_error: None,
         });
         None
@@ -3411,6 +3469,7 @@ fn update_ui_preferences_if_changed(
             startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
             startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
             startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
             last_persist_error: None,
         });
         None

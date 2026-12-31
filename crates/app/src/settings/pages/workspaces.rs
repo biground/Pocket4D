@@ -26,11 +26,12 @@ pub const WORKSPACE_WORKTREE_POLICY_OPTIONS: [(WorktreePolicy, &str); 3] = [
     (WorktreePolicy::Forbid, "禁用"),
 ];
 
-const HARNESS_PREF_OPTIONS: [(Option<HarnessKind>, &str); 4] = [
+const HARNESS_PREF_OPTIONS: [(Option<HarnessKind>, &str); 5] = [
     (None, "跟随全局"),
     (Some(HarnessKind::Codex), "Codex"),
     (Some(HarnessKind::Pi), "Pi"),
     (Some(HarnessKind::Agy), "agy"),
+    (Some(HarnessKind::OpenCode), "OpenCode"),
 ];
 
 pub fn render_page(
@@ -877,7 +878,7 @@ fn render_workspace_context_drawer(
                     let pid_h = project_id.to_string();
                     bar.child(
                         render_segmented_tray(theme).children(
-                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                            HarnessKind::ALL
                                 .into_iter()
                                 .enumerate()
                                 .map(|(h_i, h)| {

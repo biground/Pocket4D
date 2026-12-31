@@ -1991,7 +1991,7 @@ impl CoreWorker {
                 );
                 return;
             }
-            HarnessKind::Agy => {
+            HarnessKind::Agy | HarnessKind::OpenCode => {
                 self.dispatch_agy_prompt(
                     &thread,
                     &retry_prompt,

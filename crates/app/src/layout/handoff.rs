@@ -93,7 +93,7 @@ impl WorkbenchShell {
         let model_search_query = self.model_search_input.read(cx).value().to_string();
 
         let mut default_model_labels = BTreeMap::new();
-        for h in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        for h in HarnessKind::ALL {
             let (_, label, _) = self.resolve_default_model_and_thinking_for_harness(h);
             default_model_labels.insert(h, label);
         }

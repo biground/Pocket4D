@@ -832,8 +832,8 @@ impl CoreWorker {
             }
         }
 
-        // Compute dynamic worktree forbid delta for Agy (no static prefix) or changed policy.
-        let worktree_delta = if thread.harness == HarnessKind::Agy {
+        // Compute dynamic worktree forbid delta for ACP harnesses (no static prefix) or changed policy.
+        let worktree_delta = if thread.harness.is_acp() {
             self.effective_worktree_forbid_dirs(&thread.id, &thread.workspace_id)
         } else {
             let prof_rev = self
@@ -868,10 +868,10 @@ impl CoreWorker {
             }
         };
 
-        // Determine if Agy requires its one-shot concise first-turn bootstrap (`<= 260 B`).
+        // Determine if ACP harness requires its one-shot concise first-turn bootstrap (`<= 260 B`).
         // Never inject an optional text bootstrap into a pure image-only turn (no text body and
         // no pending handoff/relay/facts) so image-only ACP payloads omit empty text blocks.
-        let needs_agy_bootstrap = thread.harness == HarnessKind::Agy
+        let needs_agy_bootstrap = thread.harness.is_acp()
             && !effective_user_body.trim().is_empty()
             && (state.agy_bootstrap_delivered_epoch != Some(state.native_epoch)
                 || state.agy_bootstrap_delivered_generation != Some(state.compaction_generation));
@@ -1392,7 +1392,7 @@ impl CoreWorker {
                         );
                     }
                 }
-                HarnessKind::Pi | HarnessKind::Agy => {
+                HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => {
                     let settled = self.reconcile_non_codex_unknown_receipt_from_native_files(
                         &meta,
                         &rec,
@@ -1550,7 +1550,7 @@ impl CoreWorker {
                     },
                 )
             }
-            HarnessKind::Codex => return false,
+            HarnessKind::Codex | HarnessKind::OpenCode => return false,
         };
 
         self.pending_disconnect_checks.remove(&meta.id);

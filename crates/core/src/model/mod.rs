@@ -178,14 +178,18 @@ pub enum HarnessKind {
     Codex,
     Pi,
     Agy,
+    OpenCode,
 }
 
 impl HarnessKind {
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Pi, Self::Agy, Self::OpenCode];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Pi => "Pi",
             Self::Agy => "agy",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -194,6 +198,7 @@ impl HarnessKind {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Agy => "agy",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -202,8 +207,20 @@ impl HarnessKind {
             "codex" => Some(Self::Codex),
             "pi" => Some(Self::Pi),
             "agy" => Some(Self::Agy),
+            "opencode" | "opencode2" => Some(Self::OpenCode),
             _ => None,
         }
+    }
+
+    /// Returns `true` when this harness communicates via Agent Client Protocol (ACP JSON-RPC 2.0 over stdio).
+    pub const fn is_acp(self) -> bool {
+        matches!(self, Self::Agy | Self::OpenCode)
+    }
+
+    /// Returns `true` only for native Antigravity (`agy`), gating agy-exclusive features
+    /// (background transcript observer, Gemini rules dir isolation, quota banner, native rollback).
+    pub const fn is_agy_native(self) -> bool {
+        matches!(self, Self::Agy)
     }
 }
 
@@ -2144,6 +2161,22 @@ impl AgyModeOption {
     }
 }
 
+/// Canonical `OpenCode` interaction mode catalog (`build` / `plan`, Orca-aligned, `WO-204`).
+pub fn opencode_mode_catalog() -> Vec<AgyModeOption> {
+    vec![
+        AgyModeOption {
+            id: "build".to_string(),
+            name: "Build".to_string(),
+            description: Some("默认执行模式（允许编辑文件与运行工具）".to_string()),
+        },
+        AgyModeOption {
+            id: "plan".to_string(),
+            name: "Plan".to_string(),
+            description: Some("只读规划分析模式".to_string()),
+        },
+    ]
+}
+
 /// Human-readable label for known `agy` ACP and Codex permission mode IDs.
 pub fn agy_mode_label(mode_id: &str) -> &str {
     if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
@@ -2151,6 +2184,7 @@ pub fn agy_mode_label(mode_id: &str) -> &str {
     }
     match mode_id.trim().to_ascii_lowercase().as_str() {
         "default" => "Default",
+        "build" => "Build",
         "accept-edits" | "accept_edits" | "acceptedits" => "Accept edits",
         "auto" => "Auto",
         "plan" => "Plan",
@@ -3100,6 +3134,8 @@ pub struct WorkbenchStore {
     pub agy_available_modes: Vec<AgyModeOption>,
     /// Safe (strictly non-`auto`) preferred initial mode for an unconfirmed new `agy` thread draft (`V3-09`).
     pub agy_new_thread_mode_pref: Option<String>,
+    /// Preferred initial mode for an unconfirmed new `OpenCode` thread draft (`build` / `plan`, `WO-204`).
+    pub opencode_new_thread_mode_pref: Option<String>,
     /// Preferred initial Codex permission mode for a brand-new Codex thread draft (`WO-088`, `C-01`).
     pub codex_new_thread_permission_pref: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
@@ -3297,6 +3333,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -3400,6 +3437,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -4124,6 +4162,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            opencode_new_thread_mode_pref: None,
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -6108,7 +6147,7 @@ impl WorkbenchStore {
                     )
                 }
             }
-            HarnessKind::Codex | HarnessKind::Pi => (
+            HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => (
                 &[],
                 AgyCommandsSource::Empty,
                 builtin_slash_commands_for_harness(active_harness),
@@ -9398,6 +9437,13 @@ impl WorkbenchStore {
                 };
                 norm
             }
+            HarnessKind::OpenCode => {
+                let norm = raw.trim().to_string();
+                if norm.is_empty() {
+                    return;
+                }
+                norm
+            }
             HarnessKind::Pi => return,
         };
         self.agy_session_modes
@@ -9632,6 +9678,92 @@ impl WorkbenchStore {
                 mode_id: safe_draft_mode.to_string(),
                 is_confirmed: false,
                 allow_auto: false,
+                available_modes,
+            })
+        }
+    }
+
+    /// Sets the preferred initial interaction mode for an unconfirmed new `OpenCode` thread draft
+    /// (`build` / `plan`, `WO-204`), kept completely isolated from `agy_new_thread_mode_pref`.
+    pub fn set_opencode_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return Err("OpenCode 模式 ID 不能为空");
+        }
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+            return Err("OpenCode 不支持 agy 专属跳过权限模式");
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        if normalized == "build" {
+            self.opencode_new_thread_mode_pref = None;
+        } else {
+            self.opencode_new_thread_mode_pref = Some(normalized);
+        }
+        Ok(())
+    }
+
+    /// Consumes and returns a non-default initial mode preference for a newly created `OpenCode`
+    /// thread (`WO-204`). Returns `None` for the default `"build"` mode.
+    pub fn take_opencode_new_thread_mode_pref(&mut self) -> Option<String> {
+        self.opencode_new_thread_mode_pref
+            .take()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "build")
+    }
+
+    /// Resolves the composer `OpenCode` interaction mode view model (`build` / `plan`, Orca-aligned).
+    ///
+    /// Strictly returns `None` for remote threads and for non-`OpenCode` harnesses.
+    pub fn active_opencode_mode_view(&self) -> Option<AgyActiveModeView> {
+        if self.active_remote_thread.is_some() {
+            return None;
+        }
+        if self.active_harness() != HarnessKind::OpenCode {
+            return None;
+        }
+        let available_modes = opencode_mode_catalog();
+        if let Some(tid) = self
+            .active_thread_id
+            .as_deref()
+            .filter(|tid| !Self::is_optimistic_thread_id(tid))
+        {
+            let persisted_fallback = self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .or_else(|| {
+                    self.viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == tid)
+                })
+                .and_then(|t| t.permission_mode.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let confirmed = self
+                .agy_confirmed_mode_for(tid)
+                .map(str::to_string)
+                .or(persisted_fallback);
+            Some(AgyActiveModeView {
+                thread_id: Some(tid.to_string()),
+                mode_id: confirmed.clone().unwrap_or_else(|| "build".to_string()),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            })
+        } else {
+            let draft_mode = self
+                .opencode_new_thread_mode_pref
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_else(|| "build".to_string());
+            Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: draft_mode,
+                is_confirmed: false,
+                allow_auto: true,
                 available_modes,
             })
         }

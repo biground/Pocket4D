@@ -2252,6 +2252,8 @@ const HARNESS_SVG_CLAUDE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 
 const HARNESS_SVG_PI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 800 800" fill="currentColor" stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z"/><path fill="currentColor" d="M517.36 400 H634.72 V634.72 H517.36 Z"/></svg>"#;
 
+const HARNESS_SVG_OPENCODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9l3 3-3 3"/><path d="M13 15h3"/></svg>"#;
+
 /// Embedded full-color Google Antigravity official mark (`harness-antigravity.png`)
 /// decoded once into GPUI's image cache (`WO-098`).
 fn agy_harness_icon_image() -> Arc<Image> {
@@ -2266,6 +2268,7 @@ fn agy_harness_icon_image() -> Arc<Image> {
 pub enum SidebarHarnessIcon {
     Codex,
     AgyGemini,
+    OpenCode,
     Claude,
     Pi,
 }
@@ -2275,12 +2278,14 @@ impl SidebarHarnessIcon {
     ///
     /// - `HarnessKind::Codex` -> `Codex` (OpenAI knot)
     /// - `HarnessKind::Agy` -> `AgyGemini` (4-point Gemini sparkle)
+    /// - `HarnessKind::OpenCode` -> `OpenCode` (framed terminal prompt)
     /// - `HarnessKind::Pi` running a Claude model -> `Claude` (13-ray sunburst)
     /// - `HarnessKind::Pi` otherwise -> `Pi` (calligraphic π)
     pub fn from_harness_and_model(harness: HarnessKind, model_id: Option<&str>) -> Self {
         match harness {
             HarnessKind::Codex => Self::Codex,
             HarnessKind::Agy => Self::AgyGemini,
+            HarnessKind::OpenCode => Self::OpenCode,
             HarnessKind::Pi => {
                 if model_id.is_some_and(|m| m.to_ascii_lowercase().contains("claude")) {
                     Self::Claude
@@ -2295,6 +2300,7 @@ impl SidebarHarnessIcon {
         match self {
             Self::Codex => "Codex",
             Self::AgyGemini => "agy / Gemini",
+            Self::OpenCode => "OpenCode",
             Self::Claude => "Claude",
             Self::Pi => "Pi",
         }
@@ -2307,6 +2313,8 @@ impl SidebarHarnessIcon {
             (Self::Codex, ThemeMode::Light) => 0x33598d,
             (Self::AgyGemini, ThemeMode::Dark) => 0xaaa7f4,
             (Self::AgyGemini, ThemeMode::Light) => 0x564993,
+            (Self::OpenCode, ThemeMode::Dark) => 0x7fd9a8,
+            (Self::OpenCode, ThemeMode::Light) => 0x1f7a4d,
             (Self::Claude, ThemeMode::Dark) => 0xe2a473,
             (Self::Claude, ThemeMode::Light) => 0x89451c,
             (Self::Pi, ThemeMode::Dark) => 0x77cbb9,
@@ -2320,6 +2328,7 @@ impl SidebarHarnessIcon {
         match self {
             Self::Codex => HARNESS_SVG_CODEX,
             Self::AgyGemini => HARNESS_SVG_AGY,
+            Self::OpenCode => HARNESS_SVG_OPENCODE,
             Self::Claude => HARNESS_SVG_CLAUDE,
             Self::Pi => HARNESS_SVG_PI,
         }
@@ -11842,7 +11851,7 @@ pub fn render_new_thread_harness_menu(
                         .text_color(theme.text_faint)
                         .child(header_label),
                 )
-                .children([HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy].into_iter().map(
+                .children(HarnessKind::ALL.into_iter().map(
                     |harness| {
                         let is_default = harness == default_harness;
                         div()

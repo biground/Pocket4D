@@ -1106,6 +1106,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Quota, HarnessKind::Agy) => "账户额度（agy）",
         (UsagePopoverKind::Quota, HarnessKind::Codex) => "账户额度（Codex）",
         (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
+        (UsagePopoverKind::Quota, HarnessKind::OpenCode) => "账户额度（OpenCode）",
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
         (UsagePopoverKind::LongSessionHelp, _) => "超长会话优化（仅当前会话）",
         (UsagePopoverKind::ContextFacts, _) => "固定事实与本轮上下文",

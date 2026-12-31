@@ -109,6 +109,14 @@ internal object ModelCatalogEngine {
                 ModelOptionSpec("qwen-coder", "Qwen Coder", "Qwen Coder", "私有化补全与本地构建", listOf("off", "low", "medium", "high")),
             ),
         ),
+        HarnessCatalogEntry(
+            id = "opencode",
+            label = "OpenCode",
+            models = listOf(
+                ModelOptionSpec("magpie/group/deepseek-flash", "DeepSeek Flash", "DS Flash", "OpenCode ACP 轻量快速编程", listOf("off", "low", "medium")),
+                ModelOptionSpec("openai/gpt-5.4", "GPT-5.4", "GPT-5.4", "OpenCode ACP 多文件工程开发", listOf("low", "medium", "high", "xhigh")),
+            ),
+        ),
     )
 
     fun inferSupportedEfforts(modelId: String): List<String> {
@@ -161,10 +169,10 @@ internal object ModelCatalogEngine {
             models.forEach { m -> if (m !in list) list.add(m) }
         }
 
-        val orderedKeys = listOf("agy", "codex", "pi").filter { it in byNormHarness } +
-            byNormHarness.keys.filterNot { it in setOf("agy", "codex", "pi") }
+        val orderedKeys = listOf("agy", "codex", "pi", "opencode").filter { it in byNormHarness } +
+            byNormHarness.keys.filterNot { it in setOf("agy", "codex", "pi", "opencode") }
 
-        val finalKeys = if (orderedKeys.isNotEmpty()) orderedKeys else listOf("agy", "codex", "pi")
+        val finalKeys = if (orderedKeys.isNotEmpty()) orderedKeys else listOf("agy", "codex", "pi", "opencode")
         return finalKeys.map { hId ->
             val defaultEntry = DEFAULT_CATALOG.firstOrNull { it.id == hId }
             val remoteModels = byNormHarness[hId].orEmpty()
@@ -177,14 +185,14 @@ internal object ModelCatalogEngine {
                         id = rawModel,
                         name = rawModel,
                         shortName = shortModelLabel(rawModel),
-                        description = "${hId} 可用模型",
+                        description = "${defaultEntry?.label ?: hId} 可用模型",
                         supportedEfforts = inferSupportedEfforts(rawModel),
                     )
                 }
             } else {
                 defaultEntry?.models ?: DEFAULT_CATALOG.first().models
             }
-            HarnessCatalogEntry(id = hId, label = hId, models = specs)
+            HarnessCatalogEntry(id = hId, label = defaultEntry?.label ?: hId, models = specs)
         }
     }
 

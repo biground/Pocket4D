@@ -315,7 +315,10 @@ impl CoreWorker {
     }
 
     fn has_any_harness_factory(&self) -> bool {
-        self.codex_factory.is_some() || self.pi_factory.is_some() || self.agy_factory.is_some()
+        self.codex_factory.is_some()
+            || self.pi_factory.is_some()
+            || self.agy_factory.is_some()
+            || self.opencode_factory.is_some()
     }
 
     fn build_os_scheduler_context(&self, now: i64) -> Option<OsSchedulerContext> {

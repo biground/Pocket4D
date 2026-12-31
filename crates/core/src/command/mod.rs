@@ -43,12 +43,15 @@ use crate::delegation::{
     register_delegation, resolve_thread_target_with_optional_host,
     set_delegation_read_only_enforced, set_delegation_worktree_path, validate_worktree_spec_parts,
 };
+use crate::harness::acp_profile::{
+    DEFAULT_OPENCODE_MODELS_CLI_TIMEOUT, list_opencode_models_via_cli,
+};
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
     AgyLaunchConfig, AgyModelFamily, AgyModesState, AgyPermissionRequest, AgySessionUpdate,
     AgyToolCallUpdate, agy_model_family_for_model, agy_model_switch_crosses_family,
-    build_agy_tool_call_record, extract_tool_output_text, is_agy_fork_unsupported_error,
-    project_agy_config_options, resolve_agy_additional_dirs_for_model,
+    extract_tool_output_text, is_agy_fork_unsupported_error,
+    project_acp_config_options, resolve_agy_additional_dirs_for_model,
     resolve_agy_model_config_target, resolve_agy_thought_level_target,
 };
 use crate::harness::agy_background::{
@@ -1011,6 +1014,8 @@ impl CoreRuntime {
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
         let agy_quota_mode = config.agy_mode.clone();
+        let opencode_mode = config.opencode_mode.clone();
+        let opencode_factory = opencode_factory_from_mode(&config.opencode_mode);
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -1072,6 +1077,7 @@ impl CoreRuntime {
                     worker_review_guard,
                     pi_factory,
                     agy_factory,
+                    opencode_factory,
                     pi_idle_reclaim_timeout,
                     agy_idle_reclaim_timeout,
                     watchdog,
@@ -1079,6 +1085,7 @@ impl CoreRuntime {
                     codex_mode,
                     pi_mode,
                     agy_quota_mode,
+                    opencode_mode,
                     agy_native_reader,
                     agy_wake_poll_interval,
                     agy_wake_expect_timeout,
@@ -1212,6 +1219,38 @@ fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
                 }
                 if req.require_skip_permissions && !launch.has_skip_permissions() {
                     launch = launch.with_skip_permissions(true);
+                }
+                launch = launch.with_env_vars(&req.env);
+                AgyClient::spawn(&launch)
+            }))
+        }
+    }
+}
+
+fn opencode_factory_from_mode(mode: &CoreOpenCodeMode) -> Option<AgyClientFactory> {
+    match mode {
+        CoreOpenCodeMode::Disabled => None,
+        CoreOpenCodeMode::AutoDiscover { override_path } => {
+            let override_path = override_path.clone();
+            Some(Arc::new(move |req: &AgySessionLaunchRequest| {
+                let mut launch = AgyLaunchConfig::discover_for_harness(
+                    HarnessKind::OpenCode,
+                    override_path.as_deref(),
+                )?;
+                if let Some(ref cwd) = req.cwd {
+                    launch = launch.with_cwd(cwd);
+                }
+                launch = launch.with_env_vars(&req.env);
+                AgyClient::spawn(&launch)
+            }))
+        }
+        CoreOpenCodeMode::CustomLaunch(base) => {
+            let base = base.clone();
+            Some(Arc::new(move |req: &AgySessionLaunchRequest| {
+                let mut launch = base.clone();
+                launch.harness = HarnessKind::OpenCode;
+                if let Some(ref cwd) = req.cwd {
+                    launch = launch.with_cwd(cwd);
                 }
                 launch = launch.with_env_vars(&req.env);
                 AgyClient::spawn(&launch)
@@ -1459,6 +1498,7 @@ struct QueuedAgyPrompt {
 
 struct AgyReclaimTeardownOutcome {
     thread_id: String,
+    harness: HarnessKind,
     ok: bool,
     remaining_pids: Vec<u32>,
     error: Option<String>,
@@ -1870,10 +1910,12 @@ struct CoreWorker {
     codex_catalog: Vec<CodexModelInfo>,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
+    opencode_factory: Option<AgyClientFactory>,
     agy_native_home: Option<PathBuf>,
     codex_mode: CoreCodexMode,
     pi_mode: CorePiMode,
     agy_quota_mode: CoreAgyMode,
+    opencode_mode: CoreOpenCodeMode,
     btw_tasks: HashMap<String, btw::ActiveBtwTask>,
     btw_finished_workers: Vec<JoinHandle<()>>,
     composer_predictor: prediction::ComposerPredictorRuntime,
@@ -2224,7 +2266,7 @@ impl CoreWorker {
                     }
                 }
             }
-            HarnessKind::Pi => return,
+            HarnessKind::Pi | HarnessKind::OpenCode => return,
         }
         if windows.is_empty() {
             return;
@@ -2309,7 +2351,7 @@ impl CoreWorker {
                     });
                 }
             }
-            HarnessKind::Pi => return,
+            HarnessKind::Pi | HarnessKind::OpenCode => return,
         }
         if specs.is_empty() {
             return;

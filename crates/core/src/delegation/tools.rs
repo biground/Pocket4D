@@ -1675,12 +1675,7 @@ fn non_empty_str_arg(args: &Value, key: &str) -> Option<String> {
 }
 
 fn parse_harness(raw: &str) -> Option<HarnessKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some(HarnessKind::Codex),
-        "pi" => Some(HarnessKind::Pi),
-        "agy" => Some(HarnessKind::Agy),
-        _ => None,
-    }
+    HarnessKind::from_code(raw)
 }
 
 fn invalid_arg_error(caller: &VerifiedToolCaller, message: &str) -> CodexDynamicToolCallResponse {

@@ -753,6 +753,7 @@ fn run_headless_schedule_trigger(
         .with_codex_auto(None)
         .with_pi_auto(None)
         .with_agy_auto(None)
+        .with_opencode_auto(None)
         .with_control_pipe(true)
         .with_os_scheduler_sync(false)
         .with_publish_schedule_endpoint(false);
@@ -2617,7 +2618,7 @@ fn parse_args_with_stdin(
                         harness = workbench_core::model::HarnessKind::from_code(&val).ok_or_else(
                             || {
                                 CliError::usage(format!(
-                                    "unsupported --harness '{val}' (expected codex, pi, or agy)"
+                                    "unsupported --harness '{val}' (expected codex, pi, agy, or opencode)"
                                 ))
                             },
                         )?;
@@ -2790,7 +2791,7 @@ fn parse_args_with_stdin(
                         harness = Some(
                             workbench_core::model::HarnessKind::from_code(&val).ok_or_else(|| {
                                 CliError::usage(format!(
-                                    "unsupported --harness '{val}' (expected codex, pi, or agy)"
+                                    "unsupported --harness '{val}' (expected codex, pi, agy, or opencode)"
                                 ))
                             })?,
                         );
@@ -3621,7 +3622,7 @@ const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
         group: "delegate",
         verb: "start",
         summary: "Delegate a child execute or independent read-only review session",
-        usage_line: "delegate start [--prompt <text>] [--brief <id>] [--route execute|review] [--execution-delegation-id <id>] [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]",
+        usage_line: "delegate start [--prompt <text>] [--brief <id>] [--route execute|review] [--execution-delegation-id <id>] [--request-id <id>] [--harness codex|pi|agy|opencode] [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]]",
         details: "Requires at least one of --prompt <text> or --brief <id>.\nOmit --harness/--model/--thinking to use Pocket4D host-configured Execute / Review routes.\n--route review launches an isolated read-only Codex review session bound to --execution-delegation-id (cannot be combined with --worktree).",
     },
     CliCommandHelpSpec {
@@ -3691,7 +3692,7 @@ const CLI_COMMAND_HELP_SPECS: &[CliCommandHelpSpec] = &[
         group: "schedule",
         verb: "create",
         summary: "Create a local scheduled task",
-        usage_line: "schedule create --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]",
+        usage_line: "schedule create --prompt <text> --workspace <id_or_path> [--name <text>] (--daily HH:MM | --workdays HH:MM | --weekly mon,wed,fri --at HH:MM | --every 15m|2h|1d | --once \"YYYY-MM-DD HH:MM\" | --cron <expr>) [--harness codex|pi|agy|opencode] [--model <id>] [--thinking <level>] [--permission <mode>] [--fallback harness[:model[:thinking]]]... [--fallback-on <csv>] [--disabled] [--db-path <path>]",
         details: "Dispatches to live desktop over control pipe when online, or writes offline SQLite + syncs OS scheduler.",
     },
     CliCommandHelpSpec {
