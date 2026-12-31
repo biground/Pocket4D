@@ -1055,6 +1055,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .prompt_nav_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .workspace_path_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1406,7 +1411,7 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if self.cancel_prompt_scrub_on_escape(cx) {
+            if self.cancel_prompt_nav_on_escape(window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -1600,7 +1605,7 @@ impl WorkbenchShell {
             return;
         }
         if !self.resizing_right {
-            self.handle_prompt_scrub_mouse_move(event.position, window, cx);
+            self.handle_prompt_nav_mouse_move(event.position, window, cx);
             return;
         }
         let vw = f32::from(window.viewport_size().width);
@@ -4138,31 +4143,8 @@ impl Render for WorkbenchShell {
             self.cached_prompt_anchors
                 .active_anchor_id(top_ix, is_at_bottom)
         });
-        let hovered_prompt_anchor_index = self.hovered_prompt_anchor_index;
-        let pending_prompt_anchor_jump_item_id = self
-            .pending_prompt_anchor_jump
-            .as_ref()
-            .filter(|(tid, _, _)| self.store.active_thread_id.as_deref() == Some(tid.as_str()))
-            .map(|(_, item_id, _)| item_id.as_str());
-        let prompt_scrub = &self.prompt_scrub;
-        let prompt_scrub_target_display_row_ix =
-            self.store.active_display_thread().and_then(|thread| {
-                let scrub = prompt_scrub.active_for_thread(&thread.id)?;
-                if !scrub.target_loaded {
-                    return None;
-                }
-                let raw_ix = self
-                    .cached_prompt_anchors
-                    .raw_index_for_anchor(scrub.target_anchor_index)
-                    .or_else(|| {
-                        self.transcript
-                            .text_views
-                            .find_item_index(thread, &scrub.target_item_id)
-                    })?;
-                self.transcript
-                    .display_row_for_transcript_index(thread, raw_ix)
-            });
-        let prompt_rail_scroll = &self.prompt_rail_scroll;
+        let prompt_nav = &self.prompt_nav;
+        let prompt_nav_search_input = &self.prompt_nav_search_input;
 
         let ui_prefs = crate::theme::current_ui_preferences(cx);
         let is_tabs_mode = ui_prefs.session_nav_mode == SessionNavMode::Tabs;
@@ -4448,11 +4430,8 @@ impl Render for WorkbenchShell {
                     prompt_anchors,
                     prompt_anchor_raw_indices: Some(prompt_anchor_raw_indices),
                     active_prompt_anchor_id: active_prompt_anchor_id.as_deref(),
-                    hovered_prompt_anchor_index,
-                    pending_prompt_anchor_jump_item_id,
-                    prompt_scrub,
-                    prompt_scrub_target_display_row_ix,
-                    prompt_rail_scroll,
+                    prompt_nav,
+                    prompt_nav_search_input,
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },

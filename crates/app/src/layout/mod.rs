@@ -1287,12 +1287,11 @@ pub struct WorkbenchShell {
     sidebar_search_awaiting_result: bool,
     pending_history_anchor: Option<(String, Option<(String, f32)>)>,
     pending_newer_history_thread: Option<String>,
-    prompt_rail_scroll: ScrollHandle,
-    hovered_prompt_anchor_index: Option<usize>,
     pending_prompt_anchor_jump: Option<(String, String, i64)>,
-    prompt_scrub: crate::thread::prompt_rail::PromptScrubState,
-    prompt_scrub_align_gen: u64,
-    prompt_scrub_restore_task: Option<Task<()>>,
+    prompt_nav: crate::thread::prompt_rail::PromptNavigatorState,
+    prompt_nav_search_input: Entity<InputState>,
+    prompt_nav_open_task: Option<Task<()>>,
+    prompt_nav_close_task: Option<Task<()>>,
     cached_prompt_anchors: transcript::PromptAnchorsCache,
     pending_library_asset_jump: Option<PendingLibraryAssetJump>,
     anchor_jump_highlight: Option<(String, String)>,
@@ -1693,6 +1692,18 @@ impl WorkbenchShell {
                 .placeholder("搜索本会话文件…")
                 .clean_on_escape()
         });
+        let prompt_nav_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索提问…")
+        });
+        let prompt_nav = crate::thread::prompt_rail::PromptNavigatorState::default();
+        {
+            let weak = cx.weak_entity();
+            prompt_nav.list_state.set_scroll_handler(move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.on_prompt_nav_list_scrolled(cx);
+                });
+            });
+        }
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索会话标题与正文，或输入 > 执行应用命令…")
@@ -1916,6 +1927,16 @@ impl WorkbenchShell {
                             }
                         });
                         cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &prompt_nav_search_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = state.read(cx).value().to_string();
+                        this.on_prompt_nav_query_changed(query, cx);
                     }
                 },
             ),
@@ -2742,12 +2763,11 @@ impl WorkbenchShell {
             sidebar_search_awaiting_result: false,
             pending_history_anchor: None,
             pending_newer_history_thread: None,
-            prompt_rail_scroll: ScrollHandle::new(),
-            hovered_prompt_anchor_index: None,
             pending_prompt_anchor_jump: None,
-            prompt_scrub: crate::thread::prompt_rail::PromptScrubState::default(),
-            prompt_scrub_align_gen: 0,
-            prompt_scrub_restore_task: None,
+            prompt_nav,
+            prompt_nav_search_input,
+            prompt_nav_open_task: None,
+            prompt_nav_close_task: None,
             cached_prompt_anchors: transcript::PromptAnchorsCache::default(),
             pending_library_asset_jump: None,
             anchor_jump_highlight: None,
@@ -3141,9 +3161,19 @@ impl WorkbenchShell {
             .is_some_and(|(tid, iid)| tid == thread_id && iid == item_id)
     }
 
-    /// Read-only view of the active Scheme C live Scrub-Peek & `↩ 原处` bookmark state (`WO-174`).
-    pub fn prompt_scrub_state(&self) -> &crate::thread::prompt_rail::PromptScrubState {
-        &self.prompt_scrub
+    /// Read-only view of the right-edge virtualized Session Prompt Collection navigator (`WO-185`).
+    pub fn prompt_navigator_state(&self) -> &crate::thread::prompt_rail::PromptNavigatorState {
+        &self.prompt_nav
+    }
+
+    /// Cached prompt anchor slice for the active thread (`WO-183` / `WO-185`).
+    pub fn cached_prompt_anchors(&self) -> &[workbench_core::model::ThreadPromptAnchor] {
+        self.cached_prompt_anchors.anchors()
+    }
+
+    /// O(1) resident raw transcript index lookup for one cached prompt anchor (`WO-183` / `WO-185`).
+    pub fn cached_prompt_anchor_raw_index(&self, anchor_ix: usize) -> Option<usize> {
+        self.cached_prompt_anchors.raw_index_for_anchor(anchor_ix)
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {
@@ -3223,6 +3253,7 @@ impl WorkbenchShell {
             || self.import_sessions_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.library_search_input.read(cx).is_composing()
+            || self.prompt_nav_search_input.read(cx).is_composing()
             || self.scratchpad.textarea.read(cx).is_composing()
             || self.scratchpad.search_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()

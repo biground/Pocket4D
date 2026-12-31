@@ -5529,6 +5529,20 @@ impl WorkbenchShell {
             }
             return;
         }
+        if self.prompt_nav.is_open()
+            && !self.is_lightbox_open(cx)
+            && !self.import_sessions.open
+            && !self.is_any_input_composing(cx)
+            && !self
+                .composer_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            && self.step_prompt_nav_focus(-1, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_autocomplete_key_action("up", false, false, window, cx) {
             cx.stop_propagation();
         }
@@ -5546,6 +5560,20 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+        if self.prompt_nav.is_open()
+            && !self.is_lightbox_open(cx)
+            && !self.import_sessions.open
+            && !self.is_any_input_composing(cx)
+            && !self
+                .composer_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            && self.step_prompt_nav_focus(1, cx)
+        {
+            cx.stop_propagation();
             return;
         }
         if self.apply_autocomplete_key_action("down", false, false, window, cx) {
@@ -5600,6 +5628,20 @@ impl WorkbenchShell {
                 self.accept_palette_row(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.prompt_nav.is_open()
+            && !self.is_any_input_composing(cx)
+            && !action.shift
+            && !action.secondary
+            && !self
+                .composer_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            && self.jump_to_focused_prompt_nav_item(cx)
+        {
+            cx.stop_propagation();
             return;
         }
         // F1/D3/D5: Self-clear an empty Tray menu first so deleting the last chip never traps Enter;
@@ -5677,7 +5719,7 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        if self.cancel_prompt_scrub_on_escape(cx) {
+        if self.cancel_prompt_nav_on_escape(window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -6013,6 +6055,18 @@ impl WorkbenchShell {
             && event.keystroke.key.eq_ignore_ascii_case("right")
             && self.accept_visible_prediction(window, cx)
         {
+            cx.stop_propagation();
+            return;
+        }
+        if mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("p")
+            && !self.has_blocking_modal_overlay(cx)
+            && self.store.active_display_thread().is_some()
+        {
+            self.toggle_prompt_navigator(window, cx);
             cx.stop_propagation();
             return;
         }
