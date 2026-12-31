@@ -5011,7 +5011,7 @@ fn render_thread_transcript_body(
     );
     let find_bar_top_inset_px = pinned_capsule::compute_find_bar_top_inset_px(has_pinned_outputs);
     let preview_top_clearance_px =
-        find_bar::find_bar_bottom_clearance_px_at(find_bar_state, find_bar_top_inset_px);
+        pinned_capsule::compute_preview_top_clearance_px(find_bar_state, has_pinned_outputs);
     let prompt_nav_overlays = prompt_rail::render_prompt_navigator_overlays(
         prompt_rail::PromptNavigatorProps {
             thread,

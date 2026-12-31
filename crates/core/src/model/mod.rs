@@ -10227,7 +10227,8 @@ impl WorkbenchStore {
     }
 
     /// Replaces the authoritative pinned output list for `thread_id`, normalizing order to
-    /// `item_seq ASC` and deduplicating by `item_id` (`WO-190`).
+    /// `item_seq ASC` and deduplicating by `item_id` (`WO-190`). Bumps `transcript_revision`
+    /// only when the effective pinned output list actually changes.
     pub fn apply_thread_pinned_outputs_updated(
         &mut self,
         thread_id: String,
@@ -10241,12 +10242,23 @@ impl WorkbenchStore {
         });
         let mut seen = HashSet::with_capacity(pinned_outputs.len());
         pinned_outputs.retain(|p| seen.insert(p.item_id.clone()));
-        if pinned_outputs.is_empty() {
-            self.pinned_outputs.remove(&thread_id);
+        let changed = if pinned_outputs.is_empty() {
+            self.pinned_outputs.remove(&thread_id).is_some()
         } else {
-            self.pinned_outputs.insert(thread_id, pinned_outputs);
+            let unchanged = self
+                .pinned_outputs
+                .get(&thread_id)
+                .is_some_and(|existing| existing == &pinned_outputs);
+            if unchanged {
+                false
+            } else {
+                self.pinned_outputs.insert(thread_id, pinned_outputs);
+                true
+            }
+        };
+        if changed {
+            self.bump_transcript_revision();
         }
-        self.bump_transcript_revision();
     }
 
     /// Optimistically / locally inserts or updates a pinned AI output in-memory (`WO-190`).

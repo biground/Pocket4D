@@ -15192,7 +15192,7 @@ mod tests {
         {
             let mut db = WorkbenchDb::open(&db_path).expect("open fresh db");
             assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 27);
+            assert!(schema::CURRENT_SCHEMA_VERSION >= 27);
             assert_eq!(db.path(), Some(db_path.as_path()));
 
             let ws = db.open_or_create_project("/tmp/wo186-v27", t0).unwrap();
@@ -15213,9 +15213,10 @@ mod tests {
                 .unwrap();
         }
 
-        // 2. Re-open upgrades v26 -> v27 safely and restores the composite index.
-        let db = WorkbenchDb::open(&db_path).expect("upgrade v26 -> v27");
-        assert_eq!(db.schema_version(), 27);
+        // 2. Re-open upgrades pre-v27 (v26) safely to current schema and restores the v27 composite index.
+        let db = WorkbenchDb::open(&db_path).expect("upgrade v26 -> current");
+        assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+        assert!(db.schema_version() >= 27);
         let idx_exists: bool = db
             .conn
             .query_row(

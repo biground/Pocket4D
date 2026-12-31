@@ -88,6 +88,25 @@ pub fn compute_find_bar_top_inset_px(has_pinned_outputs: bool) -> f32 {
     }
 }
 
+/// Computes the unified vertical top clearance (DIP) for right-side floating overlays (such as
+/// `prompt-nav-preview-card`), ensuring zero vertical collision with BOTH the 38px floating
+/// pinned output capsule (`56.0` when `has_pinned_outputs` even with `Ctrl+F` closed) and an
+/// open `Ctrl+F` find bar (`WO-190`).
+pub fn compute_preview_top_clearance_px(
+    find_bar_state: &crate::thread::find_bar::ThreadFindState,
+    has_pinned_outputs: bool,
+) -> f32 {
+    let find_top = compute_find_bar_top_inset_px(has_pinned_outputs);
+    let find_clearance =
+        crate::thread::find_bar::find_bar_bottom_clearance_px_at(find_bar_state, find_top);
+    let capsule_clearance = if has_pinned_outputs {
+        PINNED_CAPSULE_TOP_INSET_PX + PINNED_CAPSULE_HEIGHT_PX + PINNED_CAPSULE_FIND_BAR_GAP_PX
+    } else {
+        0.0
+    };
+    find_clearance.max(capsule_clearance)
+}
+
 /// Computes the desktop floating pinned capsule geometry centered over the active reading column,
 /// naturally shifting left when the right-side prompt navigator drawer is open and reserving
 /// vertical clearance above `Ctrl+F` (`WO-190`).
@@ -277,11 +296,21 @@ impl PinnedCapsuleState {
             return;
         }
 
+        // When viewport seq range is transiently unavailable (e.g. streaming dirtied display cache),
+        // preserve an already-valid `active_index` instead of jumping back to newest `#N`.
+        if visible_seq_range.is_none() {
+            if self.last_pinned_len == 0 && self.last_observed_visible_seq.is_none() {
+                self.active_index = pinned.len() - 1;
+            }
+            self.last_pinned_len = pinned.len();
+            return;
+        }
+
         let viewport_changed = visible_seq_range != self.last_observed_visible_seq;
         let count_changed = pinned.len() != self.last_pinned_len;
 
         if self.hold_explicit_index_until_scroll_changes {
-            if viewport_changed && visible_seq_range.is_some() {
+            if viewport_changed {
                 self.hold_explicit_index_until_scroll_changes = false;
                 if let Some(next_idx) = resolve_scroll_aware_pin_index(pinned, visible_seq_range) {
                     self.active_index = next_idx;
@@ -1076,5 +1105,89 @@ mod tests {
         assert_eq!(compute_segment_bar_layout(3, 1), (3, 1));
         assert_eq!(compute_segment_bar_layout(8, 0), (5, 0));
         assert_eq!(compute_segment_bar_layout(8, 7), (5, 4));
+    }
+
+    #[test]
+    fn wo190_r1_preview_card_clears_capsule_with_find_bar_closed_and_transient_none_viewport_stable()
+    {
+        use crate::thread::prompt_rail::{PromptNavigatorGeometry, ViewportRect};
+        use workbench_core::model::WorkbenchStore;
+
+        // 1) P1-2: FindBar CLOSED + has_pinned_outputs == true -> preview top clearance is 56px,
+        //    so right prompt navigator preview card top sits >= vp.top + 56px (zero overlap with
+        //    pinned capsule [10, 48]).
+        let find_closed = ThreadFindState::default();
+        assert_eq!(compute_preview_top_clearance_px(&find_closed, false), 0.0);
+        let clearance_closed_with_pins = compute_preview_top_clearance_px(&find_closed, true);
+        assert_eq!(clearance_closed_with_pins, 56.0);
+
+        let vp = ViewportRect {
+            left: 240.0,
+            top: 44.0,
+            width: 1100.0,
+            height: 760.0,
+        };
+        let geom_capsule = compute_pinned_capsule_geometry(3, vp.width, 724.0, 356.0)
+            .expect("capsule geometry with drawer open");
+        let nav_geom = PromptNavigatorGeometry::compute_with_top_clearance(
+            vp,
+            Some((12.0, 220.0)),
+            None,
+            clearance_closed_with_pins,
+        )
+        .expect("prompt navigator geometry");
+        let preview_rect = nav_geom.preview_rect.expect("preview rect");
+        assert!(
+            preview_rect.top >= vp.top + 56.0,
+            "preview card top ({}) must sit >= vp.top + 56 ({}) even with Ctrl+F closed",
+            preview_rect.top,
+            vp.top + 56.0
+        );
+        assert!(
+            preview_rect.top >= vp.top + geom_capsule.bottom_px() + PINNED_CAPSULE_FIND_BAR_GAP_PX,
+            "preview card top ({}) must strictly clear pinned capsule bottom ({})",
+            preview_rect.top,
+            vp.top + geom_capsule.bottom_px()
+        );
+
+        // FindBar OPEN + has_pinned_outputs == true -> clearance clears both capsule and FindBar.
+        let mut find_open = ThreadFindState::default();
+        find_open.open_for_thread("thr-wo190", None);
+        let clearance_open_with_pins = compute_preview_top_clearance_px(&find_open, true);
+        assert!(clearance_open_with_pins >= 56.0 + 36.0 + 8.0);
+
+        // 2) P2-1: Transient `visible_seq_range == None` preserves existing valid `active_index`
+        //    (e.g. during streaming cache dirtying) instead of bouncing back to newest `#3`.
+        let pins = vec![
+            make_pin("a-14", 14, "#1"),
+            make_pin("a-112", 112, "#2"),
+            make_pin("a-216", 216, "#3"),
+        ];
+        let mut state = PinnedCapsuleState::default();
+        state.sync_with_viewport("thr-wo190", &pins, Some((214, 220)));
+        assert_eq!(state.active_index, 1, "#3 in view -> displays #2");
+        state.sync_with_viewport("thr-wo190", &pins, None);
+        assert_eq!(
+            state.active_index, 1,
+            "transient None viewport must preserve current active_index without jumping to newest"
+        );
+
+        // 3) P2-4: `WorkbenchStore::apply_thread_pinned_outputs_updated` bumps `transcript_revision`
+        //    ONLY when pinned output content actually changes.
+        let mut store = WorkbenchStore::empty_state();
+        let rev0 = store.transcript_revision;
+        store.apply_thread_pinned_outputs_updated("thr-wo190".into(), Vec::new());
+        assert_eq!(
+            store.transcript_revision, rev0,
+            "applying empty pins onto already-empty thread must not bump revision"
+        );
+        store.apply_thread_pinned_outputs_updated("thr-wo190".into(), pins.clone());
+        let rev1 = store.transcript_revision;
+        assert!(rev1 > rev0, "first non-empty update must bump revision");
+        store.apply_thread_pinned_outputs_updated("thr-wo190".into(), pins);
+        assert_eq!(
+            store.transcript_revision, rev1,
+            "identical re-delivery must not bump revision"
+        );
     }
 }

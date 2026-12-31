@@ -3554,9 +3554,11 @@ impl WorkbenchShell {
                 .active_thread_id
                 .as_deref()
                 .is_some_and(|tid| !self.store.pinned_outputs_for(tid).is_empty());
-        let find_top = crate::thread::pinned_capsule::compute_find_bar_top_inset_px(has_pins);
         self.prompt_nav.preview_top_clearance_px =
-            crate::thread::find_bar::find_bar_bottom_clearance_px_at(&self.find_bar, find_top);
+            crate::thread::pinned_capsule::compute_preview_top_clearance_px(
+                &self.find_bar,
+                has_pins,
+            );
     }
 
     /// Synchronizes the cached prompt anchor slice and virtualized prompt navigator filter/list
