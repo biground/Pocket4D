@@ -9,15 +9,15 @@ use std::process::{Command, Stdio};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
-pub const GITHUB_REPO: &str = "biground/SchrodingerBox";
+pub const GITHUB_REPO: &str = "biground/Pocket4D";
 pub const LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/biground/SchrodingerBox/releases/latest";
+    "https://api.github.com/repos/biground/Pocket4D/releases/latest";
 pub const LATEST_RELEASE_WEB_URL: &str =
-    "https://github.com/biground/SchrodingerBox/releases/latest";
+    "https://github.com/biground/Pocket4D/releases/latest";
 pub const RELEASE_DOWNLOAD_BASE_URL: &str =
-    "https://github.com/biground/SchrodingerBox/releases/download";
+    "https://github.com/biground/Pocket4D/releases/download";
 pub const RELEASE_TAG_BASE_URL: &str =
-    "https://github.com/biground/SchrodingerBox/releases/tag";
+    "https://github.com/biground/Pocket4D/releases/tag";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -871,7 +871,7 @@ mod tests {
         let proxy_headers = concat!(
             "HTTP/1.1 200 Connection established\r\n\r\n",
             "HTTP/1.1 302 Found\r\n",
-            "Location: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\r\n",
+            "Location: https://github.com/biground/Pocket4D/releases/tag/v0.1.2\r\n",
             "Content-Length: 0\r\n"
         );
         assert_eq!(
@@ -879,13 +879,13 @@ mod tests {
             Ok("v0.1.2")
         );
 
-        let http2_headers = "HTTP/2 302\nlocation: https://github.com/biground/SchrodingerBox/releases/tag/v1.2.3-rc.1/?ref=latest#notes\n";
+        let http2_headers = "HTTP/2 302\nlocation: https://github.com/biground/Pocket4D/releases/tag/v1.2.3-rc.1/?ref=latest#notes\n";
         assert_eq!(
             extract_release_tag_from_headers(http2_headers).as_deref(),
             Ok("v1.2.3-rc.1")
         );
 
-        let relative_headers = "HTTP/1.1 302 Found\r\nLocation: /biground/SchrodingerBox/releases/tag/v0.2.0/\r\n";
+        let relative_headers = "HTTP/1.1 302 Found\r\nLocation: /biground/Pocket4D/releases/tag/v0.2.0/\r\n";
         assert_eq!(
             extract_release_tag_from_headers(relative_headers).as_deref(),
             Ok("v0.2.0")
@@ -893,9 +893,9 @@ mod tests {
 
         let multi_hop = concat!(
             "HTTP/1.1 301 Moved Permanently\r\n",
-            "Location: https://github.com/biground/SchrodingerBox/releases/latest\r\n\r\n",
+            "Location: https://github.com/biground/Pocket4D/releases/latest\r\n\r\n",
             "HTTP/1.1 302 Found\r\n",
-            "Location: https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0\r\n"
+            "Location: https://github.com/biground/Pocket4D/releases/tag/v0.3.0\r\n"
         );
         assert_eq!(
             extract_release_tag_from_headers(multi_hop).as_deref(),
@@ -905,19 +905,19 @@ mod tests {
         assert!(extract_release_tag_from_headers("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n").is_err());
 
         for bad_location in [
-            "https://evil.com/biground/SchrodingerBox/releases/tag/v0.1.2",
-            "https://github.com.evil.com/biground/SchrodingerBox/releases/tag/v0.1.2",
-            "http://github.com/biground/SchrodingerBox/releases/tag/v0.1.2",
+            "https://evil.com/biground/Pocket4D/releases/tag/v0.1.2",
+            "https://github.com.evil.com/biground/Pocket4D/releases/tag/v0.1.2",
+            "http://github.com/biground/Pocket4D/releases/tag/v0.1.2",
             "https://github.com/other/repo/releases/tag/v0.1.2",
-            "https://github.com/biground/SchrodingerBox/releases",
-            "https://github.com/biground/SchrodingerBox/releases/tag/",
-            "https://github.com/biground/SchrodingerBox/releases/tag/..",
-            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2/extra",
-            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2//",
-            r"https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\..\x",
-            "https://github.com/biground/SchrodingerBox/releases/tag/not-semver",
-            "https://github.com/biground/SchrodingerBox/releases/tag/ v0.1.2",
-            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\t?x=1",
+            "https://github.com/biground/Pocket4D/releases",
+            "https://github.com/biground/Pocket4D/releases/tag/",
+            "https://github.com/biground/Pocket4D/releases/tag/..",
+            "https://github.com/biground/Pocket4D/releases/tag/v0.1.2/extra",
+            "https://github.com/biground/Pocket4D/releases/tag/v0.1.2//",
+            r"https://github.com/biground/Pocket4D/releases/tag/v0.1.2\..\x",
+            "https://github.com/biground/Pocket4D/releases/tag/not-semver",
+            "https://github.com/biground/Pocket4D/releases/tag/ v0.1.2",
+            "https://github.com/biground/Pocket4D/releases/tag/v0.1.2\t?x=1",
         ] {
             assert_eq!(
                 extract_release_tag_from_location(bad_location),
@@ -979,14 +979,14 @@ mod tests {
         assert_eq!(win.published_at, "");
         assert_eq!(
             win.html_url,
-            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2"
+            "https://github.com/biground/Pocket4D/releases/tag/v0.1.2"
         );
         assert!(win.is_installer);
         assert_eq!(
             win.target_asset,
             Some(ReleaseAssetInfo {
                 name: "p4d-windows-x64-v0.1.2-setup.exe".into(),
-                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/p4d-windows-x64-v0.1.2-setup.exe".into(),
+                download_url: "https://github.com/biground/Pocket4D/releases/download/v0.1.2/p4d-windows-x64-v0.1.2-setup.exe".into(),
                 size_bytes: 0,
             })
         );
@@ -994,7 +994,7 @@ mod tests {
             win.checksums_asset,
             Some(ReleaseAssetInfo {
                 name: "SHA256SUMS.txt".into(),
-                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/SHA256SUMS.txt".into(),
+                download_url: "https://github.com/biground/Pocket4D/releases/download/v0.1.2/SHA256SUMS.txt".into(),
                 size_bytes: 0,
             })
         );
@@ -1021,7 +1021,7 @@ mod tests {
             tag_name: "v0.1.2".into(),
             name: "v0.1.2".into(),
             body: "release notes".into(),
-            html_url: "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2".into(),
+            html_url: "https://github.com/biground/Pocket4D/releases/tag/v0.1.2".into(),
             published_at: "2026-12-22T00:00:00Z".into(),
             target_asset: None,
             checksums_asset: None,

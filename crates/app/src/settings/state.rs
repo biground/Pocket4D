@@ -1924,14 +1924,14 @@ mod tests {
             &[SettingsSection::Usage, SettingsSection::Monitor]
         );
 
-        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Peers.window_title(), "远程访问 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 哆啦A梦的四次元口袋");
-        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 哆啦A梦的四次元口袋");
+        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 四次元口袋");
+        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 四次元口袋");
+        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 四次元口袋");
+        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 四次元口袋");
+        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 四次元口袋");
+        assert_eq!(SettingsSection::Peers.window_title(), "远程访问 — 四次元口袋");
+        assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 四次元口袋");
+        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 四次元口袋");
 
         for section in SettingsSection::ALL {
             assert_eq!(SettingsSection::from_key(section.key()), Some(section));

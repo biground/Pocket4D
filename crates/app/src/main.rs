@@ -506,7 +506,7 @@ pub fn dispatch_native_notification(payload: NativeNotificationPayload, cx: &mut
     cx.global_mut::<AppHostState>().notifier.dispatch(payload);
 }
 
-/// Synchronizes the main window title prefix `(N) 哆啦A梦的四次元口袋` and native taskbar badge (`WO-158`).
+/// Synchronizes the main window title prefix `(N) 四次元口袋` and native taskbar badge (`WO-158`).
 pub fn sync_main_window_todo_badge(todo_count: usize, window: &mut gpui::Window, cx: &mut App) {
     if !cx.has_global::<AppHostState>() {
         return;

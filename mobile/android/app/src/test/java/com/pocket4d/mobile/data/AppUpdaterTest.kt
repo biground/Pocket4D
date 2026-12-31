@@ -109,7 +109,7 @@ class AppUpdaterTest {
         val json = """
             {
               "tag_name": "v0.3.0",
-              "html_url": "https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0",
+              "html_url": "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
               "body": "### Pocket4D v0.3.0\n- Android in-app update\n- \"SHA-256\" verified \u2713",
               "draft": false,
               "prerelease": false,
@@ -117,17 +117,17 @@ class AppUpdaterTest {
                 {
                   "name": "p4d-windows-x64-v0.3.0-setup.exe",
                   "size": 42000000,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/p4d-windows-x64-v0.3.0-setup.exe"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-windows-x64-v0.3.0-setup.exe"
                 },
                 {
                   "name": "p4d-android-arm64-v0.3.0.apk",
                   "size": 25165824,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
                 },
                 {
                   "name": "SHA256SUMS.txt",
                   "size": 512,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/SHA256SUMS.txt"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt"
                 }
               ]
             }
@@ -139,7 +139,7 @@ class AppUpdaterTest {
         assertEquals("v0.3.0", release.tagName)
         assertEquals("0.3.0", release.normalizedVersion)
         assertEquals(
-            "https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0",
+            "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
             release.htmlUrl,
         )
         assertTrue(release.body.contains("Android in-app update"))
@@ -147,11 +147,11 @@ class AppUpdaterTest {
         assertEquals("p4d-android-arm64-v0.3.0.apk", release.apkName)
         assertEquals(25_165_824L, release.apkSize)
         assertEquals(
-            "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk",
+            "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk",
             release.apkDownloadUrl,
         )
         assertEquals(
-            "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/SHA256SUMS.txt",
+            "https://github.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt",
             release.sha256SumsUrl,
         )
     }
@@ -161,18 +161,18 @@ class AppUpdaterTest {
         val json = """
             {
               "tag_name": "v0.3.0",
-              "html_url": "https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0",
+              "html_url": "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
               "body": null,
               "assets": [
                 {
                   "name": "p4d-windows-x64-v0.3.0.zip",
                   "size": 1024,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/p4d-windows-x64-v0.3.0.zip"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-windows-x64-v0.3.0.zip"
                 },
                 {
                   "name": "SHA256SUMS.txt",
                   "size": 128,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/SHA256SUMS.txt"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt"
                 }
               ]
             }
@@ -186,13 +186,13 @@ class AppUpdaterTest {
         val json = """
             {
               "tag_name": "v0.3.0",
-              "html_url": "https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0",
+              "html_url": "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
               "body": "Notes",
               "assets": [
                 {
                   "name": "p4d-android-arm64-v0.3.0.apk",
                   "size": 20000000,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/p4d-android-arm64-v0.3.0.apk"
                 }
               ]
             }
@@ -206,7 +206,7 @@ class AppUpdaterTest {
         val insecureJson = """
             {
               "tag_name": "v0.3.0",
-              "html_url": "https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0",
+              "html_url": "https://github.com/biground/Pocket4D/releases/tag/v0.3.0",
               "body": "",
               "assets": [
                 {
@@ -217,7 +217,7 @@ class AppUpdaterTest {
                 {
                   "name": "SHA256SUMS.txt",
                   "size": 256,
-                  "browser_download_url": "https://github.com/biground/SchrodingerBox/releases/download/v0.3.0/SHA256SUMS.txt"
+                  "browser_download_url": "https://github.com/biground/Pocket4D/releases/download/v0.3.0/SHA256SUMS.txt"
                 }
               ]
             }
@@ -226,6 +226,14 @@ class AppUpdaterTest {
         assertNull(AppUpdater.parseLatestReleaseJson(insecureJson))
         assertNull(AppUpdater.parseLatestReleaseJson("{not valid json"))
         assertNull(AppUpdater.parseLatestReleaseJson("[]"))
+    }
+
+    @Test
+    fun `latest release API URL targets biground Pocket4D repo`() {
+        assertEquals(
+            "https://api.github.com/repos/biground/Pocket4D/releases/latest",
+            AppUpdater.LATEST_RELEASE_API_URL,
+        )
     }
 
     @Test

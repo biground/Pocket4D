@@ -1,4 +1,4 @@
-# Pocket4D（哆啦A梦的四次元口袋）自建加密中继（p4d-relay）Docker Compose 示例配置
+# Pocket4D（四次元口袋）自建加密中继（p4d-relay）Docker Compose 示例配置
 #
 # 使用方法：
 #   1. 生成随机鉴权 Token（可任选其一）：

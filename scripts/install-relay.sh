@@ -31,7 +31,7 @@ CONFIG_DIR="/etc/p4d-relay"
 ENV_FILE="${CONFIG_DIR}/relay.env"
 DATA_DIR="/var/lib/p4d-relay"
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-DEFAULT_REPO="biground/SchrodingerBox"
+DEFAULT_REPO="biground/Pocket4D"
 
 # Runtime options
 ACTION=""
@@ -116,7 +116,7 @@ Pocket4D p4d-relay Linux systemd 一键安装/升级/卸载脚本
   --binary <PATH>          使用本地已编译的 p4d-relay 二进制，不从 GitHub 下载
   --from-source            在当前仓库目录通过 cargo 编译 p4d-relay
   --version <TAG>          指定 GitHub Release 版本标签（默认 latest）
-  --repo <OWNER/REPO>      自定义 GitHub 仓库（默认 biground/SchrodingerBox）
+  --repo <OWNER/REPO>      自定义 GitHub 仓库（默认 biground/Pocket4D）
   --no-start               仅写入配置与 systemd 单元，暂不启动服务
   --purge                  仅用于 uninstall：连同 /etc/p4d-relay、/var/lib/p4d-relay 与系统用户一起删除
   -y, --yes                非交互模式，不弹出终端输入提示

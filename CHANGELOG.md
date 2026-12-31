@@ -1,6 +1,6 @@
 # 更新日志 · Changelog
 
-[简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
+[简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/Pocket4D/releases)
 
 ## [v0.2.1] - 2026-12-31
 
@@ -13,7 +13,7 @@
 | **监听子会话期间屏蔽手机端「执行完成」通知（WO-197）** — Peer 协议 `RemoteThreadSummary` 与实时 `ThreadStateUpdated` 向后兼容透传 `active_watch_count`（宿主批量统计零 N+1）；`mobile/peer-client` 在会话处于监听子会话态（`active_watch_count > 0`）时不再推送「任务已执行完成」通知，待子会话唤醒并真正结清（`active_watch_count == 0`）后准确触发一次提醒。 | **Suppress mobile TaskCompleted notifications while watching children (WO-197)** — Propagated backward-compatible `active_watch_count` on `RemoteThreadSummary` and live `ThreadStateUpdated` pushes (batched on host with zero N+1 queries) so `mobile/peer-client` suppresses noisy "Task completed" notifications while a parent session is waiting on armed child watches, emitting once when it truly finishes with `active_watch_count == 0`. |
 | **手机端会话排队、一键 Steer 纠偏与子会话完成事件卡片美化（WO-198）** — Peer `SendMessage` 向后兼容新增 `steer` 字段并校验 `allow_steer` 权限；Android 运行中发送自动进入每会话 FIFO 队列并展示紧凑「排队中」托盘（支持一键「插队 / Steer」、点击回填编辑、删除、保留待发附件、手动停止暂停自动出队与任务结束自动出队）；同步美化 `[workbench thread watch]` / 停滞告警 / 定时唤醒消息为 Mobile 2.0 紧凑状态卡片，点击子会话条目可一键直达目标子会话。 | **Android session queue, one-tap Steer & beautified watch-notice cards (WO-198)** — Added backward-compatible `steer` support on `SendMessage` (enforcing `allow_steer`) and a per-thread FIFO pending queue tray in Android with one-tap **Steer**, tap-to-edit, removal, attachment preservation, manual-stop auto-dequeue pause, and FIFO auto-dequeue on completion. Replaced raw `[workbench thread watch]` / stall-check / timer-wake system bubbles with sleek Mobile 2.0 status cards that navigate directly to child sessions on tap. |
 
-[v0.2.1]: https://github.com/biground/SchrodingerBox/releases/tag/v0.2.1
+[v0.2.1]: https://github.com/biground/Pocket4D/releases/tag/v0.2.1
 
 ## [v0.2.0] - 2026-12-31
 
@@ -29,7 +29,7 @@
 | **异步非阻塞会话内定时唤醒 `p4d-cli schedule wake`（WO-192）** — 升级至 SQLite Schema v29（`thread_timers`）：新增 `p4d-cli schedule wake / list / cancel` 与 Codex Dynamic Tools，采用 `CoreWorker` 零轮询定时调度与用户优先非抢占投递，彻底解决同步等待阻塞会话排队与误触发看门狗的问题；支持崩溃/重启自动补偿、输入框待触发取消徽章及 `agy` 原生 `Run schedule` 看门狗防护。 | **Async non-blocking in-session `p4d-cli schedule wake` (WO-192)** — Upgraded to SQLite Schema v29 (`thread_timers`) with `p4d-cli schedule wake / list / cancel` and Codex Dynamic Tools. Uses zero-polling `CoreWorker` scheduling and user-first non-preemptive delivery so timers never block session queues or trigger stall watchdogs, complete with crash/restart reconciliation, a composer cancel badge, and `agy` native `Run schedule` watchdog guards. |
 | **媒体库本机外置资源统一缩略图与侧栏一键标子会话已读（WO-179、WO-180）** — 会话媒体库将引用到的外置本机图片与 HTML 统一纳入原比例 `ObjectFit::Contain` 缩略图网格并拦截 UNC/远端路径；侧栏父会话悬停新增 `✓✓` 一键标记全部子会话已读及父会话递归折叠。 | **Unified external local media thumbnails & sidebar one-click mark-children-read (WO-179, WO-180)** — Unified referenced external local images and HTML files into the session library's `ObjectFit::Contain` thumbnail grid (blocking UNC/remote paths), and added a hover `✓✓` button to mark all child sessions read plus recursive parent collapse in the sidebar. |
 
-[v0.2.0]: https://github.com/biground/SchrodingerBox/releases/tag/v0.2.0
+[v0.2.0]: https://github.com/biground/Pocket4D/releases/tag/v0.2.0
 
 ## [v0.1.17] - 2026-12-30
 
@@ -43,7 +43,7 @@
 | **「固定事实」全面升级、选区浮条固定与原地编辑同步（WO-176）** — 将全界面「必留 / 必留事实」文案统一升级为「固定事实」；将固定按钮从消息底部操作栏迁入选区悬浮批注浮条，划选正文即可一键固定；补强已固定事实的原地编辑同步机制，修改后下一轮上下文注入立即生效。 | **"Pinned facts" upgrade, selection-pill pinning & inline edit sync (WO-176)** — Upgraded all "Must-keep" (`必留`) labels to **Pinned facts** (`固定事实`), moved the pin button from message footers into the floating text-selection annotation pill for one-click excerpt pinning, and strengthened in-place editing so updated pinned facts sync into the very next turn. |
 | **远程配对动态纳入新建工作区与已配对设备权限在线调整（WO-177）** — 升级至 SQLite Schema v25（新增 `allow_all_workspaces` 动态全工作区标记）：开启全工作区授权的远程配对完全动态自动纳入后续新建工作区，新建工作区通过 `INSERT OR IGNORE` 自动默认共享且不覆盖显式关闭记录；支持在设置页随时在线调整已配对设备权限并立即生效。 | **Dynamic all-workspaces remote pairing & live peer permission editing (WO-177)** — Upgraded to SQLite Schema v25 with dynamic `allow_all_workspaces` grants: full-workspace remote pairings automatically include newly created workspaces, and new workspaces auto-share via `INSERT OR IGNORE` without overriding explicit opt-outs. Permissions for already-paired devices can now be adjusted live in Settings and take effect immediately. |
 
-[v0.1.17]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.17
+[v0.1.17]: https://github.com/biground/Pocket4D/releases/tag/v0.1.17
 
 ## [v0.1.16] - 2026-12-29
 
@@ -58,7 +58,7 @@
 | **放开跨会话 `thread send` 通信边界（WO-169）** — 放宽跨会话 `thread send` 权限，允许同级会话及跨工作区主会话之间直接通信协作；仅保留核心护栏，禁止子会话主动向父/祖先会话发消息、禁止自发消息以及禁止只读审阅会话外发。 | **Open cross-session `thread send` boundaries (WO-169)** — Relaxed cross-session `thread send` restrictions to allow communication across sibling sessions and cross-workspace main sessions, while keeping safety guardrails that forbid child-to-parent/ancestor sends, self-sends, and sends from read-only review sessions. |
 | **修复中文范围单波浪号被误判为删除线（WO-170）** — 在展示预处理层新增孤立单波浪号（`~` → `\~`）安全转义，修复类似 `每 2~3 天带 4~6 份` 的中文范围写法被 GFM 单波浪号删除线误伤的问题；完整保留标准双波浪号 `~~...~~` 删除线，跳过代码块、行内代码、数学公式、URL/自动链接与已转义 `\~`，并精确维护 `raw ↔ display` 双向字节偏移，确保流式渲染、选区复制、批注高亮、Callout 与嵌套表格均不受影响。 | **Fix single-tilde Chinese ranges misparsed as strikethrough (WO-170)** — Added display-layer escaping for isolated single tildes (`~` → `\~`) so numeric ranges like `每 2~3 天带 4~6 份` render literal `~` instead of triggering GFM single-tilde strikethrough. Standard `~~...~~` strikethrough is preserved while fenced/inline code, LaTeX math, URLs/autolinks, and escaped `\~` are skipped, with exact bidirectional `raw ↔ display` byte-offset mapping intact across streaming, selection copy, annotation highlights, callouts, and nested tables. |
 
-[v0.1.16]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.16
+[v0.1.16]: https://github.com/biground/Pocket4D/releases/tag/v0.1.16
 
 ## [v0.1.15] - 2026-12-28
 
@@ -66,7 +66,7 @@
 | --- | --- |
 | **修复桌面端消费 `p4dpair2` 分权限配对码无法真正配对（WO-162）** — 修复桌面端「连接远程主机」消费 `p4dpair2` 分权限配对码时未能完成真实配对的问题：补齐桌面端异步远端握手，支持经 Relay 隧道与直连 mTLS 兑换配对码，落地 `issuer_fp` 证书固定与 `grant_digest` 常量时间核验，并在本地通过事务写库与信任同步完成落盘；新增无 `ListThreads` 权限时的独立在线探测与自动上线，完善设置页防重入、取消与脱敏状态机，同时完整兼容旧版 `p4dpair1` 配对码与双桌面互配。 | **Fix desktop `p4dpair2` scoped pairing code redemption (WO-162)** — Fixed desktop **Connect to remote host** failing to complete real pairing when redeeming `p4dpair2` scoped pairing codes: implemented asynchronous desktop remote handshake supporting redemption over both Relay tunnels and direct mTLS, enforced `issuer_fp` certificate pinning and constant-time `grant_digest` verification, and persisted peers via local transactional database writes with trust synchronization. Added standalone online probing and automatic online status even without `ListThreads` permission, hardened the Settings pairing state machine with re-entrancy guards, cancellation, and sensitive-data redaction, and preserved full compatibility with legacy `p4dpair1` codes and desktop-to-desktop pairing. |
 
-[v0.1.15]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.15
+[v0.1.15]: https://github.com/biground/Pocket4D/releases/tag/v0.1.15
 
 ## [v0.1.14] - 2026-12-28
 
@@ -76,7 +76,7 @@
 | **会话上下文注入与超长会话重构（WO-160）** — 全面重构会话上下文与超长会话底座：新增 Antigravity（`agy`）1x 额度保护与 SQLite Schema v23 原子迁移锁及备份机制；统一 Codex / Pi / Agy 三引擎上下文注入与真原生压缩，建立两阶段投递回执、跨引擎接力恢复与「必留事实」跨压缩保活；落地宿主级委派双路由与 Codex 严格只读审阅隔离，并配备 Live 凭证扫描脱敏与极简三入口上下文 UI。 | **Session context injection & long-session overhaul (WO-160)** — Rebuilt the session context and long-session architecture with Antigravity (`agy`) 1x quota protection and an atomic SQLite Schema v23 migration lock with automatic backup. Unified context injection and genuine native compaction across Codex, Pi, and Antigravity with two-phase delivery receipts, cross-harness handoff recovery, and durable pinned-fact preservation across compactions; added dual-route host delegation with strict read-only Codex review isolation, live credential scanning and redaction, and a minimalist three-entry context UI. |
 | **「超长会话优化」文案统一重构** — 将输入框底部用量条与设置页中的「保养」文案统一重构为「超长会话优化」，更直观地表达安全点压缩与跨会话换棒能力。 | **Unified "Long-session optimization" UI terminology** — Standardized the "Maintenance" (`保养`) labels across the composer usage bar and Settings pages to **Long-session optimization** (`超长会话优化`) to communicate safe-point compaction and session handoff more clearly. |
 
-[v0.1.14]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.14
+[v0.1.14]: https://github.com/biground/Pocket4D/releases/tag/v0.1.14
 
 ## [v0.1.13] - 2026-12-28
 
@@ -87,13 +87,13 @@
 | **思考档位全量按模型展示与透传** — 按所选模型的实际能力动态展示并完整透传 Pi 与 Antigravity（`agy`）支持的全部思考档位（含 `xhigh`、`max`、`ultra` 等），切换模型或引擎时自动钳位至合法档位。 | **Full per-model thinking levels & pass-through** — Dynamically displays and passes through all thinking levels supported by each Pi and Antigravity (`agy`) model (including `xhigh`, `max`, `ultra`, etc.), clamping to valid levels when switching models or harnesses. |
 | **修复 Antigravity 新会话首轮权限模式提前生效** — 在 Turn 1 进程启动前即预置新会话初始权限模式，避免首轮权限模式滞后生效。 | **Stage Antigravity initial permission mode before Turn 1** — Stages the initial permission mode for new Antigravity (`agy`) sessions before the Turn 1 process launches so the selected permission policy takes effect immediately on the first turn. |
 
-[v0.1.13]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.13
+[v0.1.13]: https://github.com/biground/Pocket4D/releases/tag/v0.1.13
 
 ## [v0.1.12] - 2026-12-27
 
 | 简体中文 | English |
 | --- | --- |
-| **品牌焕新与复古像素风全平台图标（WO-155）** — 正式更名为「哆啦A梦的四次元口袋 / Pocket4D（`p4d`）」，桌面端、CLI 与中继二进制同步更名为 `p4d`、`p4d-cli` 与 `p4d-relay`（macOS 为 `Pocket4D.app`），换装全新复古像素风透明背景全平台图标（1024px/512px PNG、像素 SVG、Windows 6 帧 `.ico`、macOS 11 规格 `.icns`、托盘图标及 Android Adaptive Icon / 全套 mipmap）。默认用户数据目录升级至 `~/.p4d/` 与平台目录 `p4d/`，支持 `~/.sb` → `~/.p4d` 与主库通过 SQLite `VACUUM INTO` 平滑无损原子迁移（保留 `peer_identity/`、附件与偏好设置）；协议与变量升级至 `p4d://`、`p4dpair2:`、`p4d-relay://`、`p4d-notify://`、`P4D_*` 及 `p4d_*` / `p4d.*` MCP 网关命名，全面向后兼容旧版 `SB_*`、`WORKBENCH_*`、`sb://`、`sbpair2:`、`sbrelay://`、`sb-relay://`、`sb-notify://`、`sb_*` / `sb.*`，并保留 Windows Inno `AppId` 与 Android `applicationId`（含 `SharedPreferences` 幂等迁移）确保老版原地升级零数据丢失。 | **Pocket4D rebrand & retro pixel-art icons (WO-155)** — Officially renamed to Pocket4D (`p4d`, `p4d-cli`, `p4d-relay`, and `Pocket4D.app` on macOS) with a new transparent retro pixel-art icon set across desktop (1024/512 PNG, pixel SVG, 6-frame Windows `.ico`, 11-chunk macOS `.icns`, tray icons) and Android (Adaptive Icon + full mipmaps). Default desktop data paths moved to `~/.p4d/` and platform `p4d/` with atomic WAL-safe SQLite `VACUUM INTO` migration from `~/.sb` preserving `peer_identity/`, attachments, and preferences. Migrated schemes, env vars, and MCP names to `p4d://`, `p4dpair2:`, `p4d-relay://`, `p4d-notify://`, `P4D_*`, `p4d_*`, and `p4d.*` with full backward compatibility for legacy `SB_*`, `WORKBENCH_*`, `sb://`, `sbpair2:`, `sbrelay://`, `sb-relay://`, `sb-notify://`, and `sb_*` / `sb.*`, while preserving Windows Inno `AppId` and Android `applicationId` (with idempotent `SharedPreferences` migration) for zero-data-loss in-place upgrades. |
+| **品牌焕新与复古像素风全平台图标（WO-155）** — 正式更名为「四次元口袋 / Pocket4D（`p4d`）」，桌面端、CLI 与中继二进制同步更名为 `p4d`、`p4d-cli` 与 `p4d-relay`（macOS 为 `Pocket4D.app`），换装全新复古像素风透明背景全平台图标（1024px/512px PNG、像素 SVG、Windows 6 帧 `.ico`、macOS 11 规格 `.icns`、托盘图标及 Android Adaptive Icon / 全套 mipmap）。默认用户数据目录升级至 `~/.p4d/` 与平台目录 `p4d/`，支持 `~/.sb` → `~/.p4d` 与主库通过 SQLite `VACUUM INTO` 平滑无损原子迁移（保留 `peer_identity/`、附件与偏好设置）；协议与变量升级至 `p4d://`、`p4dpair2:`、`p4d-relay://`、`p4d-notify://`、`P4D_*` 及 `p4d_*` / `p4d.*` MCP 网关命名，全面向后兼容旧版 `SB_*`、`WORKBENCH_*`、`sb://`、`sbpair2:`、`sbrelay://`、`sb-relay://`、`sb-notify://`、`sb_*` / `sb.*`，并保留 Windows Inno `AppId` 与 Android `applicationId`（含 `SharedPreferences` 幂等迁移）确保老版原地升级零数据丢失。 | **Pocket4D rebrand & retro pixel-art icons (WO-155)** — Officially renamed to Pocket4D (`p4d`, `p4d-cli`, `p4d-relay`, and `Pocket4D.app` on macOS) with a new transparent retro pixel-art icon set across desktop (1024/512 PNG, pixel SVG, 6-frame Windows `.ico`, 11-chunk macOS `.icns`, tray icons) and Android (Adaptive Icon + full mipmaps). Default desktop data paths moved to `~/.p4d/` and platform `p4d/` with atomic WAL-safe SQLite `VACUUM INTO` migration from `~/.sb` preserving `peer_identity/`, attachments, and preferences. Migrated schemes, env vars, and MCP names to `p4d://`, `p4dpair2:`, `p4d-relay://`, `p4d-notify://`, `P4D_*`, `p4d_*`, and `p4d.*` with full backward compatibility for legacy `SB_*`, `WORKBENCH_*`, `sb://`, `sbpair2:`, `sbrelay://`, `sb-relay://`, `sb-notify://`, and `sb_*` / `sb.*`, while preserving Windows Inno `AppId` and Android `applicationId` (with idempotent `SharedPreferences` migration) for zero-data-loss in-place upgrades. |
 | **跨引擎原地无缝接力（WO-154）** — 限流卡新增一键选择备用引擎重试；支持在对话中途原地切换 Codex / Pi / Agy，同时保留旧引擎原生会话，可随时切回原上下文继续对话；侧栏以「一链一行」收敛展示接力链路，顶部标签页原地换标更新当前引擎标识（SQLite Schema v20）。 | **In-place cross-engine handoff (WO-154)** — Rate-limit cards offer one-click retry on a fallback harness, and conversations can switch in place between Codex, Pi, and Antigravity mid-thread while preserving prior native sessions so you can switch back anytime. The sidebar keeps each handoff chain on a single row and top tabs update their harness badge in place (SQLite Schema v20). |
 | **系统级定时任务与侧栏独立分区（WO-159）** — 深度适配 Windows Task Scheduler、macOS `launchd` 与 Linux `systemd` / `crontab`，支持在桌面端关闭或系统重启后仍按计划独立触发；侧栏新增「定时任务」独立分区，正常运行保持静默、异常或失败提供强提示（SQLite Schema v21）。 | **System-level scheduled tasks & sidebar section (WO-159)** — Integrates with Windows Task Scheduler, macOS `launchd`, and Linux `systemd`/`crontab` so scheduled jobs still trigger independently after the app closes or the machine reboots. Added a dedicated **Scheduled Tasks** sidebar section that stays quiet on healthy runs and highlights failures clearly (SQLite Schema v21). |
 | **Watch 监听全链路优化与主监督「监听中」独立状态（WO-151）** — 移除 Watch 墙钟超时限制，彻底避免长周期子任务因计时上限中断；补齐 Codex / Pi / Agy 三引擎全部异常终态的恢复与 Watch 结算；看门狗默认调整为非终结停滞提醒，侧栏为主监督会话新增独立的「监听中」运行状态。 | **Lifecycle-bound Watch & Watching state (WO-151)** — Removed the Watch wall-clock timeout so long-running delegated jobs are never cut short, completed abnormal terminal-state recovery and Watch settlement across Codex, Pi, and Antigravity, changed the watchdog default to non-terminal stall alerts, and added a dedicated **Watching** status in the sidebar for supervising parent sessions. |
@@ -103,7 +103,7 @@
 | **修复 TPS 计算口径与采样持久化（WO-152）** — 统一以真实活动流窗口计算输出速率（TPS），消除排队与空闲停顿导致的速率失真；在会话回收、释放或应用重启后持久化保留最后一次 TPS、累计费用与额度反推快照。 | **Accurate active-stream TPS & persisted telemetry (WO-152)** — Unified output speed (TPS) calculation around true active streaming windows to remove idle/queue distortion, and persisted the last TPS reading, cumulative cost, and quota back-calculation snapshot across session reclaim and app restarts. |
 | **修复「从此处分叉」截断一致性（WO-153）** — 统一 Codex、Pi 与 Antigravity 三引擎「从此处分叉」的截断边界逻辑，修复 Codex 与 Pi 分叉后后续消息泄漏的问题。 | **Consistent "Fork from here" truncation (WO-153)** — Unified the truncation boundary for **Fork from here** across Codex, Pi, and Antigravity, fixing trailing message leaks after forking in Codex and Pi. |
 
-[v0.1.12]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.12
+[v0.1.12]: https://github.com/biground/Pocket4D/releases/tag/v0.1.12
 
 ## [0.1.11] - 2026-12-24
 
@@ -116,7 +116,7 @@
 | **Antigravity 后台任务防误判与防复活** — 仅接受独立完整的原生后台启动通知，修复普通命令输出、粘贴日志或历史片段误登记为后台任务的问题；记录已结算任务 ID 与工具调用 ID，阻止重放让已结清任务复活导致父会话永久后台监听与 Watch 积压。核对定时器启动时间与原生文件活动，补齐原生 SQLite `not_fully_idle = 0` 静默自愈核对；事件驱动后台归零路径统一等待原生空闲确认后再发出完成事件。 | **Antigravity background task accuracy** — Only standalone, well-formed native spawn notices register background tasks, preventing ordinary command output, pasted logs, or historical fragments from keeping sessions stuck in background listening or backing up watches. Settled task IDs and tool-call wire IDs are tracked so replayed frames cannot revive finished tasks. Timers are verified against confirmed start times and native file activity, native SQLite checks now confirm `not_fully_idle = 0`, and event-driven work-to-zero paths wait for native idle confirmation before emitting completion. |
 | **监听收尾双队列与计划跨轮治理** — 修复后台监听正常结清后桌面 FIFO 与 Core mailbox 双队列的自动出队保护；手动停止后暂停双队列直至下一次真实提交，避免停后误发。为 `update_steps` 计划快照新增所属轮次（`turn_seq`）与更新时间（`updated_at_ms`），在新回合提交、编辑重跑或原生会话切换时清理旧计划并拦截跨轮迟到更新。 | **Post-listen queues & plan lifecycle** — Fixed automatic dequeuing protection across both the desktop FIFO queue and the Core mailbox once background listening genuinely settles. Manual stops pause both queues until the next real submission to prevent unintended follow-ups. Added `turn_seq` and `updated_at_ms` metadata to `update_steps` plan snapshots so stale plans clear on new turns, edit-and-rerun, or native session switches while late updates from prior turns are rejected. |
 
-[0.1.11]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.11
+[0.1.11]: https://github.com/biground/Pocket4D/releases/tag/v0.1.11
 
 ## [0.1.10] - 2026-12-24
 
@@ -132,7 +132,7 @@
 | **聊天文件定位** — 点击本地路径或 `file:///` 链接会展开右栏「文件」并高亮目标，不再自动启动系统默认程序。即使 `dist/` 被 Git 忽略，也能定位其中的 `.apk` 等构建产物。工作区外文件不自动预览，仅提供手动定位或打开操作。 | **File links in chat** — Local paths and `file:///` links now reveal and highlight the target in **Files** without launching the default app. This includes artifacts such as `.apk` files in Git-ignored directories like `dist/`. Files outside the workspace can be located or opened explicitly and are excluded from automatic previews. |
 | **设置与侧栏** — 设置窗口默认以 1200×800 打开，恢复手动调整大小的功能。运行摘要在写入时压成单行，侧栏和悬停提示再分别截断过长文本，工具卡保留完整命令。 | **Settings & sidebar** — The settings window is resizable again and defaults to 1200×800. Running summaries are stored on one line. The sidebar and hover tooltips also truncate long text independently. Tool cards retain the full command. |
 
-[0.1.10]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.10
+[0.1.10]: https://github.com/biground/Pocket4D/releases/tag/v0.1.10
 
 ## [0.1.9] - 2026-12-23
 
@@ -147,10 +147,10 @@
 | **侧栏会话行** — 右侧独立的 14 px 状态列始终为运行指示器留出空间。悬停时，相邻区域的会话信息淡出，操作按钮原位显示，不再遮挡运行状态。 | **Sidebar session rows** — A dedicated 14 px column keeps the run status visible. On hover, adjacent metadata fades out and action buttons appear in its place, clear of the status indicator. |
 | **输入框快捷键** — 只有批注时也可按 `Enter` 提交。按 `Ctrl+Enter`（macOS 用 `Cmd+Enter`）可跳过队列，立即发送当前草稿或纠偏（Steer）。草稿为空时，该快捷键仍会发送全部排队消息。 | **Composer shortcuts** — Press `Enter` to submit annotations without adding body text. `Ctrl+Enter` (`Cmd+Enter` on macOS) bypasses the queue to send the current draft or steer a running turn. With an empty draft, the shortcut still sends all queued messages. |
 | **Antigravity（`agy`）** — 修复一次性定时器触发后会话一直处于 `Running`、父会话的 Watch 无法被唤醒的问题。收到服务重启通知或 `manage_task(list)` 返回空列表时，也会清理失效的任务记录。 | **Antigravity (`agy`)** — Fixed a one-shot timer leaving a session stuck in `Running` after firing and blocking the parent’s watch. Server restart notices and empty `manage_task(list)` results now clear stale task records. |
-| **macOS 字体渲染** — 启用 `gpui-platform/font-kit`，修复界面文字空白的问题。感谢社区贡献 [PR #1](https://github.com/biground/SchrodingerBox/pull/1)。 | **macOS font rendering** — Enabled `gpui-platform/font-kit` to fix missing interface text. Thanks to the community contributor behind [PR #1](https://github.com/biground/SchrodingerBox/pull/1). |
+| **macOS 字体渲染** — 启用 `gpui-platform/font-kit`，修复界面文字空白的问题。感谢社区贡献 [PR #1](https://github.com/biground/Pocket4D/pull/1)。 | **macOS font rendering** — Enabled `gpui-platform/font-kit` to fix missing interface text. Thanks to the community contributor behind [PR #1](https://github.com/biground/Pocket4D/pull/1). |
 | **许可证** — 仓库许可证由 MIT 更新为 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。第 2 条列明了不获授权的主体及适用范围。 | **License** — The repository license changed from MIT to the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Section 2 defines the excluded parties and the scope of the exclusion. |
 
-[0.1.9]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.9
+[0.1.9]: https://github.com/biground/Pocket4D/releases/tag/v0.1.9
 
 ## [0.1.8] - 2026-12-23
 
@@ -166,9 +166,9 @@
 | **非抢占收件箱** — 会话忙碌时，外部控制消息先进入容量有限的先进先出队列，待会话空闲后按顺序投递，不打断当前回合。 | **Non-interrupting inbox** — A bounded FIFO queue holds incoming control messages while a session is busy and delivers them in order when it becomes idle, without interrupting the current turn. |
 | **移除外部上下文代理** — 已移除 `bili`（Billion Context）集成及其设置入口。旧版偏好中的相关字段不再生效。工作台仅通过官方 CLI 协议调度，不拦截或改写 Harness 发往模型服务的请求。 | **External context proxy removed** — Removed the `bili` (Billion Context) integration and its settings. Legacy preferences for it are ignored. The workbench uses official CLI protocols and leaves requests from harnesses to model providers untouched. |
 
-[0.1.8]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8
+[0.1.8]: https://github.com/biground/Pocket4D/releases/tag/v0.1.8
 
-## [v0.1.7](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7)
+## [v0.1.7](https://github.com/biground/Pocket4D/releases/tag/v0.1.7)
 
 | 简体中文 | English |
 | --- | --- |
@@ -184,7 +184,7 @@
 | **运行状态与压缩** — `RUNNING_B4` 指示器的三条竖线按整数像素水平等距排列。`/compact` 即使产生空回合也会显示完成提示，旧的 `watch_wake` 事件不再让会话一直显示「处理中」。 | **Run status & compaction** — The three vertical bars in `RUNNING_B4` are now evenly spaced and aligned to whole pixels. `/compact` shows a completion notice even for empty turns. Stale `watch_wake` events no longer leave sessions marked as processing. |
 | **实验功能** — 默认隐藏实验性 `bili context` 上下文卸载状态及其设置入口。 | **Experimental features** — The `bili context` offload indicator and its settings entry are now hidden by default. |
 
-## [v0.1.6](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6)
+## [v0.1.6](https://github.com/biground/Pocket4D/releases/tag/v0.1.6)
 
 | 简体中文 | English |
 | --- | --- |
@@ -196,7 +196,7 @@
 | **双语文档** — 补齐中英文 README 和更新日志，新增双语标语与 3200×1800 全景演示图。 | **Bilingual documentation** — Added matching Chinese and English READMEs, a bilingual changelog, taglines in both languages, and a 3200×1800 desktop screenshot. |
 | **三端发布** — CI 与 Release 工作流的 macOS 构建环境升级至 `macos-15`。Windows x64、Linux x64 和 macOS Apple Silicon (arm64) 现可同步打包发布。 | **Cross-platform releases** — CI and release workflows now use `macos-15`. Each release can build and publish packages for Windows x64, Linux x64, and macOS Apple Silicon (arm64) together. |
 
-## [v0.1.5](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5)
+## [v0.1.5](https://github.com/biground/Pocket4D/releases/tag/v0.1.5)
 
 | 简体中文 | English |
 | --- | --- |
@@ -204,7 +204,7 @@
 | **长回合渲染** — 长回合进入新阶段后，前序阶段立即收敛为静止态，仅末段保持实时更新；对齐助手消息头图标与状态列。 | **Multi-stage turns** — Earlier stages settle immediately as a turn advances, leaving only the active tail streaming; aligned assistant header icons with the status column. |
 | **运行监控** — 按引擎独立统计内存，避免跨引擎重复计数，并排除 `cargo`、`rustc` 等外部构建工具；主进程新增自启动以来的内存均值与峰值。 | **Runtime monitor** — Tracks memory per engine without double counting and excludes external build tools like `cargo` and `rustc`; shows main-process average and peak memory since startup. |
 
-## [v0.1.4](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.4)
+## [v0.1.4](https://github.com/biground/Pocket4D/releases/tag/v0.1.4)
 
 | 简体中文 | English |
 | --- | --- |
@@ -214,13 +214,13 @@
 | **会话树与右栏** — 子会话新增未读与已读计数，修正深层会话树的缩进与引导线；右栏收起后可从标签栏一键恢复。 | **Session tree & right panel** — Added unread/read badges for child sessions, fixed deep-tree indentation and guide lines, and added a tab-bar toggle to reopen the right panel. |
 | **对话流降噪** — 对话流不再展示 `agy` 后台任务的结束通知。 | **Cleaner transcripts** — Hid noisy `agy` background task completion notices from the conversation stream. |
 
-## [v0.1.3](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.3)
+## [v0.1.3](https://github.com/biground/Pocket4D/releases/tag/v0.1.3)
 
 | 简体中文 | English |
 | --- | --- |
 | **更新容错** — 应用内更新检查遭遇 GitHub API 限流（403）或网络异常时，自动回落至 GitHub 发布页与校验清单。 | **Updater fallback** — When the GitHub API fails or hits rate limits (403), in-app update checks fall back to the release page and checksum manifest. |
 
-## [v0.1.2](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2)
+## [v0.1.2](https://github.com/biground/Pocket4D/releases/tag/v0.1.2)
 
 | 简体中文 | English |
 | --- | --- |
@@ -229,7 +229,7 @@
 | **Codex 增强** — 支持 Ask、Auto、完全访问三档权限，新增 `turn/steer` 实时插话、`acceptForSession` 会话授权、恢复重试与额度监控。 | **Codex improvements** — Added Ask, Auto, and Full Access permission modes, live steering via `turn/steer`, session-scoped `acceptForSession` approvals, resume retries, and quota tracking. |
 | **Antigravity 与 Pi** — Antigravity 默认保留权限检查；Pi 限制入站单帧大小、异步刷新会话统计，未登录时支持一键打开终端登录。 | **Antigravity & Pi** — Antigravity keeps permission checks enabled by default; Pi caps inbound frame size, refreshes session stats asynchronously, and provides a one-click terminal sign-in shortcut. |
 
-## [v0.1.1](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.1)
+## [v0.1.1](https://github.com/biground/Pocket4D/releases/tag/v0.1.1)
 
 | 简体中文 | English |
 | --- | --- |
