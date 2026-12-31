@@ -9,10 +9,10 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses (formerly SchrodingerBox).<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.2.0"><img alt="Latest Release · v0.2.0" src="https://img.shields.io/badge/Release-v0.2.0-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.0/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.2.0/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.0/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.2.1"><img alt="Latest Release · v0.2.1" src="https://img.shields.io/badge/Release-v0.2.1-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.1/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.2.1/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.2.1/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
@@ -117,17 +117,17 @@ The [Android client](./mobile/android) uses Jetpack Compose and calls the Rust [
 
 ## Install
 
-> **What's new in v0.2.0:** **Android Mobile 2.0 full redesign** (flat full-bleed Telegram-style session list with damped swipe actions, 46 unified `1.75dp` vector icons + native Orca harness icons, full-width Markdown reader with landscape wide tables, bottom-bar in-thread search, auto-opening collapsible approval & multi-question sheets, 3-stage Harness→Model→Thinking picker, fullscreen Markdown composer, WO-188); **local-parity remote workspaces & sessions** (Schema v26 live discovery of newly shared workspaces + 8 Peer RPCs for rename/archive/pin/fork/remote scheduled tasks, WO-181/182); **zero-lag 300+ turn rendering & fast thread open** (Schema v27 composite index, O(1) fingerprints, O(visible) highlights, N+1 elimination, WO-183/186); **desktop `Ctrl+F` in-thread search & virtualized prompt navigator** (SQLite unloaded-history penetration, seamless anti-jitter hover zone, bidirectional avoidance, WO-178/184/185); **Typora-class expanded Markdown composer** (`Ctrl+Shift+E` Write / Split / Preview with zero-loss sync, WO-189); **multi-pin AI output capsule** (Schema v28 scroll-aware switching & 3→2→1 cycling, WO-190); **quota welding-sparks dissolve, particle reassemble & 5h/7d toggle** (WO-191); **async non-blocking in-session `p4d-cli schedule wake`** (Schema v29 zero-polling non-preemptive wake, WO-192); and **unified external local media thumbnails & sidebar `✓✓` mark-children-read** (WO-179/180). Upgrade both host and client desktops together with the brand-new Mobile 2.0 Android APK for the full experience.
+> **What's new in v0.2.1:** **Preserve trailing assistant replies outside TurnProcess & dedup `agy` wake replies** (contiguous trailing replies and reports before checklist-only tools stay visible, WO-193); **long screenshots up to `16384px` & Error Toast on drop/paste rejections** (WO-194); **Android 192 KiB chunked local image & file upload** with SHA-256 verification and strict host path jail (WO-195); **direct remote HTML, image (including BMP/SVG), and Markdown viewing from Android chat** (`file:///` links & inline images open directly with rendered/source toggles and offline HTML sandbox, WO-196); **suppress mobile TaskCompleted notifications while watching child sessions** (WO-197); and **Android FIFO session queue, one-tap Steer, and beautified `[workbench thread watch]` status cards** (WO-198).
 
-| Platform | [v0.2.0 prebuilt downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.2.0) | Installation |
+| Platform | [v0.2.1 prebuilt downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.2.1) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-windows-x64-v0.2.0-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-windows-x64-v0.2.0.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d_0.2.0_amd64.deb) | `sudo apt install ./p4d_0.2.0_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-linux-x64-v0.2.0.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-macos-arm64-v0.2.0.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-macos-arm64-v0.2.0.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
-| Android · ARM64 | [APK](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/p4d-android-arm64-v0.2.0.apk) | Download and install the APK directly (Mobile 2.0 redesign; preserves legacy `applicationId` for in-place upgrades), or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1). |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-windows-x64-v0.2.1-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-windows-x64-v0.2.1.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d_0.2.1_amd64.deb) | `sudo apt install ./p4d_0.2.1_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-linux-x64-v0.2.1.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-macos-arm64-v0.2.1.tar.gz) | Extract the ZIP and drag `Pocket4D.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Android · ARM64 | [APK](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/p4d-android-arm64-v0.2.1.apk) | Download and install the APK directly (includes file upload, direct remote HTML/image/MD viewer, queue/steer, and watch cards; preserves legacy `applicationId` for in-place upgrades), or build locally with [`./scripts/build-android.ps1`](./scripts/build-android.ps1). |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.2.0/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.2.1/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
