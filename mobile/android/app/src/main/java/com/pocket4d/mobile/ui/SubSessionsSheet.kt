@@ -2,11 +2,8 @@
 
 package com.pocket4d.mobile.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,47 +12,41 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.FilesDrawerState
 import com.pocket4d.mobile.SubSessionFilterMode
 import com.pocket4d.mobile.SubSessionsState
 import com.pocket4d.mobile.data.RemoteSharedWorkspaceInfo
 import com.pocket4d.mobile.data.RemoteThreadIndexRow
 import com.pocket4d.mobile.data.ThreadRef
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 
 private sealed interface FlatSubTreeEntry {
@@ -85,17 +76,20 @@ private sealed interface FlatSubTreeEntry {
 }
 
 /**
- * 1:1 with Overlay 1 (`sheet-subthreads`) in `android-v2-design-demo.html`:
- * Secondary BottomSheet showing hierarchical L1/L2+ delegated sub-sessions with
- * filtering (`全部子会话` / `待处理` / `定时与自动`), lazy child expansion,
- * hairline L-shaped tree connectors, and one-tap navigation into any node.
+ * 1:1 with `#subSheetBackdrop` in `wo188-mobile-redesign-opus.html`:
+ * Half-screen sheet with sliding segmented control (`子会话 N` | `文件 M`),
+ * iOS grouped cards (`p4d.group`, `14dp` radius, inset `0.5dp` hairlines),
+ * circular 32dp Harness avatars, and clickable file diff/viewer entries.
  */
 @Composable
 internal fun SubSessionsSheet(
     state: SubSessionsState,
+    filesState: FilesDrawerState = FilesDrawerState(),
     activeThreadId: String,
     rootSummarySubtitle: String,
     workspaces: List<RemoteSharedWorkspaceInfo> = emptyList(),
+    initialSheetTab: Int = 0,
+    canReadFiles: Boolean = true,
     onSelectFilter: (SubSessionFilterMode) -> Unit,
     onToggleExpand: (String) -> Unit,
     onLoadMore: (String) -> Unit,
@@ -104,10 +98,13 @@ internal fun SubSessionsSheet(
     onRefresh: () -> Unit,
     onOpenRoot: () -> Unit,
     onOpenChild: (RemoteThreadIndexRow, List<ThreadRef>) -> Unit,
+    onOpenFile: (String) -> Unit = {},
+    onOpenFullFilesDrawer: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val p4d = p4dColors()
-    val wsById = remember(workspaces) { workspaces.associateBy { it.sharedWorkspaceId } }
+    var sheetTab by remember(initialSheetTab) { mutableIntStateOf(initialSheetTab) }
+
     val rootRef = remember(state.rootHostId, state.rootThreadId, state.rootWorkspaceId, state.rootTitle) {
         ThreadRef(
             hostId = state.rootHostId,
@@ -168,91 +165,44 @@ internal fun SubSessionsSheet(
     }
 
     val rootPage = state.childrenByParent[state.rootThreadId]
-    val countKnown = rootPage != null && !rootPage.isLoading && rootPage.errorMessage == null
-    val totalCount = rootPage?.rows?.sumOf { 1 + (it.childCount ?: 0) }
-    val pendingCount = rootPage?.rows?.sumOf {
-        (if (it.selfNeedsAttention) 1 else 0) + (it.attentionChildCount ?: 0)
-    }
-    val runningCount = rootPage?.rows?.sumOf {
-        (if (it.summary.state.isRunning) 1 else 0) + (it.runningChildCount ?: 0)
-    }
+    val subCount = rootPage?.rows?.sumOf { 1 + (it.childCount ?: 0) } ?: 0
+    val fileCount = filesState.changes.size
 
-    // P1-R1-14: Never misrepresent loading/error/truncated counts as authoritative 0 or complete totals!
-    val headerTitle = when {
-        state.filterMode == SubSessionFilterMode.AUTOMATION -> {
-            if (state.isLoadingAutomation && state.automationRows.isEmpty()) "定时与自动会话"
-            else if (state.automationHasMore) "定时与自动会话 (${state.automationRows.size}+)"
-            else "定时与自动会话 (${state.automationRows.size})"
-        }
-        !countKnown || totalCount == null -> "子会话层级面板"
-        rootPage?.hasMore == true || state.isLegacyIncomplete -> "子会话层级面板 (${totalCount}+)"
-        else -> "子会话层级面板 ($totalCount)"
-    }
-
-    val headerSubtitle = when {
-        state.filterMode == SubSessionFilterMode.AUTOMATION -> "当前工作区定时与自动运行会话 · 点击直接查看"
-        state.isLegacyIncomplete -> "旧版主机局部子树 · 统计可能不完整，支持继续扫描"
-        !countKnown -> "正在加载子会话层级…"
-        rootPage?.hasMore == true -> "当前已加载 ${pendingCount ?: 0} 待处理 · ${runningCount ?: 0} 运行中（存在更多分页）"
-        else -> "${pendingCount ?: 0} 待处理 · ${runningCount ?: 0} 运行中 · 点击任意节点切入"
-    }
-
-    P4dSheet(dismiss = onDismiss, containerColor = p4d.floating) {
+    P4dSheet(dismiss = onDismiss, containerColor = p4d.elev) {
         SheetHeader(
-            title = headerTitle,
-            subtitle = headerSubtitle,
+            title = "子会话与文件",
             dismiss = onDismiss,
-            action = {
-                IconButton(onClick = onRefresh, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp), tint = p4d.textMuted)
-                }
-            },
         )
 
-        // Filter strip: 全部子会话 / 待处理 / 定时与自动 (disable unsupported automation on legacy hosts)
-        Row(
+        // Sliding segmented control matching `#subSeg`: 子会话 N | 文件 M
+        P4dSegmentedControl(
+            count = 2,
+            selectedIndex = sheetTab,
+            onSelect = { sheetTab = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val availableModes = if (state.isLegacyIncomplete) {
-                listOf(SubSessionFilterMode.ALL, SubSessionFilterMode.ATTENTION)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 12.dp),
+            itemHeight = 32.dp,
+        ) { idx, selected ->
+            val label = if (idx == 0) {
+                if (subCount > 0) "子会话 $subCount" else "子会话"
             } else {
-                SubSessionFilterMode.entries
+                if (fileCount > 0) "文件 $fileCount" else "文件"
             }
-            availableModes.forEach { mode ->
-                val active = state.filterMode == mode
-                val shape = RoundedCornerShape(6.dp)
-                Box(
-                    modifier = Modifier
-                        .height(30.dp)
-                        .clip(shape)
-                        .background(if (active) p4d.accentSoft else p4d.inset)
-                        .border(1.dp, if (active) p4d.brand else p4d.line, shape)
-                        .clickable { onSelectFilter(mode) }
-                        .padding(horizontal = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = mode.label,
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) p4d.accentInk else p4d.textMuted,
-                        maxLines = 1,
-                    )
-                }
-            }
+            Text(
+                text = label,
+                fontSize = P4dTypeScale.secondary,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) p4d.t1 else p4d.t2,
+                maxLines = 1,
+            )
         }
 
-        // P2-R1-07 / P2-R12-05 / P2-R13-02 / P2-R13-03: Use weight(1f, fill = false) governed by
-        // P4dSheet's 78% maxHeight; track visible Automation reading anchor + scroll offset + user
-        // drag intent, and explicitly restore index+offset once after silent refresh shifts (even
-        // beyond Compose Foundation 1.8.0's NearestRangeKeyIndexMap 190-item window!).
         val listState = rememberLazyListState()
         val latestSubState by rememberUpdatedState(state)
         val programmaticScrolling = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+
         LaunchedEffect(listState, state.filterMode) {
             if (state.filterMode != SubSessionFilterMode.AUTOMATION) return@LaunchedEffect
             var prevDragging: Boolean? = null
@@ -284,6 +234,7 @@ internal fun SubSessionsSheet(
                 }
             }
         }
+
         LaunchedEffect(
             state.filterMode,
             state.pendingAutomationAnchorThreadId,
@@ -308,69 +259,183 @@ internal fun SubSessionsSheet(
             }
             sink?.onClearPendingAnchor()
         }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .heightIn(min = 220.dp)
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (state.filterMode == SubSessionFilterMode.AUTOMATION) {
-                if (state.isLoadingAutomation && state.automationRows.isEmpty()) {
-                    item("auto-loading") {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+            if (sheetTab == 0) {
+                // Sub-sessions tab
+                val nodes = flatTree.filterIsInstance<FlatSubTreeEntry.Node>()
+                val isInitialLoading = flatTree.any { it is FlatSubTreeEntry.Loading } && nodes.isEmpty()
+                val firstError = flatTree.filterIsInstance<FlatSubTreeEntry.Error>().firstOrNull()
+
+                if (activeThreadId.isNotBlank() && activeThreadId != state.rootThreadId) {
+                    item("root-return") {
+                        InsetCard(modifier = Modifier.padding(bottom = 10.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .clickable(role = Role.Button, onClick = onOpenRoot)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(P4dIcons.ChevronLeft, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.accent)
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = state.rootTitle.ifBlank { "主会话" },
+                                        fontSize = P4dTypeScale.primary,
+                                        fontWeight = FontWeight.Medium,
+                                        color = p4d.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (rootSummarySubtitle.isNotBlank()) {
+                                        Text(
+                                            text = rootSummarySubtitle,
+                                            fontSize = P4dTypeScale.secondary,
+                                            color = p4d.t3,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when {
+                    isInitialLoading -> item("subs-loading") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 44.dp), contentAlignment = Alignment.Center) {
                             DeliveryLoadingMark(20)
                         }
                     }
-                } else if (state.automationError != null) {
-                    item("auto-err") {
-                        SubTreeErrorRow(message = state.automationError, onRetry = onRefresh)
-                    }
-                } else if (state.automationRows.isEmpty()) {
-                    item("auto-empty") {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 44.dp), contentAlignment = Alignment.Center) {
-                            Text("当前工作区暂无定时或自动运行会话", fontSize = 13.sp, color = p4d.textMuted)
+                    firstError != null -> item("subs-err") {
+                        InsetCard {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(firstError.message, modifier = Modifier.weight(1f), fontSize = P4dTypeScale.secondary, color = p4d.red)
+                                TextButton(onClick = onRefresh) {
+                                    Text("重试", color = p4d.accent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
-                } else {
-                    items(state.automationRows, key = { "auto-${it.summary.threadId}" }) { row ->
-                        val nodeWsLabel = row.summary.sharedWorkspaceId
-                            ?.takeIf { it.isNotBlank() && it != state.rootWorkspaceId }
-                            ?.let { wsById[it]?.name ?: it }
-                        SubTreeNodeCard(
-                            row = row,
-                            depth = 0,
-                            isCurrent = row.summary.threadId == activeThreadId,
-                            workspaceLabel = nodeWsLabel,
-                            hasExpandable = false,
-                            isExpanded = false,
-                            onToggleExpand = {},
-                            onClick = {
-                                onOpenChild(
-                                    row,
-                                    listOf(
-                                        ThreadRef(
-                                            row.summary.hostId,
-                                            row.summary.threadId,
-                                            row.summary.sharedWorkspaceId,
-                                            row.summary.title,
-                                        )
-                                    ),
-                                )
-                            },
-                        )
+                    nodes.isEmpty() -> item("subs-empty") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                            Text("没有子会话", fontSize = 15.sp, color = p4d.t3)
+                        }
                     }
-                    // P1-R1-11: Automation tab pagination
-                    if (state.automationHasMore) {
-                        item("auto-load-more") {
-                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                if (state.isLoadingMoreAutomation) {
-                                    DeliveryLoadingMark(16)
-                                } else {
-                                    TextButton(onClick = onLoadMoreAutomation) {
-                                        Text("加载更多定时会话", fontSize = 12.5.sp, color = p4d.accentInk)
+                    else -> {
+                        item("subs-group") {
+                            InsetCard {
+                                nodes.forEachIndexed { idx, node ->
+                                    if (idx > 0) {
+                                        P4dHairline(modifier = Modifier.padding(start = 60.dp), color = p4d.sep)
+                                    }
+                                    val summary = node.row.summary
+                                    val isCurrent = summary.threadId == activeThreadId
+                                    val status = when {
+                                        node.row.selfNeedsAttention -> HarnessAvatarStatus.Attention
+                                        summary.state.isRunning -> HarnessAvatarStatus.Running
+                                        else -> HarnessAvatarStatus.None
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 56.dp)
+                                            .clickable(role = Role.Button) { onOpenChild(node.row, node.pathToRow) }
+                                            .padding(
+                                                start = (16 + (node.depth - 1).coerceAtLeast(0) * 14).dp,
+                                                end = 16.dp,
+                                                top = 10.dp,
+                                                bottom = 10.dp,
+                                            ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        HarnessAvatar(
+                                            harness = summary.harness,
+                                            size = 32.dp,
+                                            status = status,
+                                            ringColor = p4d.group,
+                                        )
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = summary.title,
+                                                fontSize = P4dTypeScale.primary,
+                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (isCurrent) p4d.accent else p4d.t1,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = summary.state.label(),
+                                                fontSize = P4dTypeScale.secondary,
+                                                color = p4d.t3,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Text(
+                                            text = formatRelativeTime(summary.updatedAtMs, summary.updatedLabel),
+                                            fontSize = 13.sp,
+                                            color = p4d.t3,
+                                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                        )
+                                        if (node.hasExpandableChildren) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(role = Role.Button) { onToggleExpand(summary.threadId) },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (node.isExpanded) P4dIcons.ChevronDown else P4dIcons.ChevronRight,
+                                                    contentDescription = if (node.isExpanded) "收起" else "展开",
+                                                    modifier = Modifier.size(16.dp),
+                                                    tint = p4d.t3,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        flatTree.filterIsInstance<FlatSubTreeEntry.LoadMore>().forEach { more ->
+                            item(more.key) {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    TextButton(onClick = { onLoadMore(more.parentId) }) {
+                                        Text("加载更多子会话", fontSize = P4dTypeScale.secondary, color = p4d.accent)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.isLegacyIncomplete && state.legacyHasMore) {
+                            item("legacy-more") {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    if (state.isLoadingMoreLegacy) {
+                                        DeliveryLoadingMark(16)
+                                    } else {
+                                        TextButton(onClick = onLoadMoreLegacy) {
+                                            Text("继续扫描历史会话", fontSize = P4dTypeScale.secondary, color = p4d.accent)
+                                        }
                                     }
                                 }
                             }
@@ -378,322 +443,106 @@ internal fun SubSessionsSheet(
                     }
                 }
             } else {
-                // Top root session node (1:1 with demo `.tree-node`, honest label when path truncated `P1-R1-14`)
-                item("root-node") {
-                    val isAtRoot = activeThreadId == state.rootThreadId
-                    val shape = RoundedCornerShape(8.dp)
-                    val rootPrefix = if (state.rootPathComplete) "主会话" else "最高可见上级"
-                    Surface(
-                        onClick = {
-                            if (!isAtRoot) onOpenRoot() else onDismiss()
-                        },
-                        shape = shape,
-                        color = if (isAtRoot) p4d.accentSoft else p4d.panel,
-                        border = BorderStroke(1.dp, if (isAtRoot) p4d.brand else p4d.line),
-                    ) {
+                // Changed Files tab (1:1 `.file-list`)
+                if (filesState.isLoadingChanges && filesState.changes.isEmpty()) {
+                    item("files-loading") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 44.dp), contentAlignment = Alignment.Center) {
+                            DeliveryLoadingMark(20)
+                        }
+                    }
+                } else if (filesState.changes.isEmpty()) {
+                    item("files-empty") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                .padding(vertical = 40.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "$rootPrefix · ${state.rootTitle}",
-                                    modifier = Modifier.weight(1f),
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = p4d.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                P4dEngineTag(
-                                    text = if (isAtRoot) "当前所在" else if (state.rootPathComplete) "切回主会话" else "切回上级",
-                                    textColor = if (isAtRoot) p4d.accentInk else p4d.textMuted,
-                                    borderColor = if (isAtRoot) p4d.wishBorder else p4d.line,
-                                )
+                            Text("当前会话暂无变更文件", fontSize = 15.sp, color = p4d.t3)
+                            if (canReadFiles && onOpenFullFilesDrawer != null) {
+                                TextButton(onClick = {
+                                    onDismiss()
+                                    onOpenFullFilesDrawer()
+                                }) {
+                                    Text("浏览工作区全部文件", fontSize = P4dTypeScale.secondary, color = p4d.accent, fontWeight = FontWeight.Medium)
+                                }
                             }
-                            Text(
-                                text = rootSummarySubtitle.ifBlank { "顶层协调会话" },
-                                fontSize = 11.5.sp,
-                                color = p4d.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                if (flatTree.isEmpty()) {
-                    item("empty-children") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 36.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (state.filterMode == SubSessionFilterMode.ATTENTION) {
-                                    "当前没有待处理的派生子会话"
-                                } else {
-                                    "当前主会话暂无派生子会话"
-                                },
-                                fontSize = 13.sp,
-                                color = p4d.textMuted,
-                            )
                         }
                     }
                 } else {
-                    items(flatTree, key = { it.key }) { entry ->
-                        when (entry) {
-                            is FlatSubTreeEntry.Node -> {
-                                val nodeWsLabel = entry.row.summary.sharedWorkspaceId
-                                    ?.takeIf { it.isNotBlank() && it != state.rootWorkspaceId }
-                                    ?.let { wsById[it]?.name ?: it }
-                                SubTreeNodeCard(
-                                    row = entry.row,
-                                    depth = entry.depth,
-                                    isCurrent = entry.row.summary.threadId == activeThreadId,
-                                    workspaceLabel = nodeWsLabel,
-                                    hasExpandable = entry.hasExpandableChildren,
-                                    isExpanded = entry.isExpanded,
-                                    onToggleExpand = { onToggleExpand(entry.row.summary.threadId) },
-                                    onClick = { onOpenChild(entry.row, entry.pathToRow) },
-                                )
+                    item("files-group") {
+                        InsetCard {
+                            filesState.changes.forEachIndexed { idx, change ->
+                                if (idx > 0) {
+                                    P4dHairline(modifier = Modifier.padding(start = 52.dp), color = p4d.sep)
+                                }
+                                val name = change.relativePath.substringAfterLast('/')
+                                val dir = change.relativePath.substringBeforeLast('/', "")
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 54.dp)
+                                        .clickable(enabled = canReadFiles, role = Role.Button) {
+                                            onDismiss()
+                                            onOpenFile(change.relativePath)
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = P4dIcons.File,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp),
+                                        tint = p4d.t3,
+                                    )
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = name,
+                                            fontSize = P4dTypeScale.secondary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Medium,
+                                            color = p4d.t1,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (dir.isNotBlank()) {
+                                            Text(
+                                                text = dir,
+                                                fontSize = 13.sp,
+                                                color = p4d.t3,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    FileChangeCounts(change.additions, change.deletions)
+                                }
                             }
-                            is FlatSubTreeEntry.Loading -> Row(
+                        }
+                    }
+                    if (canReadFiles && onOpenFullFilesDrawer != null) {
+                        item("browse-all-files") {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = (entry.depth * 16).dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    .padding(top = 10.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                DeliveryLoadingMark(16)
-                                Text("正在加载子会话…", fontSize = 12.sp, color = p4d.textMuted)
-                            }
-                            is FlatSubTreeEntry.Error -> Box(
-                                modifier = Modifier.padding(start = ((entry.depth - 1).coerceAtLeast(0) * 16).dp)
-                            ) {
-                                SubTreeErrorRow(message = entry.message, onRetry = onRefresh)
-                            }
-                            is FlatSubTreeEntry.LoadMore -> Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = (entry.depth * 16).dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                TextButton(onClick = { onLoadMore(entry.parentId) }) {
-                                    Text("加载更多子会话", fontSize = 12.5.sp, color = p4d.accentInk)
+                                TextButton(onClick = {
+                                    onDismiss()
+                                    onOpenFullFilesDrawer()
+                                }) {
+                                    Text("浏览工作区全部文件", fontSize = P4dTypeScale.secondary, color = p4d.accent, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
                     }
                 }
-
-                // P1-R1-13: Legacy host continuation scan button
-                if (state.isLegacyIncomplete && state.legacyHasMore) {
-                    item("legacy-scan-more") {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            if (state.isLoadingMoreLegacy) {
-                                DeliveryLoadingMark(16)
-                            } else {
-                                TextButton(onClick = onLoadMoreLegacy) {
-                                    Text("继续扫描更多历史会话以补全子树", fontSize = 12.5.sp, color = p4d.accentInk)
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
-            item("bottom-spacer") {
-                Spacer(Modifier.height(16.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun SubTreeNodeCard(
-    row: RemoteThreadIndexRow,
-    depth: Int,
-    isCurrent: Boolean,
-    workspaceLabel: String? = null,
-    hasExpandable: Boolean,
-    isExpanded: Boolean,
-    onToggleExpand: () -> Unit,
-    onClick: () -> Unit,
-) {
-    val p4d = p4dColors()
-    val clampedIndent = (depth.coerceIn(0, 2) * 16).dp
-    val shape = RoundedCornerShape(8.dp)
-    val summary = row.summary
-    val dotColor = when {
-        row.selfNeedsAttention || (row.attentionChildCount ?: 0) > 0 -> p4d.caution
-        summary.state.isRunning || (row.runningChildCount ?: 0) > 0 -> p4d.sigRun
-        else -> p4d.good
-    }
-    val pulse = !row.selfNeedsAttention && (summary.state.isRunning || (row.runningChildCount ?: 0) > 0)
-    val phaseText = delegationPhaseLabel(summary.delegationPhase)
-    val detailLine = buildString {
-        if (row.pendingInteractions.isNotEmpty()) {
-            append("待处理：")
-            append(row.pendingInteractions.first().summary.ifBlank { "等待人工确认" })
-            if (!workspaceLabel.isNullOrBlank()) {
-                append(" · ")
-                append(workspaceLabel)
-            }
-        } else {
-            append(summary.state.label())
-            if (!summary.modelId.isNullOrBlank()) {
-                append(" · ")
-                append(summary.modelId)
-            }
-            if (!workspaceLabel.isNullOrBlank()) {
-                append(" · ")
-                append(workspaceLabel)
-            }
-            if (!phaseText.isNullOrBlank()) {
-                append(" · ")
-                append(phaseText)
-            }
-            val nested = row.childCount ?: 0
-            if (nested > 0) {
-                append(" · 含 $nested 下级")
-            }
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = clampedIndent)
-            .drawBehind {
-                // P2-R1-07: L-shaped tree connector starting at -10dp with 4dp bottom-left corner radius
-                if (depth > 0) {
-                    val strokePx = 1.dp.toPx()
-                    val x = (-10).dp.toPx()
-                    val topY = (-10).dp.toPx()
-                    val midY = size.height * 0.5f
-                    val endX = (-1).dp.toPx()
-                    val r = 4.dp.toPx().coerceAtMost((midY - topY) / 2f).coerceAtMost((endX - x) / 2f)
-                    val path = Path().apply {
-                        moveTo(x, topY)
-                        lineTo(x, midY - r)
-                        quadraticTo(x, midY, x + r, midY)
-                        lineTo(endX, midY)
-                    }
-                    drawPath(
-                        path = path,
-                        color = p4d.lineStrong,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                    )
-                }
-            },
-    ) {
-        Surface(
-            onClick = onClick,
-            shape = shape,
-            color = if (isCurrent) p4d.accentSoft else p4d.panel,
-            border = BorderStroke(1.dp, if (isCurrent) p4d.brand else p4d.line),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (hasExpandable) {
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable(onClick = onToggleExpand),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowDown else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = if (isExpanded) "收起下级" else "展开下级",
-                                modifier = Modifier.size(16.dp),
-                                tint = p4d.textMuted,
-                            )
-                        }
-                    }
-                    P4dStatusDot(color = dotColor, pulse = pulse, size = 6.dp)
-                    P4dEngineTag(text = harnessDisplayName(summary.harness))
-                    Text(
-                        text = summary.title,
-                        modifier = Modifier.weight(1f),
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = p4d.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = formatRelativeTime(summary.updatedAtMs, summary.updatedLabel),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = p4d.textFaint,
-                        maxLines = 1,
-                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = detailLine,
-                        modifier = Modifier.weight(1f),
-                        fontSize = 12.sp,
-                        color = if (row.selfNeedsAttention) p4d.accentInk else p4d.textMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (row.hasSubSessions) {
-                        P4dSubSessionMicroPill(row = row)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SubTreeErrorRow(message: String, onRetry: () -> Unit) {
-    val p4d = p4dColors()
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(p4d.badSoft)
-            .border(1.dp, p4d.bad.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = message,
-            modifier = Modifier.weight(1f),
-            fontSize = 12.sp,
-            color = p4d.bad,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        TextButton(onClick = onRetry) {
-            Text("重试", fontSize = 12.sp, color = p4d.accentInk, fontWeight = FontWeight.SemiBold)
+            item("bottom-pad") { Spacer(Modifier.height(16.dp)) }
         }
     }
 }

@@ -80,10 +80,10 @@ class MainActivity : ComponentActivity() {
                             P4dRoute.Pairing -> PairingScreen(viewModel)
                             is P4dRoute.ThreadDetail -> ThreadDetailScreen(viewModel)
                         }
-                        // P2-R1-12: Bottom floating toast anchored at 74dp matching demo `.toast`
+                        // WO-188: Island-style top floating toast matching Opus `.toast`
                         Box(
                             modifier = Modifier
-                                .align(Alignment.BottomCenter),
+                                .align(Alignment.TopCenter),
                         ) {
                             P4dToastOverlay(
                                 toast = toast,

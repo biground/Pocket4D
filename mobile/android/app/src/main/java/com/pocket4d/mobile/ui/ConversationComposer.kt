@@ -1,6 +1,16 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.pocket4d.mobile.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,158 +18,289 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.ui.theme.P4dSpace
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 
+private val WriterEase = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
+
 /**
- * 1:1 with `.composer-box` & `.send-btn` in `android-v2-design-demo.html`:
- * `p4d.floating` matte surface, 16dp radius, 1px `p4d.lineStrong` border, 42dp base height,
- * text starting at 12dp left inset (no permanent `+` shift), and 32dp warm amber circular send button.
+ * 1:1 with `.dock` + `.composer` + `.attach-menu` in `wo188-mobile-redesign-opus.html`:
+ * - Translucent frosted bottom dock with 0.5dp `p4d.sep` top line
+ * - Collapsible `PendingInteractionDockStrip` (literally 0dp when pending == 0!)
+ * - Attached `/skill` teal chips row
+ * - Rotating `+` attach popover (`插入 Skill`, `工作区文件`, `会话控制`)
+ * - Rounded 20dp input pill with restrained right-side expand button (`P4dIcons.ExpandWrite`)
+ * - 40dp circular Send / Stop button
  */
 @Composable
-internal fun FloatingIslandComposer(
+internal fun OpusComposerDock(
     text: String,
+    attachedSkills: List<String>,
+    pendingStripState: PendingStripState,
     enabled: Boolean,
-    canStop: Boolean = true,
+    canStop: Boolean,
+    canReadFiles: Boolean,
     isRunning: Boolean,
     isSending: Boolean,
     placeholder: String,
     onTextChange: (String) -> Unit,
+    onAddSkill: (String) -> Unit,
+    onRemoveSkill: (String) -> Unit,
+    onOpenPendingSheet: () -> Unit,
+    onOpenFiles: () -> Unit,
+    onOpenControls: () -> Unit,
+    onOpenExpandedWriter: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
 ) {
     val p4d = p4dColors()
-    val boxStyle = TextStyle(
-        fontSize = 14.5.sp,
-        lineHeight = 20.sp,
-        color = p4d.text,
-    )
-    val canSend = text.isNotBlank() && enabled && !isSending
+    var attachMenuOpen by remember { mutableStateOf(false) }
+    val plusAngle by animateFloatAsState(if (attachMenuOpen) 45f else 0f, tween(280, easing = WriterEase), label = "plus-rot")
+    val hasContent = text.isNotBlank() || attachedSkills.isNotEmpty()
+    val canSend = hasContent && enabled && !isSending
+    val showStop = isRunning && canStop && !hasContent
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = p4d.floating,
-        border = BorderStroke(1.dp, p4d.lineStrong),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p4d.bar)
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
     ) {
-        Row(
+        P4dHairline(color = p4d.sep)
+
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 42.dp)
-                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 34.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                BasicTextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 6.dp),
-                    textStyle = boxStyle,
-                    cursorBrush = SolidColor(p4d.brand),
-                    maxLines = 5,
-                    enabled = enabled && !isSending,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                    decorationBox = { inner ->
-                        Box {
-                            if (text.isEmpty()) {
-                                Text(
-                                    text = placeholder,
-                                    style = boxStyle.copy(color = p4d.textGhost),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            inner()
-                        }
-                    },
+            // Pending strip: STRICTLY 0dp when totalPendingCount == 0!
+            PendingInteractionDockStrip(
+                stripState = pendingStripState,
+                onExpand = onOpenPendingSheet,
+            )
+
+            // Attached /skill teal chips row
+            if (attachedSkills.isNotEmpty()) {
+                SkillChipsRow(
+                    skills = attachedSkills,
+                    onRemove = onRemoveSkill,
+                    modifier = Modifier.padding(start = 48.dp, bottom = 8.dp),
                 )
             }
 
-            if (isRunning && canStop && text.isBlank()) {
-                Box(
-                    modifier = Modifier
-                        .padding(bottom = 1.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(p4d.bad)
-                        .clickable(role = Role.Button, onClick = onStop),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Rounded.Stop,
-                        contentDescription = "停止运行",
-                        modifier = Modifier.size(16.dp),
-                        tint = p4d.brandFg,
-                    )
-                }
-            } else {
-                // P2-R3-08: Default brand-colored send button matching Demo L625-635 while preserving
-                // strict `canSend` click gating (empty input never submits; read-only dims to raised)
-                val showBrandStyle = enabled || isSending
-                Box(
-                    modifier = Modifier
-                        .padding(bottom = 1.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(if (showBrandStyle) p4d.brand else p4d.raised)
-                        .clickable(enabled = canSend, role = Role.Button, onClick = onSend),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (isSending) {
-                        DeliveryLoadingMark(15, p4d.brandFg)
-                    } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Leading `+` attach menu trigger (40dp circle)
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = enabled, role = Role.Button) {
+                                attachMenuOpen = !attachMenuOpen
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
-                            Icons.Rounded.ArrowUpward,
-                            contentDescription = "发送",
-                            modifier = Modifier.size(17.dp),
-                            tint = if (showBrandStyle) p4d.brandFg else p4d.textFaint,
+                            imageVector = P4dIcons.Plus,
+                            contentDescription = "添加附件或 Skill",
+                            modifier = Modifier
+                                .size(24.dp)
+                                .rotate(plusAngle),
+                            tint = if (attachMenuOpen) p4d.accent else p4d.t2,
                         )
+                    }
+
+                    DropdownMenu(
+                        expanded = attachMenuOpen,
+                        onDismissRequest = { attachMenuOpen = false },
+                        containerColor = p4d.elev,
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        AttachPopoverItem(
+                            icon = P4dIcons.Slash,
+                            label = "插入 Skill",
+                            iconTint = p4d.teal,
+                            onClick = {
+                                attachMenuOpen = false
+                                onAddSkill("/systematic-debugging")
+                            },
+                        )
+                        if (canReadFiles) {
+                            P4dHairline(modifier = Modifier.padding(start = 48.dp), color = p4d.sep)
+                            AttachPopoverItem(
+                                icon = P4dIcons.Clip,
+                                label = "工作区文件",
+                                iconTint = p4d.t2,
+                                onClick = {
+                                    attachMenuOpen = false
+                                    onOpenFiles()
+                                },
+                            )
+                        }
+                        P4dHairline(modifier = Modifier.padding(start = 48.dp), color = p4d.sep)
+                        AttachPopoverItem(
+                            icon = P4dIcons.Sliders,
+                            label = "会话操作",
+                            iconTint = p4d.t2,
+                            onClick = {
+                                attachMenuOpen = false
+                                onOpenControls()
+                            },
+                        )
+                    }
+                }
+
+                // Input pill (`minHeight 40dp`, `20dp` radius, focus border brighten, restrained expand button)
+                val pillShape = RoundedCornerShape(20.dp)
+                var inputFocused by remember { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 40.dp)
+                        .clip(pillShape)
+                        .background(p4d.field)
+                        .border(P4dSpace.hairline, if (inputFocused) p4d.sepStrong else p4d.sep, pillShape),
+                ) {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { inputFocused = it.isFocused }
+                            .padding(start = 14.dp, end = 42.dp, top = 9.dp, bottom = 9.dp),
+                        textStyle = TextStyle(
+                            fontSize = P4dTypeScale.primary,
+                            lineHeight = 22.sp,
+                            color = p4d.t1,
+                        ),
+                        cursorBrush = SolidColor(p4d.accent),
+                        maxLines = 5,
+                        enabled = enabled && !isSending,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                        decorationBox = { inner ->
+                            Box {
+                                if (text.isEmpty()) {
+                                    Text(
+                                        text = placeholder,
+                                        fontSize = P4dTypeScale.primary,
+                                        lineHeight = 22.sp,
+                                        color = p4d.t3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                inner()
+                            }
+                        },
+                    )
+
+                    // Restrained expand icon (`P4dIcons.ExpandWrite`, 40dp hit target) launching fullscreen writer
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = enabled, role = Role.Button, onClick = onOpenExpandedWriter),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = P4dIcons.ExpandWrite,
+                            contentDescription = "展开全屏撰写",
+                            modifier = Modifier.size(16.dp),
+                            tint = p4d.t3,
+                        )
+                    }
+                }
+
+                // Trailing Send / Stop 40dp circle button
+                val btnBg = when {
+                    showStop -> p4d.t1
+                    canSend -> p4d.accent
+                    else -> p4d.fill2
+                }
+                val btnFg = when {
+                    showStop -> p4d.bg
+                    canSend -> p4d.onAccent
+                    else -> p4d.t3
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(btnBg)
+                        .clickable(
+                            enabled = showStop || canSend,
+                            role = Role.Button,
+                            onClick = { if (showStop) onStop() else onSend() },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        isSending -> DeliveryLoadingMark(18, p4d.onAccent)
+                        showStop -> Icon(P4dIcons.Stop, contentDescription = "停止生成", modifier = Modifier.size(20.dp), tint = btnFg)
+                        else -> Icon(P4dIcons.ArrowUp, contentDescription = "发送", modifier = Modifier.size(22.dp), tint = btnFg)
                     }
                 }
             }
@@ -167,183 +308,342 @@ internal fun FloatingIslandComposer(
     }
 }
 
-/**
- * 1:1 with `.quick-cfg` in `android-v2-design-demo.html` (`P2-R1-06`, `P1-R1-16`):
- * Compact 32dp upward-expanding model & thinking bar gated by `canChangeConfig`,
- * with optional compact trailing control-sheet trigger so thread controls stay 1-tap reachable
- * without crowding the Top AppBar or shifting Composer text.
- */
 @Composable
-internal fun QuickConfigUpwardBar(
-    harness: String,
-    currentModel: String?,
-    currentThinking: String?,
-    availableModels: List<String>,
-    canChangeConfig: Boolean = true,
-    onOpenControls: (() -> Unit)? = null,
-    onUpdateConfig: (modelId: String?, thinkingLevel: String?) -> Unit,
+private fun AttachPopoverItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    iconTint: Color,
+    onClick: () -> Unit,
 ) {
     val p4d = p4dColors()
-    var expanded by remember { mutableStateOf(false) }
-    val effectiveExpanded = expanded && canChangeConfig
-    val thinkingOptions = listOf(
-        "off" to "关闭",
-        "low" to "低",
-        "medium" to "中",
-        "high" to "高",
-        "xhigh" to "极高",
-        "max" to "Max",
-        "ultra" to "Ultra",
-    )
-    val thinkingLabel = thinkingOptions.firstOrNull { it.first.equals(currentThinking, ignoreCase = true) }?.second
-        ?: currentThinking?.takeIf { it.isNotBlank() }
-        ?: "默认"
-
-    UpwardPanel(
-        expanded = effectiveExpanded,
-        dismiss = { expanded = false },
+    Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 6.dp),
+            .width(216.dp)
+            .height(44.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = iconTint)
+        Text(text = label, fontSize = P4dTypeScale.primary, color = p4d.t1, maxLines = 1)
+    }
+}
+
+@Composable
+internal fun SkillChipsRow(
+    skills: List<String>,
+    onRemove: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        skills.forEach { skill ->
+            Row(
+                modifier = Modifier
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(p4d.tealTint)
+                    .padding(start = 10.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = skill,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.teal,
+                    maxLines = 1,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) { onRemove(skill) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(P4dIcons.X, contentDescription = "移除 $skill", modifier = Modifier.size(14.dp), tint = p4d.teal.copy(alpha = 0.75f))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen Markdown Writer Overlay (1:1 with `#writerLayer`)
+// ---------------------------------------------------------------------------
+
+/**
+ * 1:1 with `#writerLayer` in `wo188-mobile-redesign-opus.html`:
+ * - Top bar: Collapse (`P4dIcons.ChevronDown`) | sliding `撰写` / `预览` segmented control | `"发送"` pill
+ * - Zero-loss two-way sync of draft text & attached `/skill` chips with the compact composer
+ * - Comfortable 17sp (1.6 lineHeight) Markdown editor + live `MarkdownContent` preview
+ * - Above-keyboard footer with Model capsule (opens 3-tier Model Picker), char count,
+ *   and horizontally scrollable Markdown quick-symbol toolbar (`#`, `##`, `**`, `` ` ``, ```` ``` ````, `- `, `> `, `[]`, `/skill`).
+ */
+@Composable
+internal fun FullscreenMarkdownWriterOverlay(
+    visible: Boolean,
+    draftText: String,
+    attachedSkills: List<String>,
+    harness: String,
+    modelDisplayLabel: String,
+    canSend: Boolean,
+    onDraftChange: (String) -> Unit,
+    onAddSkill: (String) -> Unit,
+    onRemoveSkill: (String) -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onSend: () -> Unit,
+    onCollapse: () -> Unit,
+) {
+    val p4d = p4dColors()
+    BackHandler(enabled = visible, onBack = onCollapse)
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(tween(380, easing = WriterEase)) { it } + fadeIn(tween(180)),
+        exit = slideOutVertically(tween(320, easing = WriterEase)) { it } + fadeOut(tween(160)),
+    ) {
+        var writerTab by remember { mutableIntStateOf(0) } // 0 = 撰写, 1 = 预览
+        var fieldValue by remember {
+            mutableStateOf(TextFieldValue(draftText, TextRange(draftText.length)))
+        }
+        val focusRequester = remember { FocusRequester() }
+
+        LaunchedEffect(draftText) {
+            if (draftText != fieldValue.text) {
+                val safeEnd = draftText.length
+                fieldValue = TextFieldValue(draftText, TextRange(safeEnd))
+            }
+        }
+        LaunchedEffect(visible, writerTab) {
+            if (visible && writerTab == 0) {
+                runCatching { focusRequester.requestFocus() }
+            }
+        }
+
+        val charCount = remember(fieldValue.text) { fieldValue.text.count { !it.isWhitespace() } }
+        val sendEnabled = canSend && (fieldValue.text.isNotBlank() || attachedSkills.isNotEmpty())
+
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(8.dp),
-            color = p4d.panel,
-            border = BorderStroke(1.dp, p4d.line),
-            shadowElevation = if (effectiveExpanded) 6.dp else 0.dp,
+            modifier = Modifier.fillMaxSize(),
+            color = p4d.bg,
         ) {
-            Column {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding(),
+            ) {
+                // Top bar (`52dp`): Collapse | 撰写/预览 segmented | 发送
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 32.dp)
-                        .clickable(enabled = canChangeConfig, role = Role.Button) { expanded = !expanded }
-                        .padding(horizontal = 11.dp),
+                        .height(52.dp)
+                        .padding(start = 4.dp, end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    AgentLogo(harness, 15)
-                    Text(
-                        text = buildString {
-                            append(harnessDisplayName(harness))
-                            if (!currentModel.isNullOrBlank()) {
-                                append(" · ")
-                                append(currentModel)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = p4d.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    P4dIconButton(
+                        icon = P4dIcons.ChevronDown,
+                        contentDescription = "收起写稿器",
+                        iconSize = 24.dp,
+                        onClick = onCollapse,
                     )
-                    Text(
-                        text = "思考: $thinkingLabel",
-                        fontSize = 11.5.sp,
-                        color = p4d.textMuted,
-                        maxLines = 1,
-                    )
-                    if (canChangeConfig) {
-                        Icon(
-                            if (effectiveExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = p4d.textFaint,
+
+                    P4dSegmentedControl(
+                        count = 2,
+                        selectedIndex = writerTab,
+                        onSelect = { writerTab = it },
+                        modifier = Modifier.width(136.dp),
+                        itemHeight = 32.dp,
+                    ) { idx, selected ->
+                        Text(
+                            text = if (idx == 0) "撰写" else "预览",
+                            fontSize = P4dTypeScale.secondary,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) p4d.t1 else p4d.t2,
                         )
                     }
-                    if (onOpenControls != null) {
-                        Box(
+
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(17.dp))
+                            .background(if (sendEnabled) p4d.accent else p4d.fill2)
+                            .clickable(enabled = sendEnabled, role = Role.Button) {
+                                onSend()
+                                onCollapse()
+                            }
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "发送",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (sendEnabled) p4d.onAccent else p4d.t3,
+                        )
+                    }
+                }
+
+                // Attached /skill chips synced with compact composer
+                if (attachedSkills.isNotEmpty()) {
+                    SkillChipsRow(
+                        skills = attachedSkills,
+                        onRemove = onRemoveSkill,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                    )
+                }
+
+                // Main editor / Markdown preview area
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    if (writerTab == 0) {
+                        BasicTextField(
+                            value = fieldValue,
+                            onValueChange = { next ->
+                                fieldValue = next
+                                onDraftChange(next.text)
+                            },
                             modifier = Modifier
-                                .size(24.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .clickable(role = Role.Button, onClick = onOpenControls),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxSize()
+                                .focusRequester(focusRequester)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                            textStyle = TextStyle(
+                                fontSize = 17.sp,
+                                lineHeight = 27.2.sp,
+                                color = p4d.t1,
+                            ),
+                            cursorBrush = SolidColor(p4d.accent),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (fieldValue.text.isEmpty()) {
+                                        Text(
+                                            text = "写下完整的任务说明，支持 Markdown",
+                                            fontSize = 17.sp,
+                                            lineHeight = 27.2.sp,
+                                            color = p4d.t3,
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
                         ) {
-                            Icon(
-                                Icons.Rounded.Tune,
-                                contentDescription = "会话控制",
-                                modifier = Modifier.size(15.dp),
-                                tint = p4d.textFaint,
-                            )
+                            if (fieldValue.text.isBlank()) {
+                                Text("还没有内容", fontSize = P4dTypeScale.primary, color = p4d.t3)
+                            } else {
+                                MarkdownContent(text = fieldValue.text, selectable = false)
+                            }
                         }
                     }
                 }
 
-                if (effectiveExpanded) {
-                    HorizontalDivider(thickness = 1.dp, color = p4d.line)
-                    Column(
+                // Footer above keyboard: model capsule + char count + scrollable Markdown quick-symbol toolbar
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p4d.bar)
+                        .navigationBarsPadding()
+                        .imePadding(),
+                ) {
+                    P4dHairline(color = p4d.sep)
+
+                    Row(
                         modifier = Modifier
-                            .heightIn(max = 260.dp)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("思考档位", fontSize = 11.5.sp, color = p4d.textFaint, fontWeight = FontWeight.SemiBold)
                         Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(p4d.fill)
+                                .clickable(role = Role.Button, onClick = onOpenModelPicker)
+                                .padding(start = 4.dp, end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            thinkingOptions.forEach { (id, label) ->
-                                val selected = id.equals(currentThinking, ignoreCase = true)
-                                val chipShape = RoundedCornerShape(6.dp)
-                                Box(
-                                    modifier = Modifier
-                                        .height(30.dp)
-                                        .clip(chipShape)
-                                        .background(if (selected) p4d.accentSoft else p4d.inset)
-                                        .border(1.dp, if (selected) p4d.brand else p4d.line, chipShape)
-                                        .clickable {
-                                            onUpdateConfig(currentModel, id)
-                                            expanded = false
-                                        }
-                                        .padding(horizontal = 10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) p4d.accentInk else p4d.textMuted,
-                                    )
-                                }
-                            }
+                            HarnessAvatar(harness = harness, size = 22.dp, ringColor = p4d.bg)
+                            Text(
+                                text = modelDisplayLabel,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = p4d.t1,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            text = "$charCount 字",
+                            fontSize = 13.sp,
+                            color = p4d.t3,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
 
-                        if (availableModels.isNotEmpty()) {
-                            Text("切换模型", fontSize = 11.5.sp, color = p4d.textFaint, fontWeight = FontWeight.SemiBold)
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                availableModels.forEach { modelId ->
-                                    val selected = modelId == currentModel
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                onUpdateConfig(modelId, currentThinking)
-                                                expanded = false
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = modelId,
-                                            modifier = Modifier.weight(1f),
-                                            fontSize = 12.5.sp,
-                                            color = if (selected) p4d.accentInk else p4d.text,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (selected) {
-                                            Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = p4d.brand)
+                    // Horizontally scrollable Markdown Quick-Symbol bar
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        WriterQuickSymbol.entries.forEach { sym ->
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 44.dp)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p4d.fill)
+                                    .clickable(role = Role.Button) {
+                                        if (sym.isSkill) {
+                                            onAddSkill("/systematic-debugging")
+                                        } else {
+                                            if (writerTab != 0) writerTab = 0
+                                            val res = applyMarkdownQuickSymbol(
+                                                text = fieldValue.text,
+                                                selectionStart = fieldValue.selection.min,
+                                                selectionEnd = fieldValue.selection.max,
+                                                symbol = sym,
+                                            )
+                                            fieldValue = TextFieldValue(
+                                                text = res.text,
+                                                selection = TextRange(res.selectionStart, res.selectionEnd),
+                                            )
+                                            onDraftChange(res.text)
                                         }
                                     }
-                                }
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = sym.label.trim(),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (sym.isSkill) p4d.teal else p4d.t1,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
