@@ -330,7 +330,9 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if let Some((tid, target_item_id, _)) = pending_anchor_jump {
                     let _ = self.reveal_and_highlight_prompt_anchor(&tid, &target_item_id, cx);
-                } else if !self.complete_pending_find_jump_if_ready(&selected_tid, cx) {
+                } else if !self.complete_pending_pinned_jump_if_ready(&selected_tid, cx)
+                    && !self.complete_pending_find_jump_if_ready(&selected_tid, cx)
+                {
                     let _ = self.reveal_active_search_jump_target(cx);
                 }
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -532,6 +534,7 @@ impl WorkbenchShell {
                         self.pending_library_asset_jump = None;
                     }
                 }
+                let _ = self.complete_pending_pinned_jump_if_ready(&page_thread_id, cx);
                 let _ = self.complete_pending_find_jump_if_ready(&page_thread_id, cx);
                 true
             }
@@ -555,6 +558,7 @@ impl WorkbenchShell {
                         .apply_history_append(thread, anchor_before);
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
+                let _ = self.complete_pending_pinned_jump_if_ready(&page_thread_id, cx);
                 let _ = self.complete_pending_find_jump_if_ready(&page_thread_id, cx);
                 true
             }
@@ -563,6 +567,19 @@ impl WorkbenchShell {
                 if is_active {
                     self.store.apply_thread_prompt_anchors(thread_id, anchors);
                     self.cached_prompt_anchors.bump_revision();
+                }
+                is_active
+            }
+            CoreEvent::ThreadPinnedOutputsUpdated {
+                thread_id,
+                pinned_outputs,
+            } => {
+                let is_active = self.store.active_remote_thread.is_none()
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store
+                    .apply_thread_pinned_outputs_updated(thread_id, pinned_outputs);
+                if is_active {
+                    self.sync_pinned_capsule_with_viewport();
                 }
                 is_active
             }

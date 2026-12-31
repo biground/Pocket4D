@@ -1809,6 +1809,41 @@ impl CoreWorker {
             UiCommand::LoadThreadPromptAnchors { thread_id } => self
                 .emit_thread_prompt_anchors(&thread_id)
                 .map(|()| None),
+            UiCommand::PinThreadOutput {
+                thread_id,
+                item_id,
+                item_seq,
+                preview_text,
+            } => self
+                .db
+                .pin_thread_output(&thread_id, &item_id, item_seq, &preview_text, now)
+                .map(|pinned_outputs| {
+                    Some(CoreEvent::ThreadPinnedOutputsUpdated {
+                        thread_id,
+                        pinned_outputs,
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::UnpinThreadOutput { thread_id, item_id } => self
+                .db
+                .unpin_thread_output(&thread_id, &item_id)
+                .map(|pinned_outputs| {
+                    Some(CoreEvent::ThreadPinnedOutputsUpdated {
+                        thread_id,
+                        pinned_outputs,
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::ClearThreadPinnedOutputs { thread_id } => self
+                .db
+                .clear_thread_pinned_outputs(&thread_id)
+                .map(|_| {
+                    Some(CoreEvent::ThreadPinnedOutputsUpdated {
+                        thread_id,
+                        pinned_outputs: Vec::new(),
+                    })
+                })
+                .map_err(|e| e.to_string()),
             UiCommand::LoadPayloadChunk {
                 thread_id,
                 item_id,
@@ -4313,6 +4348,12 @@ impl CoreWorker {
                             draft,
                             usage: persisted_usage,
                         });
+                        if let Ok(pinned_outputs) = self.db.list_thread_pinned_outputs(&thread_id) {
+                            self.emit(CoreEvent::ThreadPinnedOutputsUpdated {
+                                thread_id: thread_id.clone(),
+                                pinned_outputs,
+                            });
+                        }
                         if is_chain_head
                             && let Some(chain) = handoff_chain
                         {

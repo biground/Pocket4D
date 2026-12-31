@@ -38,9 +38,9 @@ use crate::model::{
     QuotaRecoveredBannerState, QuotaWindowUsageSample, RateLimitNoticeState,
     SequencedTranscriptItem, SessionUsageSnapshot, SlashPromptTemplate, StitchedEpisodeData,
     StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadHandoffEdge,
-    ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
-    ThreadSummary, ThreadTranscriptMatch, ThreadWorktreeInfo, TranscriptItem, TranscriptPage,
-    TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    ThreadPinnedOutput, ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadTranscriptMatch, ThreadWorktreeInfo,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
@@ -512,6 +512,22 @@ pub enum UiCommand {
     },
     /// Loads the lightweight full list of real user-prompt anchors for `thread_id` (`WO-028`).
     LoadThreadPromptAnchors {
+        thread_id: String,
+    },
+    /// Pins one finalized AI assistant output as a local reading-jump bookmark (`WO-190`).
+    PinThreadOutput {
+        thread_id: String,
+        item_id: String,
+        item_seq: i64,
+        preview_text: String,
+    },
+    /// Unpins one pinned AI assistant output bookmark (`WO-190`).
+    UnpinThreadOutput {
+        thread_id: String,
+        item_id: String,
+    },
+    /// Clears all pinned AI assistant output bookmarks for `thread_id` (`WO-190`).
+    ClearThreadPinnedOutputs {
         thread_id: String,
     },
     LoadPayloadChunk {
@@ -1264,6 +1280,9 @@ impl UiCommand {
             Self::LoadTranscriptUntilSeq { .. } => "LoadTranscriptUntilSeq",
             Self::SearchThreadTranscript { .. } => "SearchThreadTranscript",
             Self::LoadThreadPromptAnchors { .. } => "LoadThreadPromptAnchors",
+            Self::PinThreadOutput { .. } => "PinThreadOutput",
+            Self::UnpinThreadOutput { .. } => "UnpinThreadOutput",
+            Self::ClearThreadPinnedOutputs { .. } => "ClearThreadPinnedOutputs",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
             Self::SaveDraft { .. } => "SaveDraft",
             Self::UpdateThreadConfig { .. } => "UpdateThreadConfig",
@@ -1536,6 +1555,11 @@ pub enum CoreEvent {
     ThreadPromptAnchorsLoaded {
         thread_id: String,
         anchors: Vec<ThreadPromptAnchor>,
+    },
+    /// Authoritative pinned AI output bookmarks for `thread_id`, sorted `item_seq ASC` (`WO-190`).
+    ThreadPinnedOutputsUpdated {
+        thread_id: String,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
     },
     /// Full-thread occurrence matches returned by [`UiCommand::SearchThreadTranscript`] (`WO-184`).
     ThreadTranscriptSearchResults {

@@ -88,6 +88,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         agy_quota: None,
         codex_rate_limits: None,
         quota_backcalc_samples: BTreeMap::new(),
+        thread_pinned_outputs: BTreeMap::new(),
     };
     store.apply_initial_snapshot(snap);
     assert!(store.background_host_mode);

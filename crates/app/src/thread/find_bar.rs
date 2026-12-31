@@ -624,24 +624,39 @@ pub fn compute_find_bar_right_inset_px(
 }
 
 /// Vertical clearance (DIP from top of transcript viewport) below the floating `Ctrl+F` find bar
-/// so adjacent overlays (e.g. `prompt-nav-preview-card`) never collide with the bar or its status
-/// sub-pill (`WO-184` × `WO-185`).
-pub fn find_bar_bottom_clearance_px(state: &ThreadFindState) -> f32 {
+/// when positioned at `top_inset_px` so adjacent overlays (e.g. `prompt-nav-preview-card`) never
+/// collide with the bar or its status sub-pill (`WO-184` × `WO-185` × `WO-190`).
+pub fn find_bar_bottom_clearance_px_at(state: &ThreadFindState, top_inset_px: f32) -> f32 {
     if !state.open {
         return 0.0;
     }
+    let effective_top = if top_inset_px.is_finite() {
+        top_inset_px.max(FIND_BAR_TOP_INSET_PX)
+    } else {
+        FIND_BAR_TOP_INSET_PX
+    };
     let has_query = !state.query.is_empty();
     let has_sub_pill = state.pending_jump.is_some()
         || (state.is_sqlite_searching() && has_query)
         || state.active_match().is_some_and(|m| !m.is_loaded)
         || (has_query && state.unloaded_hit_count() > 0);
-    let bar_bottom = FIND_BAR_TOP_INSET_PX + 36.0 + if has_sub_pill { 28.0 } else { 0.0 };
+    let bar_bottom = effective_top + 36.0 + if has_sub_pill { 28.0 } else { 0.0 };
     bar_bottom + 10.0
+}
+
+/// Vertical clearance (DIP from top of transcript viewport) below the floating `Ctrl+F` find bar
+/// at its default `FIND_BAR_TOP_INSET_PX` (`WO-184` × `WO-185`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn find_bar_bottom_clearance_px(state: &ThreadFindState) -> f32 {
+    find_bar_bottom_clearance_px_at(state, FIND_BAR_TOP_INSET_PX)
 }
 
 pub struct FindBarProps<'a> {
     pub state: &'a ThreadFindState,
     pub input: &'a Entity<InputState>,
+    /// Top inset (DIP) inside the transcript viewport (`FIND_BAR_TOP_INSET_PX` by default, or
+    /// yielded below the 38px pinned output capsule when pins exist, `WO-190`).
+    pub top_inset_px: f32,
     /// Right-edge horizontal inset (DIP) clearing right-side prompt navigation controls.
     pub right_inset_px: f32,
     /// Available horizontal budget (DIP) inside the transcript pane.
@@ -705,10 +720,16 @@ pub fn render_thread_find_bar(
     let user_shell = props.shell.clone();
     let jump_shell = props.shell.clone();
 
+    let top_inset = if props.top_inset_px.is_finite() {
+        props.top_inset_px.max(FIND_BAR_TOP_INSET_PX)
+    } else {
+        FIND_BAR_TOP_INSET_PX
+    };
+
     div()
         .id("thread-find-bar-wrap")
         .absolute()
-        .top(px(FIND_BAR_TOP_INSET_PX))
+        .top(px(top_inset))
         .right(px(props.right_inset_px.max(8.0)))
         .occlude()
         .flex()

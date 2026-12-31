@@ -3927,3 +3927,190 @@ fn wo186_select_thread_handoff_chain_async_file_and_sync_memory_emit_events() {
 
     mem_handle.shutdown_sync();
 }
+
+#[test]
+fn wo190_pinned_outputs_commands_events_and_select_thread_rehydration() {
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo190-rt-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let thread_id = {
+        let handle = CoreRuntime::spawn_file(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_control_pipe(false),
+        );
+        let mut guard = EventSeqGuard::default();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: "/tmp/wo190-rt-ws".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::WorkspaceOpened { project, .. } = ev.event {
+                break project.id;
+            }
+        };
+
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id,
+                title: "WO-190 Runtime".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let tid = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::ThreadCreated { thread, .. } = ev.event {
+                break thread.id;
+            }
+        };
+
+        // Pin two outputs out of sequence order and verify ascending CoreEvent updates.
+        handle
+            .try_send(UiCommand::PinThreadOutput {
+                thread_id: tid.clone(),
+                item_id: "a-20".into(),
+                item_seq: 20,
+                preview_text: "### 第二条置顶结论".into(),
+            })
+            .unwrap();
+        let first_pins = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::ThreadPinnedOutputsUpdated {
+                thread_id,
+                pinned_outputs,
+            } = ev.event
+                && thread_id == tid
+            {
+                break pinned_outputs;
+            }
+        };
+        assert_eq!(first_pins.len(), 1);
+        assert_eq!(first_pins[0].preview_text, "第二条置顶结论");
+
+        handle
+            .try_send(UiCommand::PinThreadOutput {
+                thread_id: tid.clone(),
+                item_id: "a-5".into(),
+                item_seq: 5,
+                preview_text: "### 第一条置顶结论".into(),
+            })
+            .unwrap();
+        let both_pins = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::ThreadPinnedOutputsUpdated {
+                thread_id,
+                pinned_outputs,
+            } = ev.event
+                && thread_id == tid
+            {
+                break pinned_outputs;
+            }
+        };
+        assert_eq!(
+            both_pins
+                .iter()
+                .map(|p| (p.item_id.as_str(), p.item_seq))
+                .collect::<Vec<_>>(),
+            vec![("a-5", 5), ("a-20", 20)]
+        );
+
+        handle.shutdown_sync();
+        tid
+    };
+
+    // Restart runtime on the same SQLite DB -> SelectThread auto-emits ThreadPinnedOutputsUpdated.
+    {
+        let handle = CoreRuntime::spawn_file(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_control_pipe(false),
+        );
+        let mut guard = EventSeqGuard::default();
+
+        handle
+            .try_send(UiCommand::SelectThread {
+                thread_id: thread_id.clone(),
+                tail_limit: 40,
+            })
+            .unwrap();
+
+        let mut selected_seen = false;
+        let mut rehydrated_pins = None;
+        for _ in 0..15 {
+            let ev = wait_event(&handle, &mut guard);
+            match ev.event {
+                CoreEvent::ThreadSelected { thread, .. } if thread.id == thread_id => {
+                    selected_seen = true;
+                }
+                CoreEvent::ThreadPinnedOutputsUpdated {
+                    thread_id: tid,
+                    pinned_outputs,
+                } if tid == thread_id => {
+                    rehydrated_pins = Some(pinned_outputs);
+                }
+                _ => {}
+            }
+            if selected_seen && rehydrated_pins.is_some() {
+                break;
+            }
+        }
+        assert!(selected_seen, "SelectThread must emit ThreadSelected");
+        let pins = rehydrated_pins.expect("SelectThread must emit ThreadPinnedOutputsUpdated");
+        assert_eq!(
+            pins.iter().map(|p| p.item_id.as_str()).collect::<Vec<_>>(),
+            vec!["a-5", "a-20"]
+        );
+
+        // Unpin one, then clear all.
+        handle
+            .try_send(UiCommand::UnpinThreadOutput {
+                thread_id: thread_id.clone(),
+                item_id: "a-5".into(),
+            })
+            .unwrap();
+        let after_unpin = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::ThreadPinnedOutputsUpdated {
+                thread_id: tid,
+                pinned_outputs,
+            } = ev.event
+                && tid == thread_id
+            {
+                break pinned_outputs;
+            }
+        };
+        assert_eq!(after_unpin.len(), 1);
+        assert_eq!(after_unpin[0].item_id, "a-20");
+
+        handle
+            .try_send(UiCommand::ClearThreadPinnedOutputs {
+                thread_id: thread_id.clone(),
+            })
+            .unwrap();
+        let after_clear = loop {
+            let ev = wait_event(&handle, &mut guard);
+            if let CoreEvent::ThreadPinnedOutputsUpdated {
+                thread_id: tid,
+                pinned_outputs,
+            } = ev.event
+                && tid == thread_id
+            {
+                break pinned_outputs;
+            }
+        };
+        assert!(after_clear.is_empty());
+
+        handle.shutdown_sync();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

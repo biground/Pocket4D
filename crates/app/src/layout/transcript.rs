@@ -1097,6 +1097,15 @@ impl WorkbenchShell {
         self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
+        let next_pinned_tid = if self.store.active_remote_thread.is_some() {
+            None
+        } else {
+            self.store.active_thread_id.as_deref()
+        };
+        if self.pinned_capsule.reset_for_thread_switch(next_pinned_tid) {
+            self.pinned_jump_highlight = None;
+            self.pinned_jump_highlight_task = None;
+        }
         self.reset_find_bar_on_thread_switch(window, cx);
         self.expanded_watch_notice_raw_ids.clear();
         self.collapsed_watch_notice_ids.clear();
@@ -2998,7 +3007,365 @@ impl WorkbenchShell {
     pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {
         self.transcript
             .sync_scroll_anchor(self.store.active_display_thread());
+        self.sync_pinned_capsule_with_viewport();
         cx.notify();
+    }
+
+    /// Synchronizes the floating pinned output capsule against the O(1) visible `item_seq` range
+    /// of the active local thread using disjoint field borrows (`WO-190`, zero full-transcript scanning).
+    pub(super) fn sync_pinned_capsule_fields(
+        pinned_capsule: &mut crate::thread::pinned_capsule::PinnedCapsuleState,
+        store: &WorkbenchStore,
+        transcript: &crate::thread::TranscriptController,
+    ) {
+        if store.active_remote_thread.is_some() {
+            pinned_capsule.reset_for_thread_switch(None);
+            return;
+        }
+        let Some(thread) = store.active_display_thread() else {
+            pinned_capsule.reset_for_thread_switch(None);
+            return;
+        };
+        let pinned = store.pinned_outputs_for(&thread.id);
+        let visible_seq = if pinned.is_empty() {
+            None
+        } else {
+            transcript.visible_item_seq_range(store, thread)
+        };
+        pinned_capsule.sync_with_viewport(&thread.id, pinned, visible_seq);
+    }
+
+    /// Synchronizes the floating pinned output capsule against the O(1) visible `item_seq` range
+    /// of the active local thread (`WO-190`, zero full-transcript scanning).
+    pub(super) fn sync_pinned_capsule_with_viewport(&mut self) {
+        Self::sync_pinned_capsule_fields(&mut self.pinned_capsule, &self.store, &self.transcript);
+    }
+
+    /// Toggles pin/unpin on a finalized local AI output (`WO-190`).
+    /// Strictly a local reading bookmark — never injected into model context.
+    pub fn toggle_pin_thread_output(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        raw_content: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        if self.store.is_thread_output_pinned(&thread_id, &item_id) {
+            self.unpin_active_thread_output(item_id, cx);
+            return;
+        }
+        let item_seq = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .and_then(|thread| {
+                let raw_ix = thread.find_transcript_item_index(&item_id)?;
+                self.store.item_seq_for_loaded_index(thread, raw_ix)
+            })
+            .unwrap_or_else(|| {
+                self.store
+                    .active_thread_item_seqs
+                    .get(&item_id)
+                    .copied()
+                    .unwrap_or(1)
+            });
+        let preview_text = workbench_core::model::extract_pinned_output_preview(&raw_content);
+        let now_ms = workbench_core::store::unix_epoch_ms();
+        let updated = self
+            .store
+            .pin_thread_output_local(workbench_core::model::ThreadPinnedOutput {
+                thread_id: thread_id.clone(),
+                item_id: item_id.clone(),
+                item_seq,
+                preview_text: preview_text.clone(),
+                pinned_at_ms: now_ms,
+            });
+        if self.core_handle.is_some() && !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+            self.dispatch_core_command(UiCommand::PinThreadOutput {
+                thread_id: thread_id.clone(),
+                item_id,
+                item_seq,
+                preview_text,
+            });
+        }
+        let visible_seq = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .and_then(|t| self.transcript.visible_item_seq_range(&self.store, t));
+        self.pinned_capsule
+            .sync_with_viewport(&thread_id, &updated, visible_seq);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已置顶此输出（本地书签，不注入上下文）",
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Removes one pinned AI output from the active local thread (`WO-190`).
+    pub fn unpin_active_thread_output(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let removed_index = self
+            .store
+            .pinned_outputs_for(&thread_id)
+            .iter()
+            .position(|p| p.item_id == item_id);
+        let remaining = self.store.unpin_thread_output_local(&thread_id, &item_id);
+        if self.core_handle.is_some() && !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+            self.dispatch_core_command(UiCommand::UnpinThreadOutput {
+                thread_id: thread_id.clone(),
+                item_id,
+            });
+        }
+        self.pinned_capsule
+            .on_item_unpinned(&remaining, removed_index);
+        if remaining.is_empty() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "已取消全部置顶，置顶胶囊已隐藏",
+                cx,
+            );
+        } else {
+            self.show_toast(crate::theme::ToastTone::Info, "已取消置顶", cx);
+        }
+        cx.notify();
+    }
+
+    /// Clears all pinned AI outputs for the active local thread (`WO-190`).
+    pub fn clear_all_pinned_outputs(&mut self, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        self.store.clear_thread_pinned_outputs_local(&thread_id);
+        self.pinned_capsule.on_cleared();
+        if self.core_handle.is_some() && !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+            self.dispatch_core_command(UiCommand::ClearThreadPinnedOutputs { thread_id });
+        }
+        self.show_toast(crate::theme::ToastTone::Info, "已清空全部置顶输出", cx);
+        cx.notify();
+    }
+
+    pub fn toggle_pinned_capsule_list(&mut self, cx: &mut Context<Self>) {
+        let has_pins = self.store.active_remote_thread.is_none()
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(|tid| !self.store.pinned_outputs_for(tid).is_empty());
+        if !has_pins {
+            self.pinned_capsule.list_open = false;
+        } else {
+            self.pinned_capsule.list_open = !self.pinned_capsule.list_open;
+        }
+        cx.notify();
+    }
+
+    pub fn close_pinned_capsule_list(&mut self, cx: &mut Context<Self>) {
+        if self.pinned_capsule.list_open {
+            self.pinned_capsule.list_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Click on the capsule main body: jumps to the currently displayed pinned output and
+    /// immediately advances the capsule preview to the next entry (`3 -> 2 -> 1 -> 3`, `WO-190`).
+    pub fn on_click_pinned_capsule_cycle(&mut self, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let pinned = self.store.pinned_outputs_for(&thread_id).to_vec();
+        let Some(target) = self.pinned_capsule.on_cycle_click(&pinned) else {
+            return;
+        };
+        self.jump_to_pinned_output(target, cx);
+    }
+
+    /// Click on a specific row inside the expanded "全部置顶清单" dropdown (`WO-190`).
+    pub fn jump_to_pinned_output_from_list(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let pinned = self.store.pinned_outputs_for(&thread_id).to_vec();
+        let Some(target) = self.pinned_capsule.on_list_item_pick(&pinned, &item_id) else {
+            return;
+        };
+        self.jump_to_pinned_output(target, cx);
+    }
+
+    pub(super) fn jump_to_pinned_output(
+        &mut self,
+        target: workbench_core::model::ThreadPinnedOutput,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((thread_id, already_loaded, earliest_loaded_seq, has_in_memory_archived, is_remote)) =
+            self.store.active_display_thread().map(|thread| {
+                (
+                    thread.id.clone(),
+                    thread.find_transcript_item_index(&target.item_id).is_some(),
+                    thread.earliest_loaded_seq,
+                    !thread.archived_history_pages.is_empty(),
+                    self.store.active_remote_thread.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+
+        if already_loaded {
+            self.pinned_capsule.pending_jump = None;
+            let _ = self.reveal_and_highlight_pinned_output(&thread_id, &target.item_id, cx);
+            return;
+        }
+
+        if !is_remote && (has_in_memory_archived || self.core_handle.is_none()) {
+            let prepended = self
+                .store
+                .load_earlier_history_until_item(&thread_id, &target.item_id);
+            if prepended > 0
+                && let Some(thread) = self.store.active_display_thread()
+            {
+                self.transcript
+                    .set_transcript_revision(self.store.transcript_revision);
+                self.transcript
+                    .apply_history_prepend(thread, prepended, None);
+            }
+            self.pinned_capsule.pending_jump = None;
+            let _ = self.reveal_and_highlight_pinned_output(&thread_id, &target.item_id, cx);
+            return;
+        }
+
+        if self.core_handle.is_some() && !is_remote {
+            self.pending_history_anchor = None;
+            self.pending_newer_history_thread = None;
+            self.pending_prompt_anchor_jump = None;
+            self.find_bar.pending_jump = None;
+            self.pinned_capsule.pending_jump = Some(
+                crate::thread::pinned_capsule::PendingPinnedJump {
+                    thread_id: thread_id.clone(),
+                    item_id: target.item_id.clone(),
+                    item_seq: target.item_seq,
+                },
+            );
+            if let Some(before_seq) = earliest_loaded_seq
+                && target.item_seq < before_seq
+                && before_seq.saturating_sub(target.item_seq)
+                    <= crate::thread::pinned_capsule::PINNED_JUMP_MAX_CONTINUOUS_LOAD_SPAN
+            {
+                self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id,
+                    target_seq: target.item_seq,
+                    before_seq,
+                });
+            } else {
+                self.store.set_active_search_jump(None);
+                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                    thread_id,
+                    target_seq: target.item_seq,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn complete_pending_pinned_jump_if_ready(
+        &mut self,
+        thread_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pending) = self
+            .pinned_capsule
+            .pending_jump
+            .as_ref()
+            .filter(|p| p.thread_id == thread_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let is_loaded = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .is_some_and(|t| t.find_transcript_item_index(&pending.item_id).is_some());
+        if is_loaded {
+            self.pinned_capsule.pending_jump = None;
+            return self.reveal_and_highlight_pinned_output(thread_id, &pending.item_id, cx);
+        }
+        if self
+            .store
+            .active_display_thread()
+            .is_none_or(|t| !t.has_more_history() && !t.has_newer_history)
+        {
+            self.pinned_capsule.pending_jump = None;
+        }
+        false
+    }
+
+    pub(super) fn reveal_and_highlight_pinned_output(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row_ix) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .and_then(|t| t.find_transcript_item_index(item_id))
+        else {
+            return false;
+        };
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, row_ix);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
+        let target_tid = thread_id.to_string();
+        let target_id = item_id.to_string();
+        self.pinned_jump_highlight = Some((target_tid.clone(), target_id.clone()));
+        self.pinned_jump_highlight_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(
+                    crate::thread::pinned_capsule::PINNED_JUMP_HIGHLIGHT_DURATION_MS,
+                ))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .pinned_jump_highlight
+                    .as_ref()
+                    .is_some_and(|(tid, iid)| tid == &target_tid && iid == &target_id)
+                {
+                    this.pinned_jump_highlight = None;
+                    this.pinned_jump_highlight_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+        true
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -3181,8 +3548,17 @@ impl WorkbenchShell {
 
     #[inline]
     pub(super) fn sync_prompt_nav_preview_top_clearance(&mut self) {
+        let has_pins = self.store.active_remote_thread.is_none()
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(|tid| !self.store.pinned_outputs_for(tid).is_empty());
         self.prompt_nav.preview_top_clearance_px =
-            crate::thread::find_bar::find_bar_bottom_clearance_px(&self.find_bar);
+            crate::thread::pinned_capsule::compute_preview_top_clearance_px(
+                &self.find_bar,
+                has_pins,
+            );
     }
 
     /// Synchronizes the cached prompt anchor slice and virtualized prompt navigator filter/list
