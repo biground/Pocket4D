@@ -161,6 +161,7 @@ pub struct AgyNativeTranscriptSnapshot {
     pub settlements: Vec<AgyBackgroundTaskSettlement>,
     pub task_messages: Vec<AgyBackgroundTaskMessage>,
     pub latest_server_restart_step: Option<u64>,
+    pub latest_user_input_step: Option<u64>,
     pub wake_replies: Vec<AgyWakeReply>,
     pub max_step_index: Option<u64>,
 }
@@ -808,6 +809,15 @@ fn is_server_restart_notice(entry: &Value) -> bool {
             .is_some_and(|c| c.to_ascii_lowercase().contains(RESTART_NOTICE_MARKER_LOWER))
 }
 
+fn is_user_turn_entry(entry: &Value) -> bool {
+    let entry_type = entry.get("type").and_then(Value::as_str);
+    if matches!(entry_type, Some("USER_INPUT" | "USER_EXPLICIT")) {
+        return true;
+    }
+    !matches!(entry_type, Some("PLANNER_RESPONSE" | "SYSTEM_MESSAGE"))
+        && entry.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+}
+
 /// Returns `true` when an Agy native transcript `SYSTEM_MESSAGE` entry marks a turn boundary
 /// for the preceding user turn — either a server restart notice or an autonomous wake trigger
 /// (using the exact same predicate as `parse_native_transcript`: empty parsed settlements or at
@@ -871,16 +881,22 @@ fn parse_native_transcript(
     let mut settlements = Vec::new();
     let mut task_messages = Vec::new();
     let mut latest_server_restart_step = None;
+    let mut latest_user_input_step = None;
     let mut wake_steps = Vec::new();
     let mut in_autonomous_wake = false;
     let max_step_index = by_step.keys().next_back().copied();
 
     for (step_index, entry) in by_step {
+        if is_user_turn_entry(&entry) {
+            latest_user_input_step = Some(step_index);
+            in_autonomous_wake = false;
+            // WO-201: A PLANNER_RESPONSE before a newer USER_INPUT / USER_EXPLICIT belongs to
+            // an earlier user turn and can NEVER be retroactively replayed onto a later turn.
+            wake_steps.clear();
+            continue;
+        }
         let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
         match entry_type {
-            "USER_INPUT" => {
-                in_autonomous_wake = false;
-            }
             "SYSTEM_MESSAGE" => {
                 if is_server_restart_notice(&entry) {
                     latest_server_restart_step = Some(step_index);
@@ -933,6 +949,7 @@ fn parse_native_transcript(
         settlements,
         task_messages,
         latest_server_restart_step,
+        latest_user_input_step,
         wake_replies,
         max_step_index,
     })
@@ -1487,6 +1504,10 @@ pub struct AgyWakeObserver {
     deadline: Option<Instant>,
     saw_native_running: bool,
     expect_wake_after_step: Option<u64>,
+    /// Monotonic high-water mark of native `transcript.jsonl` step indices already covered by
+    /// cold-resume baseline or foreground ACP turns (`WO-201`). Any `PLANNER_RESPONSE` with
+    /// `step_index <= wake_baseline_step` is never emitted as an autonomous wake reply.
+    wake_baseline_step: Option<u64>,
     observed_fingerprint: Option<String>,
     parsed_fingerprint: Option<String>,
     last_poll_at: Option<Instant>,
@@ -1511,6 +1532,7 @@ impl AgyWakeObserver {
             deadline: None,
             saw_native_running: false,
             expect_wake_after_step: None,
+            wake_baseline_step: None,
             observed_fingerprint: None,
             parsed_fingerprint: None,
             last_poll_at: None,
@@ -1519,6 +1541,40 @@ impl AgyWakeObserver {
             last_handled_restart_step: None,
             last_native_status: AgyNativeStatus::Unknown,
             fully_idle_since: None,
+        }
+    }
+
+    pub fn wake_baseline_step(&self) -> Option<u64> {
+        self.wake_baseline_step
+    }
+
+    pub fn advance_wake_baseline_to_step(&mut self, step: Option<u64>) {
+        if let Some(step) = step {
+            self.wake_baseline_step = Some(
+                self.wake_baseline_step
+                    .map_or(step, |prev| prev.max(step)),
+            );
+        }
+    }
+
+    /// Advances the autonomous-wake step watermark past the current `transcript.jsonl` tail
+    /// without disturbing task settlement tracking or `parsed_fingerprint` (`WO-201`).
+    ///
+    /// Called at foreground turn boundaries (new user prompt, concurrent steer, foreground
+    /// turn completion, stop/cancel) so previously-streamed foreground turns can never be
+    /// retroactively harvested as autonomous wake replies.
+    pub fn advance_wake_baseline(
+        &mut self,
+        reader: &dyn AgyNativeStateReader,
+        native_session_id: &str,
+    ) {
+        if let Some(snap) = reader.read_transcript_snapshot(native_session_id) {
+            self.advance_wake_baseline_to_step(snap.max_step_index);
+            self.advance_wake_baseline_to_step(snap.latest_user_input_step);
+            for reply in snap.wake_replies {
+                self.published_wake_steps.insert(reply.step_index);
+                self.advance_wake_baseline_to_step(Some(reply.step_index));
+            }
         }
     }
 
@@ -1535,6 +1591,8 @@ impl AgyWakeObserver {
         self.parsed_fingerprint = None;
         if let Some(snap) = reader.read_transcript_snapshot(native_session_id) {
             self.parsed_fingerprint = self.observed_fingerprint.clone().or(snap.fingerprint);
+            self.advance_wake_baseline_to_step(snap.max_step_index);
+            self.advance_wake_baseline_to_step(snap.latest_user_input_step);
             for settlement in snap.settlements {
                 tracker.settle_task(&settlement.task_id);
                 self.published_settlement_keys
@@ -1555,6 +1613,7 @@ impl AgyWakeObserver {
             self.last_handled_restart_step = snap.latest_server_restart_step;
             for reply in snap.wake_replies {
                 self.published_wake_steps.insert(reply.step_index);
+                self.advance_wake_baseline_to_step(Some(reply.step_index));
             }
         }
     }
@@ -1826,8 +1885,27 @@ impl AgyWakeObserver {
                 }
             }
 
-            if !has_active_foreground_turn {
+            self.advance_wake_baseline_to_step(snapshot.latest_user_input_step);
+            if has_active_foreground_turn {
+                // WO-201: Any PLANNER_RESPONSE finalized in transcript.jsonl while a foreground
+                // ACP turn is streaming belongs to that foreground turn (delivered via ACP),
+                // never a later autonomous wake.
                 for reply in snapshot.wake_replies {
+                    self.published_wake_steps.insert(reply.step_index);
+                    self.advance_wake_baseline_to_step(Some(reply.step_index));
+                }
+            } else {
+                for reply in snapshot.wake_replies {
+                    if snapshot
+                        .latest_user_input_step
+                        .is_some_and(|user_step| reply.step_index <= user_step)
+                        || self
+                            .wake_baseline_step
+                            .is_some_and(|baseline| reply.step_index <= baseline)
+                    {
+                        self.published_wake_steps.insert(reply.step_index);
+                        continue;
+                    }
                     if !self.published_wake_steps.insert(reply.step_index) {
                         continue;
                     }
@@ -1961,6 +2039,21 @@ pub fn is_duplicate_wake_reply_content(
     latest_turn_assistant_content
         .map(str::trim)
         .is_some_and(|existing| existing == incoming)
+}
+
+/// Returns `true` when `incoming_reply_content` matches (ignoring leading/trailing whitespace)
+/// any already-persisted `AssistantMessage` in the current turn (`WO-201` / `WO-193` R-1 P2).
+pub fn is_duplicate_wake_reply_in_turn<S: AsRef<str>>(
+    persisted_turn_assistant_contents: &[S],
+    incoming_reply_content: &str,
+) -> bool {
+    let incoming = incoming_reply_content.trim();
+    if incoming.is_empty() {
+        return false;
+    }
+    persisted_turn_assistant_contents
+        .iter()
+        .any(|existing| existing.as_ref().trim() == incoming)
 }
 
 /// Deterministic idempotent SQLite `item_id` for an autonomous wake thinking card.
@@ -2608,6 +2701,7 @@ mod tests {
             }],
             task_messages: Vec::new(),
             latest_server_restart_step: None,
+            latest_user_input_step: None,
             wake_replies: Vec::new(),
             max_step_index: Some(5),
         });
@@ -3110,5 +3204,295 @@ mod tests {
         ));
         assert!(!is_duplicate_wake_reply_content(None, "首次回复"));
         assert!(!is_duplicate_wake_reply_content(Some("   "), "   "));
+    }
+
+    #[test]
+    fn wo201_parse_native_transcript_discards_historical_replies_before_latest_user_input() {
+        let sid = "agy-sess-wo201";
+        let base_lines = vec![
+            // Turn 1: background task spawned at s100, mid-turn SYSTEM_MESSAGE + PLANNER_RESPONSE at s101-s102
+            json!({
+                "step_index": 100,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "启动后台长任务"
+            })
+            .to_string(),
+            json!({
+                "step_index": 101,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] sender={sid}/task-1 content=Background command is still running after 300s: cargo test")
+            })
+            .to_string(),
+            json!({
+                "step_index": 102,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "历史第 1 轮中途回复（绝不可在后续回合重放）"
+            })
+            .to_string(),
+            // Turn 2: USER_INPUT at s105, PLANNER_RESPONSE at s106 (plus a mid-turn notice & reply)
+            json!({
+                "step_index": 105,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "正常第 2 轮提问"
+            })
+            .to_string(),
+            json!({
+                "step_index": 106,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "正常第 2 轮已流式回复"
+            })
+            .to_string(),
+            json!({
+                "step_index": 107,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "[Message] subagent heartbeat"
+            })
+            .to_string(),
+            json!({
+                "step_index": 108,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "历史第 2 轮尾段回复（绝不可在后续回合重放）"
+            })
+            .to_string(),
+            // Turn 3: USER_INPUT at s110, PLANNER_RESPONSE at s111
+            json!({
+                "step_index": 110,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "正常第 3 轮提问"
+            })
+            .to_string(),
+            json!({
+                "step_index": 111,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "正常第 3 轮已流式回复"
+            })
+            .to_string(),
+            // Background task from Turn 1 settles at s112
+            json!({
+                "step_index": 112,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] sender={sid}/task-1\nTask id \"{sid}/task-1\" finished with result: Command exited with code 0\nok\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+        ];
+
+        // Before any autonomous wake reply after s112: ZERO historical PLANNER_RESPONSE steps may leak!
+        let snap_before_wake = parse_native_transcript_jsonl(&base_lines.join("\n"), Some(sid));
+        assert!(
+            snap_before_wake.wake_replies.is_empty(),
+            "historical replies before latest USER_INPUT (s110) must never appear in wake_replies: {:?}",
+            snap_before_wake.wake_replies
+        );
+
+        // Once a genuine autonomous wake reply arrives at s113 (strictly after s110 & s112), ONLY s113 is returned.
+        let mut with_wake = base_lines;
+        with_wake.push(
+            json!({
+                "step_index": 113,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "thinking": "Verify settled background task",
+                "content": "真正的自主唤醒回复：后台任务 task-1 已执行完成。"
+            })
+            .to_string(),
+        );
+        let snap_after_wake = parse_native_transcript_jsonl(&with_wake.join("\n"), Some(sid));
+        assert_eq!(snap_after_wake.wake_replies.len(), 1);
+        assert_eq!(snap_after_wake.wake_replies[0].step_index, 113);
+        assert_eq!(
+            snap_after_wake.wake_replies[0].content,
+            "真正的自主唤醒回复：后台任务 task-1 已执行完成。"
+        );
+
+        // A subsequent USER_EXPLICIT entry at s114 clears s113 as well.
+        let mut with_explicit_user = with_wake;
+        with_explicit_user.push(
+            json!({
+                "step_index": 114,
+                "type": "USER_EXPLICIT",
+                "status": "DONE",
+                "content": "开启第 4 轮"
+            })
+            .to_string(),
+        );
+        let snap_turn4 = parse_native_transcript_jsonl(&with_explicit_user.join("\n"), Some(sid));
+        assert!(
+            snap_turn4.wake_replies.is_empty(),
+            "USER_EXPLICIT at s114 must clear earlier wake_replies"
+        );
+        assert_eq!(snap_turn4.latest_user_input_step, Some(114));
+    }
+
+    #[test]
+    fn wo201_observer_watermark_blocks_stale_replies_without_blocking_settlements_or_new_wakes() {
+        use std::sync::Mutex;
+
+        struct MockReader {
+            status: Mutex<AgyNativeStatus>,
+            fingerprint: Mutex<Option<String>>,
+            snapshot: Mutex<Option<AgyNativeTranscriptSnapshot>>,
+        }
+        impl AgyNativeStateReader for MockReader {
+            fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
+                *self.status.lock().unwrap()
+            }
+            fn read_subagent_status(&self, _: &str, _: &str) -> AgyNativeSubagentStatus {
+                AgyNativeSubagentStatus::Unknown
+            }
+            fn read_session_fingerprint(&self, _: &str) -> Option<String> {
+                self.fingerprint.lock().unwrap().clone()
+            }
+            fn read_task_log_delta(&self, _: &str, _: &str, _: u64) -> Option<(String, u64)> {
+                None
+            }
+            fn read_transcript_snapshot(&self, _: &str) -> Option<AgyNativeTranscriptSnapshot> {
+                self.snapshot.lock().unwrap().clone()
+            }
+        }
+
+        let reader = MockReader {
+            status: Mutex::new(AgyNativeStatus::Running),
+            fingerprint: Mutex::new(Some("fp-1".into())),
+            snapshot: Mutex::new(Some(AgyNativeTranscriptSnapshot {
+                fingerprint: Some("fp-1".into()),
+                settlements: Vec::new(),
+                task_messages: Vec::new(),
+                latest_server_restart_step: None,
+                latest_user_input_step: Some(100),
+                wake_replies: vec![AgyWakeReply {
+                    step_index: 102,
+                    content: "Turn 1 mid-turn streamed reply".into(),
+                    thinking: None,
+                }],
+                max_step_index: Some(102),
+            })),
+        };
+        let mut tracker = AgyBackgroundTracker::new();
+        tracker.track_task(TrackedBackgroundTask {
+            task_id: "sess-w/task-1".into(),
+            task_number: "1".into(),
+            tool_item_id: "tool-1".into(),
+            tool_name: "run_command".into(),
+            summary: "long job".into(),
+            command: Some("long job".into()),
+            cwd: None,
+            is_command: true,
+            timer_duration: None,
+            spawned_at: Instant::now(),
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        });
+        let mut observer = AgyWakeObserver::new();
+        let now = Instant::now();
+
+        // 1. Poll during active foreground Turn 1 records s102 as already foreground-covered.
+        let fg_out = observer.poll(
+            "sess-w",
+            &reader,
+            &mut tracker,
+            true,
+            Duration::from_secs(30),
+            now,
+        );
+        assert!(fg_out.wake_replies.is_empty());
+        assert_eq!(observer.wake_baseline_step(), Some(102));
+
+        // 2. Turn 2 completes at s111 with task-1 settling at s112 in the same snapshot;
+        //    advance_wake_baseline moves wake_baseline_step to 111 WITHOUT suppressing task-1 settlement!
+        *reader.fingerprint.lock().unwrap() = Some("fp-2".into());
+        *reader.snapshot.lock().unwrap() = Some(AgyNativeTranscriptSnapshot {
+            fingerprint: Some("fp-2".into()),
+            settlements: vec![AgyBackgroundTaskSettlement {
+                task_id: "sess-w/task-1".into(),
+                task_number: "1".into(),
+                step_index: 112,
+                kind: BackgroundTaskSettlementKind::Finished,
+                exit_code: Some(0),
+                result_text: "ok".into(),
+            }],
+            task_messages: Vec::new(),
+            latest_server_restart_step: None,
+            latest_user_input_step: Some(110),
+            // Even if a custom reader synthetically includes stale steps <= 111, watermark blocks them.
+            wake_replies: vec![
+                AgyWakeReply {
+                    step_index: 106,
+                    content: "old turn 2 reply".into(),
+                    thinking: None,
+                },
+                AgyWakeReply {
+                    step_index: 111,
+                    content: "foreground turn 3 reply".into(),
+                    thinking: None,
+                },
+            ],
+            max_step_index: Some(111),
+        });
+        observer.advance_wake_baseline(&reader, "sess-w");
+        assert_eq!(observer.wake_baseline_step(), Some(111));
+
+        // Poll after foreground turn ends: task-1 STILL settles, ZERO stale replies emitted!
+        let settle_out = observer.poll(
+            "sess-w",
+            &reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(30),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(settle_out.settled_tasks.len(), 1);
+        assert!(settle_out.wake_replies.is_empty());
+        assert!(observer.is_observing());
+
+        // 3. Genuine autonomous wake reply arrives at s113 (> 111) -> emitted cleanly once!
+        *reader.status.lock().unwrap() = AgyNativeStatus::Idle;
+        *reader.fingerprint.lock().unwrap() = Some("fp-3".into());
+        reader
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .wake_replies
+            .push(AgyWakeReply {
+                step_index: 113,
+                content: "Genuine post-settlement wake reply".into(),
+                thinking: None,
+            });
+        let wake_out = observer.poll(
+            "sess-w",
+            &reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(30),
+            now + Duration::from_secs(2),
+        );
+        assert_eq!(wake_out.wake_replies.len(), 1);
+        assert_eq!(wake_out.wake_replies[0].step_index, 113);
+        assert!(!observer.is_observing());
+    }
+
+    #[test]
+    fn wo201_is_duplicate_wake_reply_in_turn_checks_all_messages_and_ignores_empty() {
+        let turn_msgs = vec!["  第一段回复\n", "第二段最终结论"];
+        assert!(is_duplicate_wake_reply_in_turn(&turn_msgs, "第一段回复"));
+        assert!(is_duplicate_wake_reply_in_turn(&turn_msgs, "  第二段最终结论 "));
+        assert!(!is_duplicate_wake_reply_in_turn(&turn_msgs, "第三段新唤醒"));
+        assert!(!is_duplicate_wake_reply_in_turn(&turn_msgs, "   \n"));
+        assert!(!is_duplicate_wake_reply_in_turn(&Vec::<String>::new(), "首次回复"));
     }
 }

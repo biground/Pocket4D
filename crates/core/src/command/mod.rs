@@ -56,7 +56,7 @@ use crate::harness::agy_background::{
     BackgroundTaskSettlementKind, FsAgyNativeStateReader, TrackedBackgroundTask,
     TrackedSubagent, background_settlement_item_id, detect_agy_background_task,
     detect_agy_subagent_spawn, evaluate_agy_background_gate, extract_killed_background_task_id,
-    extract_killed_subagents, format_agy_background_summary, is_duplicate_wake_reply_content,
+    extract_killed_subagents, format_agy_background_summary, is_duplicate_wake_reply_in_turn,
     wake_reply_item_id, wake_thought_item_id,
 };
 use crate::harness::agy_rollback::{
