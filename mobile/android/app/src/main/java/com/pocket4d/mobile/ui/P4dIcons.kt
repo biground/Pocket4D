@@ -432,6 +432,19 @@ object P4dIcons {
         strokeIcon("Filter", "M4 6H20", "M7 12H17", "M10 18H14")
     }
 
+    // Extended 1.75dp-stroke status icons for WO-198 watch/stall/timer event cards
+    val XCircle: ImageVector by lazy {
+        strokeIcon("XCircle", circleD(12f, 12f, 9f), "M9 9L15 15", "M15 9L9 15")
+    }
+
+    val SlashCircle: ImageVector by lazy {
+        strokeIcon("SlashCircle", circleD(12f, 12f, 9f), "M5.64 5.64L18.36 18.36")
+    }
+
+    val Clock: ImageVector by lazy {
+        strokeIcon("Clock", circleD(12f, 12f, 9f), "M12 7.5V12L15 14")
+    }
+
     /** Authoritative registry of all 46 unified 1.75dp-stroke vector icons. */
     val all: List<ImageVector> by lazy {
         listOf(

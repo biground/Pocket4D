@@ -48,9 +48,12 @@ import com.pocket4d.mobile.data.ToolPayload
 import com.pocket4d.mobile.data.TranscriptItem
 import com.pocket4d.mobile.service.P4dNotificationHelper
 import com.pocket4d.mobile.service.P4dRelayForegroundService
+import com.pocket4d.mobile.ui.MobileMessageQueueState
 import com.pocket4d.mobile.ui.P4dHomeTab
 import com.pocket4d.mobile.ui.P4dToast
 import com.pocket4d.mobile.ui.P4dToastKind
+import com.pocket4d.mobile.ui.QueuedMobileMessage
+import com.pocket4d.mobile.ui.threadQueueKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -368,6 +371,11 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _draftsByThread = MutableStateFlow<Map<ThreadKey, String>>(emptyMap())
     val draftsByThread: StateFlow<Map<ThreadKey, String>> = _draftsByThread.asStateFlow()
     private val draftVersionByThread = HashMap<ThreadKey, Long>()
+
+    // WO-198: Per-thread FIFO message queue + manual-stop auto-dequeue pause state
+    private val _messageQueueState = MutableStateFlow(MobileMessageQueueState())
+    val messageQueueState: StateFlow<MobileMessageQueueState> = _messageQueueState.asStateFlow()
+    private val lastObservedRunStateByThread = HashMap<String, ThreadRunState>()
 
     private val _pendingAttachmentsByThread =
         MutableStateFlow<Map<ThreadKey, List<PendingLocalAttachment>>>(emptyMap())
@@ -2252,6 +2260,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 _threadState.update { st ->
                     st.copy(summary = st.summary?.copy(state = nextState))
                 }
+                observeThreadRunStateTransition(
+                    hostId = active.hostId,
+                    threadId = active.threadId,
+                    sharedWorkspaceId = active.sharedWorkspaceId,
+                    nextState = nextState,
+                    allowAutoDequeue = _threadState.value.pendingInteractions.isEmpty(),
+                )
             }
             "thread_title_updated" -> {
                 val title = payload.optString("title")
@@ -2288,6 +2303,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         pendingInteractions = pending,
                     )
                 }
+                observeThreadRunStateTransition(
+                    hostId = active.hostId,
+                    threadId = active.threadId,
+                    sharedWorkspaceId = active.sharedWorkspaceId,
+                    nextState = nextState,
+                    allowAutoDequeue = false,
+                )
                 // P1-R6-03 / P1-R7-04: Live `interaction_requested` MUST NOT cancel concrete slots OR
                 // unconditionally cancel `2001` fallback (a newer NeedsAttention round may already have
                 // posted F2 on IO; Service already atomically upgrades 2001 when concrete A/Q arrives!).
@@ -2320,6 +2342,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         pendingInteractions = pending,
                     )
                 }
+                observeThreadRunStateTransition(
+                    hostId = active.hostId,
+                    threadId = active.threadId,
+                    sharedWorkspaceId = active.sharedWorkspaceId,
+                    nextState = nextState,
+                    allowAutoDequeue = pending.isEmpty(),
+                )
                 // P1-R6-03 / P1-R7-04: Live `interaction_resolved` cancels ONLY the exact resolved
                 // `interactionId` by identity; NEVER unconditionally cancels `2001` fallback so a
                 // lagged resolved event cannot wipe a brand-new `NeedsAttention` fallback round F2!
@@ -3077,6 +3106,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopThreadById(hostId: String, threadId: String, sharedWorkspaceId: String?) {
+        // WO-198: Manual stop immediately pauses auto-dequeue for this thread so queued messages
+        // are never sent accidentally when the cancelled turn settles.
+        _messageQueueState.update { it.pauseAutoDequeue(threadQueueKey(hostId, threadId)) }
         // P1-R4-03 / P1-R5-02: Query & verify host/epoch/authGen/capGen & workspace caps before stop!
         val startEpoch = currentHostEpoch(hostId)
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
@@ -3137,6 +3169,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             lastConnectedHostEpoch.remove(hostId)
             cancelAttachmentUploadsForHost(hostId)
             clearHostCapabilities(hostId)
+            _messageQueueState.update { it.clearHost(hostId) }
+            val hostPrefix = "$hostId:"
+            lastObservedRunStateByThread.keys.removeAll { it.startsWith(hostPrefix) }
             RemoteFileTransfer.clearHostCache(app, hostId)
             runCatching { PeerClient.disconnectHost(hostId) }
             hostStore.removeHost(hostId)
@@ -5241,6 +5276,53 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * Navigates directly to a child thread referenced by a `[workbench thread watch]` or
+     * `[workbench child stall check]` event card while preserving the current ancestry stack (`WO-198`).
+     */
+    fun openThreadFromWatchNotice(
+        targetHostId: String?,
+        threadId: String,
+        title: String?,
+    ) {
+        val cleanThreadId = threadId.trim()
+        if (cleanThreadId.isEmpty()) return
+        val active = _threadState.value
+        val resolvedHostId = targetHostId?.trim()?.takeIf { it.isNotEmpty() } ?: active.hostId
+        if (resolvedHostId.isBlank()) return
+        if (targetHostId != null && hostStore.findHost(resolvedHostId) == null) {
+            showToast("目标主机未在当前设备配对", P4dToastKind.Warning)
+            return
+        }
+        if (resolvedHostId == active.hostId && cleanThreadId == active.threadId) return
+        val sameHost = resolvedHostId == active.hostId
+        val nextWsId = if (sameHost) active.sharedWorkspaceId else null
+        val nextStack = if (sameHost && active.detailStack.isNotEmpty()) {
+            val existingIdx = active.detailStack.indexOfFirst {
+                it.hostId == resolvedHostId && it.threadId == cleanThreadId
+            }
+            if (existingIdx >= 0) {
+                active.detailStack.take(existingIdx + 1)
+            } else {
+                active.detailStack + ThreadRef(
+                    hostId = resolvedHostId,
+                    threadId = cleanThreadId,
+                    sharedWorkspaceId = nextWsId,
+                    title = title,
+                )
+            }
+        } else {
+            null
+        }
+        openThreadInternal(
+            hostId = resolvedHostId,
+            threadId = cleanThreadId,
+            sharedWorkspaceId = nextWsId,
+            knownStack = nextStack,
+            knownTitle = title,
+        )
+    }
+
     private fun openThreadInternal(
         hostId: String,
         threadId: String,
@@ -5558,6 +5640,13 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
                 committed = true
                 isSnapshotReady = true
+                observeThreadRunStateTransition(
+                    hostId = hostId,
+                    threadId = threadId,
+                    sharedWorkspaceId = resolvedWsId,
+                    nextState = sub.thread.state,
+                    allowAutoDequeue = !isInitialOpen && sub.pendingInteractions.isEmpty(),
+                )
                 if (pendingSubBuffer?.first == reqGen) {
                     pendingSubBuffer = null
                 }
@@ -7428,10 +7517,243 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Enqueues the message (including ready WO-195 attachments) into the current thread's FIFO
+     * queue when the thread is `Running`, or sends immediately when idle (`WO-198`).
+     *
+     * @return `true` when the message was accepted (enqueued or dispatched) and caller should clear attached skills.
+     */
+    fun sendOrEnqueueMessage(text: String, skills: List<String> = emptyList()): Boolean {
+        val current = _threadState.value
+        if (current.capabilities?.canSendMessage != true) {
+            showToast("当前授权不允许发送消息", P4dToastKind.Warning)
+            return false
+        }
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val key = ThreadKey(hostId, threadId)
+        val pendingList = _pendingAttachmentsByThread.value[key].orEmpty()
+        if (pendingList.any { it.isUploading }) {
+            showToast("附件正在上传，请稍候完成后发送", P4dToastKind.Warning)
+            return false
+        }
+        val readyAttachments = pendingList.filter { it.isUploaded }
+        val cleanText = text.trim()
+        val cleanSkills = skills.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanText.isEmpty() && cleanSkills.isEmpty() && readyAttachments.isEmpty()) return false
+        if (current.summary?.state?.isRunning == true) {
+            val qKey = threadQueueKey(hostId, threadId)
+            _messageQueueState.update {
+                it.enqueue(qKey, cleanText, cleanSkills, attachments = readyAttachments)
+            }
+            updateDraft(hostId, threadId, "")
+            if (readyAttachments.isNotEmpty()) {
+                val queuedIds = readyAttachments.map { it.localId }.toSet()
+                _pendingAttachmentsByThread.update { map ->
+                    val list = map[key] ?: return@update map
+                    val remaining = list.filterNot { it.localId in queuedIds }
+                    if (remaining.isEmpty()) map - key else map + (key to remaining)
+                }
+            }
+            _composerAttachmentErrorByThread.update { it - key }
+            return true
+        }
+        if (current.isSending) return false
+        val composed = listOf(cleanSkills.joinToString(" "), cleanText)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        sendMessage(composed, expectedDraftText = cleanText)
+        return true
+    }
+
+    /**
+     * Immediately steers a queued message into the running turn (or sends it normally when idle),
+     * removing it from the queue and clearing any manual-stop auto-dequeue pause (`WO-198`).
+     */
+    fun steerQueuedMessage(messageId: String) {
+        val current = _threadState.value
+        if (current.capabilities?.canSendMessage != true) {
+            showToast("当前授权不允许发送消息", P4dToastKind.Warning)
+            return
+        }
+        val isRunning = current.summary?.state?.isRunning == true
+        if (isRunning && current.capabilities.canSteer != true) {
+            showToast("当前授权不允许插队（Steer）", P4dToastKind.Warning)
+            return
+        }
+        if (current.pendingInteractions.isNotEmpty() || current.summary?.state is ThreadRunState.NeedsAttention) {
+            showToast("请先处理当前待审批或待回答项", P4dToastKind.Warning)
+            return
+        }
+        if (current.isSending) return
+        val qKey = threadQueueKey(current.hostId, current.threadId)
+        val poppedRes = _messageQueueState.value.popForSteer(qKey, messageId)
+        val item = poppedRes.popped ?: return
+        _messageQueueState.value = poppedRes.state
+        dispatchQueuedMessageRpc(
+            hostId = current.hostId,
+            threadId = current.threadId,
+            sharedWorkspaceId = current.sharedWorkspaceId,
+            item = item,
+            originalIndex = poppedRes.originalIndex,
+            steer = isRunning,
+            isAutoDequeue = false,
+        )
+    }
+
+    /** Removes a queued message without sending it (`WO-198`). */
+    fun removeQueuedMessage(messageId: String) {
+        val current = _threadState.value
+        if (current.hostId.isBlank() || current.threadId.isBlank()) return
+        val qKey = threadQueueKey(current.hostId, current.threadId)
+        _messageQueueState.update { it.remove(qKey, messageId).state }
+    }
+
+    /**
+     * Removes a queued message and restores its text back into the composer draft, returning the
+     * popped message so the screen can restore any attached skills (`WO-198`).
+     */
+    fun popQueuedMessageForEdit(messageId: String): QueuedMobileMessage? {
+        val current = _threadState.value
+        if (current.hostId.isBlank() || current.threadId.isBlank()) return null
+        val qKey = threadQueueKey(current.hostId, current.threadId)
+        val res = _messageQueueState.value.remove(qKey, messageId)
+        val popped = res.popped ?: return null
+        _messageQueueState.value = res.state
+        val draftKey = ThreadKey(current.hostId, current.threadId)
+        val existingDraft = _draftsByThread.value[draftKey].orEmpty()
+        val mergedDraft = when {
+            existingDraft.isBlank() -> popped.text
+            popped.text.isBlank() -> existingDraft
+            else -> "${popped.text}\n$existingDraft"
+        }
+        updateDraft(current.hostId, current.threadId, mergedDraft)
+        if (popped.attachments.isNotEmpty()) {
+            _pendingAttachmentsByThread.update { map ->
+                val existing = map[draftKey].orEmpty()
+                val existingIds = existing.map { it.localId }.toSet()
+                val restored = popped.attachments.filterNot { it.localId in existingIds }
+                if (restored.isEmpty()) map else map + (draftKey to (restored + existing))
+            }
+        }
+        return popped
+    }
+
+    private fun observeThreadRunStateTransition(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        nextState: ThreadRunState,
+        allowAutoDequeue: Boolean,
+    ) {
+        if (hostId.isBlank() || threadId.isBlank()) return
+        val qKey = threadQueueKey(hostId, threadId)
+        val previous = lastObservedRunStateByThread.put(qKey, nextState)
+        if (!allowAutoDequeue) return
+        val active = _threadState.value
+        if (active.hostId != hostId || active.threadId != threadId || active.isSending) return
+        val transition = _messageQueueState.value.onThreadStateTransition(
+            threadKey = qKey,
+            previousState = previous,
+            nextState = nextState,
+        )
+        val nextItem = transition.popped ?: return
+        if (active.capabilities?.canSendMessage != true) {
+            _messageQueueState.update { it.pauseAutoDequeue(qKey) }
+            showToast("当前授权不允许发送消息，已暂停自动发送", P4dToastKind.Warning)
+            return
+        }
+        _messageQueueState.value = transition.state
+        dispatchQueuedMessageRpc(
+            hostId = hostId,
+            threadId = threadId,
+            sharedWorkspaceId = sharedWorkspaceId ?: active.sharedWorkspaceId,
+            item = nextItem,
+            originalIndex = transition.originalIndex,
+            steer = false,
+            isAutoDequeue = true,
+        )
+    }
+
+    private fun dispatchQueuedMessageRpc(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        item: QueuedMobileMessage,
+        originalIndex: Int,
+        steer: Boolean,
+        isAutoDequeue: Boolean,
+    ) {
+        val payload = item.composedPayload()
+        val imageAttachments = item.imageAttachments
+        val fileAttachments = item.fileAttachments
+        if (payload.isEmpty() && imageAttachments.isEmpty() && fileAttachments.isEmpty()) return
+        val qKey = threadQueueKey(hostId, threadId)
+        val gen = openGenerationCounter.get()
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { st ->
+            if (st.hostId == hostId && st.threadId == threadId) {
+                st.copy(isSending = true, errorMessage = null)
+            } else st
+        }
+        viewModelScope.launch {
+            runCatching {
+                if (steer) {
+                    PeerClient.steerMessage(
+                        hostId = hostId,
+                        threadId = threadId,
+                        message = payload,
+                        sharedWorkspaceId = sharedWorkspaceId,
+                        imageAttachments = imageAttachments,
+                        fileAttachments = fileAttachments,
+                    )
+                } else {
+                    PeerClient.sendMessage(
+                        hostId = hostId,
+                        threadId = threadId,
+                        message = payload,
+                        sharedWorkspaceId = sharedWorkspaceId,
+                        imageAttachments = imageAttachments,
+                        fileAttachments = fileAttachments,
+                    )
+                }
+            }.onSuccess {
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) return@onSuccess
+                _threadState.update { it.copy(isSending = false) }
+            }.onFailure { err ->
+                // Restore the message to the queue so it is never lost on network/permission failure.
+                _messageQueueState.update {
+                    it.reinsert(
+                        threadKey = qKey,
+                        item = item,
+                        index = originalIndex,
+                        pauseAutoDequeue = isAutoDequeue,
+                    )
+                }
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) return@onFailure
+                val msg = if (isAutoDequeue) {
+                    "排队消息自动发送失败，已放回队列"
+                } else {
+                    err.message ?: if (steer) "插队发送失败" else "发送失败"
+                }
+                _threadState.update { it.copy(isSending = false, errorMessage = msg) }
+                showToast(msg, P4dToastKind.Error)
+            }
+        }
+    }
+
+    /**
      * P1-R2-12: Captures `(sentText, sentDraftVersion)` so a delayed send response NEVER clears
      * a brand-new draft typed by the user after switching away and returning!
      */
-    fun sendMessage(text: String) {
+    fun sendMessage(text: String, expectedDraftText: String = text.trim()) {
         val current = _threadState.value
         if (current.capabilities?.canSendMessage != true) {
             showToast("当前授权不允许发送消息", P4dToastKind.Warning)
@@ -7455,6 +7777,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val gen = openGenerationCounter.get()
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
         val sentDraftVersion = draftVersionByThread[key] ?: 0L
+        _messageQueueState.update { it.clearAutoDequeuePause(threadQueueKey(hostId, threadId)) }
         _composerAttachmentErrorByThread.update { it - key }
         _threadState.update { it.copy(isSending = true, errorMessage = null) }
         viewModelScope.launch {
@@ -7470,7 +7793,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess {
                 // Only clear draft if it STILL matches the exact version & text we submitted!
                 if ((draftVersionByThread[key] ?: 0L) == sentDraftVersion &&
-                    _draftsByThread.value[key]?.trim() == trimmed
+                    _draftsByThread.value[key]?.trim() == expectedDraftText
                 ) {
                     _draftsByThread.update { it - key }
                 }
@@ -7510,6 +7833,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = current.hostId
         val threadId = current.threadId
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        // WO-198: Pause auto-dequeue immediately on manual stop so queued items never fire on settle.
+        _messageQueueState.update { it.pauseAutoDequeue(threadQueueKey(hostId, threadId)) }
         viewModelScope.launch {
             runCatching {
                 PeerClient.stopThread(
@@ -7797,6 +8122,16 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 items = transcriptBySeq.values.toList(),
                 pendingInteractions = pending,
                 isResolvingInteractionId = null,
+            )
+        }
+        val activeForQueue = _threadState.value
+        if (activeForQueue.hostId.isNotBlank() && activeForQueue.threadId.isNotBlank()) {
+            observeThreadRunStateTransition(
+                hostId = activeForQueue.hostId,
+                threadId = activeForQueue.threadId,
+                sharedWorkspaceId = activeForQueue.sharedWorkspaceId,
+                nextState = nextState,
+                allowAutoDequeue = pending.isEmpty(),
             )
         }
         // P1-R6-03 / P1-R7-04: Cancel ONLY the resolved `interactionId` by exact identity, and

@@ -553,6 +553,7 @@ impl CoreWorker {
                     thread_id: parsed.thread_id.clone(),
                     message,
                     annotations: Vec::new(),
+                    steer: false,
                     image_attachments: Vec::new(),
                     file_attachments: Vec::new(),
                 };

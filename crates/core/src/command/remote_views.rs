@@ -194,6 +194,7 @@ impl CoreWorker {
             thread_id: tid.clone(),
             message,
             annotations,
+            steer: false,
             image_attachments: Vec::new(),
             file_attachments: Vec::new(),
         };

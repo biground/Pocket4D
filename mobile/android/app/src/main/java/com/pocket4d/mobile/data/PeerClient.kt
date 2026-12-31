@@ -377,6 +377,7 @@ object PeerClient {
         threadId: String,
         message: String,
         sharedWorkspaceId: String? = null,
+        steer: Boolean = false,
         imageAttachments: List<RemoteImageAttachment> = emptyList(),
         fileAttachments: List<RemoteFilePathAttachment> = emptyList(),
     ): JSONObject {
@@ -386,6 +387,7 @@ object PeerClient {
             .put("thread_id", threadId)
             .put("message", message)
         if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        if (steer) cmd.put("steer", true)
         if (imageAttachments.isNotEmpty()) {
             val arr = JSONArray()
             imageAttachments.forEach { arr.put(it.toJson()) }
@@ -398,6 +400,23 @@ object PeerClient {
         }
         return invoke(cmd)
     }
+
+    suspend fun steerMessage(
+        hostId: String,
+        threadId: String,
+        message: String,
+        sharedWorkspaceId: String? = null,
+        imageAttachments: List<RemoteImageAttachment> = emptyList(),
+        fileAttachments: List<RemoteFilePathAttachment> = emptyList(),
+    ): JSONObject = sendMessage(
+        hostId = hostId,
+        threadId = threadId,
+        message = message,
+        sharedWorkspaceId = sharedWorkspaceId,
+        steer = true,
+        imageAttachments = imageAttachments,
+        fileAttachments = fileAttachments,
+    )
 
     suspend fun uploadAttachmentBegin(
         hostId: String,

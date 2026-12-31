@@ -2297,6 +2297,13 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
+                if req.steer && !grant.has_capability(PeerCapabilityKind::Steer) {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        "caller peer grant lacks required capability 'allow_steer'",
+                    );
+                }
                 if req.message.trim().is_empty()
                     && req.annotations.is_empty()
                     && req.image_attachments.is_empty()
@@ -2411,6 +2418,7 @@ impl CoreWorker {
                     "thread_id": meta.id,
                     "harness": meta.harness.code(),
                     "latest_seq": latest_seq,
+                    "steered": req.steer,
                 }))
             }
             METHOD_THREAD_CANCEL => {

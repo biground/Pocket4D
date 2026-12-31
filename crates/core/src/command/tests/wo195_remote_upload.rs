@@ -401,6 +401,7 @@ fn wo195_e2e_peer_rpc_chunked_upload_send_message_and_remote_path_jail() {
                 thread_id: thread_id.clone(),
                 message: "read system file".into(),
                 annotations: Vec::new(),
+                steer: false,
                 image_attachments: Vec::new(),
                 file_attachments: vec![FilePathAttachment {
                     path: r"C:\Windows\System32\drivers\etc\hosts".into(),
@@ -418,6 +419,7 @@ fn wo195_e2e_peer_rpc_chunked_upload_send_message_and_remote_path_jail() {
                 thread_id: thread_id.clone(),
                 message: "read passwd".into(),
                 annotations: Vec::new(),
+                steer: false,
                 image_attachments: Vec::new(),
                 file_attachments: vec![FilePathAttachment {
                     path: "../../etc/passwd".into(),
@@ -435,6 +437,7 @@ fn wo195_e2e_peer_rpc_chunked_upload_send_message_and_remote_path_jail() {
                 thread_id: thread_id.clone(),
                 message: "forged img".into(),
                 annotations: Vec::new(),
+                steer: false,
                 image_attachments: vec![ImageAttachment {
                     id: "img-evil".into(),
                     rel_path: "../host.sqlite".into(),
@@ -459,6 +462,7 @@ fn wo195_e2e_peer_rpc_chunked_upload_send_message_and_remote_path_jail() {
                 thread_id: thread_id.clone(),
                 message: String::new(),
                 annotations: Vec::new(),
+                steer: false,
                 image_attachments: vec![img_att.clone()],
                 file_attachments: vec![file_att.clone()],
             })

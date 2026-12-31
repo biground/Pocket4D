@@ -190,6 +190,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
     val homeState by viewModel.homeState.collectAsState()
     val hosts by viewModel.hosts.collectAsState()
     val draftsByThread by viewModel.draftsByThread.collectAsState()
+    val messageQueueState by viewModel.messageQueueState.collectAsState()
     val pendingAttachmentsByThread by viewModel.pendingAttachmentsByThread.collectAsState()
     val composerAttachmentErrorByThread by viewModel.composerAttachmentErrorByThread.collectAsState()
 
@@ -210,6 +211,9 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val density = LocalDensity.current
 
         val draft = draftsByThread[threadKey].orEmpty()
+        val queueKey = remember(state.hostId, state.threadId) { threadQueueKey(state.hostId, state.threadId) }
+        val queuedMessages = messageQueueState.queueFor(queueKey)
+        val autoDequeuePaused = messageQueueState.isAutoDequeuePaused(queueKey)
         val pendingAttachments = pendingAttachmentsByThread[threadKey].orEmpty()
         val attachmentError = composerAttachmentErrorByThread[threadKey]
         val imagePickerLauncher = rememberLauncherForActivityResult(
@@ -349,6 +353,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val canResolveApproval = state.capabilities?.canApprove == true
         val canAnswerQuestion = state.capabilities?.canAnswerQuestion == true
         val canSendMessage = state.capabilities?.canSendMessage == true
+        val canSteer = state.capabilities?.canSteer == true
         val canStop = state.capabilities?.canStop == true
         val canChangeConfig = state.capabilities?.canChangeConfig == true
         val canFetchOriginal = state.capabilities?.supportsFileBytes == true
@@ -365,7 +370,14 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val searchResult = remember(entries, headerItemCount, searchQuery, searchUserOnly, searchActiveIndex) {
             val searchable = entries.mapIndexedNotNull { idx, entry ->
                 when (entry) {
-                    is DisplayTranscriptEntry.User -> SearchableMessage(entry.key, headerItemCount + idx, true, entry.content)
+                    is DisplayTranscriptEntry.User -> {
+                        val sysNotice = parseWorkbenchSystemNotice(entry.content)
+                        if (sysNotice != null) {
+                            SearchableMessage(entry.key, headerItemCount + idx, false, sysNotice.searchableText)
+                        } else {
+                            SearchableMessage(entry.key, headerItemCount + idx, true, entry.content)
+                        }
+                    }
                     is DisplayTranscriptEntry.Assistant -> SearchableMessage(entry.key, headerItemCount + idx, false, entry.content)
                     is DisplayTranscriptEntry.Notice -> SearchableMessage(entry.key, headerItemCount + idx, false, entry.content)
                     else -> null
@@ -557,19 +569,9 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         }
 
         fun sendCurrentMessage() {
-            val body = draft.trim()
-            val skillsPrefix = attachedSkills.joinToString(" ")
-            val composed = listOf(skillsPrefix, body).filter { it.isNotBlank() }.joinToString(" ")
-            val hasUploading = pendingAttachments.any { it.isUploading }
-            val hasReadyAttachments = pendingAttachments.any { it.isUploaded }
-            if (hasUploading) {
-                viewModel.showToast("附件正在上传，请稍候完成后发送", P4dToastKind.Warning)
-                return
-            }
-            if (composed.isNotEmpty() || hasReadyAttachments) {
+            if (viewModel.sendOrEnqueueMessage(text = draft, skills = attachedSkills)) {
                 following = true
                 attachedSkills = emptyList()
-                viewModel.sendMessage(composed)
             }
         }
 
@@ -940,19 +942,37 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                     }
 
                                     when (entry) {
-                                        is DisplayTranscriptEntry.User -> UserMessageBubble(
-                                            content = entry.content,
-                                            images = entry.images,
-                                            searchHighlight = entryHighlight,
-                                            workspaceRootPath = workspaceRootPath,
-                                            workspaceName = workspaceName,
-                                            onOpenFile = if (canReadFiles || canFetchOriginal) {
-                                                { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
-                                            } else null,
-                                            onOpenRemoteFile = if (canReadFiles || canFetchOriginal) {
-                                                { rawUrl, siblings -> openRemoteFileLink(rawUrl, siblings = siblings) }
-                                            } else null,
-                                        )
+                                        is DisplayTranscriptEntry.User -> {
+                                            val systemNotice = remember(entry.content) {
+                                                parseWorkbenchSystemNotice(entry.content)
+                                            }
+                                            if (systemNotice != null && entry.images.isEmpty()) {
+                                                WorkbenchSystemNoticeCard(
+                                                    notice = systemNotice,
+                                                    onOpenChild = { targetHostId, childThreadId, childTitle ->
+                                                        viewModel.openThreadFromWatchNotice(
+                                                            targetHostId = targetHostId,
+                                                            threadId = childThreadId,
+                                                            title = childTitle,
+                                                        )
+                                                    },
+                                                )
+                                            } else {
+                                                UserMessageBubble(
+                                                    content = entry.content,
+                                                    images = entry.images,
+                                                    searchHighlight = entryHighlight,
+                                                    workspaceRootPath = workspaceRootPath,
+                                                    workspaceName = workspaceName,
+                                                    onOpenFile = if (canReadFiles || canFetchOriginal) {
+                                                        { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
+                                                    } else null,
+                                                    onOpenRemoteFile = if (canReadFiles || canFetchOriginal) {
+                                                        { rawUrl, siblings -> openRemoteFileLink(rawUrl, siblings = siblings) }
+                                                    } else null,
+                                                )
+                                            }
+                                        }
                                         is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
                                             content = entry.content,
                                             isStreaming = entry.isStreaming,
@@ -1081,7 +1101,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                         pendingAttachments = pendingAttachments,
                         attachmentError = attachmentError,
                         pendingStripState = pendingStripState,
+                        queuedMessages = queuedMessages,
+                        autoDequeuePaused = autoDequeuePaused,
                         enabled = canSendMessage,
+                        canSteer = canSteer,
                         canStop = canStop,
                         canReadFiles = canReadFiles,
                         isRunning = isRunning,
@@ -1089,6 +1112,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                         placeholder = when {
                             state.capabilities == null -> "正在校准主机权限…"
                             !canSendMessage -> "当前为只读权限"
+                            isRunning -> "运行中，发送将加入排队…"
                             else -> "给 $currentModelShort 发消息"
                         },
                         onTextChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
@@ -1097,6 +1121,17 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             else viewModel.showToast("$sk 已添加")
                         },
                         onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                        onSteerQueued = { msgId ->
+                            following = true
+                            viewModel.steerQueuedMessage(msgId)
+                        },
+                        onRemoveQueued = { msgId -> viewModel.removeQueuedMessage(msgId) },
+                        onEditQueued = { msgId ->
+                            val popped = viewModel.popQueuedMessageForEdit(msgId)
+                            if (popped != null && popped.skills.isNotEmpty()) {
+                                attachedSkills = (attachedSkills + popped.skills).distinct()
+                            }
+                        },
                         onPickImage = {
                             imagePickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -1136,7 +1171,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 pendingAttachments = pendingAttachments,
                 harness = currentHarness,
                 modelDisplayLabel = writerModelLabel,
-                canSend = canSendMessage && !state.isSending,
+                isRunning = isRunning,
+                canSend = canSendMessage && (isRunning || !state.isSending),
                 onDraftChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
                 onAddSkill = { sk ->
                     if (sk !in attachedSkills) attachedSkills = attachedSkills + sk

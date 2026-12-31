@@ -1437,6 +1437,10 @@ pub struct RemoteThreadSendParams {
     /// so the callee persists clean `UserMessage.content` + structured `annotations` (`WO-120A`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<DraftAnnotation>,
+    /// Explicitly steers an active running turn when `true` (`WO-198`).
+    /// Omitted on the wire when `false` for 100% compatibility with older hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub steer: bool,
     /// Validated host-ingested image attachments stored under host `attachments_dir` (`WO-195`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_attachments: Vec<ImageAttachment>,
@@ -1706,38 +1710,63 @@ mod tests {
             thread_id: "thr-remote-1".into(),
             message: "请结合引用与批注修改".into(),
             annotations: vec![quote_ref.clone(), ann.clone()],
+            steer: false,
             image_attachments: Vec::new(),
             file_attachments: Vec::new(),
         };
 
         let encoded = serde_json::to_string(&params).expect("serialize params with annotations");
         assert!(encoded.contains("\"annotations\""));
+        assert!(!encoded.contains("\"steer\""));
         let decoded: RemoteThreadSendParams =
             serde_json::from_str(&encoded).expect("deserialize params with annotations");
         assert_eq!(decoded, params);
         assert_eq!(decoded.annotations.len(), 2);
         assert!(decoded.annotations[0].is_quote_only());
         assert!(!decoded.annotations[1].is_quote_only());
+        assert!(!decoded.steer);
 
-        // Empty annotations must be omitted on the wire for strict compatibility with older peers.
+        // Empty annotations and steer=false must be omitted on the wire for strict compatibility with older peers.
         let plain = RemoteThreadSendParams {
             shared_workspace_id: None,
             thread_id: "thr-remote-2".into(),
             message: "普通消息".into(),
             annotations: Vec::new(),
+            steer: false,
             image_attachments: Vec::new(),
             file_attachments: Vec::new(),
         };
         let plain_json = serde_json::to_string(&plain).expect("serialize plain params");
         assert!(!plain_json.contains("\"annotations\""));
+        assert!(!plain_json.contains("\"steer\""));
+        assert!(!plain_json.contains("\"image_attachments\""));
+        assert!(!plain_json.contains("\"file_attachments\""));
 
-        // Legacy payload without `annotations` field must still deserialize cleanly.
+        // Explicit steer=true roundtrips cleanly on the wire (`WO-198`).
+        let steered = RemoteThreadSendParams {
+            shared_workspace_id: Some("sws-alpha".into()),
+            thread_id: "thr-remote-3".into(),
+            message: "请先修复测试".into(),
+            annotations: Vec::new(),
+            steer: true,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+        };
+        let steered_json = serde_json::to_string(&steered).expect("serialize steered params");
+        assert!(steered_json.contains("\"steer\":true"));
+        let steered_decoded: RemoteThreadSendParams =
+            serde_json::from_str(&steered_json).expect("deserialize steered params");
+        assert_eq!(steered_decoded, steered);
+        assert!(steered_decoded.steer);
+
+        // Legacy payload without `annotations` or `steer` fields must still deserialize cleanly.
         let legacy_json = r#"{"shared_workspace_id":"sws-alpha","thread_id":"thr-legacy","message":"hi"}"#;
         let legacy_decoded: RemoteThreadSendParams =
             serde_json::from_str(legacy_json).expect("deserialize legacy params without annotations");
         assert_eq!(legacy_decoded.thread_id, "thr-legacy");
         assert_eq!(legacy_decoded.message, "hi");
         assert!(legacy_decoded.annotations.is_empty());
+        assert!(!legacy_decoded.steer);
     }
 
     #[test]
