@@ -9623,3 +9623,681 @@ fn wo184_turn_process_enclosing_group_expansion_for_find_match() {
     assert_eq!(turn_key_tool.as_deref(), Some("turn:u-1"));
     assert_eq!(tool_grp_tool.as_deref(), Some("t-1"));
 }
+
+#[test]
+fn wo189_shortcut_ctrl_shift_e_and_esc_layering_with_ime_guard() {
+    use super::view::{
+        GlobalShellShortcut, GlobalShortcutDecision, MainWindowEscAction, ShellShortcutGuard,
+        decide_global_shell_shortcut, decide_main_window_esc_action_full,
+    };
+
+    let ctrl_shift = gpui::Modifiers {
+        control: true,
+        shift: true,
+        ..Default::default()
+    };
+    let cmd_shift = gpui::Modifiers {
+        platform: true,
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl_only = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let ctrl_alt_shift = gpui::Modifiers {
+        control: true,
+        alt: true,
+        shift: true,
+        ..Default::default()
+    };
+    let clean = ShellShortcutGuard::default();
+
+    // 1. Ctrl+Shift+E / Cmd+Shift+E triggers expanded composer toggle (case-insensitive).
+    assert_eq!(
+        decide_global_shell_shortcut("e", &ctrl_shift, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleExpandedComposer)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("E", &cmd_shift, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleExpandedComposer)
+    );
+    // Plain Ctrl+E or Alt-modified chord is ignored.
+    assert_eq!(
+        decide_global_shell_shortcut("e", &ctrl_only, clean),
+        GlobalShortcutDecision::Ignore
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("e", &ctrl_alt_shift, clean),
+        GlobalShortcutDecision::Ignore
+    );
+
+    // 2. IME composition strictly suppresses shortcut interception.
+    assert_eq!(
+        decide_global_shell_shortcut(
+            "e",
+            &ctrl_shift,
+            ShellShortcutGuard {
+                is_composing: true,
+                ..clean
+            }
+        ),
+        GlobalShortcutDecision::Ignore
+    );
+
+    // 3. Higher-priority modals/confirms block Ctrl+Shift+E.
+    assert_eq!(
+        decide_global_shell_shortcut(
+            "e",
+            &ctrl_shift,
+            ShellShortcutGuard {
+                dangerous_confirm_open: true,
+                ..clean
+            }
+        ),
+        GlobalShortcutDecision::Blocked
+    );
+    assert_eq!(
+        decide_global_shell_shortcut(
+            "e",
+            &ctrl_shift,
+            ShellShortcutGuard {
+                palette_open: true,
+                ..clean
+            }
+        ),
+        GlobalShortcutDecision::Blocked
+    );
+
+    // 4. While expanded composer is open, Ctrl+Shift+E still toggles (collapses) it,
+    //    whereas unrelated global shortcuts (Ctrl+K, Ctrl+N, Ctrl+F) are blocked so the
+    //    expanded canvas owns Ctrl+K link insertion without leaking to shell overlays.
+    let expanded_guard = ShellShortcutGuard {
+        expanded_composer_open: true,
+        ..clean
+    };
+    assert_eq!(
+        decide_global_shell_shortcut("e", &ctrl_shift, expanded_guard),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleExpandedComposer)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("k", &ctrl_only, expanded_guard),
+        GlobalShortcutDecision::Blocked
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("n", &ctrl_only, expanded_guard),
+        GlobalShortcutDecision::Blocked
+    );
+
+    // 5. Esc layering: IME > palette/menus/confirms/modals > CloseExpandedComposer > FindBar/Drawer/Toast/Selection.
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            true, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::PassThroughIme
+    );
+    // Open `/` autocomplete inside expanded composer closes before collapsing canvas.
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            false, false, false, true, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::DismissSlashMenu
+    );
+    // Open model/thinking popover inside expanded composer closes before collapsing canvas.
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            false, false, false, false, false, false, false, false, false, false, true, false,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::DismissComposerMenu
+    );
+    // Context menu / dangerous confirm beats collapsing expanded canvas.
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            false, false, false, false, false, false, false, false, false, true, false, false,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::DismissThreadContextMenu
+    );
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            false, false, false, false, false, false, false, false, false, false, false, true,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::CancelDangerousConfirm
+    );
+    // When IME and higher-priority overlays are clear, Esc collapses expanded composer
+    // BEFORE find bar, drawer, toast, or text selection.
+    assert_eq!(
+        decide_main_window_esc_action_full(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseExpandedComposer
+    );
+}
+
+#[test]
+fn wo189_markdown_toolbar_smart_wrap_and_insert_all_actions() {
+    use crate::composer::{MarkdownFormatAction, apply_markdown_format};
+    use super::compose::shift_inline_tokens_for_edit;
+    use workbench_core::model::DraftInlineToken;
+
+    // 1. Heading (`H`): cycles `# ` -> `## ` -> `### ` -> plain; empty line inserts `# 标题`.
+    let h0 = apply_markdown_format("", 0..0, MarkdownFormatAction::Heading);
+    assert_eq!(h0.text, "# 标题");
+    let h1 = apply_markdown_format("章节名称", 0..0, MarkdownFormatAction::Heading);
+    assert_eq!(h1.text, "# 章节名称");
+    let h2 = apply_markdown_format(&h1.text, h1.selection.clone(), MarkdownFormatAction::Heading);
+    assert_eq!(h2.text, "## 章节名称");
+    let h3 = apply_markdown_format(&h2.text, h2.selection.clone(), MarkdownFormatAction::Heading);
+    assert_eq!(h3.text, "### 章节名称");
+    let h4 = apply_markdown_format(&h3.text, h3.selection.clone(), MarkdownFormatAction::Heading);
+    assert_eq!(h4.text, "章节名称");
+
+    // 2. Bold (`B`): wrap selection & insert placeholder when collapsed.
+    let b_wrap = apply_markdown_format("hello world", 6..11, MarkdownFormatAction::Bold);
+    assert_eq!(b_wrap.text, "hello **world**");
+    assert_eq!(&b_wrap.text[b_wrap.selection.clone()], "world");
+    let b_ins = apply_markdown_format("重点：", "重点：".len().."重点：".len(), MarkdownFormatAction::Bold);
+    assert_eq!(b_ins.text, "重点：**加粗重点**");
+    assert_eq!(&b_ins.text[b_ins.selection.clone()], "加粗重点");
+
+    // 3. Italic (`I`): wrap selection & insert placeholder.
+    let i_wrap = apply_markdown_format("强调说明", 0.."强调说明".len(), MarkdownFormatAction::Italic);
+    assert_eq!(i_wrap.text, "*强调说明*");
+    assert_eq!(&i_wrap.text[i_wrap.selection.clone()], "强调说明");
+    let i_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::Italic);
+    assert_eq!(i_ins.text, "*斜体说明*");
+    assert_eq!(&i_ins.text[i_ins.selection.clone()], "斜体说明");
+
+    // 4. Link (`Ctrl+K`): wrap selects URL; empty selects label.
+    let l_wrap = apply_markdown_format("Pocket4D", 0..8, MarkdownFormatAction::Link);
+    assert_eq!(l_wrap.text, "[Pocket4D](https://)");
+    assert_eq!(&l_wrap.text[l_wrap.selection.clone()], "https://");
+    let l_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::Link);
+    assert_eq!(l_ins.text, "[链接标题](https://)");
+    assert_eq!(&l_ins.text[l_ins.selection.clone()], "链接标题");
+
+    // 5. Inline code (`</>`): wrap & insert.
+    let c_wrap = apply_markdown_format("run cargo check", 4..15, MarkdownFormatAction::InlineCode);
+    assert_eq!(c_wrap.text, "run `cargo check`");
+    assert_eq!(&c_wrap.text[c_wrap.selection.clone()], "cargo check");
+    let c_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::InlineCode);
+    assert_eq!(c_ins.text, "`code`");
+    assert_eq!(&c_ins.text[c_ins.selection.clone()], "code");
+
+    // 6. Code block (`代码块`): mid-line adds leading newline; empty inserts placeholder.
+    let cb_wrap = apply_markdown_format("示例：let x = 1;", "示例：".len().."示例：let x = 1;".len(), MarkdownFormatAction::CodeBlock);
+    assert_eq!(cb_wrap.text, "示例：\n```\nlet x = 1;\n```");
+    assert_eq!(&cb_wrap.text[cb_wrap.selection.clone()], "let x = 1;");
+    let cb_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::CodeBlock);
+    assert_eq!(cb_ins.text, "```\n// 在此编写代码\n```");
+    assert_eq!(&cb_ins.text[cb_ins.selection.clone()], "// 在此编写代码");
+
+    // 7. Bullet list (`列表`): single-line insert, multi-line toggle on & off.
+    let list_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::BulletList);
+    assert_eq!(list_ins.text, "- ");
+    let list_on = apply_markdown_format("第一项\n第二项", 0.."第一项\n第二项".len(), MarkdownFormatAction::BulletList);
+    assert_eq!(list_on.text, "- 第一项\n- 第二项");
+    let list_off = apply_markdown_format(&list_on.text, list_on.selection.clone(), MarkdownFormatAction::BulletList);
+    assert_eq!(list_off.text, "第一项\n第二项");
+
+    // 8. Quote (`引用`): single-line insert, multi-line toggle on & off.
+    let q_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::Quote);
+    assert_eq!(q_ins.text, "> ");
+    let q_on = apply_markdown_format("摘录A\n摘录B", 0.."摘录A\n摘录B".len(), MarkdownFormatAction::Quote);
+    assert_eq!(q_on.text, "> 摘录A\n> 摘录B");
+    let q_off = apply_markdown_format(&q_on.text, q_on.selection.clone(), MarkdownFormatAction::Quote);
+    assert_eq!(q_off.text, "摘录A\n摘录B");
+
+    // 9. Table (`表格`): empty caret inserts default 3-col table; selection populates first cell.
+    let t_ins = apply_markdown_format("", 0..0, MarkdownFormatAction::Table);
+    assert!(t_ins.text.starts_with("| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 示例项 |"));
+    let t_wrap = apply_markdown_format("前面正文核心指标", "前面正文".len().."前面正文核心指标".len(), MarkdownFormatAction::Table);
+    assert!(t_wrap.text.starts_with("前面正文\n\n| 列 1 | 列 2 | 列 3 |\n"));
+    assert!(t_wrap.text.contains("| 核心指标 | 说明 | 状态 |"));
+
+    // 10. Formatting before an existing inline `/skill` token shifts its byte range losslessly.
+    let raw = "标题 /workorder 详情";
+    let tok_start = raw.find("/workorder").unwrap();
+    let tokens = vec![DraftInlineToken {
+        start: tok_start,
+        end: tok_start + "/workorder".len(),
+        id: "skill:workspace:workorder".into(),
+        text: "/workorder".into(),
+        label: "/workorder".into(),
+    }];
+    let bolded = apply_markdown_format(raw, 0.."标题".len(), MarkdownFormatAction::Bold);
+    assert_eq!(bolded.text, "**标题** /workorder 详情");
+    let shifted = shift_inline_tokens_for_edit(
+        &tokens,
+        bolded.edit_range,
+        bolded.replacement_len,
+        &bolded.text,
+    );
+    assert_eq!(shifted.len(), 1);
+    assert_eq!(&bolded.text[shifted[0].start..shifted[0].end], "/workorder");
+}
+
+#[test]
+fn wo189_expanded_enter_newline_vs_ctrl_enter_submit_gate() {
+    use crate::composer::{ExpandedEnterAction, decide_expanded_enter_action};
+
+    // 1. Plain Enter NEVER submits in expanded mode (natural Typora newline).
+    assert_eq!(
+        decide_expanded_enter_action(false, false, false, false, false, true),
+        ExpandedEnterAction::InsertNewline
+    );
+    // 2. Shift+Enter also inserts newline.
+    assert_eq!(
+        decide_expanded_enter_action(false, false, true, false, false, true),
+        ExpandedEnterAction::InsertNewline
+    );
+    // 3. Ctrl+Enter (Cmd+Enter on macOS) submits when draft is non-empty.
+    assert_eq!(
+        decide_expanded_enter_action(false, true, false, false, false, true),
+        ExpandedEnterAction::Submit
+    );
+    // 4. Ctrl+Enter on empty draft is a safe Noop.
+    assert_eq!(
+        decide_expanded_enter_action(false, true, false, false, false, false),
+        ExpandedEnterAction::Noop
+    );
+    // 5. Ctrl+Shift+Enter does not misfire submit.
+    assert_eq!(
+        decide_expanded_enter_action(false, true, true, false, false, true),
+        ExpandedEnterAction::InsertNewline
+    );
+    // 6. Active IME composition always passes through.
+    assert_eq!(
+        decide_expanded_enter_action(true, true, false, false, false, true),
+        ExpandedEnterAction::PassThroughIme
+    );
+    assert_eq!(
+        decide_expanded_enter_action(true, false, false, false, false, true),
+        ExpandedEnterAction::PassThroughIme
+    );
+    // 7. Open autocomplete or composer picker popover consumes Enter without submitting.
+    assert_eq!(
+        decide_expanded_enter_action(false, true, false, true, false, true),
+        ExpandedEnterAction::ConsumeForOverlay
+    );
+    assert_eq!(
+        decide_expanded_enter_action(false, true, false, false, true, true),
+        ExpandedEnterAction::ConsumeForOverlay
+    );
+}
+
+#[test]
+fn wo189_expand_collapse_zero_loss_roundtrip_modes_stats_and_canvas_geometry() {
+    use std::sync::{Arc, Mutex};
+
+    use gpui::AppContext as _;
+    use gpui_component::input::{InlineToken, TextareaState};
+    use workbench_core::model::{
+        FilePathAttachment, ImageAttachment, SlashSkillSource, WorkbenchStore,
+        inline_skill_token_id,
+    };
+
+    use crate::composer::expanded_editor::{
+        COMPOSER_EXPAND_TOOLTIP, ExpandedEditorMode, MarkdownFormatAction, apply_markdown_format,
+        compute_draft_stats, compute_expanded_canvas_size,
+    };
+    use super::compose::{
+        build_input_content_from_draft, extract_draft_inline_tokens, shift_inline_tokens_for_edit,
+    };
+
+    // 1. Three-state mode switcher state machine.
+    let mode = ExpandedEditorMode::default();
+    assert_eq!(mode, ExpandedEditorMode::Write);
+    assert!(mode.shows_editor() && !mode.shows_preview());
+    assert_eq!(mode.label(), "写作");
+
+    let split = mode.next();
+    assert_eq!(split, ExpandedEditorMode::Split);
+    assert!(split.shows_editor() && split.shows_preview());
+    assert_eq!(split.label(), "双栏预览");
+
+    let preview = split.next();
+    assert_eq!(preview, ExpandedEditorMode::Preview);
+    assert!(!preview.shows_editor() && preview.shows_preview());
+    assert_eq!(preview.label(), "纯预览");
+    assert_eq!(preview.next(), ExpandedEditorMode::Write);
+
+    // 2. Real-time character & line stats.
+    let empty_stats = compute_draft_stats("");
+    assert_eq!(empty_stats.char_count, 0);
+    assert_eq!(empty_stats.line_count, 0);
+    assert!(empty_stats.is_empty);
+    assert_eq!(empty_stats.format_label(), "0 字 · 0 行");
+
+    let multi_stats = compute_draft_stats("# 标题\n\n请用 /workorder 核对\n第二行");
+    assert_eq!(multi_stats.line_count, 4);
+    assert!(!multi_stats.is_empty);
+    assert_eq!(
+        multi_stats.char_count,
+        "#标题请用/workorder核对第二行".chars().count()
+    );
+    assert_eq!(
+        multi_stats.format_label(),
+        format!("{} 字 · 4 行", multi_stats.char_count)
+    );
+
+    // 3. Responsive centered canvas geometry (Write/Preview 780-820px; Split min(vw-80, 1240px); ~82% height).
+    let (w_write, h_write) = compute_expanded_canvas_size(1440.0, 900.0, ExpandedEditorMode::Write);
+    assert!((780.0..=820.0).contains(&w_write), "write width={w_write}");
+    assert!((h_write - 738.0).abs() <= 1.0, "82% of 900px = 738, got {h_write}");
+
+    let (w_preview, h_preview) =
+        compute_expanded_canvas_size(1440.0, 900.0, ExpandedEditorMode::Preview);
+    assert_eq!(w_preview, w_write);
+    assert_eq!(h_preview, h_write);
+
+    let (w_split, _) = compute_expanded_canvas_size(1440.0, 900.0, ExpandedEditorMode::Split);
+    assert_eq!(w_split, 1240.0);
+    let (w_split_mid, _) = compute_expanded_canvas_size(1100.0, 900.0, ExpandedEditorMode::Split);
+    assert_eq!(w_split_mid, 1020.0); // min(1100 - 80, 1240)
+
+    // 4. Tooltip & icon registration sanity checks.
+    assert!(COMPOSER_EXPAND_TOOLTIP.contains("展开写作"));
+    let main_src = include_str!("../main.rs");
+    for icon in [
+        "Maximize2,",
+        "Minimize2,",
+        "Columns2,",
+        "Eye,",
+        "Heading,",
+        "Bold,",
+        "Italic,",
+        "Quote,",
+        "SquareCode,",
+    ] {
+        assert!(
+            main_src.contains(icon),
+            "main.rs icon_assets! must register {icon}"
+        );
+    }
+
+    // 5. Real GPUI dual-Textarea expand <-> collapse zero-loss roundtrip with inline `/skill`
+    //    jade-cyan tokens and shared WorkbenchStore draft attachments/annotations.
+    let verified = Arc::new(Mutex::new(false));
+    let verified_flag = Arc::clone(&verified);
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            let compact_ta = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(true));
+            let expanded_ta = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(false));
+            let mut store = WorkbenchStore::empty_state();
+            let draft_key = store.active_composer_draft_key();
+
+            // Attach shared image + file into store under the same draft key.
+            let _ = store.attach_draft_image(
+                draft_key.as_deref(),
+                ImageAttachment {
+                    id: "img-wo189".into(),
+                    sha256: "abc123".into(),
+                    mime_type: "image/png".into(),
+                    file_name: Some("spec.png".into()),
+                    byte_len: 1024,
+                    width: 800,
+                    height: 600,
+                    rel_path: "spec.png".into(),
+                },
+            );
+            let _ = store.attach_draft_file(
+                draft_key.as_deref(),
+                FilePathAttachment {
+                    path: "crates/app/src/composer/expanded_editor.rs".into(),
+                    is_dir: false,
+                },
+            );
+
+            // Seed compact textarea with prose + atomic inline `/workorder` skill token.
+            compact_ta.update(cx, |ta, cx| {
+                ta.set_value("检查 /wo 方案", window, cx);
+                let start = "检查 ".len();
+                let end = start + "/wo".len();
+                let tok = InlineToken::new(
+                    inline_skill_token_id(SlashSkillSource::Workspace, "workorder"),
+                    "/workorder",
+                );
+                ta.replace_range_with_token(start..end, tok, window, cx)
+                    .expect("insert inline skill token in compact composer");
+            });
+
+            // Expand: mirror compact -> expanded losslessly.
+            let compact_content = compact_ta.read(cx).content();
+            let compact_tokens = extract_draft_inline_tokens(&compact_content);
+            assert_eq!(compact_content.text().as_ref(), "检查 /workorder 方案");
+            assert_eq!(compact_tokens.len(), 1);
+
+            expanded_ta.update(cx, |ta, cx| {
+                ta.set_value(compact_content.clone(), window, cx);
+                ta.set_selected_range(0.."检查".len(), cx);
+            });
+
+            // Edit inside expanded canvas via Markdown Bold on "检查" + append newline prose.
+            let (exp_text, exp_tokens, exp_sel) = {
+                let s = expanded_ta.read(cx);
+                let c = s.content();
+                (
+                    c.text().to_string(),
+                    extract_draft_inline_tokens(&c),
+                    s.selected_range(),
+                )
+            };
+            let edited = apply_markdown_format(&exp_text, exp_sel, MarkdownFormatAction::Bold);
+            let shifted = shift_inline_tokens_for_edit(
+                &exp_tokens,
+                edited.edit_range,
+                edited.replacement_len,
+                &edited.text,
+            );
+            let next_content = build_input_content_from_draft(&edited.text, &shifted);
+            expanded_ta.update(cx, |ta, cx| {
+                ta.set_value(next_content, window, cx);
+                ta.set_selected_range(edited.text.len()..edited.text.len(), cx);
+                ta.insert("\n第二行详细验收标准", window, cx);
+            });
+
+            // Sync back to store and collapse expanded -> compact.
+            let final_content = expanded_ta.read(cx).content();
+            let final_text = final_content.text().to_string();
+            let final_tokens = extract_draft_inline_tokens(&final_content);
+            let final_sel = expanded_ta.read(cx).selections();
+
+            let _ = store.set_draft_content(
+                draft_key.as_deref(),
+                final_text.clone(),
+                final_tokens.clone(),
+            );
+            compact_ta.update(cx, |ta, cx| {
+                ta.set_value(final_content, window, cx);
+                ta.set_selections(final_sel, cx);
+            });
+
+            // Assert zero-loss text, multiline preservation, inline `/workorder` token, and shared attachments.
+            assert_eq!(
+                compact_ta.read(cx).value().as_ref(),
+                "**检查** /workorder 方案\n第二行详细验收标准"
+            );
+            let restored_tokens = extract_draft_inline_tokens(&compact_ta.read(cx).content());
+            assert_eq!(restored_tokens.len(), 1);
+            assert_eq!(restored_tokens[0].text, "/workorder");
+            assert_eq!(
+                &compact_ta.read(cx).value()[restored_tokens[0].start..restored_tokens[0].end],
+                "/workorder"
+            );
+            assert_eq!(store.draft_for(draft_key.as_deref()), final_text);
+            assert_eq!(store.draft_images_for(draft_key.as_deref()).len(), 1);
+            assert_eq!(store.draft_files_for(draft_key.as_deref()).len(), 1);
+
+            *verified_flag.lock().unwrap() = true;
+            cx.new(|_| gpui::Empty)
+        });
+        cx.spawn(async move |cx| {
+            let result = opened.await;
+            let _ = tx.send(result.is_ok());
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert!(*verified.lock().unwrap());
+}
+
+#[test]
+fn wo189_r1_preview_reopen_resets_write_compact_guard_preview_ctrl_enter_and_esc_over_pinned() {
+    use crate::composer::{
+        ExpandedEditorMode, normalize_mode_on_expand_open, should_capture_expanded_ctrl_enter,
+        should_suppress_composer_autocomplete,
+    };
+    use super::view::{MainWindowEscAction, decide_main_window_esc_action_with_overlays};
+
+    // 1. P1-1: Preview mode resets back to Write on reopen; Write & Split stay editable.
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Preview),
+        ExpandedEditorMode::Write
+    );
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Write),
+        ExpandedEditorMode::Write
+    );
+    assert_eq!(
+        normalize_mode_on_expand_open(ExpandedEditorMode::Split),
+        ExpandedEditorMode::Split
+    );
+
+    // P1-1 source guards: compact composer subscription short-circuits both Change & PressEnter
+    // while `expanded_composer.open` is true, and close/collapse resets mode to Write.
+    let layout_mod_src = include_str!("mod.rs");
+    assert!(
+        layout_mod_src.contains("if this.expanded_composer.syncing || this.expanded_composer.open {"),
+        "compact composer Change subscription must ignore edits while expanded composer is open"
+    );
+    assert!(
+        layout_mod_src.contains("if this.expanded_composer.open {\r\n                            return;\r\n                        }")
+            || layout_mod_src.contains("if this.expanded_composer.open {\n                            return;\n                        }"),
+        "compact composer PressEnter subscription must guard against expanded_composer.open"
+    );
+    let compose_src = include_str!("compose.rs");
+    assert!(
+        compose_src.contains("self.expanded_composer.mode = crate::composer::ExpandedEditorMode::Write;"),
+        "closing expanded composer must reset mode back to Write"
+    );
+
+    // 2. P2-1: Autocomplete menus are strictly suppressed in expanded Preview mode only.
+    assert!(should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Preview
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Write
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        true,
+        ExpandedEditorMode::Split
+    ));
+    assert!(!should_suppress_composer_autocomplete(
+        false,
+        ExpandedEditorMode::Preview
+    ));
+
+    // 3. P1-2: Pure Preview unconditionally captures Ctrl+Enter even when the unmounted
+    //    expanded textarea's FocusHandle still reports `is_focused(window) == true`, and even
+    //    if raw draft text ends with a `/` or `@` trigger (suppressed autocomplete).
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        true,  // stale focus handle after textarea unmount in Preview!
+        false, // composer_menu_open
+        true,  // ignored in Preview
+    ));
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        false,
+        false,
+        false,
+    ));
+    // Open Model/Thinking picker popover still pauses Ctrl+Enter submission.
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Preview,
+        true,
+        true,
+        false,
+    ));
+    // In Write / Split mode, focused textarea handles Ctrl+Enter via InputEvent::PressEnter
+    // (capture phase returns false to avoid double submit), while unfocused toolbar falls back.
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        true,
+        false,
+        false,
+    ));
+    assert!(should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_capture_expanded_ctrl_enter(
+        true,
+        ExpandedEditorMode::Write,
+        false,
+        false,
+        true, // visible autocomplete open in Write mode must not submit
+    ));
+    assert!(!should_capture_expanded_ctrl_enter(
+        false,
+        ExpandedEditorMode::Preview,
+        false,
+        false,
+        false,
+    ));
+
+    // 4. Merged WO-190 Esc layering: ExpandedComposer > PinnedCapsuleList > FindBar > Drawer > Toast.
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseExpandedComposer
+    );
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::ClosePinnedCapsuleList
+    );
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseFindBar
+    );
+    // IME composition still overrides both ExpandedComposer and PinnedCapsuleList.
+    assert_eq!(
+        decide_main_window_esc_action_with_overlays(
+            true, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true, true, true,
+        ),
+        MainWindowEscAction::PassThroughIme
+    );
+}
