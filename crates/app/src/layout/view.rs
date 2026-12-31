@@ -228,6 +228,7 @@ pub struct ShellShortcutGuard {
 pub enum GlobalShellShortcut {
     OpenSettings,
     ToggleCommandPalette,
+    OpenInThreadSearch,
     NewThread,
     OpenNewThreadMenu,
     OpenLocalWorkspace,
@@ -258,6 +259,8 @@ pub fn decide_global_shell_shortcut(
         Some(GlobalShellShortcut::OpenSettings)
     } else if !mods.shift && key.eq_ignore_ascii_case("k") {
         Some(GlobalShellShortcut::ToggleCommandPalette)
+    } else if !mods.shift && key.eq_ignore_ascii_case("f") {
+        Some(GlobalShellShortcut::OpenInThreadSearch)
     } else if !mods.shift && key.eq_ignore_ascii_case("n") {
         Some(GlobalShellShortcut::NewThread)
     } else if mods.shift && key.eq_ignore_ascii_case("n") {
@@ -321,12 +324,14 @@ pub enum MainWindowEscAction {
     CloseSlashTemplateModal,
     ClosePeerManagerModal,
     DismissAnnotationPopover,
+    CloseFindBar,
     CloseResponsiveDrawer,
     DismissToast,
     ClearTextSelection,
     None,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn decide_main_window_esc_action(
     is_composing: bool,
@@ -344,6 +349,51 @@ pub fn decide_main_window_esc_action(
     slash_template_modal_open: bool,
     peer_manager_open: bool,
     annotation_popover_open: bool,
+    drawer_open: bool,
+    toast_visible: bool,
+    has_clearable_selection: bool,
+) -> MainWindowEscAction {
+    decide_main_window_esc_action_with_find(
+        is_composing,
+        palette_open,
+        mention_menu_open,
+        slash_menu_open,
+        header_more_menu_open,
+        workspace_quick_menu_open,
+        new_thread_menu_open,
+        add_workspace_menu_open,
+        workspace_context_menu_open,
+        thread_context_menu_open,
+        composer_menu_open,
+        dangerous_confirm_open,
+        slash_template_modal_open,
+        peer_manager_open,
+        annotation_popover_open,
+        false,
+        drawer_open,
+        toast_visible,
+        has_clearable_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_main_window_esc_action_with_find(
+    is_composing: bool,
+    palette_open: bool,
+    mention_menu_open: bool,
+    slash_menu_open: bool,
+    header_more_menu_open: bool,
+    workspace_quick_menu_open: bool,
+    new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
+    workspace_context_menu_open: bool,
+    thread_context_menu_open: bool,
+    composer_menu_open: bool,
+    dangerous_confirm_open: bool,
+    slash_template_modal_open: bool,
+    peer_manager_open: bool,
+    annotation_popover_open: bool,
+    find_bar_open: bool,
     drawer_open: bool,
     toast_visible: bool,
     has_clearable_selection: bool,
@@ -392,6 +442,9 @@ pub fn decide_main_window_esc_action(
     }
     if annotation_popover_open {
         return MainWindowEscAction::DismissAnnotationPopover;
+    }
+    if find_bar_open {
+        return MainWindowEscAction::CloseFindBar;
     }
     if drawer_open {
         return MainWindowEscAction::CloseResponsiveDrawer;
@@ -1050,6 +1103,11 @@ impl WorkbenchShell {
     fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.search_input.read(cx).focus_handle(cx).is_focused(window)
             || self
+                .find_bar_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .library_search_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1422,7 +1480,7 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
-            match decide_main_window_esc_action(
+            match decide_main_window_esc_action_with_find(
                 self.is_any_input_composing(cx),
                 self.palette.open,
                 self.is_mention_menu_open(cx),
@@ -1438,6 +1496,7 @@ impl WorkbenchShell {
                 self.slash_template_modal_open,
                 self.peer_manager_open,
                 self.annotation_popover.is_some(),
+                self.find_bar.open,
                 drawer_open,
                 self.toast.is_visible(),
                 has_clearable_selection,
@@ -1507,6 +1566,10 @@ impl WorkbenchShell {
                     self.annotation_popover = None;
                     cx.stop_propagation();
                     cx.notify();
+                }
+                MainWindowEscAction::CloseFindBar => {
+                    self.close_find_bar(true, window, cx);
+                    cx.stop_propagation();
                 }
                 MainWindowEscAction::CloseResponsiveDrawer => {
                     self.close_responsive_drawer(cx);
@@ -3818,6 +3881,10 @@ impl Render for WorkbenchShell {
             && self.workspace_quick_menu.is_none()
             && !self.header_more_menu_open;
         let mut need_lazy_skill_scan = false;
+        // O(1) steady-state cache check for in-thread Ctrl+F highlights (`WO-184`).
+        self.find_bar.ensure_synced(&self.store, None);
+        let find_highlights = self.find_bar.as_highlights();
+        let active_display_thread = self.store.active_display_thread();
         let transcript_selection = if let Some(thread) = active_display_thread {
             let search_highlight = self
                 .store
@@ -3871,15 +3938,18 @@ impl Render for WorkbenchShell {
                 .iter()
                 .map(|s| s.name.to_ascii_lowercase())
                 .collect();
-            self.transcript.text_views.sync_range_highlights_with_skills(
-                thread,
-                draft_anns,
-                self.transcript.focused_annotation_id.as_deref(),
-                search_highlight,
-                &known_skill_names,
-                &theme,
-                cx,
-            );
+            self.transcript
+                .text_views
+                .sync_range_highlights_with_skills_and_find(
+                    thread,
+                    draft_anns,
+                    self.transcript.focused_annotation_id.as_deref(),
+                    search_highlight,
+                    find_highlights.as_ref(),
+                    &known_skill_names,
+                    &theme,
+                    cx,
+                );
             self.transcript
                 .text_views
                 .finish_frame(self.annotation_popover.as_ref(), cx);
@@ -4453,6 +4523,9 @@ impl Render for WorkbenchShell {
                     prompt_scrub,
                     prompt_scrub_target_display_row_ix,
                     prompt_rail_scroll,
+                    find_bar_state: &self.find_bar,
+                    find_bar_input: &self.find_bar_input,
+                    find_bar_right_inset_px: 0.0,
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },

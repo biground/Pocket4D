@@ -2588,6 +2588,23 @@ impl GpuiTheme {
         }
     }
 
+    /// Soft amber tint for ordinary in-thread `Ctrl+F` search matches inside visible messages (`WO-184`).
+    pub fn find_match_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => Hsla::from(rgb(0xB46618)).opacity(0.18),
+            ThemeMode::Dark => Hsla::from(rgb(0xF2BB7C)).opacity(0.24),
+        }
+    }
+
+    /// Bright amber tint for the currently active in-thread `Ctrl+F` match (`WO-184`),
+    /// visually dominant over ordinary matches while keeping text crisp in Dark & Light themes.
+    pub fn find_active_match_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => Hsla::from(rgb(0xD97706)).opacity(0.46),
+            ThemeMode::Dark => Hsla::from(rgb(0xF59E0B)).opacity(0.54),
+        }
+    }
+
     /// Accent border color emphasizing a transcript message jumped to from full-text search (`V3-16`).
     pub fn search_match_border(&self) -> Hsla {
         match self.mode {

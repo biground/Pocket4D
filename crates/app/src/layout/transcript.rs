@@ -1092,6 +1092,7 @@ impl WorkbenchShell {
         self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
+        self.reset_find_bar_on_thread_switch(window, cx);
         self.expanded_watch_notice_raw_ids.clear();
         self.collapsed_watch_notice_ids.clear();
         self.expanded_user_messages.clear();
@@ -2456,6 +2457,449 @@ impl WorkbenchShell {
             .set_transcript_revision(self.store.transcript_revision);
         self.transcript
             .numbered_assistant_annotations(thread, assistant_item_id)
+    }
+
+    fn top_visible_find_item_id(&self) -> Option<String> {
+        let thread = self.store.active_display_thread()?;
+        let top_ix = self.transcript.top_visible_transcript_index(thread)?;
+        thread
+            .transcript
+            .get(top_ix)
+            .map(|item| item.id().to_string())
+    }
+
+    /// Opens the compact in-thread `Ctrl+F` search bar for the active display thread, or
+    /// refocuses and selects all existing query text when already open (`WO-184`).
+    pub fn open_or_focus_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.store.active_display_thread().map(|t| t.id.clone()) else {
+            return;
+        };
+        self.cold_start_ignition.interrupt();
+        self.composer_menu = None;
+        self.header_more_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
+        self.workspace_context_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+
+        let saved_focus = if self.find_bar.open {
+            None
+        } else {
+            window.focused(cx).map(|h| h.downgrade())
+        };
+        self.find_bar.open_for_thread(&thread_id, saved_focus);
+        self.find_bar_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+
+        let live_query = self.find_bar_input.read(cx).value().to_string();
+        if live_query != self.find_bar.query {
+            self.find_bar.set_query(live_query);
+        }
+        let preferred = self.top_visible_find_item_id();
+        self.find_bar
+            .ensure_synced(&self.store, preferred.as_deref());
+        self.dispatch_sqlite_thread_search_if_needed();
+        cx.notify();
+    }
+
+    /// Closes the in-thread `Ctrl+F` search bar and immediately clears all search highlights (`WO-184`).
+    pub fn close_find_bar(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.find_bar.open && self.find_bar.query.is_empty() && self.find_bar.matches().is_empty()
+        {
+            return;
+        }
+        self.find_bar_debounce_task = None;
+        let saved_focus = self.find_bar.close();
+        if !self.find_bar_input.read(cx).value().is_empty() {
+            self.find_bar_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        if restore_focus {
+            if let Some(handle) = saved_focus.and_then(|weak| weak.upgrade()) {
+                window.focus(&handle, cx);
+            } else {
+                let fallback = self.preferred_restore_focus_handle(cx);
+                window.focus(&fallback, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resets in-thread find state when switching away to another thread or empty state, while
+    /// preserving pending history jumps during same-thread `SelectThreadAtSeq` reloads (`WO-184`).
+    pub(super) fn reset_find_bar_on_thread_switch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_tid = self.store.active_display_thread().map(|t| t.id.clone());
+        if self.find_bar.reset_for_thread_switch(next_tid.as_deref()) {
+            self.find_bar_debounce_task = None;
+            if !self.find_bar_input.read(cx).value().is_empty() {
+                self.find_bar_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            }
+        }
+    }
+
+    pub(super) fn on_find_bar_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.find_bar_debounce_task = None;
+        if query.is_empty() {
+            self.commit_find_bar_query(String::new(), false, cx);
+            return;
+        }
+        let debounce_ms = crate::thread::find_bar::FIND_BAR_QUERY_DEBOUNCE_MS;
+        self.find_bar_debounce_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(debounce_ms))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.find_bar_debounce_task = None;
+                if !this.find_bar.open {
+                    return;
+                }
+                let live = this.find_bar_input.read(cx).value().to_string();
+                this.commit_find_bar_query(live, true, cx);
+            });
+        }));
+    }
+
+    fn flush_pending_find_query(&mut self, cx: &mut Context<Self>) {
+        self.find_bar_debounce_task = None;
+        let live = self.find_bar_input.read(cx).value().to_string();
+        if live != self.find_bar.query {
+            self.commit_find_bar_query(live, false, cx);
+        }
+    }
+
+    fn commit_find_bar_query(
+        &mut self,
+        query: String,
+        auto_reveal_loaded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_bar.set_query(query);
+        let preferred = self.top_visible_find_item_id();
+        self.find_bar
+            .ensure_synced(&self.store, preferred.as_deref());
+        self.dispatch_sqlite_thread_search_if_needed();
+        if auto_reveal_loaded && self.find_bar.active_match().is_some_and(|m| m.is_loaded) {
+            let _ = self.reveal_active_find_match(cx);
+        }
+        cx.notify();
+    }
+
+    fn dispatch_sqlite_thread_search_if_needed(&mut self) {
+        if !self.find_bar.open
+            || self.find_bar.query.is_empty()
+            || self.core_handle.is_none()
+            || self.store.active_remote_thread.is_some()
+        {
+            return;
+        }
+        let Some((thread_id, needs_sqlite)) = self.store.active_thread().map(|t| {
+            let has_unloaded_in_db = t.has_older_history || t.has_newer_history;
+            (
+                t.id.clone(),
+                has_unloaded_in_db && !WorkbenchStore::is_optimistic_thread_id(&t.id),
+            )
+        }) else {
+            return;
+        };
+        if !needs_sqlite {
+            return;
+        }
+        let request_id = self.find_bar.begin_sqlite_request(&thread_id);
+        let query = self.find_bar.query.clone();
+        let case_sensitive = self.find_bar.case_sensitive;
+        let user_only = self.find_bar.user_only;
+        self.dispatch_core_command(UiCommand::SearchThreadTranscript {
+            thread_id,
+            query,
+            case_sensitive,
+            user_only,
+            request_id,
+        });
+    }
+
+    pub(super) fn apply_sqlite_find_results(
+        &mut self,
+        thread_id: &str,
+        request_id: u64,
+        query: &str,
+        case_sensitive: bool,
+        user_only: bool,
+        matches: Vec<workbench_core::model::ThreadTranscriptMatch>,
+    ) -> bool {
+        if self.store.active_remote_thread.is_some()
+            || self.store.active_thread_id.as_deref() != Some(thread_id)
+        {
+            return false;
+        }
+        if !self.find_bar.apply_sqlite_results(
+            thread_id,
+            request_id,
+            query,
+            case_sensitive,
+            user_only,
+            matches,
+        ) {
+            return false;
+        }
+        let preferred = self.top_visible_find_item_id();
+        self.find_bar
+            .ensure_synced(&self.store, preferred.as_deref());
+        true
+    }
+
+    pub fn toggle_find_case_sensitive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_find_query(cx);
+        self.find_bar.toggle_case_sensitive();
+        let preferred = self.top_visible_find_item_id();
+        self.find_bar
+            .ensure_synced(&self.store, preferred.as_deref());
+        self.dispatch_sqlite_thread_search_if_needed();
+        if self.find_bar.active_match().is_some_and(|m| m.is_loaded) {
+            let _ = self.reveal_active_find_match(cx);
+        }
+        self.find_bar_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn toggle_find_user_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_find_query(cx);
+        self.find_bar.toggle_user_only();
+        let preferred = self.top_visible_find_item_id();
+        self.find_bar
+            .ensure_synced(&self.store, preferred.as_deref());
+        self.dispatch_sqlite_thread_search_if_needed();
+        if self.find_bar.active_match().is_some_and(|m| m.is_loaded) {
+            let _ = self.reveal_active_find_match(cx);
+        }
+        self.find_bar_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn step_find_match(&mut self, delta: isize, _window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_find_query(cx);
+        self.find_bar.ensure_synced(&self.store, None);
+        if self.find_bar.step(delta).is_some() {
+            self.jump_to_active_find_match(cx);
+        }
+        cx.notify();
+    }
+
+    /// Jumps to the currently active `Ctrl+F` match, hydrating unloaded history pages automatically
+    /// (`load_earlier_history_until_item` in-memory or `LoadTranscriptUntilSeq` / `SelectThreadAtSeq`
+    /// via SQLite), expanding enclosing `TurnProcess` / `ToolGroup` cards, and calling
+    /// `ListState::scroll_to` + `TextViewState::reveal_range` (`WO-184`).
+    pub fn jump_to_active_find_match(&mut self, cx: &mut Context<Self>) {
+        self.find_bar.ensure_synced(&self.store, None);
+        let Some(active) = self.find_bar.active_match().cloned() else {
+            return;
+        };
+        let Some((thread_id, already_loaded, earliest_loaded_seq, has_in_memory_archived, is_remote)) =
+            self.store.active_display_thread().map(|thread| {
+                (
+                    thread.id.clone(),
+                    thread.find_transcript_item_index(&active.item_id).is_some(),
+                    thread.earliest_loaded_seq,
+                    !thread.archived_history_pages.is_empty(),
+                    self.store.active_remote_thread.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+
+        if already_loaded {
+            self.find_bar.pending_jump = None;
+            let _ = self.reveal_active_find_match(cx);
+            return;
+        }
+
+        if !is_remote && (has_in_memory_archived || self.core_handle.is_none()) {
+            let prepended = self
+                .store
+                .load_earlier_history_until_item(&thread_id, &active.item_id);
+            if prepended > 0
+                && let Some(thread) = self.store.active_display_thread()
+            {
+                self.transcript
+                    .set_transcript_revision(self.store.transcript_revision);
+                self.transcript
+                    .apply_history_prepend(thread, prepended, None);
+            }
+            self.find_bar.ensure_synced(&self.store, None);
+            self.find_bar.pending_jump = None;
+            let _ = self.reveal_active_find_match(cx);
+            return;
+        }
+
+        if self.core_handle.is_some() && !is_remote {
+            self.pending_history_anchor = None;
+            self.pending_newer_history_thread = None;
+            self.pending_prompt_anchor_jump = None;
+            self.find_bar.pending_jump = Some(crate::thread::find_bar::PendingFindJump {
+                thread_id: thread_id.clone(),
+                item_id: active.item_id.clone(),
+                item_seq: active.item_seq,
+                byte_range: active.byte_range.clone(),
+            });
+            if let Some(before_seq) = earliest_loaded_seq
+                && active.item_seq < before_seq
+                && before_seq.saturating_sub(active.item_seq)
+                    <= crate::thread::find_bar::FIND_BAR_MAX_CONTINUOUS_LOAD_SPAN
+            {
+                self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id,
+                    target_seq: active.item_seq,
+                    before_seq,
+                });
+            } else {
+                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                    thread_id,
+                    target_seq: active.item_seq,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn complete_pending_find_jump_if_ready(
+        &mut self,
+        thread_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pending) = self
+            .find_bar
+            .pending_jump
+            .as_ref()
+            .filter(|p| p.thread_id == thread_id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.find_bar.ensure_synced(&self.store, None);
+        let is_loaded = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .is_some_and(|t| t.find_transcript_item_index(&pending.item_id).is_some());
+        if is_loaded {
+            self.find_bar.pending_jump = None;
+            return self.reveal_active_find_match(cx);
+        }
+        if self
+            .store
+            .active_display_thread()
+            .is_none_or(|t| !t.has_more_history() && !t.has_newer_history)
+        {
+            self.find_bar.pending_jump = None;
+        }
+        false
+    }
+
+    pub(super) fn reveal_active_find_match(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self.find_bar.active_match().cloned() else {
+            return false;
+        };
+        let Some((thread_id, row_ix, is_user, tv_info)) =
+            self.store.active_display_thread().and_then(|thread| {
+                let row_ix = thread.find_transcript_item_index(&active.item_id)?;
+                let item = thread.transcript.get(row_ix)?;
+                let is_user = matches!(item, TranscriptItem::UserMessage { .. });
+                let tv_info = if active.is_text_view_body {
+                    match item {
+                        TranscriptItem::UserMessage { id, content, .. } => {
+                            Some((id.clone(), content.clone(), true, false, 0usize))
+                        }
+                        TranscriptItem::AssistantMessage {
+                            id,
+                            content,
+                            is_streaming,
+                            ..
+                        } => {
+                            let max_idx = if *is_streaming {
+                                0
+                            } else {
+                                self.transcript
+                                    .numbered_assistant_annotations(thread, id)
+                                    .len()
+                            };
+                            Some((id.clone(), content.clone(), false, *is_streaming, max_idx))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Some((thread.id.clone(), row_ix, is_user, tv_info))
+            })
+        else {
+            return false;
+        };
+
+        if is_user {
+            self.expanded_user_messages.insert(active.item_id.clone());
+        }
+        self.transcript
+            .set_transcript_revision(self.store.transcript_revision);
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, row_ix);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
+
+        if let Some((item_id, raw_content, is_user_msg, is_streaming, anchor_max)) = tv_info {
+            if is_user_msg {
+                let _ = self.transcript.text_views.ensure_user_message(
+                    &thread_id,
+                    &item_id,
+                    &raw_content,
+                    cx,
+                );
+            } else {
+                let _ = self.transcript.text_views.ensure_message(
+                    &thread_id,
+                    &item_id,
+                    &raw_content,
+                    is_streaming,
+                    anchor_max,
+                    cx,
+                );
+            }
+            if active.byte_range.start < active.byte_range.end
+                && active.byte_range.end <= raw_content.len()
+                && raw_content.is_char_boundary(active.byte_range.start)
+                && raw_content.is_char_boundary(active.byte_range.end)
+            {
+                self.transcript.text_views.reveal_source_range(
+                    &item_id,
+                    active.byte_range,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+        true
     }
 
     /// Scrolls the active thread to the currently targeted full-text search hit message and calls

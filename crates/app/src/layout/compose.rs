@@ -5602,6 +5602,20 @@ impl WorkbenchShell {
             }
             return;
         }
+        if self.find_bar.open
+            && self
+                .find_bar_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if !self.find_bar_input.read(cx).is_composing() && !action.secondary {
+                let delta = if action.shift { -1 } else { 1 };
+                self.step_find_match(delta, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // F1/D3/D5: Self-clear an empty Tray menu first so deleting the last chip never traps Enter;
         // while any visible Composer picker popover is open, Enter must never submit the draft.
         self.close_empty_tray_menu_if_needed();
@@ -5678,6 +5692,22 @@ impl WorkbenchShell {
             return;
         }
         if self.cancel_prompt_scrub_on_escape(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.find_bar.open
+            && !self.has_blocking_modal_overlay(cx)
+            && self.editing_user_message.is_none()
+            && !self.inline_rename
+            && self.session_tab_menu.is_none()
+            && !self.header_more_menu_open
+            && self.workspace_quick_menu.is_none()
+            && !self.new_thread_menu_open
+            && !self.add_workspace_menu_open
+            && self.workspace_context_menu.is_none()
+            && self.thread_context_menu.is_none()
+        {
+            self.close_find_bar(true, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -5893,6 +5923,19 @@ impl WorkbenchShell {
             cx.stop_propagation();
             return;
         }
+        // F3 / Shift+F3: step in-thread Ctrl+F matches while the find bar is open (`WO-184`).
+        if self.find_bar.open
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && event.keystroke.key.eq_ignore_ascii_case("f3")
+            && !self.has_blocking_modal_overlay(cx)
+        {
+            let delta = if mods.shift { -1 } else { 1 };
+            self.step_find_match(delta, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         match decide_global_shell_shortcut(&event.keystroke.key, mods, guard) {
             GlobalShortcutDecision::Trigger(action) => {
                 cx.stop_propagation();
@@ -5905,6 +5948,9 @@ impl WorkbenchShell {
                     }
                     GlobalShellShortcut::ToggleCommandPalette => {
                         self.toggle_command_palette(window, cx);
+                    }
+                    GlobalShellShortcut::OpenInThreadSearch => {
+                        self.open_or_focus_find_bar(window, cx);
                     }
                     GlobalShellShortcut::NewThread => {
                         self.start_new_thread(None, window, cx);
