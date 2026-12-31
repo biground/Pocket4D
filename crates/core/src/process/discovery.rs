@@ -663,6 +663,293 @@ fn opencode_npm_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Unified origin describing how a local ACP harness binary was located (`WO-205`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpBinarySource {
+    ExplicitOverride,
+    EnvOverride(&'static str),
+    PathLookup,
+    AppDataNpm,
+    LocalAppData(&'static str),
+    UserLocalBin,
+    UserHarnessBin(&'static str),
+}
+
+impl AcpBinarySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitOverride => "override",
+            Self::EnvOverride(env_name) => env_name,
+            Self::PathLookup => "PATH",
+            Self::AppDataNpm => "%APPDATA%\\npm",
+            Self::LocalAppData(label) => label,
+            Self::UserLocalBin => {
+                if cfg!(windows) {
+                    r"%USERPROFILE%\.local\bin"
+                } else {
+                    "~/.local/bin"
+                }
+            }
+            Self::UserHarnessBin(label) => label,
+        }
+    }
+}
+
+/// Discovered ACP harness executable path paired with its resolution source (`WO-205`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredAcpBinary {
+    pub path: PathBuf,
+    pub source: AcpBinarySource,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AcpBinarySpec {
+    env_var: &'static str,
+    win_path_candidates: &'static [&'static str],
+    win_npm_candidates: &'static [&'static str],
+    unix_candidates: &'static [&'static str],
+    extra_home_subdir: Option<(&'static str, &'static str, &'static str)>,
+}
+
+impl AcpBinarySpec {
+    fn for_harness(kind: crate::model::HarnessKind) -> Option<Self> {
+        use crate::model::HarnessKind;
+        match kind {
+            HarnessKind::OpenCode => Some(Self {
+                env_var: "WORKBENCH_OPENCODE_PATH",
+                win_path_candidates: &["opencode.exe", "opencode.cmd", "opencode.bat"],
+                win_npm_candidates: &["opencode.cmd", "opencode.exe", "opencode.bat"],
+                unix_candidates: &["opencode"],
+                extra_home_subdir: Some((
+                    ".opencode",
+                    "bin",
+                    if cfg!(windows) {
+                        r"%USERPROFILE%\.opencode\bin"
+                    } else {
+                        "~/.opencode/bin"
+                    },
+                )),
+            }),
+            HarnessKind::QwenCode => Some(Self {
+                env_var: "WORKBENCH_QWEN_PATH",
+                win_path_candidates: &["qwen.exe", "qwen.cmd", "qwen.bat"],
+                win_npm_candidates: &["qwen.cmd", "qwen.exe", "qwen.bat"],
+                unix_candidates: &["qwen"],
+                extra_home_subdir: None,
+            }),
+            HarnessKind::Kilo => Some(Self {
+                env_var: "WORKBENCH_KILO_PATH",
+                win_path_candidates: &["kilo.exe", "kilo.cmd", "kilo.bat"],
+                win_npm_candidates: &["kilo.cmd", "kilo.exe", "kilo.bat"],
+                unix_candidates: &["kilo"],
+                extra_home_subdir: None,
+            }),
+            HarnessKind::Omp => Some(Self {
+                env_var: "WORKBENCH_OMP_PATH",
+                win_path_candidates: &["omp.exe", "omp.cmd", "omp.bat"],
+                win_npm_candidates: &["omp.cmd", "omp.exe", "omp.bat"],
+                unix_candidates: &["omp"],
+                extra_home_subdir: None,
+            }),
+            HarnessKind::Cline => Some(Self {
+                env_var: "WORKBENCH_CLINE_PATH",
+                win_path_candidates: &["cline.exe", "cline.cmd", "cline.bat"],
+                win_npm_candidates: &["cline.cmd", "cline.exe", "cline.bat"],
+                unix_candidates: &["cline"],
+                extra_home_subdir: None,
+            }),
+            HarnessKind::Codex | HarnessKind::Pi | HarnessKind::Agy => None,
+        }
+    }
+
+    fn path_candidates(&self) -> &'static [&'static str] {
+        if cfg!(windows) {
+            self.win_path_candidates
+        } else {
+            self.unix_candidates
+        }
+    }
+
+    fn npm_candidates(&self) -> &'static [&'static str] {
+        if cfg!(windows) {
+            self.win_npm_candidates
+        } else {
+            self.unix_candidates
+        }
+    }
+}
+
+/// Discovers the best available local executable for any ACP-backed [`crate::model::HarnessKind`]
+/// (`Agy`, `OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`) (`WO-205`).
+pub fn discover_acp_binary_for_harness(
+    kind: crate::model::HarnessKind,
+    override_path: Option<&Path>,
+) -> Option<PathBuf> {
+    discover_acp_binary_for_harness_detailed(kind, override_path).map(|found| found.path)
+}
+
+/// Discovers the best available local executable together with its resolution source for any
+/// ACP-backed [`crate::model::HarnessKind`] (`WO-205`).
+pub fn discover_acp_binary_for_harness_detailed(
+    kind: crate::model::HarnessKind,
+    override_path: Option<&Path>,
+) -> Option<DiscoveredAcpBinary> {
+    use crate::model::HarnessKind;
+    if kind == HarnessKind::Agy {
+        return discover_agy_binary_detailed(override_path).map(|found| DiscoveredAcpBinary {
+            path: found.path,
+            source: match found.source {
+                AgyBinarySource::ExplicitOverride => AcpBinarySource::ExplicitOverride,
+                AgyBinarySource::EnvOverride => AcpBinarySource::EnvOverride("WORKBENCH_AGY_PATH"),
+                AgyBinarySource::PathLookup => AcpBinarySource::PathLookup,
+                AgyBinarySource::LocalAppData => {
+                    AcpBinarySource::LocalAppData(r"%LOCALAPPDATA%\agy\bin")
+                }
+                AgyBinarySource::UserLocalBin => AcpBinarySource::UserLocalBin,
+            },
+        });
+    }
+    let spec = AcpBinarySpec::for_harness(kind)?;
+    let env_override = std::env::var_os(spec.env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_var = harness_search_path();
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|v| cfg!(windows) && !v.is_empty())
+        .map(PathBuf::from);
+    let user_profile = std::env::home_dir();
+
+    discover_acp_binary_with_inputs(
+        kind,
+        override_path,
+        env_override.as_deref(),
+        path_var.as_deref(),
+        appdata.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+pub(crate) fn discover_acp_binary_with_inputs(
+    kind: crate::model::HarnessKind,
+    override_path: Option<&Path>,
+    env_override: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Option<DiscoveredAcpBinary> {
+    let spec = AcpBinarySpec::for_harness(kind)?;
+
+    // 1. Explicit override (`--<harness>-path` / config)
+    if let Some(p) = override_path
+        && executable_file(p)
+    {
+        return Some(DiscoveredAcpBinary {
+            path: p.to_path_buf(),
+            source: AcpBinarySource::ExplicitOverride,
+        });
+    }
+
+    // 2. Environment override (`WORKBENCH_<HARNESS>_PATH`)
+    if let Some(p) = env_override
+        && executable_file(p)
+    {
+        return Some(DiscoveredAcpBinary {
+            path: p.to_path_buf(),
+            source: AcpBinarySource::EnvOverride(spec.env_var),
+        });
+    }
+
+    // 3. `PATH` lookup
+    if let Some(found) = find_any_in_path(path_var, spec.path_candidates()) {
+        return Some(DiscoveredAcpBinary {
+            path: found,
+            source: AcpBinarySource::PathLookup,
+        });
+    }
+
+    // 4. `%APPDATA%\npm`
+    if let Some(appdata_dir) = appdata {
+        let npm_dir = appdata_dir.join("npm");
+        for name in spec.npm_candidates() {
+            let candidate = npm_dir.join(name);
+            if executable_file(&candidate) {
+                return Some(DiscoveredAcpBinary {
+                    path: candidate,
+                    source: AcpBinarySource::AppDataNpm,
+                });
+            }
+        }
+    }
+
+    // 5. `%USERPROFILE%\.local\bin` (or `~/.local/bin`) and optional harness-specific bin dir
+    if let Some(home) = user_profile {
+        let local_bin = home.join(".local").join("bin");
+        for name in spec.path_candidates() {
+            let candidate = local_bin.join(name);
+            if executable_file(&candidate) {
+                return Some(DiscoveredAcpBinary {
+                    path: candidate,
+                    source: AcpBinarySource::UserLocalBin,
+                });
+            }
+        }
+        if let Some((dir1, dir2, label)) = spec.extra_home_subdir {
+            let extra_bin = home.join(dir1).join(dir2);
+            for name in spec.path_candidates() {
+                let candidate = extra_bin.join(name);
+                if executable_file(&candidate) {
+                    return Some(DiscoveredAcpBinary {
+                        path: candidate,
+                        source: AcpBinarySource::UserHarnessBin(label),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Discovers the best available local `qwen` binary (`WO-205`).
+pub fn discover_qwen_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_acp_binary_for_harness(crate::model::HarnessKind::QwenCode, override_path)
+}
+
+/// Discovers the best available local `qwen` binary together with its discovery source (`WO-205`).
+pub fn discover_qwen_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredAcpBinary> {
+    discover_acp_binary_for_harness_detailed(crate::model::HarnessKind::QwenCode, override_path)
+}
+
+/// Discovers the best available local `kilo` binary (`WO-205`).
+pub fn discover_kilo_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_acp_binary_for_harness(crate::model::HarnessKind::Kilo, override_path)
+}
+
+/// Discovers the best available local `kilo` binary together with its discovery source (`WO-205`).
+pub fn discover_kilo_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredAcpBinary> {
+    discover_acp_binary_for_harness_detailed(crate::model::HarnessKind::Kilo, override_path)
+}
+
+/// Discovers the best available local `omp` binary (`WO-205`).
+pub fn discover_omp_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_acp_binary_for_harness(crate::model::HarnessKind::Omp, override_path)
+}
+
+/// Discovers the best available local `omp` binary together with its discovery source (`WO-205`).
+pub fn discover_omp_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredAcpBinary> {
+    discover_acp_binary_for_harness_detailed(crate::model::HarnessKind::Omp, override_path)
+}
+
+/// Discovers the best available local `cline` binary (`WO-205`).
+pub fn discover_cline_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_acp_binary_for_harness(crate::model::HarnessKind::Cline, override_path)
+}
+
+/// Discovers the best available local `cline` binary together with its discovery source (`WO-205`).
+pub fn discover_cline_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredAcpBinary> {
+    discover_acp_binary_for_harness_detailed(crate::model::HarnessKind::Cline, override_path)
+}
+
 fn find_any_in_path(
     path_var: Option<&std::ffi::OsStr>,
     candidates: &[&str],

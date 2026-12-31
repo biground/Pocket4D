@@ -279,6 +279,10 @@ pub const fn short_harness_badge(harness: HarnessKind) -> &'static str {
         HarnessKind::Pi => "Pi",
         HarnessKind::Agy => "Agy",
         HarnessKind::OpenCode => "OpenCode",
+        HarnessKind::QwenCode => "Qwen",
+        HarnessKind::Kilo => "Kilo",
+        HarnessKind::Omp => "OMP",
+        HarnessKind::Cline => "Cline",
     }
 }
 
@@ -288,6 +292,10 @@ pub const fn display_harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Pi => "Pi",
         HarnessKind::Agy => "Antigravity",
         HarnessKind::OpenCode => "OpenCode",
+        HarnessKind::QwenCode => "Qwen Code",
+        HarnessKind::Kilo => "Kilo",
+        HarnessKind::Omp => "OMP",
+        HarnessKind::Cline => "Cline",
     }
 }
 

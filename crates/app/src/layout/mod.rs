@@ -310,16 +310,16 @@ pub(super) fn format_primary_memory_subtitle(
     format!("Pocket4D · PID {app_pid} · 均值 {avg_label} · 峰值 {peak_label}")
 }
 
-/// Builds mutually-exclusive subprocess rows (`codex`, `pi`, `agy`, `opencode`, and optional
-/// `child / MCP`) for the runtime monitor modal (`WO-107`, `WO-204`). Engines that are reclaimed
+/// Builds mutually-exclusive subprocess rows (all engines + optional `child / MCP`)
+/// for the runtime monitor modal (`WO-107`, `WO-204`, `WO-205`). Engines that are reclaimed
 /// or have zero live PIDs always display `0.0 MB` and `—`, never inheriting another bucket's memory.
 pub(super) fn build_runtime_monitor_process_rows(
-    reclaim_reports: [ProcessReclaimReport; 4],
+    reclaim_reports: [ProcessReclaimReport; HarnessKind::ALL.len()],
     breakdown: Option<&EngineMemoryBreakdown>,
     telemetry: Option<&ProcessTreeTelemetry>,
     readings: &MemoryReadings,
 ) -> (Vec<RuntimeMonitorProcessRow>, usize) {
-    let mut rows = Vec::with_capacity(5);
+    let mut rows = Vec::with_capacity(HarnessKind::ALL.len() + 1);
     let mut active_proc_count = 0usize;
 
     for (harness, rep) in HarnessKind::ALL.into_iter().zip(reclaim_reports) {
@@ -328,6 +328,10 @@ pub(super) fn build_runtime_monitor_process_rows(
             HarnessKind::Pi => ProcessBucket::Pi,
             HarnessKind::Agy => ProcessBucket::Agy,
             HarnessKind::OpenCode => ProcessBucket::OpenCode,
+            HarnessKind::QwenCode => ProcessBucket::QwenCode,
+            HarnessKind::Kilo => ProcessBucket::Kilo,
+            HarnessKind::Omp => ProcessBucket::Omp,
+            HarnessKind::Cline => ProcessBucket::Cline,
         };
         let fully_reclaimed = rep.phase == ReclaimPhase::Reclaimed && !rep.process_running;
 
@@ -843,7 +847,12 @@ impl HarnessModelSyncState {
                     self.user_picked_mode_in_draft.insert(harness, normalized);
                 }
             }
-            HarnessKind::Pi | HarnessKind::OpenCode => {
+            HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 self.user_picked_mode_in_draft
                     .insert(harness, trimmed.to_string());
             }
@@ -884,6 +893,22 @@ pub fn infer_refresh_models_error_harness(message: &str) -> Option<HarnessKind> 
     let lower = message.to_ascii_lowercase();
     if lower.contains("opencode") {
         return Some(HarnessKind::OpenCode);
+    }
+    if lower.contains("qwen") {
+        return Some(HarnessKind::QwenCode);
+    }
+    if lower.contains("kilo") {
+        return Some(HarnessKind::Kilo);
+    }
+    if lower.contains("cline") {
+        return Some(HarnessKind::Cline);
+    }
+    if lower.contains("oh-my-pi")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == "omp")
+    {
+        return Some(HarnessKind::Omp);
     }
     if lower.contains("agy") {
         return Some(HarnessKind::Agy);
@@ -1009,15 +1034,23 @@ pub fn resolve_draft_new_session_mode_for_record(
             .codex_new_thread_permission_pref
             .as_deref()
             .and_then(normalize_codex_permission_mode),
-        HarnessKind::OpenCode => Some(
-            store
-                .opencode_new_thread_mode_pref
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(|m| m.to_ascii_lowercase())
-                .unwrap_or_else(|| "build".to_string()),
-        ),
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => {
+            let h = harness;
+            let default_mode =
+                workbench_core::model::acp_default_mode_id(h).unwrap_or("default");
+            Some(
+                store
+                    .acp_new_thread_mode_pref(h)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| m.to_ascii_lowercase())
+                    .unwrap_or_else(|| default_mode.to_string()),
+            )
+        }
         HarnessKind::Pi => None,
     }
 }
@@ -1072,22 +1105,28 @@ pub fn apply_new_session_default_mode_to_store(
                 .set_codex_new_thread_permission_pref(target.as_deref())
                 .is_ok()
         }
-        HarnessKind::OpenCode => {
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => {
+            let h = harness;
+            let default_mode =
+                workbench_core::model::acp_default_mode_id(h).unwrap_or("default");
             let target = prefs
-                .desired_new_session_mode(HarnessKind::OpenCode)
+                .desired_new_session_mode(h)
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
-                .unwrap_or("build");
+                .unwrap_or(default_mode);
             let current = store
-                .opencode_new_thread_mode_pref
-                .as_deref()
+                .acp_new_thread_mode_pref(h)
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
-                .unwrap_or("build");
+                .unwrap_or(default_mode);
             if current.eq_ignore_ascii_case(target) {
                 return false;
             }
-            store.set_opencode_new_thread_mode_pref(target).is_ok()
+            store.set_acp_new_thread_mode_pref(h, target).is_ok()
         }
         HarnessKind::Pi => false,
     }
@@ -1160,12 +1199,16 @@ pub fn reconcile_new_session_mode_in_draft(
                         .is_ok()
                 }
             }
-            HarnessKind::OpenCode => {
+            HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 let target = picked.trim();
                 if target.is_empty() {
                     false
                 } else {
-                    store.set_opencode_new_thread_mode_pref(target).is_ok()
+                    store.set_acp_new_thread_mode_pref(harness, target).is_ok()
                 }
             }
             HarnessKind::Pi => false,
@@ -5258,7 +5301,12 @@ impl WorkbenchShell {
                 .as_ref()
                 .map(|snap| crate::composer::usage_bar::collect_codex_quota_live_entries(snap, now_ms))
                 .unwrap_or_default(),
-            HarnessKind::Pi | HarnessKind::OpenCode => Vec::new(),
+            HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => Vec::new(),
         }
     }
 
@@ -5334,7 +5382,12 @@ impl WorkbenchShell {
                 );
                 Some((sig, specs))
             }
-            HarnessKind::Pi | HarnessKind::OpenCode => None,
+            HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => None,
         }
     }
 
@@ -5809,6 +5862,7 @@ mod runtime_monitor_memory_tests {
             mcp_other_pids: vec![101, 102],
             filtered_external_tool_pids: 3,
             skipped_pids: 0,
+            ..EngineMemoryBreakdown::default()
         };
         // Deliberately populate huge legacy aggregate fields to prove rows never read them.
         let readings = MemoryReadings {
@@ -5836,21 +5890,31 @@ mod runtime_monitor_memory_tests {
             alive_child_processes: 1,
             ..ProcessReclaimReport::default_for_harness(HarnessKind::Agy)
         };
-        let opencode_rep = ProcessReclaimReport {
+        let reclaimed = |h: HarnessKind| ProcessReclaimReport {
             phase: ReclaimPhase::Reclaimed,
             process_running: false,
             alive_child_processes: 0,
-            ..ProcessReclaimReport::default_for_harness(HarnessKind::OpenCode)
+            ..ProcessReclaimReport::default_for_harness(h)
         };
+        let opencode_rep = reclaimed(HarnessKind::OpenCode);
 
         let (rows, badge_count) = build_runtime_monitor_process_rows(
-            [codex_rep, pi_rep, agy_rep, opencode_rep],
+            [
+                codex_rep,
+                pi_rep,
+                agy_rep,
+                opencode_rep,
+                reclaimed(HarnessKind::QwenCode),
+                reclaimed(HarnessKind::Kilo),
+                reclaimed(HarnessKind::Omp),
+                reclaimed(HarnessKind::Cline),
+            ],
             Some(&breakdown),
             None,
             &readings,
         );
         assert_eq!(badge_count, 4);
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 9);
 
         assert_eq!(rows[0].name, "codex");
         assert_eq!(rows[0].pid_text, "100");
@@ -5872,10 +5936,10 @@ mod runtime_monitor_memory_tests {
         assert_eq!(rows[3].status_text, "已回收");
         assert_eq!(rows[3].mem_text, "0.0 MB");
 
-        assert_eq!(rows[4].name, "child / MCP");
-        assert_eq!(rows[4].pid_text, "101 (+1)");
-        assert_eq!(rows[4].status_text, "存活");
-        assert_eq!(rows[4].mem_text, "30.0 MB");
+        assert_eq!(rows[8].name, "child / MCP");
+        assert_eq!(rows[8].pid_text, "101 (+1)");
+        assert_eq!(rows[8].status_text, "存活");
+        assert_eq!(rows[8].mem_text, "30.0 MB");
 
         // All engines idle/reclaimed with zero alive PIDs => all report 0.0 MB and no child/MCP row.
         let idle_breakdown = EngineMemoryBreakdown {
@@ -5887,25 +5951,20 @@ mod runtime_monitor_memory_tests {
         let (idle_rows, idle_badge) = build_runtime_monitor_process_rows(
             [
                 ProcessReclaimReport::default_for_harness(HarnessKind::Codex),
-                ProcessReclaimReport {
-                    phase: ReclaimPhase::Reclaimed,
-                    ..ProcessReclaimReport::default_for_harness(HarnessKind::Pi)
-                },
-                ProcessReclaimReport {
-                    phase: ReclaimPhase::Reclaimed,
-                    ..ProcessReclaimReport::default_for_harness(HarnessKind::Agy)
-                },
-                ProcessReclaimReport {
-                    phase: ReclaimPhase::Reclaimed,
-                    ..ProcessReclaimReport::default_for_harness(HarnessKind::OpenCode)
-                },
+                reclaimed(HarnessKind::Pi),
+                reclaimed(HarnessKind::Agy),
+                reclaimed(HarnessKind::OpenCode),
+                reclaimed(HarnessKind::QwenCode),
+                reclaimed(HarnessKind::Kilo),
+                reclaimed(HarnessKind::Omp),
+                reclaimed(HarnessKind::Cline),
             ],
             Some(&idle_breakdown),
             None,
             &readings,
         );
         assert_eq!(idle_badge, 0);
-        assert_eq!(idle_rows.len(), 4);
+        assert_eq!(idle_rows.len(), 8);
         for row in &idle_rows {
             assert_eq!(row.pid_text, "—");
             assert_eq!(row.mem_text, "0.0 MB");

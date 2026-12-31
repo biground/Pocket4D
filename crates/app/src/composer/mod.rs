@@ -5958,6 +5958,10 @@ fn render_harness_popover(
         (HarnessKind::Pi, "Pi RPC"),
         (HarnessKind::Agy, "agy ACP"),
         (HarnessKind::OpenCode, "OpenCode ACP"),
+        (HarnessKind::QwenCode, "Qwen Code ACP"),
+        (HarnessKind::Kilo, "Kilo ACP"),
+        (HarnessKind::Omp, "OMP ACP"),
+        (HarnessKind::Cline, "Cline ACP"),
     ];
     div()
         .id("composer-harness-popover")
@@ -6587,9 +6591,14 @@ fn render_agy_mode_popover(
             AgyModeOption::ensure_dangerously_skip_permissions(state.available_modes.clone())
         }
     } else if state.available_modes.is_empty() {
-        workbench_core::model::opencode_mode_catalog()
+        workbench_core::model::acp_mode_catalog(state.harness)
     } else {
-        state.available_modes.clone()
+        state
+            .available_modes
+            .iter()
+            .filter(|m| !AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id))
+            .cloned()
+            .collect()
     };
     let current_is_skip_perms = if is_codex {
         is_codex_full_access_mode(&state.current_mode_id)

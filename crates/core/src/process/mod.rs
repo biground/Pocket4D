@@ -7,11 +7,15 @@ pub mod lifecycle;
 pub mod memory;
 
 pub use discovery::{
-    AgyBinarySource, CodexBinarySource, DiscoveredAgyBinary, DiscoveredCodexBinary,
-    DiscoveredOpenCodeBinary, DiscoveredPiBinary, OpenCodeBinarySource, PiBinarySource,
-    discover_agy_binary, discover_agy_binary_detailed, discover_codex_binary,
-    discover_codex_binary_detailed, discover_opencode_binary, discover_opencode_binary_detailed,
-    discover_pi_binary, discover_pi_binary_detailed,
+    AcpBinarySource, AgyBinarySource, CodexBinarySource, DiscoveredAcpBinary, DiscoveredAgyBinary,
+    DiscoveredCodexBinary, DiscoveredOpenCodeBinary, DiscoveredPiBinary, OpenCodeBinarySource,
+    PiBinarySource, discover_acp_binary_for_harness, discover_acp_binary_for_harness_detailed,
+    discover_agy_binary, discover_agy_binary_detailed, discover_cline_binary,
+    discover_cline_binary_detailed, discover_codex_binary, discover_codex_binary_detailed,
+    discover_kilo_binary, discover_kilo_binary_detailed, discover_omp_binary,
+    discover_omp_binary_detailed, discover_opencode_binary, discover_opencode_binary_detailed,
+    discover_pi_binary, discover_pi_binary_detailed, discover_qwen_binary,
+    discover_qwen_binary_detailed,
 };
 pub use job::{JobError, ManagedProcessTree, ProcessJob};
 pub use lifecycle::{

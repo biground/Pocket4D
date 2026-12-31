@@ -2254,6 +2254,14 @@ const HARNESS_SVG_PI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 
 const HARNESS_SVG_OPENCODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9l3 3-3 3"/><path d="M13 15h3"/></svg>"#;
 
+const HARNESS_SVG_QWEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11.5" cy="11.5" r="7.5"/><path d="M15.5 15.5L20 20"/><path d="M9 11.5h5"/></svg>"#;
+
+const HARNESS_SVG_KILO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v16"/><path d="M18 4l-9 8 9 8"/></svg>"#;
+
+const HARNESS_SVG_OMP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M8.5 9.5h7"/><path d="M10.5 9.5v6"/><path d="M14 9.5v5.5a1 1 0 0 0 1 1"/></svg>"#;
+
+const HARNESS_SVG_CLINE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 7.5a7 7 0 1 0 0 9"/><path d="M11 12h8"/></svg>"#;
+
 /// Embedded full-color Google Antigravity official mark (`harness-antigravity.png`)
 /// decoded once into GPUI's image cache (`WO-098`).
 fn agy_harness_icon_image() -> Arc<Image> {
@@ -2269,6 +2277,10 @@ pub enum SidebarHarnessIcon {
     Codex,
     AgyGemini,
     OpenCode,
+    QwenCode,
+    Kilo,
+    Omp,
+    Cline,
     Claude,
     Pi,
 }
@@ -2279,6 +2291,10 @@ impl SidebarHarnessIcon {
     /// - `HarnessKind::Codex` -> `Codex` (OpenAI knot)
     /// - `HarnessKind::Agy` -> `AgyGemini` (4-point Gemini sparkle)
     /// - `HarnessKind::OpenCode` -> `OpenCode` (framed terminal prompt)
+    /// - `HarnessKind::QwenCode` -> `QwenCode` (stylized Q badge)
+    /// - `HarnessKind::Kilo` -> `Kilo` (angular K chevron)
+    /// - `HarnessKind::Omp` -> `Omp` (circled π mark)
+    /// - `HarnessKind::Cline` -> `Cline` (open C arc)
     /// - `HarnessKind::Pi` running a Claude model -> `Claude` (13-ray sunburst)
     /// - `HarnessKind::Pi` otherwise -> `Pi` (calligraphic π)
     pub fn from_harness_and_model(harness: HarnessKind, model_id: Option<&str>) -> Self {
@@ -2286,6 +2302,10 @@ impl SidebarHarnessIcon {
             HarnessKind::Codex => Self::Codex,
             HarnessKind::Agy => Self::AgyGemini,
             HarnessKind::OpenCode => Self::OpenCode,
+            HarnessKind::QwenCode => Self::QwenCode,
+            HarnessKind::Kilo => Self::Kilo,
+            HarnessKind::Omp => Self::Omp,
+            HarnessKind::Cline => Self::Cline,
             HarnessKind::Pi => {
                 if model_id.is_some_and(|m| m.to_ascii_lowercase().contains("claude")) {
                     Self::Claude
@@ -2301,6 +2321,10 @@ impl SidebarHarnessIcon {
             Self::Codex => "Codex",
             Self::AgyGemini => "agy / Gemini",
             Self::OpenCode => "OpenCode",
+            Self::QwenCode => "Qwen Code",
+            Self::Kilo => "Kilo",
+            Self::Omp => "OMP",
+            Self::Cline => "Cline",
             Self::Claude => "Claude",
             Self::Pi => "Pi",
         }
@@ -2315,6 +2339,14 @@ impl SidebarHarnessIcon {
             (Self::AgyGemini, ThemeMode::Light) => 0x564993,
             (Self::OpenCode, ThemeMode::Dark) => 0x7fd9a8,
             (Self::OpenCode, ThemeMode::Light) => 0x1f7a4d,
+            (Self::QwenCode, ThemeMode::Dark) => 0xb49bff,
+            (Self::QwenCode, ThemeMode::Light) => 0x5e43a8,
+            (Self::Kilo, ThemeMode::Dark) => 0xf2bf6d,
+            (Self::Kilo, ThemeMode::Light) => 0x9c6112,
+            (Self::Omp, ThemeMode::Dark) => 0x6fd3e6,
+            (Self::Omp, ThemeMode::Light) => 0x156f82,
+            (Self::Cline, ThemeMode::Dark) => 0xf0959b,
+            (Self::Cline, ThemeMode::Light) => 0xa33642,
             (Self::Claude, ThemeMode::Dark) => 0xe2a473,
             (Self::Claude, ThemeMode::Light) => 0x89451c,
             (Self::Pi, ThemeMode::Dark) => 0x77cbb9,
@@ -2329,6 +2361,10 @@ impl SidebarHarnessIcon {
             Self::Codex => HARNESS_SVG_CODEX,
             Self::AgyGemini => HARNESS_SVG_AGY,
             Self::OpenCode => HARNESS_SVG_OPENCODE,
+            Self::QwenCode => HARNESS_SVG_QWEN,
+            Self::Kilo => HARNESS_SVG_KILO,
+            Self::Omp => HARNESS_SVG_OMP,
+            Self::Cline => HARNESS_SVG_CLINE,
             Self::Claude => HARNESS_SVG_CLAUDE,
             Self::Pi => HARNESS_SVG_PI,
         }

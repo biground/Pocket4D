@@ -126,6 +126,65 @@ class ModelPickerLogicTest {
     }
 
     @Test
+    fun `wo205 qwen kilo omp cline normalize cleanly with badges and integrate with remote capabilities`() {
+        assertEquals("qwen", normalizeHarnessKey("qwen"))
+        assertEquals("qwen", normalizeHarnessKey("qwen-code"))
+        assertEquals("qwen", normalizeHarnessKey("QwenCode"))
+        assertEquals("Qwen Code", harnessDisplayName("QwenCode"))
+        assertEquals("QW", acpHarnessShortBadge("QwenCode"))
+        assertNull(resolveAgentMark("QwenCode"))
+
+        assertEquals("kilo", normalizeHarnessKey("kilo"))
+        assertEquals("kilo", normalizeHarnessKey("kilo-code"))
+        assertEquals("kilo", normalizeHarnessKey("KiloCode"))
+        assertEquals("Kilo", harnessDisplayName("Kilo"))
+        assertEquals("KL", acpHarnessShortBadge("kilo"))
+        assertNull(resolveAgentMark("kilo"))
+
+        assertEquals("omp", normalizeHarnessKey("omp"))
+        assertEquals("omp", normalizeHarnessKey("oh-my-pi"))
+        assertEquals("OMP", harnessDisplayName("Omp"))
+        assertEquals("OM", acpHarnessShortBadge("oh-my-pi"))
+        assertNull(resolveAgentMark("omp"))
+
+        assertEquals("cline", normalizeHarnessKey("cline"))
+        assertEquals("cline", normalizeHarnessKey("Cline"))
+        assertEquals("Cline", harnessDisplayName("Cline"))
+        assertEquals("CL", acpHarnessShortBadge("cline"))
+        assertNull(resolveAgentMark("cline"))
+
+        val caps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Codex", "Agy", "Pi", "OpenCode", "QwenCode", "Kilo", "Omp", "Cline"),
+            modelsByHarness = mapOf(
+                "QwenCode" to listOf("group/deepseek-flash"),
+                "Kilo" to listOf("magpie/group/deepseek-flash"),
+                "Omp" to listOf("magpie/group/deepseek-flash"),
+                "Cline" to listOf("group/deepseek-flash"),
+            ),
+        )
+        val catalog = ModelCatalogEngine.buildCatalog(caps)
+        assertEquals(
+            listOf("agy", "codex", "pi", "opencode", "qwen", "kilo", "omp", "cline"),
+            catalog.map { it.id },
+        )
+        assertEquals("Qwen Code", catalog.first { it.id == "qwen" }.label)
+        assertEquals("Kilo", catalog.first { it.id == "kilo" }.label)
+        assertEquals("OMP", catalog.first { it.id == "omp" }.label)
+        assertEquals("Cline", catalog.first { it.id == "cline" }.label)
+
+        val initCline = ModelCatalogEngine.initialState(
+            capabilities = caps,
+            currentHarness = "Cline",
+            currentModelId = "group/deepseek-flash",
+            currentThinkingLevel = "medium",
+        )
+        assertEquals("cline", initCline.selectedHarnessId)
+        assertEquals("group/deepseek-flash", initCline.selectedModelId)
+    }
+
+    @Test
     fun `markdown quick symbols insert and wrap selection accurately`() {
         val boldEmpty = applyMarkdownQuickSymbol("", 0, 0, WriterQuickSymbol.Bold)
         assertEquals("**加粗**", boldEmpty.text)

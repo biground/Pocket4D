@@ -287,11 +287,45 @@ impl DefaultApprovalMode {
         }
     }
 
+    pub const fn qwen_mode_id(self) -> &'static str {
+        match self {
+            Self::OnRequest => "default",
+            Self::AutoWorkspace => "auto-edit",
+            Self::PlanOnly => "plan",
+            Self::FullAutoDangerous => "yolo",
+        }
+    }
+
+    pub const fn kilo_mode_id(self) -> &'static str {
+        match self {
+            Self::PlanOnly => "plan",
+            Self::OnRequest | Self::AutoWorkspace | Self::FullAutoDangerous => "code",
+        }
+    }
+
+    pub const fn omp_mode_id(self) -> &'static str {
+        match self {
+            Self::PlanOnly => "plan",
+            Self::OnRequest | Self::AutoWorkspace | Self::FullAutoDangerous => "default",
+        }
+    }
+
+    pub const fn cline_mode_id(self) -> &'static str {
+        match self {
+            Self::PlanOnly => "plan",
+            Self::OnRequest | Self::AutoWorkspace | Self::FullAutoDangerous => "act",
+        }
+    }
+
     pub const fn mode_id_for_harness(self, harness: HarnessKind) -> Option<&'static str> {
         match harness {
             HarnessKind::Codex => Some(self.codex_mode_id()),
             HarnessKind::Agy => Some(self.agy_mode_id()),
             HarnessKind::OpenCode => Some(self.opencode_mode_id()),
+            HarnessKind::QwenCode => Some(self.qwen_mode_id()),
+            HarnessKind::Kilo => Some(self.kilo_mode_id()),
+            HarnessKind::Omp => Some(self.omp_mode_id()),
+            HarnessKind::Cline => Some(self.cline_mode_id()),
             HarnessKind::Pi => None,
         }
     }
@@ -796,6 +830,10 @@ pub struct UiPreferences {
     pub pi_path: Option<String>,
     pub agy_path: Option<String>,
     pub opencode_path: Option<String>,
+    pub qwen_path: Option<String>,
+    pub kilo_path: Option<String>,
+    pub omp_path: Option<String>,
+    pub cline_path: Option<String>,
     pub new_session_model_policy: NewSessionModelPolicy,
     pub manual_default_models: BTreeMap<HarnessKind, String>,
     pub last_used_models: BTreeMap<HarnessKind, String>,
@@ -862,6 +900,10 @@ impl Default for UiPreferences {
             pi_path: None,
             agy_path: None,
             opencode_path: None,
+            qwen_path: None,
+            kilo_path: None,
+            omp_path: None,
+            cline_path: None,
             new_session_model_policy: NewSessionModelPolicy::FollowLast,
             manual_default_models: BTreeMap::new(),
             last_used_models: BTreeMap::new(),
@@ -957,6 +999,10 @@ impl UiPreferences {
             HarnessKind::Pi => self.pi_path.as_deref(),
             HarnessKind::Agy => self.agy_path.as_deref(),
             HarnessKind::OpenCode => self.opencode_path.as_deref(),
+            HarnessKind::QwenCode => self.qwen_path.as_deref(),
+            HarnessKind::Kilo => self.kilo_path.as_deref(),
+            HarnessKind::Omp => self.omp_path.as_deref(),
+            HarnessKind::Cline => self.cline_path.as_deref(),
         }
     }
 
@@ -969,6 +1015,10 @@ impl UiPreferences {
             HarnessKind::Pi => self.pi_path = cleaned,
             HarnessKind::Agy => self.agy_path = cleaned,
             HarnessKind::OpenCode => self.opencode_path = cleaned,
+            HarnessKind::QwenCode => self.qwen_path = cleaned,
+            HarnessKind::Kilo => self.kilo_path = cleaned,
+            HarnessKind::Omp => self.omp_path = cleaned,
+            HarnessKind::Cline => self.cline_path = cleaned,
         }
     }
 
@@ -1064,7 +1114,13 @@ impl UiPreferences {
             .filter(|s| !s.is_empty())
             .filter(|s| match harness {
                 HarnessKind::Agy => AgyModeOption::is_safe_initial_mode_id(s),
-                HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => true,
+                HarnessKind::Codex
+                | HarnessKind::Pi
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => true,
             })
     }
 
@@ -1145,17 +1201,12 @@ impl UiPreferences {
     pub fn set_default_approval_mode(&mut self, mode: DefaultApprovalMode) -> bool {
         let mut changed = self.default_approval_mode != mode;
         self.default_approval_mode = mode;
-        if self.set_last_new_session_mode(HarnessKind::Codex, Some(mode.codex_mode_id().to_string())) {
-            changed = true;
-        }
-        if self.set_last_new_session_mode(HarnessKind::Agy, Some(mode.agy_mode_id().to_string())) {
-            changed = true;
-        }
-        if self.set_last_new_session_mode(
-            HarnessKind::OpenCode,
-            Some(mode.opencode_mode_id().to_string()),
-        ) {
-            changed = true;
+        for harness in HarnessKind::ALL {
+            if let Some(mode_id) = mode.mode_id_for_harness(harness)
+                && self.set_last_new_session_mode(harness, Some(mode_id.to_string()))
+            {
+                changed = true;
+            }
         }
         changed
     }
@@ -1681,6 +1732,37 @@ impl UiPreferences {
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
         );
+        for extra in [
+            HarnessKind::QwenCode,
+            HarnessKind::Kilo,
+            HarnessKind::Omp,
+            HarnessKind::Cline,
+        ] {
+            let code = extra.code();
+            let path = sanitize_single_line(self.custom_binary_path(extra).unwrap_or(""));
+            let manual = sanitize_single_line(self.manual_default_model(extra).unwrap_or(""));
+            let last = sanitize_single_line(self.last_used_model(extra).unwrap_or(""));
+            let thinking = self
+                .default_thinking_level(extra)
+                .map(ThinkingLevel::code)
+                .unwrap_or("");
+            let mode = sanitize_single_line(self.last_new_session_mode(extra).unwrap_or(""));
+            if !path.is_empty() {
+                out.push_str(&format!("{code}_path={path}\n"));
+            }
+            if !manual.is_empty() {
+                out.push_str(&format!("manual_model_{code}={manual}\n"));
+            }
+            if !last.is_empty() {
+                out.push_str(&format!("last_model_{code}={last}\n"));
+            }
+            if !thinking.is_empty() {
+                out.push_str(&format!("default_thinking_{code}={thinking}\n"));
+            }
+            if !mode.is_empty() {
+                out.push_str(&format!("last_new_session_mode_{code}={mode}\n"));
+            }
+        }
         let ordered_pinned = self.effective_pinned_order();
         for key in &ordered_pinned {
             out.push_str("pinned_thread=");
@@ -1910,6 +1992,18 @@ impl UiPreferences {
                 "opencode_path" => {
                     prefs.opencode_path = (!val.is_empty()).then(|| val.to_string());
                 }
+                "qwen_path" => {
+                    prefs.qwen_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "kilo_path" => {
+                    prefs.kilo_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "omp_path" => {
+                    prefs.omp_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "cline_path" => {
+                    prefs.cline_path = (!val.is_empty()).then(|| val.to_string());
+                }
                 "new_session_model_policy" => {
                     if let Some(policy) = NewSessionModelPolicy::from_key(val) {
                         prefs.new_session_model_policy = policy;
@@ -1974,6 +2068,27 @@ impl UiPreferences {
                 }
                 "last_new_session_mode_opencode" => {
                     prefs.set_last_new_session_mode(HarnessKind::OpenCode, Some(val.to_string()));
+                }
+                key if key.starts_with("manual_model_") => {
+                    if let Some(h) = HarnessKind::from_code(&key["manual_model_".len()..]) {
+                        prefs.set_manual_default_model(h, Some(val.to_string()));
+                    }
+                }
+                key if key.starts_with("last_model_") => {
+                    if let Some(h) = HarnessKind::from_code(&key["last_model_".len()..]) {
+                        prefs.set_last_used_model(h, Some(val.to_string()));
+                    }
+                }
+                key if key.starts_with("default_thinking_") => {
+                    if let Some(h) = HarnessKind::from_code(&key["default_thinking_".len()..]) {
+                        prefs.set_default_thinking_level(h, ThinkingLevel::from_code(val));
+                    }
+                }
+                key if key.starts_with("last_new_session_mode_") => {
+                    if let Some(h) = HarnessKind::from_code(&key["last_new_session_mode_".len()..])
+                    {
+                        prefs.set_last_new_session_mode(h, Some(val.to_string()));
+                    }
                 }
                 "main_content_width" => {
                     if val.is_empty() {
@@ -2111,7 +2226,13 @@ fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> 
                 Some(normalized)
             }
         }
-        HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => Some(cleaned),
+        HarnessKind::Codex
+        | HarnessKind::Pi
+        | HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => Some(cleaned),
     }
 }
 
@@ -2931,10 +3052,7 @@ pub struct ContextualError {
 pub struct UiPreferencesState {
     pub prefs: UiPreferences,
     pub persistence_path: Option<PathBuf>,
-    startup_codex_env: Option<OsString>,
-    startup_pi_env: Option<OsString>,
-    startup_agy_env: Option<OsString>,
-    startup_opencode_env: Option<OsString>,
+    startup_envs: BTreeMap<HarnessKind, OsString>,
     pub last_persist_error: Option<String>,
 }
 
@@ -2942,13 +3060,20 @@ impl Global for UiPreferencesState {}
 
 impl UiPreferencesState {
     fn startup_env_for(&self, harness: HarnessKind) -> Option<&OsString> {
-        match harness {
-            HarnessKind::Codex => self.startup_codex_env.as_ref(),
-            HarnessKind::Pi => self.startup_pi_env.as_ref(),
-            HarnessKind::Agy => self.startup_agy_env.as_ref(),
-            HarnessKind::OpenCode => self.startup_opencode_env.as_ref(),
+        self.startup_envs.get(&harness)
+    }
+}
+
+fn capture_startup_harness_envs() -> BTreeMap<HarnessKind, OsString> {
+    let mut map = BTreeMap::new();
+    for harness in HarnessKind::ALL {
+        if let Some(val) = std::env::var_os(harness_env_var_name(harness))
+            .filter(|v| !v.is_empty())
+        {
+            map.insert(harness, val);
         }
     }
+    map
 }
 
 /// Resolves the theme preference file path adjacent to the active SQLite database path.
@@ -3018,6 +3143,10 @@ const fn harness_env_var_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Pi => "WORKBENCH_PI_PATH",
         HarnessKind::Agy => "WORKBENCH_AGY_PATH",
         HarnessKind::OpenCode => "WORKBENCH_OPENCODE_PATH",
+        HarnessKind::QwenCode => "WORKBENCH_QWEN_PATH",
+        HarnessKind::Kilo => "WORKBENCH_KILO_PATH",
+        HarnessKind::Omp => "WORKBENCH_OMP_PATH",
+        HarnessKind::Cline => "WORKBENCH_CLINE_PATH",
     }
 }
 
@@ -3060,23 +3189,15 @@ pub fn init_theme_preference(
         .map(ui_preferences_path_for_theme_path);
     let ui_prefs = load_persisted_ui_preferences(ui_pref_path.as_deref()).unwrap_or_default();
 
-    let startup_codex_env = std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty());
-    let startup_pi_env = std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty());
-    let startup_agy_env = std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty());
-    let startup_opencode_env = std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty());
+    let startup_envs = capture_startup_harness_envs();
 
     // Apply persisted custom binary overrides only when the parent environment did not already pin one.
-    if startup_codex_env.is_none() && let Some(ref p) = ui_prefs.codex_path {
-        sync_harness_env_override(HarnessKind::Codex, Some(p), None);
-    }
-    if startup_pi_env.is_none() && let Some(ref p) = ui_prefs.pi_path {
-        sync_harness_env_override(HarnessKind::Pi, Some(p), None);
-    }
-    if startup_agy_env.is_none() && let Some(ref p) = ui_prefs.agy_path {
-        sync_harness_env_override(HarnessKind::Agy, Some(p), None);
-    }
-    if startup_opencode_env.is_none() && let Some(ref p) = ui_prefs.opencode_path {
-        sync_harness_env_override(HarnessKind::OpenCode, Some(p), None);
+    for harness in HarnessKind::ALL {
+        if !startup_envs.contains_key(&harness)
+            && let Some(p) = ui_prefs.custom_binary_path(harness)
+        {
+            sync_harness_env_override(harness, Some(p), None);
+        }
     }
 
     set_reduce_motion_preference(ui_prefs.motion.to_gpui_base(), cx);
@@ -3090,10 +3211,7 @@ pub fn init_theme_preference(
     cx.set_global(UiPreferencesState {
         prefs: ui_prefs,
         persistence_path: ui_pref_path,
-        startup_codex_env,
-        startup_pi_env,
-        startup_agy_env,
-        startup_opencode_env,
+        startup_envs,
         last_persist_error: None,
     });
 }
@@ -3208,10 +3326,7 @@ fn update_ui_preferences(cx: &mut App, mutate: impl FnOnce(&mut UiPreferences, &
         cx.set_global(UiPreferencesState {
             prefs: prefs.clone(),
             persistence_path: None,
-            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
-            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
-            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
-            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
+            startup_envs: capture_startup_harness_envs(),
             last_persist_error: None,
         });
         None
@@ -3304,10 +3419,7 @@ pub fn record_quota_last_opened_snapshot_preference(
         cx.set_global(UiPreferencesState {
             prefs: prefs.clone(),
             persistence_path: None,
-            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
-            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
-            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
-            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
+            startup_envs: capture_startup_harness_envs(),
             last_persist_error: None,
         });
         None
@@ -3466,10 +3578,7 @@ fn update_ui_preferences_if_changed(
         cx.set_global(UiPreferencesState {
             prefs: prefs.clone(),
             persistence_path: None,
-            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
-            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
-            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
-            startup_opencode_env: std::env::var_os("WORKBENCH_OPENCODE_PATH").filter(|v| !v.is_empty()),
+            startup_envs: capture_startup_harness_envs(),
             last_persist_error: None,
         });
         None

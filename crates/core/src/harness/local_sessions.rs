@@ -548,8 +548,15 @@ pub fn load_local_session_transcript_with_known_receipts(
             let parsed = parse_pi_jsonl_file(&path, true, known_receipt_ids)?;
             parsed.items
         }
-        HarnessKind::OpenCode => {
-            return Err(format!("暂不支持从本机外部导入 OpenCode 会话：{expected_id}"));
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => {
+            return Err(format!(
+                "暂不支持从本机外部导入 {} 会话：{expected_id}",
+                item.harness.label()
+            ));
         }
         HarnessKind::Agy => {
             if let Some(raw_source) = item

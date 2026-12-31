@@ -439,6 +439,10 @@ pub const fn scheduled_permission_wire_value(
         HarnessKind::Codex => mode.codex_mode_id(),
         HarnessKind::Agy => mode.agy_mode_id(),
         HarnessKind::OpenCode => mode.opencode_mode_id(),
+        HarnessKind::QwenCode => mode.qwen_mode_id(),
+        HarnessKind::Kilo => mode.kilo_mode_id(),
+        HarnessKind::Omp => mode.omp_mode_id(),
+        HarnessKind::Cline => mode.cline_mode_id(),
         HarnessKind::Pi => mode.key(),
     }
 }
@@ -1383,39 +1387,27 @@ fn default_fallback_candidate(
     store: &WorkbenchStore,
     existing: &[ScheduledTaskFallbackTarget],
 ) -> ScheduledTaskFallbackTarget {
-    let preferred_order = match primary_harness {
-        HarnessKind::Agy => [
-            HarnessKind::Codex,
-            HarnessKind::Pi,
-            HarnessKind::OpenCode,
-            HarnessKind::Agy,
-        ],
-        HarnessKind::Codex => [
-            HarnessKind::Agy,
-            HarnessKind::Pi,
-            HarnessKind::OpenCode,
-            HarnessKind::Codex,
-        ],
-        HarnessKind::Pi => [
-            HarnessKind::Codex,
-            HarnessKind::Agy,
-            HarnessKind::OpenCode,
-            HarnessKind::Pi,
-        ],
-        HarnessKind::OpenCode => [
-            HarnessKind::Codex,
-            HarnessKind::Agy,
-            HarnessKind::Pi,
-            HarnessKind::OpenCode,
-        ],
-    };
+    let mut preferred_order: Vec<HarnessKind> = [
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+        HarnessKind::Pi,
+        HarnessKind::OpenCode,
+        HarnessKind::QwenCode,
+        HarnessKind::Kilo,
+        HarnessKind::Omp,
+        HarnessKind::Cline,
+    ]
+    .into_iter()
+    .filter(|&h| h != primary_harness)
+    .collect();
+    preferred_order.push(primary_harness);
     let primary = ScheduledTaskFallbackTarget {
         harness: primary_harness,
         model_id: primary_model.map(str::to_string),
         thinking_level: None,
     }
     .normalized();
-    for h in preferred_order {
+    for &h in &preferred_order {
         let model_id = store.models_for_harness(h).into_iter().next().map(|m| m.id);
         let levels = store.available_thinking_levels_for_model(h, model_id.as_deref());
         let thinking = levels
@@ -3524,6 +3516,10 @@ fn engine_dot_color(theme: &GpuiTheme, harness: HarnessKind) -> gpui::Hsla {
         HarnessKind::Codex => theme.good,
         HarnessKind::Pi => theme.brand,
         HarnessKind::OpenCode => theme.category_color(workbench_core::theme::ToolCategory::Read),
+        HarnessKind::QwenCode => theme.category_color(workbench_core::theme::ToolCategory::Agent),
+        HarnessKind::Kilo => theme.category_color(workbench_core::theme::ToolCategory::Edit),
+        HarnessKind::Omp => theme.category_color(workbench_core::theme::ToolCategory::Web),
+        HarnessKind::Cline => theme.signal_pending,
     }
 }
 
@@ -3731,7 +3727,16 @@ fn render_model_catalog_list(
     cx: &mut Context<WorkbenchShell>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col().gap(px(2.));
-    for harness in [HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi, HarnessKind::OpenCode] {
+    for harness in [
+        HarnessKind::Agy,
+        HarnessKind::Codex,
+        HarnessKind::Pi,
+        HarnessKind::OpenCode,
+        HarnessKind::QwenCode,
+        HarnessKind::Kilo,
+        HarnessKind::Omp,
+        HarnessKind::Cline,
+    ] {
         let dot = engine_dot_color(theme, harness);
         col = col.child(
             div()
@@ -3912,7 +3917,19 @@ fn render_fallback_editor(
                         .flex_row()
                         .flex_wrap()
                         .gap(px(6.))
-                        .children([HarnessKind::Agy, HarnessKind::Codex, HarnessKind::Pi, HarnessKind::OpenCode].into_iter().map(
+                        .children(
+                            [
+                                HarnessKind::Agy,
+                                HarnessKind::Codex,
+                                HarnessKind::Pi,
+                                HarnessKind::OpenCode,
+                                HarnessKind::QwenCode,
+                                HarnessKind::Kilo,
+                                HarnessKind::Omp,
+                                HarnessKind::Cline,
+                            ]
+                            .into_iter()
+                            .map(
                             |h| {
                                 let selected = h == fb_harness;
                                 div()

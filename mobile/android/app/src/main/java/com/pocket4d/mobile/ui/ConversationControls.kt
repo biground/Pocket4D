@@ -1,11 +1,16 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+)
 
 package com.pocket4d.mobile.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +20,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -26,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -120,31 +127,68 @@ internal fun ThreeTierModelPickerSheet(
                 )
             }
 
-            // Tier 1: Harness sliding segmented control (`agy` / `codex` / `pi`)
+            // Tier 1: Harness selector (segmented control up to 4 harnesses; compact FlowRow chips for 5+)
             SectionLabel("Harness", top = 4)
-            P4dSegmentedControl(
-                count = harnesses.size,
-                selectedIndex = activeHarnessIndex,
-                onSelect = { idx ->
-                    val next = ModelCatalogEngine.selectHarness(pickerState, harnesses[idx].id)
-                    pickerState = next
-                    if (canChangeConfig) {
-                        onApplySelection(next.selectedHarnessId, next.selectedModelId, next.selectedEffortId)
+            if (harnesses.size <= 4) {
+                P4dSegmentedControl(
+                    count = harnesses.size,
+                    selectedIndex = activeHarnessIndex,
+                    onSelect = { idx ->
+                        val next = ModelCatalogEngine.selectHarness(pickerState, harnesses[idx].id)
+                        pickerState = next
+                        if (canChangeConfig) {
+                            onApplySelection(next.selectedHarnessId, next.selectedModelId, next.selectedEffortId)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    itemHeight = 38.dp,
+                ) { idx, selected ->
+                    val h = harnesses[idx]
+                    AgentLogo(harness = h.id, size = 16)
+                    Text(
+                        text = h.label,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) p4d.t1 else p4d.t2,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    harnesses.forEach { h ->
+                        val selected = h.id == pickerState.selectedHarnessId
+                        Row(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(if (selected) p4d.accentTint2 else p4d.group)
+                                .clickable(role = Role.Button) {
+                                    val next = ModelCatalogEngine.selectHarness(pickerState, h.id)
+                                    pickerState = next
+                                    if (canChangeConfig) {
+                                        onApplySelection(next.selectedHarnessId, next.selectedModelId, next.selectedEffortId)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            AgentLogo(harness = h.id, size = 16)
+                            Text(
+                                text = h.label,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = P4dTypeScale.secondary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) p4d.accent else p4d.t2,
+                                maxLines = 1,
+                            )
+                        }
                     }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                itemHeight = 38.dp,
-            ) { idx, selected ->
-                val h = harnesses[idx]
-                AgentLogo(harness = h.id, size = 16)
-                Text(
-                    text = h.label,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = P4dTypeScale.secondary,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (selected) p4d.t1 else p4d.t2,
-                    maxLines = 1,
-                )
+                }
             }
 
             // Tier 2: Synchronized models for the selected Harness

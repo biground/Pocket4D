@@ -66,12 +66,68 @@ pub static OPENCODE_ACP_PROFILE: AcpHarnessProfile = AcpHarnessProfile {
     default_interaction_mode: Some("build"),
 };
 
+/// Static ACP profile for Qwen Code (`qwen --acp`, aligned with Orca `acp-launch-registry.ts`, `WO-205`).
+pub static QWEN_CODE_ACP_PROFILE: AcpHarnessProfile = AcpHarnessProfile {
+    kind: HarnessKind::QwenCode,
+    acp_args: &["--acp"],
+    extra_env: &[],
+    supports_agy_background_observer: false,
+    supports_agy_gemini_rules: false,
+    supports_agy_quota_banner: false,
+    diff_null_old_text_is_new_file: true,
+    normalize_opencode_raw_output: false,
+    default_interaction_mode: Some("default"),
+};
+
+/// Static ACP profile for Kilo (`kilo acp`, OpenCode-dialect compatible, `WO-205`).
+pub static KILO_ACP_PROFILE: AcpHarnessProfile = AcpHarnessProfile {
+    kind: HarnessKind::Kilo,
+    acp_args: &["acp"],
+    extra_env: &[("KILO_ENABLE_QUESTION_TOOL", "false")],
+    supports_agy_background_observer: false,
+    supports_agy_gemini_rules: false,
+    supports_agy_quota_banner: false,
+    diff_null_old_text_is_new_file: true,
+    normalize_opencode_raw_output: true,
+    default_interaction_mode: Some("code"),
+};
+
+/// Static ACP profile for OMP (`omp acp`, `PI_NO_PTY=1`, `WO-205`).
+pub static OMP_ACP_PROFILE: AcpHarnessProfile = AcpHarnessProfile {
+    kind: HarnessKind::Omp,
+    acp_args: &["acp"],
+    extra_env: &[("PI_NO_PTY", "1")],
+    supports_agy_background_observer: false,
+    supports_agy_gemini_rules: false,
+    supports_agy_quota_banner: false,
+    diff_null_old_text_is_new_file: true,
+    normalize_opencode_raw_output: false,
+    default_interaction_mode: Some("default"),
+};
+
+/// Static ACP profile for Cline (`cline --acp`, `CLINE_SESSION_BACKEND_MODE=local`, `WO-205`).
+pub static CLINE_ACP_PROFILE: AcpHarnessProfile = AcpHarnessProfile {
+    kind: HarnessKind::Cline,
+    acp_args: &["--acp"],
+    extra_env: &[("CLINE_SESSION_BACKEND_MODE", "local")],
+    supports_agy_background_observer: false,
+    supports_agy_gemini_rules: false,
+    supports_agy_quota_banner: false,
+    diff_null_old_text_is_new_file: true,
+    normalize_opencode_raw_output: false,
+    default_interaction_mode: Some("act"),
+};
+
 impl AcpHarnessProfile {
     /// Returns the static [`AcpHarnessProfile`] for an ACP-backed [`HarnessKind`].
     pub const fn for_harness(kind: HarnessKind) -> Option<&'static Self> {
         match kind {
             HarnessKind::Agy => Some(&AGY_ACP_PROFILE),
             HarnessKind::OpenCode => Some(&OPENCODE_ACP_PROFILE),
+            HarnessKind::QwenCode => Some(&QWEN_CODE_ACP_PROFILE),
+            HarnessKind::Kilo => Some(&KILO_ACP_PROFILE),
+            HarnessKind::Omp => Some(&OMP_ACP_PROFILE),
+            HarnessKind::Cline => Some(&CLINE_ACP_PROFILE),
             HarnessKind::Codex | HarnessKind::Pi => None,
         }
     }

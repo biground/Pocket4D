@@ -26,9 +26,8 @@ use workbench_core::model::{
 use workbench_core::peer::grant::PeerCapabilityKind;
 use workbench_core::peer::{IssuedPairingCode, SharedWorkspaceRecord};
 use workbench_core::process::{
-    discover_agy_binary_detailed, discover_codex_binary_detailed,
-    discover_opencode_binary_detailed, discover_pi_binary_detailed,
-    sample_current_process_memory,
+    discover_acp_binary_for_harness_detailed, discover_agy_binary_detailed,
+    discover_codex_binary_detailed, discover_pi_binary_detailed, sample_current_process_memory,
 };
 use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::{SignalPriority, ThemeMode};
@@ -165,13 +164,14 @@ fn probe_engine_binary(harness: HarnessKind, custom_override: Option<&str>) -> E
             ),
             None => (None, None),
         },
-        HarnessKind::OpenCode => match discover_opencode_binary_detailed(override_path) {
+        h if h.is_acp() => match discover_acp_binary_for_harness_detailed(h, override_path) {
             Some(d) => (
                 Some(d.path.to_string_lossy().to_string()),
                 Some(d.source.as_str().to_string()),
             ),
             None => (None, None),
         },
+        _ => (None, None),
     };
     EngineBinaryProbe {
         harness,
@@ -294,6 +294,10 @@ pub struct SettingsWindow {
     pi_path_input: Entity<InputState>,
     agy_path_input: Entity<InputState>,
     opencode_path_input: Entity<InputState>,
+    qwen_path_input: Entity<InputState>,
+    kilo_path_input: Entity<InputState>,
+    omp_path_input: Entity<InputState>,
+    cline_path_input: Entity<InputState>,
     default_model_harness: HarnessKind,
     manual_model_input: Entity<InputState>,
     prediction_model_search_input: Entity<InputState>,
@@ -531,6 +535,50 @@ impl SettingsWindow {
             }
             state
         });
+        let make_acp_path_input = |harness: HarnessKind,
+                                   win_hint: &'static str,
+                                   unix_hint: &'static str,
+                                   window: &mut Window,
+                                   cx: &mut Context<Self>| {
+            let existing = prefs.custom_binary_path(harness).map(str::to_string);
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(if cfg!(windows) { win_hint } else { unix_hint })
+                    .clean_on_escape();
+                if let Some(ref p) = existing {
+                    state.set_value(p.clone(), window, cx);
+                }
+                state
+            })
+        };
+        let qwen_path_input = make_acp_path_input(
+            HarnessKind::QwenCode,
+            r"留空自动探测（如 C:\...\qwen.cmd）",
+            "留空自动探测（如 /usr/local/bin/qwen）",
+            window,
+            cx,
+        );
+        let kilo_path_input = make_acp_path_input(
+            HarnessKind::Kilo,
+            r"留空自动探测（如 C:\...\kilo.cmd）",
+            "留空自动探测（如 /usr/local/bin/kilo）",
+            window,
+            cx,
+        );
+        let omp_path_input = make_acp_path_input(
+            HarnessKind::Omp,
+            r"留空自动探测（如 %USERPROFILE%\.local\bin\omp.exe）",
+            "留空自动探测（如 ~/.local/bin/omp）",
+            window,
+            cx,
+        );
+        let cline_path_input = make_acp_path_input(
+            HarnessKind::Cline,
+            r"留空自动探测（如 C:\...\cline.exe）",
+            "留空自动探测（如 /usr/local/bin/cline）",
+            window,
+            cx,
+        );
         let default_model_harness = prefs.default_harness;
         let initial_manual_model = prefs
             .manual_default_model(default_model_harness)
@@ -835,6 +883,50 @@ impl SettingsWindow {
                 },
             ),
             cx.subscribe_in(
+                &qwen_path_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_harness_binary_path(HarnessKind::QwenCode, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &kilo_path_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_harness_binary_path(HarnessKind::Kilo, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &omp_path_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_harness_binary_path(HarnessKind::Omp, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &cline_path_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_harness_binary_path(HarnessKind::Cline, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &manual_model_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| {
@@ -951,6 +1043,10 @@ impl SettingsWindow {
             pi_path_input,
             agy_path_input,
             opencode_path_input,
+            qwen_path_input,
+            kilo_path_input,
+            omp_path_input,
+            cline_path_input,
             default_model_harness,
             manual_model_input,
             prediction_model_search_input,
@@ -1060,6 +1156,10 @@ impl SettingsWindow {
             HarnessKind::Pi => &self.pi_path_input,
             HarnessKind::Agy => &self.agy_path_input,
             HarnessKind::OpenCode => &self.opencode_path_input,
+            HarnessKind::QwenCode => &self.qwen_path_input,
+            HarnessKind::Kilo => &self.kilo_path_input,
+            HarnessKind::Omp => &self.omp_path_input,
+            HarnessKind::Cline => &self.cline_path_input,
         }
     }
 
@@ -4045,7 +4145,7 @@ impl SettingsWindow {
         self.feedback = None;
         self.show_toast(
             crate::theme::ToastTone::Info,
-            "已重新探测本机 Codex / Pi / agy / OpenCode 可执行路径",
+            "已重新探测本机全部引擎可执行路径",
             cx,
         );
     }
@@ -4677,6 +4777,10 @@ impl SettingsWindow {
             || self.pi_path_input.read(cx).is_composing()
             || self.agy_path_input.read(cx).is_composing()
             || self.opencode_path_input.read(cx).is_composing()
+            || self.qwen_path_input.read(cx).is_composing()
+            || self.kilo_path_input.read(cx).is_composing()
+            || self.omp_path_input.read(cx).is_composing()
+            || self.cline_path_input.read(cx).is_composing()
             || self.manual_model_input.read(cx).is_composing()
             || self.tpl_name_input.read(cx).is_composing()
             || self.tpl_desc_input.read(cx).is_composing()

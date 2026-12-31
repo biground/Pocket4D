@@ -1015,7 +1015,18 @@ impl CoreRuntime {
         let pi_mode = config.pi_mode.clone();
         let agy_quota_mode = config.agy_mode.clone();
         let opencode_mode = config.opencode_mode.clone();
-        let opencode_factory = opencode_factory_from_mode(&config.opencode_mode);
+        let mut acp_factories: BTreeMap<HarnessKind, AgyClientFactory> = BTreeMap::new();
+        for (kind, mode) in [
+            (HarnessKind::OpenCode, &config.opencode_mode),
+            (HarnessKind::QwenCode, &config.qwen_mode),
+            (HarnessKind::Kilo, &config.kilo_mode),
+            (HarnessKind::Omp, &config.omp_mode),
+            (HarnessKind::Cline, &config.cline_mode),
+        ] {
+            if let Some(factory) = acp_factory_from_mode(kind, mode) {
+                acp_factories.insert(kind, factory);
+            }
+        }
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -1077,7 +1088,7 @@ impl CoreRuntime {
                     worker_review_guard,
                     pi_factory,
                     agy_factory,
-                    opencode_factory,
+                    acp_factories,
                     pi_idle_reclaim_timeout,
                     agy_idle_reclaim_timeout,
                     watchdog,
@@ -1227,16 +1238,17 @@ fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
     }
 }
 
-fn opencode_factory_from_mode(mode: &CoreOpenCodeMode) -> Option<AgyClientFactory> {
+fn acp_factory_from_mode(
+    kind: HarnessKind,
+    mode: &CoreAgyMode,
+) -> Option<AgyClientFactory> {
     match mode {
-        CoreOpenCodeMode::Disabled => None,
-        CoreOpenCodeMode::AutoDiscover { override_path } => {
+        CoreAgyMode::Disabled => None,
+        CoreAgyMode::AutoDiscover { override_path } => {
             let override_path = override_path.clone();
             Some(Arc::new(move |req: &AgySessionLaunchRequest| {
-                let mut launch = AgyLaunchConfig::discover_for_harness(
-                    HarnessKind::OpenCode,
-                    override_path.as_deref(),
-                )?;
+                let mut launch =
+                    AgyLaunchConfig::discover_for_harness(kind, override_path.as_deref())?;
                 if let Some(ref cwd) = req.cwd {
                     launch = launch.with_cwd(cwd);
                 }
@@ -1244,11 +1256,11 @@ fn opencode_factory_from_mode(mode: &CoreOpenCodeMode) -> Option<AgyClientFactor
                 AgyClient::spawn(&launch)
             }))
         }
-        CoreOpenCodeMode::CustomLaunch(base) => {
+        CoreAgyMode::CustomLaunch(base) => {
             let base = base.clone();
             Some(Arc::new(move |req: &AgySessionLaunchRequest| {
                 let mut launch = base.clone();
-                launch.harness = HarnessKind::OpenCode;
+                launch.harness = kind;
                 if let Some(ref cwd) = req.cwd {
                     launch = launch.with_cwd(cwd);
                 }
@@ -1910,7 +1922,7 @@ struct CoreWorker {
     codex_catalog: Vec<CodexModelInfo>,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
-    opencode_factory: Option<AgyClientFactory>,
+    acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
     agy_native_home: Option<PathBuf>,
     codex_mode: CoreCodexMode,
     pi_mode: CorePiMode,
@@ -2266,7 +2278,12 @@ impl CoreWorker {
                     }
                 }
             }
-            HarnessKind::Pi | HarnessKind::OpenCode => return,
+            HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => return,
         }
         if windows.is_empty() {
             return;
@@ -2351,7 +2368,12 @@ impl CoreWorker {
                     });
                 }
             }
-            HarnessKind::Pi | HarnessKind::OpenCode => return,
+            HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => return,
         }
         if specs.is_empty() {
             return;

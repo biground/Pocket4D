@@ -3298,8 +3298,14 @@ impl WorkbenchShell {
         }
         let active_harness = self.store.active_harness();
         match active_harness {
-            HarnessKind::Agy | HarnessKind::OpenCode => {
-                let normalized = if active_harness == HarnessKind::Agy {
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
+                let h = active_harness;
+                let normalized = if h.is_agy_native() {
                     workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id)
                 } else {
                     mode_id.trim().to_string()
@@ -3326,10 +3332,10 @@ impl WorkbenchShell {
                             .apply_session_mode_updated(&thread_id, normalized);
                     }
                 } else {
-                    let set_res = if active_harness == HarnessKind::Agy {
+                    let set_res = if h.is_agy_native() {
                         self.store.set_agy_new_thread_mode_pref(&normalized)
                     } else {
-                        self.store.set_opencode_new_thread_mode_pref(&normalized)
+                        self.store.set_acp_new_thread_mode_pref(h, &normalized)
                     };
                     if let Err(msg) = set_res {
                         self.last_core_error = Some(msg.to_string());
@@ -4192,7 +4198,12 @@ impl WorkbenchShell {
                             mode_id: new_session_mode.clone(),
                         },
                     ),
-                    HarnessKind::Agy | HarnessKind::OpenCode => self.try_dispatch_core_command(
+                    HarnessKind::Agy
+                    | HarnessKind::OpenCode
+                    | HarnessKind::QwenCode
+                    | HarnessKind::Kilo
+                    | HarnessKind::Omp
+                    | HarnessKind::Cline => self.try_dispatch_core_command(
                         UiCommand::StageNewAgyThreadPermission {
                             mode_id: new_session_mode.clone(),
                         },
@@ -4254,7 +4265,12 @@ impl WorkbenchShell {
                                     UiCommand::StageNewCodexThreadPermission { mode_id: None },
                                 );
                             }
-                            HarnessKind::Agy | HarnessKind::OpenCode => {
+                            HarnessKind::Agy
+                            | HarnessKind::OpenCode
+                            | HarnessKind::QwenCode
+                            | HarnessKind::Kilo
+                            | HarnessKind::Omp
+                            | HarnessKind::Cline => {
                                 let _ = self.try_dispatch_core_command(
                                     UiCommand::StageNewAgyThreadPermission { mode_id: None },
                                 );
@@ -4434,10 +4450,13 @@ impl WorkbenchShell {
                     && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
                 {
                     self.store.apply_session_mode_updated(&new_tid, safe_mode);
-                } else if new_session_harness == HarnessKind::OpenCode
-                    && let Some(oc_mode) = self.store.take_opencode_new_thread_mode_pref()
+                } else if new_session_harness.is_acp()
+                    && !new_session_harness.is_agy_native()
+                    && let Some(acp_mode) = self
+                        .store
+                        .take_acp_new_thread_mode_pref(new_session_harness)
                 {
-                    self.store.apply_session_mode_updated(&new_tid, oc_mode);
+                    self.store.apply_session_mode_updated(&new_tid, acp_mode);
                 } else if new_session_harness == HarnessKind::Codex
                     && let Some(codex_mode) = self.store.take_codex_new_thread_permission_pref()
                 {

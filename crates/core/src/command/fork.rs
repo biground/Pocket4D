@@ -626,7 +626,12 @@ impl CoreWorker {
                 requires_truncation,
                 cwd.as_deref(),
             ),
-            HarnessKind::Agy | HarnessKind::OpenCode => self.try_native_fork_agy(
+            HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => self.try_native_fork_agy(
                 &source,
                 resolved_seq,
                 &source_items,

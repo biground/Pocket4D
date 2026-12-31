@@ -57,6 +57,10 @@ pub struct AutomationConfig {
     pub pi_path: Option<PathBuf>,
     pub agy_path: Option<PathBuf>,
     pub opencode_path: Option<PathBuf>,
+    pub qwen_path: Option<PathBuf>,
+    pub kilo_path: Option<PathBuf>,
+    pub omp_path: Option<PathBuf>,
+    pub cline_path: Option<PathBuf>,
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
@@ -81,6 +85,10 @@ impl Default for AutomationConfig {
             pi_path: None,
             agy_path: None,
             opencode_path: None,
+            qwen_path: None,
+            kilo_path: None,
+            omp_path: None,
+            cline_path: None,
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
@@ -243,6 +251,38 @@ impl AutomationConfig {
                     if let Some(val) = args.get(i + 1) {
                         if !val.trim().is_empty() {
                             cfg.opencode_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--qwen-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.qwen_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--kilo-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.kilo_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--omp-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.omp_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--cline-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.cline_path = Some(PathBuf::from(val));
                         }
                         i += 1;
                     }
@@ -1403,6 +1443,10 @@ fn main() {
                 .with_pi_auto(automation.pi_path.clone())
                 .with_agy_auto(automation.agy_path.clone())
                 .with_opencode_auto(automation.opencode_path.clone())
+                .with_qwen_auto(automation.qwen_path.clone())
+                .with_kilo_auto(automation.kilo_path.clone())
+                .with_omp_auto(automation.omp_path.clone())
+                .with_cline_auto(automation.cline_path.clone())
                 .with_watchdog_config(watchdog_config.clone())
                 .with_os_scheduler_sync(true)
                 .with_publish_schedule_endpoint(true)

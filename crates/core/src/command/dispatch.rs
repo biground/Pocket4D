@@ -550,12 +550,18 @@ impl CoreWorker {
                     &self.pi_catalog,
                     effective_model.as_deref(),
                 ),
-                HarnessKind::Agy | HarnessKind::OpenCode => {
-                    let probe_key = if effective_harness == HarnessKind::OpenCode {
-                        "__opencode-catalog-probe__"
+                HarnessKind::Agy
+                | HarnessKind::OpenCode
+                | HarnessKind::QwenCode
+                | HarnessKind::Kilo
+                | HarnessKind::Omp
+                | HarnessKind::Cline => {
+                    let probe_key_owned = if effective_harness == HarnessKind::Agy {
+                        AGY_CATALOG_PROBE_KEY.to_string()
                     } else {
-                        AGY_CATALOG_PROBE_KEY
+                        format!("__{}-catalog-probe__", effective_harness.code())
                     };
+                    let probe_key = probe_key_owned.as_str();
                     let lookup_tid = thread_id.as_deref().unwrap_or(probe_key);
                     let prompt_cap = self
                         .agy_prompt_image_support
@@ -1220,11 +1226,12 @@ impl CoreWorker {
                     }
                 } else if harness.is_acp() {
                     let harness_label = harness.label();
-                    let probe_key = if harness == HarnessKind::OpenCode {
-                        "__opencode-catalog-probe__"
+                    let probe_key_owned = if harness == HarnessKind::Agy {
+                        AGY_CATALOG_PROBE_KEY.to_string()
                     } else {
-                        AGY_CATALOG_PROBE_KEY
+                        format!("__{}-catalog-probe__", harness.code())
                     };
+                    let probe_key = probe_key_owned.as_str();
                     if self.agy_lifecycles.iter().any(|(tid, q)| {
                         q.is_reclaiming() && self.acp_harness_for_thread(tid, now) == harness
                     }) {
@@ -1407,7 +1414,7 @@ impl CoreWorker {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
                         message: format!(
-                            "当前会话 Harness 为 {}，仅本地 ACP 会话（agy / OpenCode）支持执行模式切换",
+                            "当前会话 Harness 为 {}，仅本地 ACP 会话支持执行模式切换",
                             thread.harness.label()
                         ),
                     });
@@ -3873,7 +3880,12 @@ impl CoreWorker {
                             meta.native_session_id.as_deref(),
                             now,
                         ),
-                        HarnessKind::Agy | HarnessKind::OpenCode => {
+                        HarnessKind::Agy
+                        | HarnessKind::OpenCode
+                        | HarnessKind::QwenCode
+                        | HarnessKind::Kilo
+                        | HarnessKind::Omp
+                        | HarnessKind::Cline => {
                             self.best_effort_agy_archive_thread(&meta.id, now)
                         }
                         HarnessKind::Pi => self.best_effort_pi_archive_thread(&meta.id, now),
@@ -4019,7 +4031,13 @@ impl CoreWorker {
             .map_err(|e| e.to_string())?;
         let approval_rule_enabled = self.is_long_session_enabled_for_thread(thread_id);
         let context_proposal_tool_ready = match meta.harness {
-            HarnessKind::Pi | HarnessKind::Agy | HarnessKind::OpenCode => true,
+            HarnessKind::Pi
+            | HarnessKind::Agy
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => true,
             HarnessKind::Codex => {
                 let live_sid = meta
                     .native_session_id

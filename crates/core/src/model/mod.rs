@@ -179,10 +179,23 @@ pub enum HarnessKind {
     Pi,
     Agy,
     OpenCode,
+    QwenCode,
+    Kilo,
+    Omp,
+    Cline,
 }
 
 impl HarnessKind {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Pi, Self::Agy, Self::OpenCode];
+    pub const ALL: [Self; 8] = [
+        Self::Codex,
+        Self::Pi,
+        Self::Agy,
+        Self::OpenCode,
+        Self::QwenCode,
+        Self::Kilo,
+        Self::Omp,
+        Self::Cline,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -190,6 +203,10 @@ impl HarnessKind {
             Self::Pi => "Pi",
             Self::Agy => "agy",
             Self::OpenCode => "OpenCode",
+            Self::QwenCode => "Qwen Code",
+            Self::Kilo => "Kilo",
+            Self::Omp => "OMP",
+            Self::Cline => "Cline",
         }
     }
 
@@ -199,6 +216,10 @@ impl HarnessKind {
             Self::Pi => "pi",
             Self::Agy => "agy",
             Self::OpenCode => "opencode",
+            Self::QwenCode => "qwen",
+            Self::Kilo => "kilo",
+            Self::Omp => "omp",
+            Self::Cline => "cline",
         }
     }
 
@@ -208,13 +229,20 @@ impl HarnessKind {
             "pi" => Some(Self::Pi),
             "agy" => Some(Self::Agy),
             "opencode" | "opencode2" => Some(Self::OpenCode),
+            "qwen" | "qwen-code" | "qwencode" => Some(Self::QwenCode),
+            "kilo" | "kilo-code" | "kilocode" => Some(Self::Kilo),
+            "omp" | "oh-my-pi" => Some(Self::Omp),
+            "cline" => Some(Self::Cline),
             _ => None,
         }
     }
 
     /// Returns `true` when this harness communicates via Agent Client Protocol (ACP JSON-RPC 2.0 over stdio).
     pub const fn is_acp(self) -> bool {
-        matches!(self, Self::Agy | Self::OpenCode)
+        matches!(
+            self,
+            Self::Agy | Self::OpenCode | Self::QwenCode | Self::Kilo | Self::Omp | Self::Cline
+        )
     }
 
     /// Returns `true` only for native Antigravity (`agy`), gating agy-exclusive features
@@ -2161,23 +2189,126 @@ impl AgyModeOption {
     }
 }
 
-/// Canonical `OpenCode` interaction mode catalog (`build` / `plan`, Orca-aligned, `WO-204`).
-pub fn opencode_mode_catalog() -> Vec<AgyModeOption> {
-    vec![
-        AgyModeOption {
-            id: "build".to_string(),
-            name: "Build".to_string(),
-            description: Some("默认执行模式（允许编辑文件与运行工具）".to_string()),
-        },
-        AgyModeOption {
-            id: "plan".to_string(),
-            name: "Plan".to_string(),
-            description: Some("只读规划分析模式".to_string()),
-        },
-    ]
+/// Default interaction mode ID for an ACP-backed [`HarnessKind`] (single source of truth
+/// matching [`crate::harness::acp_profile::AcpHarnessProfile::default_interaction_mode`]).
+pub const fn acp_default_mode_id(harness: HarnessKind) -> Option<&'static str> {
+    match harness {
+        HarnessKind::Agy => Some(AGY_MODE_DEFAULT),
+        HarnessKind::OpenCode => Some("build"),
+        HarnessKind::QwenCode => Some("default"),
+        HarnessKind::Kilo => Some("code"),
+        HarnessKind::Omp => Some("default"),
+        HarnessKind::Cline => Some("act"),
+        HarnessKind::Codex | HarnessKind::Pi => None,
+    }
 }
 
-/// Human-readable label for known `agy` ACP and Codex permission mode IDs.
+/// Canonical default interaction mode catalog for any ACP-backed [`HarnessKind`] (`WO-204` / `WO-205`).
+///
+/// Non-Agy ACP harnesses never include `agy`'s `--dangerously-skip-permissions` mode.
+pub fn acp_mode_catalog(harness: HarnessKind) -> Vec<AgyModeOption> {
+    match harness {
+        HarnessKind::Agy => AgyModeOption::default_catalog(),
+        HarnessKind::OpenCode => vec![
+            AgyModeOption {
+                id: "build".to_string(),
+                name: "Build".to_string(),
+                description: Some("默认执行模式（允许编辑文件与运行工具）".to_string()),
+            },
+            AgyModeOption {
+                id: "plan".to_string(),
+                name: "Plan".to_string(),
+                description: Some("只读规划分析模式".to_string()),
+            },
+        ],
+        HarnessKind::QwenCode => vec![
+            AgyModeOption {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: Some("默认确认模式（编辑与命令按策略询问）".to_string()),
+            },
+            AgyModeOption {
+                id: "plan".to_string(),
+                name: "Plan".to_string(),
+                description: Some("先分析并制定计划，不直接修改文件".to_string()),
+            },
+            AgyModeOption {
+                id: "auto-edit".to_string(),
+                name: "Auto edit".to_string(),
+                description: Some("自动批准文件编辑，命令仍按策略确认".to_string()),
+            },
+            AgyModeOption {
+                id: "auto".to_string(),
+                name: "Auto".to_string(),
+                description: Some("自动执行常见编辑与安全工具调用".to_string()),
+            },
+            AgyModeOption {
+                id: "yolo".to_string(),
+                name: "YOLO".to_string(),
+                description: Some("跳过工具确认直接执行（仅在信任工作区启用）".to_string()),
+            },
+        ],
+        HarnessKind::Kilo => vec![
+            AgyModeOption {
+                id: "code".to_string(),
+                name: "Code".to_string(),
+                description: Some("默认编码执行模式".to_string()),
+            },
+            AgyModeOption {
+                id: "plan".to_string(),
+                name: "Plan".to_string(),
+                description: Some("规划架构与方案分析模式".to_string()),
+            },
+            AgyModeOption {
+                id: "ask".to_string(),
+                name: "Ask".to_string(),
+                description: Some("只读问答与代码解释模式".to_string()),
+            },
+            AgyModeOption {
+                id: "debug".to_string(),
+                name: "Debug".to_string(),
+                description: Some("缺陷定位与系统排障模式".to_string()),
+            },
+            AgyModeOption {
+                id: "orchestrator".to_string(),
+                name: "Orchestrator".to_string(),
+                description: Some("多步骤任务拆解与编排模式".to_string()),
+            },
+        ],
+        HarnessKind::Omp => vec![
+            AgyModeOption {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: Some("默认执行模式".to_string()),
+            },
+            AgyModeOption {
+                id: "plan".to_string(),
+                name: "Plan".to_string(),
+                description: Some("只读规划分析模式".to_string()),
+            },
+        ],
+        HarnessKind::Cline => vec![
+            AgyModeOption {
+                id: "act".to_string(),
+                name: "Act".to_string(),
+                description: Some("默认执行模式（可直接编辑与执行工具）".to_string()),
+            },
+            AgyModeOption {
+                id: "plan".to_string(),
+                name: "Plan".to_string(),
+                description: Some("只读规划分析模式".to_string()),
+            },
+        ],
+        HarnessKind::Codex | HarnessKind::Pi => Vec::new(),
+    }
+}
+
+/// Canonical `OpenCode` interaction mode catalog (`build` / `plan`, Orca-aligned, `WO-204`).
+pub fn opencode_mode_catalog() -> Vec<AgyModeOption> {
+    acp_mode_catalog(HarnessKind::OpenCode)
+}
+
+/// Human-readable label for known ACP and Codex permission mode IDs.
 pub fn agy_mode_label(mode_id: &str) -> &str {
     if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
         return "跳过权限确认";
@@ -2185,8 +2316,14 @@ pub fn agy_mode_label(mode_id: &str) -> &str {
     match mode_id.trim().to_ascii_lowercase().as_str() {
         "default" => "Default",
         "build" => "Build",
+        "act" => "Act",
+        "code" => "Code",
+        "debug" => "Debug",
+        "orchestrator" => "Orchestrator",
         "accept-edits" | "accept_edits" | "acceptedits" => "Accept edits",
+        "auto-edit" | "auto_edit" => "Auto edit",
         "auto" => "Auto",
+        "yolo" => "YOLO",
         "plan" => "Plan",
         "codex-ask" | "codex_ask" | "ask" => "Ask",
         "codex-auto" | "codex_auto" => "Auto",
@@ -3134,8 +3271,9 @@ pub struct WorkbenchStore {
     pub agy_available_modes: Vec<AgyModeOption>,
     /// Safe (strictly non-`auto`) preferred initial mode for an unconfirmed new `agy` thread draft (`V3-09`).
     pub agy_new_thread_mode_pref: Option<String>,
-    /// Preferred initial mode for an unconfirmed new `OpenCode` thread draft (`build` / `plan`, `WO-204`).
-    pub opencode_new_thread_mode_pref: Option<String>,
+    /// Per-harness preferred initial interaction mode for unconfirmed non-Agy ACP thread drafts
+    /// (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`, `WO-204` / `WO-205`).
+    pub acp_new_thread_mode_prefs: BTreeMap<HarnessKind, String>,
     /// Preferred initial Codex permission mode for a brand-new Codex thread draft (`WO-088`, `C-01`).
     pub codex_new_thread_permission_pref: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
@@ -3333,7 +3471,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
-            opencode_new_thread_mode_pref: None,
+            acp_new_thread_mode_prefs: BTreeMap::new(),
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -3437,7 +3575,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
-            opencode_new_thread_mode_pref: None,
+            acp_new_thread_mode_prefs: BTreeMap::new(),
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -4162,7 +4300,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
-            opencode_new_thread_mode_pref: None,
+            acp_new_thread_mode_prefs: BTreeMap::new(),
             codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
@@ -6147,7 +6285,13 @@ impl WorkbenchStore {
                     )
                 }
             }
-            HarnessKind::Codex | HarnessKind::Pi | HarnessKind::OpenCode => (
+            HarnessKind::Codex
+            | HarnessKind::Pi
+            | HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => (
                 &[],
                 AgyCommandsSource::Empty,
                 builtin_slash_commands_for_harness(active_harness),
@@ -9437,7 +9581,11 @@ impl WorkbenchStore {
                 };
                 norm
             }
-            HarnessKind::OpenCode => {
+            HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
                 let norm = raw.trim().to_string();
                 if norm.is_empty() {
                     return;
@@ -9683,45 +9831,75 @@ impl WorkbenchStore {
         }
     }
 
-    /// Sets the preferred initial interaction mode for an unconfirmed new `OpenCode` thread draft
-    /// (`build` / `plan`, `WO-204`), kept completely isolated from `agy_new_thread_mode_pref`.
-    pub fn set_opencode_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
+    /// Returns the draft initial interaction mode preference for a non-Agy ACP harness, if set (`WO-205`).
+    pub fn acp_new_thread_mode_pref(&self, harness: HarnessKind) -> Option<&str> {
+        self.acp_new_thread_mode_prefs.get(&harness).map(String::as_str)
+    }
+
+    /// Sets the preferred initial interaction mode for an unconfirmed new non-Agy ACP thread draft
+    /// (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`), kept completely isolated per harness and
+    /// from `agy_new_thread_mode_pref` (`WO-204` / `WO-205`).
+    pub fn set_acp_new_thread_mode_pref(
+        &mut self,
+        harness: HarnessKind,
+        mode_id: &str,
+    ) -> Result<(), &'static str> {
+        if !harness.is_acp() || harness.is_agy_native() {
+            return Err("仅非 agy 的 ACP 引擎支持通用 ACP 预设模式");
+        }
         let trimmed = mode_id.trim();
         if trimmed.is_empty() {
-            return Err("OpenCode 模式 ID 不能为空");
+            return Err("ACP 模式 ID 不能为空");
         }
         if AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
-            return Err("OpenCode 不支持 agy 专属跳过权限模式");
+            return Err("非 agy ACP 引擎不支持 agy 专属跳过权限模式");
         }
         let normalized = trimmed.to_ascii_lowercase();
-        if normalized == "build" {
-            self.opencode_new_thread_mode_pref = None;
+        let default_mode = acp_default_mode_id(harness).unwrap_or("default");
+        if normalized.eq_ignore_ascii_case(default_mode) {
+            self.acp_new_thread_mode_prefs.remove(&harness);
         } else {
-            self.opencode_new_thread_mode_pref = Some(normalized);
+            self.acp_new_thread_mode_prefs.insert(harness, normalized);
         }
         Ok(())
     }
 
-    /// Consumes and returns a non-default initial mode preference for a newly created `OpenCode`
-    /// thread (`WO-204`). Returns `None` for the default `"build"` mode.
-    pub fn take_opencode_new_thread_mode_pref(&mut self) -> Option<String> {
-        self.opencode_new_thread_mode_pref
-            .take()
+    /// Consumes and returns a non-default initial mode preference for a newly created non-Agy ACP
+    /// thread (`WO-204` / `WO-205`). Returns `None` for the harness's default mode.
+    pub fn take_acp_new_thread_mode_pref(&mut self, harness: HarnessKind) -> Option<String> {
+        let default_mode = acp_default_mode_id(harness)?;
+        self.acp_new_thread_mode_prefs
+            .remove(&harness)
             .map(|m| m.trim().to_ascii_lowercase())
-            .filter(|m| !m.is_empty() && m != "build")
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(default_mode))
     }
 
-    /// Resolves the composer `OpenCode` interaction mode view model (`build` / `plan`, Orca-aligned).
+    /// Sets the preferred initial interaction mode for an unconfirmed new `OpenCode` thread draft
+    /// (`build` / `plan`, `WO-204`), delegating to [`Self::set_acp_new_thread_mode_pref`].
+    pub fn set_opencode_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
+        self.set_acp_new_thread_mode_pref(HarnessKind::OpenCode, mode_id)
+    }
+
+    /// Consumes and returns a non-default initial mode preference for a newly created `OpenCode`
+    /// thread (`WO-204`), delegating to [`Self::take_acp_new_thread_mode_pref`].
+    pub fn take_opencode_new_thread_mode_pref(&mut self) -> Option<String> {
+        self.take_acp_new_thread_mode_pref(HarnessKind::OpenCode)
+    }
+
+    /// Resolves the composer interaction mode view model for any non-Agy ACP harness
+    /// (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`, `WO-204` / `WO-205`).
     ///
-    /// Strictly returns `None` for remote threads and for non-`OpenCode` harnesses.
-    pub fn active_opencode_mode_view(&self) -> Option<AgyActiveModeView> {
+    /// Strictly returns `None` for remote threads, for `Agy`/`Codex`/`Pi`, or when the active
+    /// harness does not match `harness`.
+    pub fn active_acp_mode_view(&self, harness: HarnessKind) -> Option<AgyActiveModeView> {
         if self.active_remote_thread.is_some() {
             return None;
         }
-        if self.active_harness() != HarnessKind::OpenCode {
+        if !harness.is_acp() || harness.is_agy_native() || self.active_harness() != harness {
             return None;
         }
-        let available_modes = opencode_mode_catalog();
+        let available_modes = acp_mode_catalog(harness);
+        let default_mode = acp_default_mode_id(harness).unwrap_or("default");
         if let Some(tid) = self
             .active_thread_id
             .as_deref()
@@ -9746,19 +9924,18 @@ impl WorkbenchStore {
                 .or(persisted_fallback);
             Some(AgyActiveModeView {
                 thread_id: Some(tid.to_string()),
-                mode_id: confirmed.clone().unwrap_or_else(|| "build".to_string()),
+                mode_id: confirmed.clone().unwrap_or_else(|| default_mode.to_string()),
                 is_confirmed: confirmed.is_some(),
                 allow_auto: true,
                 available_modes,
             })
         } else {
             let draft_mode = self
-                .opencode_new_thread_mode_pref
-                .as_deref()
+                .acp_new_thread_mode_pref(harness)
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(|m| m.to_ascii_lowercase())
-                .unwrap_or_else(|| "build".to_string());
+                .unwrap_or_else(|| default_mode.to_string());
             Some(AgyActiveModeView {
                 thread_id: None,
                 mode_id: draft_mode,
@@ -9767,6 +9944,11 @@ impl WorkbenchStore {
                 available_modes,
             })
         }
+    }
+
+    /// Resolves the composer `OpenCode` interaction mode view model (`build` / `plan`, Orca-aligned).
+    pub fn active_opencode_mode_view(&self) -> Option<AgyActiveModeView> {
+        self.active_acp_mode_view(HarnessKind::OpenCode)
     }
 
     pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {

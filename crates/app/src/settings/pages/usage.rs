@@ -1235,6 +1235,10 @@ fn harness_color(theme: &GpuiTheme, key: &str) -> Hsla {
         "codex" => theme.category_color(ToolCategory::Exec),
         "agy" => theme.category_color(ToolCategory::Web),
         "opencode" => theme.category_color(ToolCategory::Read),
+        "qwen" => theme.category_color(ToolCategory::Agent),
+        "kilo" => theme.category_color(ToolCategory::Edit),
+        "omp" => theme.signal_running,
+        "cline" => theme.signal_pending,
         "pi" => theme.signal_idle,
         _ => theme.brand,
     }

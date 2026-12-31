@@ -7462,10 +7462,18 @@ fn assistant_harness_accent(theme: &GpuiTheme, harness: HarnessKind) -> Hsla {
         (ThemeMode::Dark, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x90b5ff)),
         (ThemeMode::Dark, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0xaaa7f4)),
         (ThemeMode::Dark, HarnessKind::OpenCode) => gpui::Hsla::from(gpui::rgb(0x7fd9a8)),
+        (ThemeMode::Dark, HarnessKind::QwenCode) => gpui::Hsla::from(gpui::rgb(0xb49bff)),
+        (ThemeMode::Dark, HarnessKind::Kilo) => gpui::Hsla::from(gpui::rgb(0xf2bf6d)),
+        (ThemeMode::Dark, HarnessKind::Omp) => gpui::Hsla::from(gpui::rgb(0x6fd3e6)),
+        (ThemeMode::Dark, HarnessKind::Cline) => gpui::Hsla::from(gpui::rgb(0xf0959b)),
         (ThemeMode::Dark, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x77cbb9)),
         (ThemeMode::Light, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x33598d)),
         (ThemeMode::Light, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0x564993)),
         (ThemeMode::Light, HarnessKind::OpenCode) => gpui::Hsla::from(gpui::rgb(0x1f7a4d)),
+        (ThemeMode::Light, HarnessKind::QwenCode) => gpui::Hsla::from(gpui::rgb(0x5e43a8)),
+        (ThemeMode::Light, HarnessKind::Kilo) => gpui::Hsla::from(gpui::rgb(0x9c6112)),
+        (ThemeMode::Light, HarnessKind::Omp) => gpui::Hsla::from(gpui::rgb(0x156f82)),
+        (ThemeMode::Light, HarnessKind::Cline) => gpui::Hsla::from(gpui::rgb(0xa33642)),
         (ThemeMode::Light, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x186153)),
     }
 }
@@ -7474,7 +7482,11 @@ fn harness_icon(harness: HarnessKind) -> IconName {
     match harness {
         HarnessKind::Codex => IconName::Terminal,
         HarnessKind::Agy => IconName::Sparkles,
-        HarnessKind::OpenCode => IconName::Code,
+        HarnessKind::OpenCode
+        | HarnessKind::QwenCode
+        | HarnessKind::Kilo
+        | HarnessKind::Omp
+        | HarnessKind::Cline => IconName::Code,
         HarnessKind::Pi => IconName::Cpu,
     }
 }
