@@ -1310,6 +1310,9 @@ pub struct WorkbenchShell {
     palette_input: Entity<InputState>,
     palette: palette::CommandPaletteState,
     palette_search_task: Option<Task<()>>,
+    find_bar: crate::thread::find_bar::ThreadFindState,
+    find_bar_input: Entity<InputState>,
+    find_bar_debounce_task: Option<Task<()>>,
     import_sessions_input: Entity<InputState>,
     pub(crate) import_sessions: import_sessions::ImportSessionsModalState,
     sidebar_scroll: ScrollHandle,
@@ -1697,6 +1700,9 @@ impl WorkbenchShell {
             InputState::new(window, cx)
                 .placeholder("搜索会话标题与正文，或输入 > 执行应用命令…")
         });
+        let find_bar_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索本会话…")
+        });
         let import_sessions_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("按标题、工作区路径或会话 ID 过滤…")
         });
@@ -1925,6 +1931,16 @@ impl WorkbenchShell {
                     this.on_palette_query_changed(query, cx);
                 }
             }),
+            cx.subscribe_in(
+                &find_bar_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) && this.find_bar.open {
+                        let query = state.read(cx).value().to_string();
+                        this.on_find_bar_query_changed(query, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &import_sessions_input,
                 window,
@@ -2765,6 +2781,9 @@ impl WorkbenchShell {
             palette_input,
             palette: palette::CommandPaletteState::default(),
             palette_search_task: None,
+            find_bar: crate::thread::find_bar::ThreadFindState::default(),
+            find_bar_input,
+            find_bar_debounce_task: None,
             import_sessions_input,
             import_sessions: import_sessions::ImportSessionsModalState::default(),
             sidebar_scroll: ScrollHandle::new(),
@@ -3217,9 +3236,14 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub(crate) fn find_bar_state(&self) -> &crate::thread::find_bar::ThreadFindState {
+        &self.find_bar
+    }
+
     pub fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
         self.composer_textarea.read(cx).is_composing()
             || self.palette_input.read(cx).is_composing()
+            || self.find_bar_input.read(cx).is_composing()
             || self.import_sessions_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.library_search_input.read(cx).is_composing()

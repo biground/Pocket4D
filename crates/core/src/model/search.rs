@@ -2,9 +2,11 @@
 //! (strictly excluding tool logs, `payload_blobs`, streaming drafts, and V3-11 annotation
 //! wrapper tags), UTF-8-safe highlight span matching, and compact snippet generation (`V3-16`).
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
-use super::transcript::TranscriptItem;
+use super::transcript::{TranscriptItem, is_system_watch_wake_message};
 use super::ThreadSummary;
 
 /// Default maximum character width for a sidebar search match snippet.
@@ -96,6 +98,177 @@ pub struct SearchJumpTarget {
     pub item_id: String,
     pub query: String,
     pub source_highlight: Option<SearchHighlightSpan>,
+}
+
+/// Hard safety cap on total occurrence matches collected for a single in-thread Ctrl+F search
+/// so pathological 1-character queries across massive threads never exhaust memory (`WO-184`).
+pub const MAX_IN_THREAD_SEARCH_MATCHES: usize = 10_000;
+
+/// One exact occurrence hit returned by single-thread transcript search (`WO-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadTranscriptMatch {
+    pub item_id: String,
+    pub item_seq: i64,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// `true` when `byte_start..byte_end` refers to raw Markdown body rendered by `TextViewState`
+    /// (`UserMessage` / `AssistantMessage`); `false` for compact card summaries (`ToolCall`,
+    /// `Interaction`, `SystemNotice`, watch wake cards).
+    pub is_text_view_body: bool,
+}
+
+impl ThreadTranscriptMatch {
+    pub fn byte_range(&self) -> Range<usize> {
+        self.byte_start..self.byte_end
+    }
+}
+
+/// Returns `true` when `item` is an `agy` background-task settlement notice that stays hidden
+/// from the conversation stream (`WO-103`).
+fn is_hidden_bg_settlement_notice(id: &str, content: &str) -> bool {
+    if id.starts_with("agy-bg-settled-") {
+        return true;
+    }
+    let trimmed = content.trim_start();
+    trimmed.starts_with("后台任务")
+        && (trimmed.contains("已结清") || trimmed.contains("已取消"))
+}
+
+/// Extracts `(searchable_text, is_text_view_body)` from a `TranscriptItem` for in-thread `Ctrl+F`
+/// search (`WO-184`).
+///
+/// - When `user_only == true`, only real user prompts (`TranscriptItem::UserMessage`, excluding
+///   system watch-wake / child-stall-check notices) are searched.
+/// - When `user_only == false`, searches `UserMessage`, `AssistantMessage` (both finalized and
+///   streaming), `ToolCall` summary, `Interaction` summary, and visible `SystemNotice`.
+pub fn extract_searchable_transcript_text(
+    item: &TranscriptItem,
+    user_only: bool,
+) -> Option<(&str, bool)> {
+    match item {
+        TranscriptItem::UserMessage { content, .. } => {
+            if content.is_empty() {
+                return None;
+            }
+            let is_watch = is_system_watch_wake_message(content);
+            if user_only && is_watch {
+                return None;
+            }
+            Some((content.as_str(), !is_watch))
+        }
+        TranscriptItem::AssistantMessage { content, .. } => {
+            if user_only || content.is_empty() {
+                None
+            } else {
+                Some((content.as_str(), true))
+            }
+        }
+        TranscriptItem::ToolCall(rec) => {
+            if user_only || rec.summary.is_empty() {
+                None
+            } else {
+                Some((rec.summary.as_str(), false))
+            }
+        }
+        TranscriptItem::Interaction { card, .. } => {
+            if user_only || card.summary.is_empty() {
+                None
+            } else {
+                Some((card.summary.as_str(), false))
+            }
+        }
+        TranscriptItem::SystemNotice { id, content, .. } => {
+            if user_only || content.is_empty() || is_hidden_bg_settlement_notice(id, content) {
+                None
+            } else {
+                Some((content.as_str(), false))
+            }
+        }
+    }
+}
+
+/// Finds all non-overlapping UTF-8 byte ranges in `text` matching literal `query`, preserving exact
+/// original byte boundaries even for Unicode case-folding expansions (`WO-184`).
+pub fn find_all_substring_byte_ranges(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<Range<usize>> {
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        if query.len() > text.len() {
+            return Vec::new();
+        }
+        return text
+            .match_indices(query)
+            .map(|(start, matched)| start..(start + matched.len()))
+            .collect();
+    }
+
+    // Fast path for ASCII queries: ASCII bytes (< 0x80) never appear inside multi-byte UTF-8
+    // sequences, so sliding byte-slice comparison is both O(N) allocation-free and 100% UTF-8 safe.
+    if query.is_ascii() {
+        let q_bytes = query.as_bytes();
+        let t_bytes = text.as_bytes();
+        let q_len = q_bytes.len();
+        if q_len > t_bytes.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + q_len <= t_bytes.len() {
+            if t_bytes[i..i + q_len].eq_ignore_ascii_case(q_bytes) {
+                out.push(i..(i + q_len));
+                i += q_len;
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    // General Unicode case-insensitive path: expand each character via `char::to_lowercase()`
+    // while tracking its exact `(orig_byte_start, orig_byte_end)` in `text`.
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            folded.push((lower, byte_start, byte_end));
+        }
+    }
+    if needle.len() > folded.len() {
+        return Vec::new();
+    }
+
+    let n_len = needle.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + n_len <= folded.len() {
+        let mut matched = true;
+        for j in 0..n_len {
+            if folded[i + j].0 != needle[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let start = folded[i].1;
+            let end = folded[i + n_len - 1].2;
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                out.push(start..end);
+            }
+            i += n_len;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Splits a user search query on Unicode whitespace into deduplicated non-empty terms.

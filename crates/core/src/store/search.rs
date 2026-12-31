@@ -12,10 +12,11 @@ use crate::model::search::{
     summarize_thread_term_outcomes,
 };
 use crate::model::{
-    DEFAULT_SEARCH_SNIPPET_MAX_CHARS, SearchMatchRole, SequencedTranscriptItem, ThreadSearchPage,
-    ThreadSearchResult, ThreadSummary, TranscriptItem, TranscriptPage, TranscriptSearchHit,
-    build_match_snippet, extract_indexable_transcript_content, find_highlight_spans,
-    split_search_terms,
+    DEFAULT_SEARCH_SNIPPET_MAX_CHARS, MAX_IN_THREAD_SEARCH_MATCHES, SearchMatchRole,
+    SequencedTranscriptItem, ThreadSearchPage, ThreadSearchResult, ThreadSummary,
+    ThreadTranscriptMatch, TranscriptItem, TranscriptPage, TranscriptSearchHit,
+    build_match_snippet, extract_indexable_transcript_content, extract_searchable_transcript_text,
+    find_all_substring_byte_ranges, find_highlight_spans, split_search_terms,
 };
 
 use super::{StoreError, WorkbenchDb, WorkspaceThreadCounts, parse_thread_summary_row};
@@ -811,6 +812,72 @@ impl WorkbenchDb {
         }
 
         Ok(hits_by_thread)
+    }
+
+    /// Searches the full persisted transcript of a single thread (`thread_id`) in chronological
+    /// `item_seq` order for in-thread `Ctrl+F` search, penetrating unloaded historical pages (`WO-184`).
+    ///
+    /// Returns every non-overlapping match `(item_id, item_seq, byte_start, byte_end)` using the
+    /// exact same extraction and UTF-8-safe substring matcher as the in-memory path, capped at
+    /// [`MAX_IN_THREAD_SEARCH_MATCHES`].
+    pub fn search_thread_transcript(
+        &self,
+        thread_id: &str,
+        query: &str,
+        case_sensitive: bool,
+        user_only: bool,
+    ) -> Result<Vec<ThreadTranscriptMatch>, StoreError> {
+        if query.is_empty() || thread_id.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sql = if user_only {
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_kind = 'user'
+             ORDER BY item_seq ASC"
+        } else {
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1
+             ORDER BY item_seq ASC"
+        };
+
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params![thread_id])?;
+        let mut matches = Vec::new();
+
+        while let Some(row) = rows.next()? {
+            let item_seq: i64 = row.get(0)?;
+            let payload_json: String = row.get(1)?;
+            let Ok(item) = serde_json::from_str::<TranscriptItem>(&payload_json) else {
+                continue;
+            };
+            let Some((text, is_text_view_body)) =
+                extract_searchable_transcript_text(&item, user_only)
+            else {
+                continue;
+            };
+            let ranges = find_all_substring_byte_ranges(text, query, case_sensitive);
+            if ranges.is_empty() {
+                continue;
+            }
+            let item_id = item.id();
+            for range in ranges {
+                matches.push(ThreadTranscriptMatch {
+                    item_id: item_id.to_string(),
+                    item_seq,
+                    byte_start: range.start,
+                    byte_end: range.end,
+                    is_text_view_body,
+                });
+                if matches.len() >= MAX_IN_THREAD_SEARCH_MATCHES {
+                    return Ok(matches);
+                }
+            }
+        }
+
+        Ok(matches)
     }
 
     /// Loads a transcript page guaranteed to include `target_seq` when jumping from a full-text
@@ -1914,6 +1981,104 @@ mod tests {
         let unique_ids: std::collections::BTreeSet<&str> =
             active.transcript.iter().map(|it| it.id()).collect();
         assert_eq!(unique_ids.len(), active.transcript.len());
+    }
+
+    #[test]
+    fn wo184_sqlite_search_thread_transcript_penetrates_unloaded_history_with_case_and_user_only() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_767_600_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\WorkSpace\wo-184-in-thread-search", t0)
+            .unwrap();
+        let thr = db
+            .create_thread(
+                &ws.id,
+                "WO-184 SQLite 会话内检索",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+
+        // Seed 60 items where early unloaded items contain multi-hit matches.
+        db.append_transcript_item(
+            &thr.id,
+            &TranscriptItem::user("u-early", "早期 GPUI 与 gpui 双重命中", "09:00"),
+            t0 + 10,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &thr.id,
+            &TranscriptItem::assistant("a-early", "助手早期回复提及 GPUI 细节", "09:01", false),
+            t0 + 11,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &thr.id,
+            &sample_command_tool("t-early", "cargo test gpui_bench", "ok".into(), ToolStatus::Succeeded),
+            t0 + 12,
+        )
+        .unwrap();
+        for i in 4..=58 {
+            let item = if i % 2 == 0 {
+                TranscriptItem::user(format!("u-mid-{i}"), format!("普通提问 #{i}"), "09:30")
+            } else {
+                TranscriptItem::assistant(
+                    format!("a-mid-{i}"),
+                    format!("普通回复 #{i}"),
+                    "09:31",
+                    false,
+                )
+            };
+            db.append_transcript_item(&thr.id, &item, t0 + 10 + i).unwrap();
+        }
+        db.append_transcript_item(
+            &thr.id,
+            &TranscriptItem::user("u-tail", "末尾提问再提 GPUI", "10:00"),
+            t0 + 100,
+        )
+        .unwrap();
+
+        // Tail load only brings last 20 items into memory (early items remain unloaded on disk).
+        let tail = db.load_transcript_tail(&thr.id, 20).unwrap();
+        assert!(tail.has_more);
+        assert!(!tail.items.iter().any(|it| it.item.id() == "u-early"));
+
+        // Case-insensitive, all roles -> penetrates unloaded seq 1, 2, 3 + tail seq 59 (5 total hits).
+        let all_ci = db
+            .search_thread_transcript(&thr.id, "GPUI", false, false)
+            .unwrap();
+        assert_eq!(all_ci.len(), 5);
+        assert_eq!(all_ci[0].item_id, "u-early");
+        assert_eq!(all_ci[0].item_seq, 1);
+        assert!(all_ci[0].is_text_view_body);
+        assert_eq!(all_ci[1].item_id, "u-early");
+        assert_eq!(all_ci[2].item_id, "a-early");
+        assert_eq!(all_ci[3].item_id, "t-early");
+        assert!(!all_ci[3].is_text_view_body);
+        assert_eq!(all_ci[4].item_id, "u-tail");
+
+        // Case-sensitive (`Aa`): drops lowercase `gpui` in u-early and t-early -> 3 hits.
+        let all_cs = db
+            .search_thread_transcript(&thr.id, "GPUI", true, false)
+            .unwrap();
+        assert_eq!(all_cs.len(), 3);
+        assert_eq!(
+            all_cs.iter().map(|m| m.item_id.as_str()).collect::<Vec<_>>(),
+            vec!["u-early", "a-early", "u-tail"]
+        );
+
+        // User-only (`仅提问`) + case-insensitive -> u-early (2) + u-tail (1) = 3 hits.
+        let user_ci = db
+            .search_thread_transcript(&thr.id, "GPUI", false, true)
+            .unwrap();
+        assert_eq!(user_ci.len(), 3);
+        assert_eq!(
+            user_ci.iter().map(|m| m.item_id.as_str()).collect::<Vec<_>>(),
+            vec!["u-early", "u-early", "u-tail"]
+        );
     }
 }
 

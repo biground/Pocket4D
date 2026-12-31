@@ -5,6 +5,7 @@
 
 pub mod annotations;
 pub mod context_proposals;
+pub mod find_bar;
 pub mod handoff;
 pub mod math;
 pub mod prompt_rail;
@@ -2570,6 +2571,11 @@ pub struct ThreadSheetProps<'a> {
     pub prompt_scrub_target_display_row_ix: Option<usize>,
     #[allow(dead_code)]
     pub prompt_rail_scroll: &'a ScrollHandle,
+    pub find_bar_state: &'a find_bar::ThreadFindState,
+    pub find_bar_input: &'a Entity<InputState>,
+    /// External right-edge horizontal inset (DIP) reserved for an expanded right-side prompt
+    /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184`).
+    pub find_bar_right_inset_px: f32,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -2853,6 +2859,9 @@ pub fn render_thread_sheet(
                     props.pending_prompt_anchor_jump_item_id,
                     props.prompt_scrub,
                     props.prompt_scrub_target_display_row_ix,
+                    props.find_bar_state,
+                    props.find_bar_input,
+                    props.find_bar_right_inset_px,
                     props.shell.clone(),
                     cx,
                 ))
@@ -4939,6 +4948,9 @@ fn render_thread_transcript_body(
     pending_prompt_anchor_jump_item_id: Option<&str>,
     prompt_scrub: &prompt_rail::PromptScrubState,
     prompt_scrub_target_display_row_ix: Option<usize>,
+    find_bar_state: &find_bar::ThreadFindState,
+    find_bar_input: &Entity<InputState>,
+    find_bar_right_inset_px: f32,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -5044,6 +5056,30 @@ fn render_thread_transcript_body(
         focus_rings,
         cx,
     );
+    let find_bar_overlay = find_bar_state.open.then(|| {
+        let rail_visible = prompt_rail::should_show_prompt_anchor_rail(
+            prompt_anchors.len(),
+            viewport_width,
+            main_width,
+        );
+        let right_inset_px = find_bar::compute_find_bar_right_inset_px(
+            find_bar_right_inset_px,
+            rail_visible,
+            prompt_rail::rail_right(main_width, content_width),
+        );
+        find_bar::render_thread_find_bar(
+            theme,
+            find_bar::FindBarProps {
+                state: find_bar_state,
+                input: find_bar_input,
+                right_inset_px,
+                available_width_px: main_width,
+                shell: shell_weak.clone(),
+            },
+            window,
+            cx,
+        )
+    });
 
     div()
         .id("workbench-thread-transcript-shell")
@@ -5369,7 +5405,11 @@ fn render_thread_transcript_body(
                                 .as_ref()
                                 .is_some_and(|jump| {
                                     jump.thread_id == active_thread.id && jump.item_id == item.id()
-                                });
+                                })
+                                || shell_ref
+                                    .find_bar_state()
+                                    .active_card_target_item_id(&active_thread.id)
+                                    == Some(item.id());
                             let is_anchor_jump_target = shell_ref
                                 .is_anchor_jump_highlighted(&active_thread.id, item.id())
                                 || active_scrub.is_some_and(|scrub| {
@@ -5536,11 +5576,17 @@ fn render_thread_transcript_body(
                                 .active_search_jump
                                 .as_ref()
                                 .filter(|jump| jump.thread_id == active_thread.id)
-                                .and_then(|jump| {
+                                .map(|jump| jump.item_id.as_str())
+                                .or_else(|| {
+                                    shell_ref
+                                        .find_bar_state()
+                                        .active_card_target_item_id(&active_thread.id)
+                                })
+                                .and_then(|target_id| {
                                     records
                                         .iter()
-                                        .any(|rec| rec.id == jump.item_id)
-                                        .then(|| jump.item_id.clone())
+                                        .any(|rec| rec.id == target_id)
+                                        .then(|| target_id.to_string())
                                 });
                             RowRenderSnapshot::ToolGroup {
                                 thread_id: active_thread.id.clone(),
@@ -5592,7 +5638,12 @@ fn render_thread_transcript_body(
                                 .active_search_jump
                                 .as_ref()
                                 .filter(|jump| jump.thread_id == active_thread.id)
-                                .map(|jump| jump.item_id.as_str());
+                                .map(|jump| jump.item_id.as_str())
+                                .or_else(|| {
+                                    shell_ref
+                                        .find_bar_state()
+                                        .active_card_target_item_id(&active_thread.id)
+                                });
                             let has_search_hit = active_search_id
                                 .is_some_and(|jid| slice.iter().any(|it| it.id() == jid));
                             let mut children = Vec::new();
@@ -6400,6 +6451,7 @@ fn render_thread_transcript_body(
                 .when_some(overlays.return_bookmark, |el, bm| el.child(bm))
                 .child(overlays.rail)
         })
+        .when_some(find_bar_overlay, |container, bar| container.child(bar))
         .child(viewer)
 }
 

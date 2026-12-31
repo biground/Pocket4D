@@ -132,10 +132,12 @@ pub use mention::{
     remove_mention_trigger, replace_mention_trigger, scan_workspace_files, short_thread_token,
 };
 pub use search::{
-    DEFAULT_SEARCH_SNIPPET_MAX_CHARS, SearchHighlightSpan, SearchJumpTarget, SearchMatchRole,
-    ThreadSearchResult, TranscriptSearchHit, build_match_snippet,
-    extract_indexable_transcript_content, find_highlight_spans, match_in_memory_thread,
-    split_search_terms, strip_annotation_wrapper_tags, text_matches_all_terms,
+    DEFAULT_SEARCH_SNIPPET_MAX_CHARS, MAX_IN_THREAD_SEARCH_MATCHES, SearchHighlightSpan,
+    SearchJumpTarget, SearchMatchRole, ThreadSearchResult, ThreadTranscriptMatch,
+    TranscriptSearchHit, build_match_snippet, extract_indexable_transcript_content,
+    extract_searchable_transcript_text, find_all_substring_byte_ranges, find_highlight_spans,
+    match_in_memory_thread, split_search_terms, strip_annotation_wrapper_tags,
+    text_matches_all_terms,
 };
 pub use slash::{
     AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,

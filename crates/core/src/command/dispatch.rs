@@ -1786,6 +1786,26 @@ impl CoreWorker {
                 .load_transcript_page_until_seq(&thread_id, target_seq, before_seq)
                 .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
                 .map_err(|e| e.to_string()),
+            UiCommand::SearchThreadTranscript {
+                thread_id,
+                query,
+                case_sensitive,
+                user_only,
+                request_id,
+            } => self
+                .db
+                .search_thread_transcript(&thread_id, &query, case_sensitive, user_only)
+                .map(|matches| {
+                    Some(CoreEvent::ThreadTranscriptSearchResults {
+                        thread_id,
+                        request_id,
+                        query,
+                        case_sensitive,
+                        user_only,
+                        matches,
+                    })
+                })
+                .map_err(|e| e.to_string()),
             UiCommand::LoadThreadPromptAnchors { thread_id } => self
                 .emit_thread_prompt_anchors(&thread_id)
                 .map(|()| None),

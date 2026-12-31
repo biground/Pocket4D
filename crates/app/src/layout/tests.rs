@@ -9495,3 +9495,130 @@ fn wo183_r1_mid_transcript_edit_and_seq_update_invalidate_prompt_anchors_via_rev
     assert!(cache.refresh(&store).hit_fast_path);
     assert_eq!(cache.rebuild_count(), 3);
 }
+
+#[test]
+fn wo184_ctrl_f_shortcut_and_esc_priority_over_low_priority_actions() {
+    use super::view::{
+        GlobalShellShortcut, GlobalShortcutDecision, MainWindowEscAction, ShellShortcutGuard,
+        decide_global_shell_shortcut, decide_main_window_esc_action_with_find,
+    };
+
+    let ctrl = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let cmd = gpui::Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+    let clean = ShellShortcutGuard::default();
+
+    assert_eq!(
+        decide_global_shell_shortcut("f", &ctrl, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenInThreadSearch)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("F", &cmd, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenInThreadSearch)
+    );
+    // Blocked while palette or blocking modals are open; ignored during IME composing.
+    assert_eq!(
+        decide_global_shell_shortcut(
+            "f",
+            &ctrl,
+            ShellShortcutGuard {
+                palette_open: true,
+                ..clean
+            }
+        ),
+        GlobalShortcutDecision::Blocked
+    );
+    assert_eq!(
+        decide_global_shell_shortcut(
+            "f",
+            &ctrl,
+            ShellShortcutGuard {
+                is_composing: true,
+                ..clean
+            }
+        ),
+        GlobalShortcutDecision::Ignore
+    );
+
+    // Esc: modals / popovers / menus still close BEFORE FindBar (does not interfere with popups).
+    assert_eq!(
+        decide_main_window_esc_action_with_find(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            true, false, false, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseSlashTemplateModal
+    );
+    assert_eq!(
+        decide_main_window_esc_action_with_find(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, true, true, true, true, true,
+        ),
+        MainWindowEscAction::DismissAnnotationPopover
+    );
+    // Esc: CloseFindBar strictly beats lower-priority Esc actions (drawer, toast, text selection).
+    assert_eq!(
+        decide_main_window_esc_action_with_find(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true, true, true,
+        ),
+        MainWindowEscAction::CloseFindBar
+    );
+}
+
+#[test]
+fn wo184_turn_process_enclosing_group_expansion_for_find_match() {
+    use crate::thread::{TranscriptDisplayRow, build_transcript_display_projection};
+    use workbench_core::model::{ToolCallRecord, ToolPayload, ToolStatus};
+    use workbench_core::theme::ToolCategory;
+
+    let make_tool = |id: &str, summary: &str| {
+        TranscriptItem::tool_call(ToolCallRecord {
+            id: id.into(),
+            category: ToolCategory::Exec,
+            tool_name: "shell".into(),
+            summary: summary.into(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(1),
+            duration_ms: Some(12),
+            payload: ToolPayload::Text {
+                detail: String::new(),
+            },
+            expanded: false,
+        })
+    };
+
+    let items = vec![
+        TranscriptItem::user("u-1", "排查内存峰值", "10:00"),
+        TranscriptItem::assistant("a-mid", "中间思考：先定位 atlas_evict 缓存", "10:00", false),
+        make_tool("t-1", "rg atlas_evict crates/"),
+        make_tool("t-2", "cargo test atlas_evict"),
+        TranscriptItem::assistant("a-final", "最终回复：已完成优化。", "10:01", false),
+    ];
+
+    let projection = build_transcript_display_projection(&items);
+    assert!(matches!(
+        projection.rows.get(1),
+        Some(TranscriptDisplayRow::TurnProcess { .. })
+    ));
+
+    // Match inside intermediate assistant message in TurnProcess resolves enclosing turn key.
+    let (row_ix_mid, turn_key_mid, tool_grp_mid) = projection
+        .enclosing_groups_for_transcript_index(1)
+        .expect("enclosing TurnProcess for intermediate assistant");
+    assert_eq!(row_ix_mid, 1);
+    assert_eq!(turn_key_mid.as_deref(), Some("turn:u-1"));
+    assert_eq!(tool_grp_mid, None);
+
+    // Match inside a grouped ToolCall inside TurnProcess resolves BOTH turn key and inner group key.
+    let (row_ix_tool, turn_key_tool, tool_grp_tool) = projection
+        .enclosing_groups_for_transcript_index(3)
+        .expect("enclosing TurnProcess + ToolGroup for tool call");
+    assert_eq!(row_ix_tool, 1);
+    assert_eq!(turn_key_tool.as_deref(), Some("turn:u-1"));
+    assert_eq!(tool_grp_tool.as_deref(), Some("t-1"));
+}

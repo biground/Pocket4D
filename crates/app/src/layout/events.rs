@@ -330,7 +330,7 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if let Some((tid, target_item_id, _)) = pending_anchor_jump {
                     let _ = self.reveal_and_highlight_prompt_anchor(&tid, &target_item_id, cx);
-                } else {
+                } else if !self.complete_pending_find_jump_if_ready(&selected_tid, cx) {
                     let _ = self.reveal_active_search_jump_target(cx);
                 }
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -532,6 +532,7 @@ impl WorkbenchShell {
                         self.pending_library_asset_jump = None;
                     }
                 }
+                let _ = self.complete_pending_find_jump_if_ready(&page_thread_id, cx);
                 true
             }
             CoreEvent::NewerTranscriptPageLoaded(page) => {
@@ -541,6 +542,7 @@ impl WorkbenchShell {
                 if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
                     return false;
                 }
+                let page_thread_id = page.thread_id.clone();
                 let anchor_before = self
                     .store
                     .active_display_thread()
@@ -553,6 +555,7 @@ impl WorkbenchShell {
                         .apply_history_append(thread, anchor_before);
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
+                let _ = self.complete_pending_find_jump_if_ready(&page_thread_id, cx);
                 true
             }
             CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
@@ -563,6 +566,21 @@ impl WorkbenchShell {
                 }
                 is_active
             }
+            CoreEvent::ThreadTranscriptSearchResults {
+                thread_id,
+                request_id,
+                query,
+                case_sensitive,
+                user_only,
+                matches,
+            } => self.apply_sqlite_find_results(
+                &thread_id,
+                request_id,
+                &query,
+                case_sensitive,
+                user_only,
+                matches,
+            ),
             CoreEvent::PayloadChunkLoaded(slice) => {
                 let thread_id = slice.thread_id.clone();
                 let item_id = slice.item_id.clone();
