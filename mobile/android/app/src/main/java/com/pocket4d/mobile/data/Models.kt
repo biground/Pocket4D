@@ -342,6 +342,10 @@ data class ToolCallRecord(
         get() = toolName.contains("reason", ignoreCase = true) ||
             toolName.contains("think", ignoreCase = true) ||
             summary.startsWith("思考")
+
+    val isRunningStatus: Boolean
+        get() = status.equals("Running", ignoreCase = true) ||
+            status.equals("in_progress", ignoreCase = true)
 }
 
 data class QuestionOption(

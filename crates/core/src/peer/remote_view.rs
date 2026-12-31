@@ -18,9 +18,45 @@ use super::rpc::{
     SubscribeThreadViewResponse,
 };
 use crate::model::{
-    PendingInteractionRef, SequencedTranscriptItem, ToolPayload, TranscriptItem, TranscriptPage,
+    PendingInteractionRef, SequencedTranscriptItem, ToolCallRecord, ToolPayload, ToolStatus,
+    TranscriptItem, TranscriptPage,
 };
 use crate::store::truncate_utf8_bytes;
+use crate::theme::ToolCategory;
+
+/// Base key for client-side provisional streaming items auto-created from orphan deltas before
+/// their authoritative `item_seq` arrives (`WO-202`). Kept disjoint from real SQLite `item_seq`
+/// values so real items never collide and `max_item_seq`/`min_item_seq` stay accurate.
+pub(crate) const PROVISIONAL_REMOTE_ITEM_SEQ_BASE: i64 = 1_i64 << 60;
+
+pub(crate) fn next_provisional_remote_seq(
+    items_by_seq: &BTreeMap<i64, SequencedTranscriptItem>,
+) -> i64 {
+    items_by_seq
+        .keys()
+        .next_back()
+        .copied()
+        .filter(|seq| *seq >= PROVISIONAL_REMOTE_ITEM_SEQ_BASE)
+        .map_or(PROVISIONAL_REMOTE_ITEM_SEQ_BASE, |seq| {
+            seq.saturating_add(1)
+        })
+}
+
+pub(crate) fn remove_provisional_item_by_id(
+    items_by_seq: &mut BTreeMap<i64, SequencedTranscriptItem>,
+    item_id: &str,
+) -> bool {
+    let to_remove: Vec<i64> = items_by_seq
+        .range(PROVISIONAL_REMOTE_ITEM_SEQ_BASE..)
+        .filter(|(_, entry)| entry.item.id() == item_id)
+        .map(|(&seq, _)| seq)
+        .collect();
+    let removed = !to_remove.is_empty();
+    for seq in to_remove {
+        items_by_seq.remove(&seq);
+    }
+    removed
+}
 
 /// Cached single page of remote host threads fetched on demand (`M6-05`, `WO-018`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,14 +136,20 @@ impl ActiveRemoteThreadView {
         self.items_by_seq.values().cloned().collect()
     }
 
-    /// Returns the highest `item_seq` currently present in the local view cache.
+    /// Returns the highest real (non-provisional) `item_seq` currently present in the local view cache.
     pub fn max_item_seq(&self) -> Option<i64> {
-        self.items_by_seq.keys().next_back().copied()
+        self.items_by_seq
+            .range(..PROVISIONAL_REMOTE_ITEM_SEQ_BASE)
+            .next_back()
+            .map(|(&seq, _)| seq)
     }
 
-    /// Returns the lowest `item_seq` currently present in the local view cache.
+    /// Returns the lowest real (non-provisional) `item_seq` currently present in the local view cache.
     pub fn min_item_seq(&self) -> Option<i64> {
-        self.items_by_seq.keys().next().copied()
+        self.items_by_seq
+            .range(..PROVISIONAL_REMOTE_ITEM_SEQ_BASE)
+            .next()
+            .map(|(&seq, _)| seq)
     }
 
     /// Returns the number of cached transcript items currently held in memory.
@@ -177,11 +219,16 @@ impl ActiveRemoteThreadView {
         match update {
             RemoteThreadViewUpdate::TranscriptItemAppended { item }
             | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                remove_provisional_item_by_id(&mut self.items_by_seq, item.item.id());
                 self.items_by_seq.insert(item.item_seq, (**item).clone());
                 self.total_items = self.total_items.max(self.items_by_seq.len());
                 self.summary.total_transcript_items = self.total_items;
             }
             RemoteThreadViewUpdate::StreamTextDelta { item_id, delta } => {
+                if delta.is_empty() {
+                    return;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::AssistantMessage {
                         id,
@@ -193,8 +240,26 @@ impl ActiveRemoteThreadView {
                     {
                         content.push_str(delta);
                         *is_streaming = true;
+                        found = true;
                         break;
                     }
+                }
+                if !found {
+                    let seq = next_provisional_remote_seq(&self.items_by_seq);
+                    self.items_by_seq.insert(
+                        seq,
+                        SequencedTranscriptItem {
+                            item_seq: seq,
+                            item: TranscriptItem::assistant(
+                                item_id.clone(),
+                                delta.clone(),
+                                "刚刚",
+                                true,
+                            ),
+                        },
+                    );
+                    self.total_items = self.total_items.max(self.items_by_seq.len());
+                    self.summary.total_transcript_items = self.total_items;
                 }
             }
             RemoteThreadViewUpdate::ReasoningDelta {
@@ -202,6 +267,10 @@ impl ActiveRemoteThreadView {
                 delta,
                 is_summary,
             } => {
+                if delta.is_empty() {
+                    return;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::ToolCall(record) = &mut entry.item
                         && record.id == *item_id
@@ -211,11 +280,45 @@ impl ActiveRemoteThreadView {
                         } else if let ToolPayload::Text { detail } = &mut record.payload {
                             detail.push_str(delta);
                         }
+                        found = true;
                         break;
                     }
                 }
+                if !found {
+                    let summary = if *is_summary && !delta.trim().is_empty() {
+                        format!("思考：{}", delta.trim())
+                    } else {
+                        "正在思考…".to_string()
+                    };
+                    let seq = next_provisional_remote_seq(&self.items_by_seq);
+                    self.items_by_seq.insert(
+                        seq,
+                        SequencedTranscriptItem {
+                            item_seq: seq,
+                            item: TranscriptItem::tool_call(ToolCallRecord {
+                                id: item_id.clone(),
+                                category: ToolCategory::Agent,
+                                tool_name: "reasoning".to_string(),
+                                summary,
+                                status: ToolStatus::Running,
+                                line_count: None,
+                                duration_ms: None,
+                                payload: ToolPayload::Text {
+                                    detail: delta.clone(),
+                                },
+                                expanded: false,
+                            }),
+                        },
+                    );
+                    self.total_items = self.total_items.max(self.items_by_seq.len());
+                    self.summary.total_transcript_items = self.total_items;
+                }
             }
             RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta } => {
+                if delta.is_empty() {
+                    return;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::ToolCall(record) = &mut entry.item
                         && record.id == *item_id
@@ -226,8 +329,33 @@ impl ActiveRemoteThreadView {
                             ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
                             ToolPayload::Diff { .. } => {}
                         }
+                        found = true;
                         break;
                     }
+                }
+                if !found {
+                    let seq = next_provisional_remote_seq(&self.items_by_seq);
+                    self.items_by_seq.insert(
+                        seq,
+                        SequencedTranscriptItem {
+                            item_seq: seq,
+                            item: TranscriptItem::tool_call(ToolCallRecord {
+                                id: item_id.clone(),
+                                category: ToolCategory::Exec,
+                                tool_name: "tool".to_string(),
+                                summary: "工具输出…".to_string(),
+                                status: ToolStatus::Running,
+                                line_count: None,
+                                duration_ms: None,
+                                payload: ToolPayload::Text {
+                                    detail: delta.clone(),
+                                },
+                                expanded: false,
+                            }),
+                        },
+                    );
+                    self.total_items = self.total_items.max(self.items_by_seq.len());
+                    self.summary.total_transcript_items = self.total_items;
                 }
             }
             RemoteThreadViewUpdate::ThreadStateUpdated {
@@ -247,6 +375,7 @@ impl ActiveRemoteThreadView {
                 state,
                 pending_interactions,
             } => {
+                remove_provisional_item_by_id(&mut self.items_by_seq, item.item.id());
                 self.items_by_seq.insert(item.item_seq, (**item).clone());
                 self.total_items = self.total_items.max(self.items_by_seq.len());
                 self.summary.total_transcript_items = self.total_items;
@@ -563,6 +692,7 @@ pub fn merge_transcript_items_by_seq(
     incoming: Vec<SequencedTranscriptItem>,
 ) {
     for entry in incoming {
+        remove_provisional_item_by_id(target, entry.item.id());
         target.insert(entry.item_seq, entry);
     }
 }
@@ -729,5 +859,141 @@ mod tests {
         assert_eq!(closed.subscription_id, 20);
         assert_eq!(mgr.cached_active_item_count(), 0);
         assert!(mgr.active_view().is_none());
+    }
+
+    #[test]
+    fn wo202_active_remote_thread_view_auto_creates_orphan_deltas_and_merges_final_upsert() {
+        let mut view = ActiveRemoteThreadView::from_subscribe_response(sample_subscribe_resp(
+            "wb-b",
+            "thr-1",
+            10,
+            vec![SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("user-1", "排查远端流式渲染", "刚刚"),
+            }],
+        ));
+        assert_eq!(view.max_item_seq(), Some(1));
+
+        // 1. Orphan ReasoningDelta auto-creates a Running Thought card without polluting max_item_seq.
+        view.apply_update(&RemoteThreadViewUpdate::ReasoningDelta {
+            item_id: "agy-thought-1".into(),
+            delta: "第一步：定位".into(),
+            is_summary: false,
+        });
+        view.apply_update(&RemoteThreadViewUpdate::ReasoningDelta {
+            item_id: "agy-thought-1".into(),
+            delta: "根因".into(),
+            is_summary: false,
+        });
+        assert_eq!(view.cached_item_count(), 2);
+        assert_eq!(view.max_item_seq(), Some(1));
+        assert!(matches!(
+            &view.items()[1].item,
+            TranscriptItem::ToolCall(rec)
+                if rec.id == "agy-thought-1"
+                    && rec.status == ToolStatus::Running
+                    && matches!(&rec.payload, ToolPayload::Text { detail } if detail == "第一步：定位根因")
+        ));
+
+        // 2. Orphan StreamTextDelta auto-creates a streaming AssistantMessage.
+        view.apply_update(&RemoteThreadViewUpdate::StreamTextDelta {
+            item_id: "agy-msg-1".into(),
+            delta: "已找到".into(),
+        });
+        view.apply_update(&RemoteThreadViewUpdate::StreamTextDelta {
+            item_id: "agy-msg-1".into(),
+            delta: "问题".into(),
+        });
+        assert_eq!(view.cached_item_count(), 3);
+        assert_eq!(view.max_item_seq(), Some(1));
+        assert!(matches!(
+            &view.items()[2].item,
+            TranscriptItem::AssistantMessage { id, content, is_streaming: true, .. }
+                if id == "agy-msg-1" && content == "已找到问题"
+        ));
+
+        // 3. Final Upserts with real item_seqs replace provisional items with zero duplication.
+        view.apply_update(&RemoteThreadViewUpdate::TranscriptItemUpserted {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::tool_call(ToolCallRecord {
+                    id: "agy-thought-1".into(),
+                    category: ToolCategory::Agent,
+                    tool_name: "reasoning".into(),
+                    summary: "agy 思考过程".into(),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(1),
+                    duration_ms: None,
+                    payload: ToolPayload::Text {
+                        detail: "第一步：定位根因".into(),
+                    },
+                    expanded: false,
+                }),
+            }),
+        });
+        view.apply_update(&RemoteThreadViewUpdate::TranscriptItemUpserted {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 3,
+                item: TranscriptItem::assistant("agy-msg-1", "已找到问题", "刚刚", false),
+            }),
+        });
+
+        let items = view.items();
+        assert_eq!(items.len(), 3);
+        assert!(is_strictly_ascending_unique(&items));
+        assert_eq!(
+            items.iter().map(|i| i.item_seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(view.max_item_seq(), Some(3));
+        assert!(matches!(
+            &items[1].item,
+            TranscriptItem::ToolCall(rec) if rec.id == "agy-thought-1" && rec.status == ToolStatus::Succeeded
+        ));
+        assert!(matches!(
+            &items[2].item,
+            TranscriptItem::AssistantMessage { id, content, is_streaming: false, .. }
+                if id == "agy-msg-1" && content == "已找到问题"
+        ));
+
+        // 4. Orphan ToolOutputDelta + snapshot merge deduplication.
+        view.apply_update(&RemoteThreadViewUpdate::ToolOutputDelta {
+            item_id: "tool-9".into(),
+            delta: "line1\n".into(),
+        });
+        assert_eq!(view.cached_item_count(), 4);
+        assert_eq!(view.max_item_seq(), Some(3));
+        view.apply_snapshot(TranscriptPage {
+            thread_id: "thr-1".into(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 4,
+                item: TranscriptItem::tool_call(ToolCallRecord {
+                    id: "tool-9".into(),
+                    category: ToolCategory::Exec,
+                    tool_name: "shell".into(),
+                    summary: "运行检查".into(),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(1),
+                    duration_ms: Some(12),
+                    payload: ToolPayload::Text {
+                        detail: "line1\n".into(),
+                    },
+                    expanded: false,
+                }),
+            }],
+            earliest_seq: Some(4),
+            latest_seq: Some(4),
+            total_items: 4,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        });
+        let items = view.items();
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items.iter().map(|i| i.item_seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(view.max_item_seq(), Some(4));
     }
 }

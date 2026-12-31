@@ -51,6 +51,9 @@ use crate::events::{EventQueue, MobileBridgeEvent, NotificationTracker, current_
 const RECONNECT_BASE_DELAY_MS: u64 = 500;
 const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
 const HEALTH_POLL_INTERVAL_MS: u64 = 1_500;
+/// Default remote thread subscription queue capacity (`WO-202`, raised from 64 to 256 while well
+/// under the 1024 server cap so rapid pre-coalesce deltas don't needlessly trigger `Lagged`).
+const DEFAULT_MOBILE_VIEW_QUEUE_CAPACITY: usize = 256;
 /// Exact standard padded RFC 4648 base64 length of a full 192 KiB chunk (262,144 ASCII bytes).
 const MAX_REMOTE_FILE_CHUNK_BASE64_LEN: usize = MAX_REMOTE_FILE_CHUNK_BYTES.div_ceil(3) * 4;
 const MAX_REMOTE_FILE_RELATIVE_PATH_LEN: usize = 4096;
@@ -1144,7 +1147,7 @@ impl MobilePeerBridge {
             thread_id: thread_id.to_string(),
             after_seq,
             tail_limit,
-            queue_capacity: None,
+            queue_capacity: Some(DEFAULT_MOBILE_VIEW_QUEUE_CAPACITY),
         };
         let mut resp = self.runtime.block_on(client.subscribe_thread_view(&params))?;
         let remote_subscription_id = resp.subscription_id;

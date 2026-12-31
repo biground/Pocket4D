@@ -2646,8 +2646,16 @@ impl ActiveRemoteThreadState {
             .values()
             .map(|e| e.item.clone())
             .collect();
-        self.thread.earliest_loaded_seq = self.items_by_seq.keys().next().copied();
-        self.thread.latest_loaded_seq = self.items_by_seq.keys().next_back().copied();
+        self.thread.earliest_loaded_seq = self
+            .items_by_seq
+            .range(..crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE)
+            .next()
+            .map(|(&seq, _)| seq);
+        self.thread.latest_loaded_seq = self
+            .items_by_seq
+            .range(..crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE)
+            .next_back()
+            .map(|(&seq, _)| seq);
         self.thread.total_transcript_items = self
             .thread
             .total_transcript_items
@@ -2659,6 +2667,10 @@ impl ActiveRemoteThreadState {
         match update {
             RemoteThreadViewUpdate::TranscriptItemAppended { item }
             | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                let removed_provisional = crate::peer::remote_view::remove_provisional_item_by_id(
+                    &mut self.items_by_seq,
+                    item.item.id(),
+                );
                 let existed = self.items_by_seq.contains_key(&item.item_seq);
                 self.items_by_seq.insert(item.item_seq, (**item).clone());
                 self.rebuild_transcript_vec();
@@ -2666,13 +2678,17 @@ impl ActiveRemoteThreadState {
                     .items_by_seq
                     .keys()
                     .position(|seq| *seq == item.item_seq)?;
-                if existed {
+                if existed && !removed_provisional {
                     Some(StreamApplyResult::UpdatedExisting { index: idx })
                 } else {
                     Some(StreamApplyResult::AppendedNew { index: idx })
                 }
             }
             RemoteThreadViewUpdate::StreamTextDelta { item_id, delta } => {
+                if delta.is_empty() {
+                    return None;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::AssistantMessage {
                         id,
@@ -2684,30 +2700,52 @@ impl ActiveRemoteThreadState {
                     {
                         content.push_str(delta);
                         *is_streaming = true;
+                        found = true;
                         break;
                     }
                 }
-                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
-                    if let TranscriptItem::AssistantMessage {
-                        id,
-                        content,
-                        is_streaming,
-                        ..
-                    } = item
-                        && id == item_id
-                    {
-                        content.push_str(delta);
-                        *is_streaming = true;
-                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
+                if found {
+                    for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                        if let TranscriptItem::AssistantMessage {
+                            id,
+                            content,
+                            is_streaming,
+                            ..
+                        } = item
+                            && id == item_id
+                        {
+                            content.push_str(delta);
+                            *is_streaming = true;
+                            return Some(StreamApplyResult::UpdatedExisting { index: idx });
+                        }
                     }
                 }
-                None
+                let seq = crate::peer::remote_view::next_provisional_remote_seq(&self.items_by_seq);
+                self.items_by_seq.insert(
+                    seq,
+                    SequencedTranscriptItem {
+                        item_seq: seq,
+                        item: TranscriptItem::assistant(
+                            item_id.clone(),
+                            delta.clone(),
+                            "刚刚",
+                            true,
+                        ),
+                    },
+                );
+                self.rebuild_transcript_vec();
+                let idx = self.items_by_seq.keys().position(|s| *s == seq)?;
+                Some(StreamApplyResult::AppendedNew { index: idx })
             }
             RemoteThreadViewUpdate::ReasoningDelta {
                 item_id,
                 delta,
                 is_summary,
             } => {
+                if delta.is_empty() {
+                    return None;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::ToolCall(record) = &mut entry.item
                         && record.id == *item_id
@@ -2717,24 +2755,58 @@ impl ActiveRemoteThreadState {
                         } else if let ToolPayload::Text { detail } = &mut record.payload {
                             detail.push_str(delta);
                         }
+                        found = true;
                         break;
                     }
                 }
-                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
-                    if let TranscriptItem::ToolCall(record) = item
-                        && record.id == *item_id
-                    {
-                        if *is_summary {
-                            record.summary.push_str(delta);
-                        } else if let ToolPayload::Text { detail } = &mut record.payload {
-                            detail.push_str(delta);
+                if found {
+                    for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                        if let TranscriptItem::ToolCall(record) = item
+                            && record.id == *item_id
+                        {
+                            if *is_summary {
+                                record.summary.push_str(delta);
+                            } else if let ToolPayload::Text { detail } = &mut record.payload {
+                                detail.push_str(delta);
+                            }
+                            return Some(StreamApplyResult::UpdatedExisting { index: idx });
                         }
-                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
                     }
                 }
-                None
+                let summary = if *is_summary && !delta.trim().is_empty() {
+                    format!("思考：{}", delta.trim())
+                } else {
+                    "正在思考…".to_string()
+                };
+                let seq = crate::peer::remote_view::next_provisional_remote_seq(&self.items_by_seq);
+                self.items_by_seq.insert(
+                    seq,
+                    SequencedTranscriptItem {
+                        item_seq: seq,
+                        item: TranscriptItem::tool_call(ToolCallRecord {
+                            id: item_id.clone(),
+                            category: ToolCategory::Agent,
+                            tool_name: "reasoning".to_string(),
+                            summary,
+                            status: ToolStatus::Running,
+                            line_count: None,
+                            duration_ms: None,
+                            payload: ToolPayload::Text {
+                                detail: delta.clone(),
+                            },
+                            expanded: false,
+                        }),
+                    },
+                );
+                self.rebuild_transcript_vec();
+                let idx = self.items_by_seq.keys().position(|s| *s == seq)?;
+                Some(StreamApplyResult::AppendedNew { index: idx })
             }
             RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta } => {
+                if delta.is_empty() {
+                    return None;
+                }
+                let mut found = false;
                 for entry in self.items_by_seq.values_mut().rev() {
                     if let TranscriptItem::ToolCall(record) = &mut entry.item
                         && record.id == *item_id
@@ -2745,23 +2817,48 @@ impl ActiveRemoteThreadState {
                             ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
                             ToolPayload::Diff { .. } => {}
                         }
+                        found = true;
                         break;
                     }
                 }
-                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
-                    if let TranscriptItem::ToolCall(record) = item
-                        && record.id == *item_id
-                    {
-                        match &mut record.payload {
-                            ToolPayload::Command { output, .. } => output.push_str(delta),
-                            ToolPayload::Text { detail } => detail.push_str(delta),
-                            ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
-                            ToolPayload::Diff { .. } => {}
+                if found {
+                    for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                        if let TranscriptItem::ToolCall(record) = item
+                            && record.id == *item_id
+                        {
+                            match &mut record.payload {
+                                ToolPayload::Command { output, .. } => output.push_str(delta),
+                                ToolPayload::Text { detail } => detail.push_str(delta),
+                                ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
+                                ToolPayload::Diff { .. } => {}
+                            }
+                            return Some(StreamApplyResult::UpdatedExisting { index: idx });
                         }
-                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
                     }
                 }
-                None
+                let seq = crate::peer::remote_view::next_provisional_remote_seq(&self.items_by_seq);
+                self.items_by_seq.insert(
+                    seq,
+                    SequencedTranscriptItem {
+                        item_seq: seq,
+                        item: TranscriptItem::tool_call(ToolCallRecord {
+                            id: item_id.clone(),
+                            category: ToolCategory::Exec,
+                            tool_name: "tool".to_string(),
+                            summary: "工具输出…".to_string(),
+                            status: ToolStatus::Running,
+                            line_count: None,
+                            duration_ms: None,
+                            payload: ToolPayload::Text {
+                                detail: delta.clone(),
+                            },
+                            expanded: false,
+                        }),
+                    },
+                );
+                self.rebuild_transcript_vec();
+                let idx = self.items_by_seq.keys().position(|s| *s == seq)?;
+                Some(StreamApplyResult::AppendedNew { index: idx })
             }
             RemoteThreadViewUpdate::ThreadStateUpdated {
                 state,
@@ -2788,6 +2885,10 @@ impl ActiveRemoteThreadState {
                 state,
                 pending_interactions,
             } => {
+                let removed_provisional = crate::peer::remote_view::remove_provisional_item_by_id(
+                    &mut self.items_by_seq,
+                    item.item.id(),
+                );
                 let existed = self.items_by_seq.contains_key(&item.item_seq);
                 self.items_by_seq.insert(item.item_seq, (**item).clone());
                 self.rebuild_transcript_vec();
@@ -2799,7 +2900,7 @@ impl ActiveRemoteThreadState {
                     .items_by_seq
                     .keys()
                     .position(|seq| *seq == item.item_seq)?;
-                if existed {
+                if existed && !removed_provisional {
                     Some(StreamApplyResult::UpdatedExisting { index: idx })
                 } else {
                     Some(StreamApplyResult::AppendedNew { index: idx })
@@ -2850,6 +2951,10 @@ impl ActiveRemoteThreadState {
         reason: RemoteResyncReason,
     ) {
         for entry in items {
+            crate::peer::remote_view::remove_provisional_item_by_id(
+                &mut self.items_by_seq,
+                entry.item.id(),
+            );
             self.items_by_seq.insert(entry.item_seq, entry);
         }
         self.rebuild_transcript_vec();

@@ -235,7 +235,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         var showControlsSheet by remember { mutableStateOf(false) }
         var showFilesSheet by remember { mutableStateOf(false) }
         var filesInitialTab by remember { mutableIntStateOf(1) }
-        var inspectedTool by remember { mutableStateOf<ToolCallRecord?>(null) }
+        var inspectedToolId by remember(state.hostId, state.threadId) { mutableStateOf<String?>(null) }
+        val inspectedTool = remember(state.items, inspectedToolId) {
+            resolveLiveToolCallRecord(state.items, inspectedToolId)
+        }
         var writerOpen by remember { mutableStateOf(false) }
         var pendingSheetOpen by remember { mutableStateOf(false) }
 
@@ -994,7 +997,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             groupKey = entry.key,
                                             records = entry.records,
                                             isRunning = isRunning && entry == entries.lastOrNull(),
-                                            onOpenTool = { inspectedTool = it },
+                                            onOpenTool = { inspectedToolId = it.id },
                                         )
                                         is DisplayTranscriptEntry.ResolvedInteraction -> ResolvedInteractionPill(entry.item.card)
                                         is DisplayTranscriptEntry.Notice -> SystemNoticeRow(entry.content)
@@ -1270,10 +1273,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 record = record,
                 canReadFiles = canReadFiles || canFetchOriginal,
                 onOpenFile = { path ->
-                    inspectedTool = null
+                    inspectedToolId = null
                     viewModel.openNativeFileViewer(path)
                 },
-                dismiss = { inspectedTool = null },
+                dismiss = { inspectedToolId = null },
             )
         }
 
@@ -1524,4 +1527,15 @@ private fun AncestorReturnBanner(
         }
         P4dHairline(color = p4d.sep)
     }
+}
+
+internal fun resolveLiveToolCallRecord(
+    items: List<SequencedTranscriptItem>,
+    toolId: String?,
+): ToolCallRecord? {
+    if (toolId.isNullOrBlank()) return null
+    return items.lastOrNull {
+        val item = it.item
+        item is TranscriptItem.ToolCall && item.record.id == toolId
+    }?.let { (it.item as TranscriptItem.ToolCall).record }
 }

@@ -3382,7 +3382,9 @@ impl WorkbenchShell {
                 thread_id: remote.summary.thread_id,
                 shared_workspace_id: Some(remote.shared_workspace_id),
                 tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                stream_queue_capacity: None,
+                stream_queue_capacity: Some(
+                    workbench_core::peer::service::DEFAULT_VIEW_SUBSCRIPTION_CAPACITY,
+                ),
             });
             cx.notify();
             return;

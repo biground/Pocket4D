@@ -551,6 +551,24 @@ internal fun MessageSelectionSheet(text: String, dismiss: () -> Unit) {
     }
 }
 
+internal fun formatProcessGroupHeaderTitle(
+    records: List<ToolCallRecord>,
+    threadIsRunning: Boolean,
+): String {
+    val latest = records.lastOrNull()
+    if (!threadIsRunning || latest == null) {
+        return "已完成 ${records.size} 个步骤"
+    }
+    if (latest.isRunningStatus) {
+        return if (latest.isThinking) "正在思考" else "正在${toolActionLabel(latest)}"
+    }
+    return if (latest.isThinking) {
+        "思考完成 · 生成中"
+    } else {
+        "已完成 ${records.size} 个步骤 · 生成中"
+    }
+}
+
 /**
  * 1:1 with `.proc` + `.steps` in `wo188-mobile-redesign-opus.html`:
  * Collapses tool calls & reasoning by default into a single 40dp compact pill bar (`p4d.fill`, `12dp` radius).
@@ -569,12 +587,7 @@ internal fun ProcessGroupView(
     val totalDurationMs = remember(records) { records.mapNotNull { it.durationMs }.sum() }
 
     val headerTitle = remember(records, isRunning) {
-        val latest = records.lastOrNull()
-        if (isRunning && latest != null) {
-            if (latest.isThinking) "正在思考" else "正在${toolActionLabel(latest)}"
-        } else {
-            "已完成 ${records.size} 个步骤"
-        }
+        formatProcessGroupHeaderTitle(records, isRunning)
     }
 
     Column(

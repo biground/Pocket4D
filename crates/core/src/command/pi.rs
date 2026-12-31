@@ -1403,10 +1403,41 @@ impl CoreWorker {
                 turn.first_output_at.get_or_insert(now_inst);
                 turn.stream_meter.on_text_delta(now_inst);
                 turn.active_message_id = Some(message_id.clone());
+                let first_visible = turn
+                    .prediction
+                    .messages
+                    .get(&message_id)
+                    .is_none_or(|msg| msg.visible.trim_start().is_empty());
                 let (delta, pending) = turn.prediction.push(&message_id, &delta);
                 self.set_prediction_tail(&local_tid, pending);
                 if delta.is_empty() {
                     return;
+                }
+                // Peer appends deltas only to an existing item. Allocate its real sequence
+                // on the first visible body, never for an empty start or a hidden frame.
+                if first_visible {
+                    let row =
+                        TranscriptItem::assistant(message_id.clone(), delta.clone(), "刚刚", true);
+                    if let Ok((mut item, blob)) =
+                        self.db.upsert_transcript_item(&local_tid, &row, now)
+                    {
+                        if let Some(meta) = blob {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        // SQLite already has the body. Stream subscribers get it once below.
+                        if let TranscriptItem::AssistantMessage { content, .. } = &mut item.item {
+                            content.clear();
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item,
+                        });
+                    }
+                    self.update_pi_running_action_summary(
+                        &local_tid,
+                        "正在生成回复…".to_string(),
+                        now,
+                    );
                 }
                 self.emit(CoreEvent::StreamTextDelta {
                     thread_id: local_tid,
@@ -1443,13 +1474,58 @@ impl CoreWorker {
                 let now_inst = Instant::now();
                 turn.first_output_at.get_or_insert(now_inst);
                 turn.stream_meter.on_reasoning_delta(now_inst);
-                let delta = turn
+                let entry = turn
                     .in_flight_thinking
                     .entry(reasoning_id.clone())
-                    .or_default()
-                    .push(&delta);
+                    .or_default();
+                let first_visible = entry.visible.trim_start().is_empty();
+                let delta = entry.push(&delta);
                 if delta.is_empty() {
                     return;
+                }
+                let latest_summary = entry
+                    .visible
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| format!("思考：{}", l.trim()));
+                if first_visible {
+                    let card_summary = latest_summary
+                        .clone()
+                        .unwrap_or_else(|| "正在思考…".to_string());
+                    let row = TranscriptItem::tool_call(ToolCallRecord {
+                        id: reasoning_id.clone(),
+                        category: ToolCategory::Agent,
+                        tool_name: "reasoning".to_string(),
+                        summary: card_summary,
+                        status: ToolStatus::Running,
+                        line_count: None,
+                        duration_ms: None,
+                        payload: ToolPayload::Text {
+                            detail: delta.clone(),
+                        },
+                        expanded: false,
+                    });
+                    if let Ok((mut item, blob)) =
+                        self.db.upsert_transcript_item(&local_tid, &row, now)
+                    {
+                        if let Some(meta) = blob {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        // SQLite already has the initial thought body. Stream subscribers get it once below.
+                        if let TranscriptItem::ToolCall(rec) = &mut item.item
+                            && let ToolPayload::Text { detail } = &mut rec.payload
+                        {
+                            detail.clear();
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item,
+                        });
+                    }
+                }
+                if let Some(summary) = latest_summary {
+                    self.update_pi_running_action_summary(&local_tid, summary, now);
                 }
                 self.emit(CoreEvent::ReasoningDelta {
                     thread_id: local_tid,
