@@ -4,7 +4,7 @@
 use rusqlite::{Connection, Transaction};
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 26;
+pub const CURRENT_SCHEMA_VERSION: i64 = 27;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -781,6 +781,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         current = 26;
     }
 
+    if current < 27 {
+        let tx = conn.transaction()?;
+        apply_migration_027_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                27_i64,
+                "027_transcript_items_thread_kind_seq_index",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 27;
+    }
+
     Ok(current)
 }
 
@@ -1422,6 +1437,18 @@ pub fn apply_migration_026_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite:
     }
 
     Ok(())
+}
+
+pub const MIGRATION_027_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_transcript_items_thread_kind_seq
+    ON transcript_items (thread_id, item_kind, item_seq);
+"#;
+
+/// Applies Schema v27 composite `(thread_id, item_kind, item_seq)` index onto `transcript_items`
+/// idempotently inside `tx` (`WO-186`) to eliminate full-thread scans in user prompt anchors,
+/// tail-to-latest-user backfill, and user-only in-thread transcript search.
+pub fn apply_migration_027_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(MIGRATION_027_SQL)
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {

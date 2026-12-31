@@ -19,7 +19,7 @@ use super::{
 use crate::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HandoffChainSnapshot, HandoffEpisodeSlice,
     HandoffMode, HandoffSegmentSummary, HandoffToolSummaryInput, HandoffTriggerKind,
-    HandoffTurnInput, HarnessDefaultConfig, HarnessKind, ImageAttachment, PayloadBlobMeta,
+    HandoffTurnInput, HarnessDefaultConfig, HarnessKind, ImageAttachment,
     PendingHandoffReplayInput, SequencedTranscriptItem, StitchedEpisodeData, SubmitOrigin,
     ThinkingLevel, ThreadHandoffEdge, ThreadReference, ThreadSummary, ThreadWorktreeInfo,
     ToolPayload, TranscriptItem, TranscriptPage, UnifiedDiffFile, compute_chain_episodes,
@@ -440,15 +440,13 @@ impl WorkbenchDb {
                 ))
             })?;
             let mut items = Vec::new();
-            let mut payload_blobs: Vec<PayloadBlobMeta> = Vec::new();
             for row in rows {
                 let (item_seq, json, created_at_ms) = row?;
                 let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
-                if let Some(meta) = self.get_payload_blob_meta(&ep.thread_id, item.id())? {
-                    payload_blobs.push(meta);
-                }
                 items.push(SequencedTranscriptItem { item_seq, item });
             }
+            let item_ids: Vec<&str> = items.iter().map(|s| s.item.id()).collect();
+            let payload_blobs = self.get_payload_blob_metas_batch(&ep.thread_id, &item_ids)?;
             out.push(StitchedEpisodeData {
                 episode: ep.clone(),
                 items,
@@ -502,12 +500,8 @@ impl WorkbenchDb {
         let earliest_seq = items.first().map(|s| s.item_seq);
         let latest_seq = items.last().map(|s| s.item_seq);
         let has_more = earliest_seq.is_some_and(|e| e > min_seq);
-        let mut payload_blobs = Vec::new();
-        for seq_item in &items {
-            if let Some(meta) = self.get_payload_blob_meta(&tail_ep.thread_id, seq_item.item.id())? {
-                payload_blobs.push(meta);
-            }
-        }
+        let item_ids: Vec<&str> = items.iter().map(|s| s.item.id()).collect();
+        let payload_blobs = self.get_payload_blob_metas_batch(&tail_ep.thread_id, &item_ids)?;
         Ok(TranscriptPage {
             thread_id: tail_ep.thread_id.clone(),
             items,
@@ -568,12 +562,8 @@ impl WorkbenchDb {
         let earliest_seq = items.first().map(|s| s.item_seq);
         let latest_seq = items.last().map(|s| s.item_seq);
         let has_more = earliest_seq.is_some_and(|e| e > min_seq);
-        let mut payload_blobs = Vec::new();
-        for seq_item in &items {
-            if let Some(meta) = self.get_payload_blob_meta(&tail_ep.thread_id, seq_item.item.id())? {
-                payload_blobs.push(meta);
-            }
-        }
+        let item_ids: Vec<&str> = items.iter().map(|s| s.item.id()).collect();
+        let payload_blobs = self.get_payload_blob_metas_batch(&tail_ep.thread_id, &item_ids)?;
         Ok(TranscriptPage {
             thread_id: tail_ep.thread_id.clone(),
             items,

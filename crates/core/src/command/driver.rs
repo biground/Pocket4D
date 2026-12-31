@@ -1521,6 +1521,20 @@ impl CoreWorker {
                     unix_epoch_ms(),
                 );
             }
+            WorkerAsyncResult::HandoffChainPrefixLoaded {
+                load_gen,
+                thread_id,
+                chain,
+                stitched_prefix_episodes,
+            } => {
+                if load_gen == self.handoff_state.prefix_load_gen {
+                    self.emit(CoreEvent::HandoffChainViewLoaded {
+                        thread_id,
+                        chain,
+                        stitched_prefix_episodes,
+                    });
+                }
+            }
         }
     }
 
@@ -1528,6 +1542,12 @@ impl CoreWorker {
         self.local_session_cancel.store(true, Ordering::Release);
         self.active_local_imports.clear();
         for handle in std::mem::take(&mut self.local_session_workers) {
+            let _ = handle.join();
+        }
+    }
+
+    pub(super) fn shutdown_handoff_prefix_workers(&mut self) {
+        for handle in std::mem::take(&mut self.handoff_state.prefix_load_workers) {
             let _ = handle.join();
         }
     }
@@ -2101,6 +2121,7 @@ pub(super) fn run_worker_loop(
                 worker.shutdown_btw_tasks();
                 worker.shutdown_composer_predictions();
                 worker.shutdown_local_session_workers();
+                worker.shutdown_handoff_prefix_workers();
                 worker.shutdown_codex_review();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
@@ -2254,6 +2275,7 @@ pub(super) fn run_worker_loop(
             worker.shutdown_btw_tasks();
             worker.shutdown_composer_predictions();
             worker.shutdown_local_session_workers();
+            worker.shutdown_handoff_prefix_workers();
             worker.shutdown_codex_review();
             worker.shutdown_codex();
             worker.shutdown_all_pi();

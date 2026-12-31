@@ -357,10 +357,10 @@ fn wo181_schema_v26_migration_backfills_projects_and_upgrades_only_unrestricted_
             .unwrap();
     }
 
-    // Re-open triggers Schema v25 -> v26 migration.
+    // Re-open triggers Schema v25 -> v26+ migration.
     let mut db = WorkbenchDb::open(&db_path).expect("reopen triggering v26 migration");
     assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 26);
+    assert!(CURRENT_SCHEMA_VERSION >= 26);
 
     let shared = db.list_shared_workspaces(false).unwrap();
     let sw_off = shared

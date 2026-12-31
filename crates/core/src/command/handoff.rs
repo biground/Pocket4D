@@ -32,7 +32,8 @@ pub(super) struct LimitedChainOrigin {
     pub cycle_key: String,
 }
 
-/// Runtime-local state tracked inside [`CoreWorker`] for rate-limit cards & quota-recovery banners.
+/// Runtime-local state tracked inside [`CoreWorker`] for rate-limit cards, quota-recovery banners,
+/// and non-blocking background handoff prefix loads (`WO-154`, `WO-186`).
 #[derive(Debug, Default)]
 pub(super) struct HandoffRuntimeState {
     pub codex_pending_rate_limits: HashMap<String, PendingCodexRateLimitCandidate>,
@@ -40,6 +41,8 @@ pub(super) struct HandoffRuntimeState {
     pub limited_chain_origins: HashMap<String, LimitedChainOrigin>,
     pub dismissed_quota_recovery_cycles: HashSet<String>,
     pub active_quota_banners: HashMap<String, QuotaRecoveredBannerState>,
+    pub prefix_load_gen: u64,
+    pub prefix_load_workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 fn run_git_readonly(cwd: &Path, args: &[&str]) -> Option<String> {
