@@ -5,7 +5,13 @@
 
 package com.pocket4d.mobile.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,7 +21,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,22 +35,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Surface
@@ -60,12 +55,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -74,18 +68,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.data.InteractionCard
 import com.pocket4d.mobile.data.RemoteFileTransfer
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
+import com.pocket4d.mobile.ui.theme.P4dSpace
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.sin
 
 private val REFERENCED_FILE_REGEX = Regex(
-    """(?:`|\()([A-Za-z0-9_.\-/]+?\.(?:png|jpe?g|webp|gif|pdf|html?|md|markdown|json|kt|kts|java|rs|ts|tsx|js|jsx|py|go|toml|yaml|yml|xml|css|sh|sql|txt|csv|log))(?:`|\))""",
+    """(?:`|\(|@)([A-Za-z0-9_.\-/]+?\.(?:png|jpe?g|webp|gif|pdf|html?|md|markdown|json|kt|kts|java|rs|ts|tsx|js|jsx|py|go|toml|yaml|yml|xml|css|sh|sql|txt|csv|log))(?:#L\d+(?:-L?\d+)?)?(?:`|\)|\s|$)""",
     RegexOption.IGNORE_CASE,
 )
+
+private val CITE_REF_REGEX = Regex(
+    """([A-Za-z0-9_.\-/]+?\.(?:kt|kts|java|rs|ts|tsx|js|jsx|py|go|md|json|xml)#L\d+(?:-L?\d+)?)""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif")
 
 private fun extractReferencedRelativePaths(content: String): List<String> {
     if (content.isBlank()) return emptyList()
@@ -94,7 +98,6 @@ private fun extractReferencedRelativePaths(content: String): List<String> {
         val raw = match.groupValues[1].trim()
         if (raw.isEmpty() || raw.length > 260) return@forEach
         if (raw.startsWith("http", ignoreCase = true) || raw.startsWith("www.", ignoreCase = true)) return@forEach
-        // P1-R1-03: Use strict path validator (permits valid `a..b.txt` while blocking traversal/absolute paths)
         val valid = RemoteFileTransfer.validateRelativePath(raw) ?: return@forEach
         out.add(valid)
         if (out.size >= 6) return out.toList()
@@ -102,72 +105,149 @@ private fun extractReferencedRelativePaths(content: String): List<String> {
     return out.toList()
 }
 
+private fun extractCitations(content: String): List<String> {
+    if (content.isBlank()) return emptyList()
+    return CITE_REF_REGEX.findAll(content).map { it.groupValues[1] }.distinct().take(3).toList()
+}
+
 /**
- * 1:1 with `.wish-slip` in `android-v2-design-demo.html` (`P2-R1-05`):
- * Warm matte Wish Slip user message card with `p4d.wishBg`, 1px `p4d.wishBorder`,
- * 2.5dp solid `p4d.brand` left edge accent bar, asymmetric `(6, 12, 4, 12)` dp corners,
- * and relative `88%` max width across narrow and wide viewports.
+ * 1:1 with `.msg-user` + `.bubble` in `wo188-mobile-redesign-opus.html`:
+ * Right-aligned warm-surface bubble (`maxWidth 84%`, `p4d.bubble`, corners `20/20/6/20`),
+ * inline jade/teal `/skill` capsules, image thumbnails grid (tapping opens lightbox/viewer),
+ * code citation badge (`P4dIcons.Link`), and search-hit highlighting.
  */
 @Composable
-internal fun UserMessageBubble(content: String) {
+internal fun UserMessageBubble(
+    content: String,
+    searchHighlight: EntrySearchHighlight? = null,
+    onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
+) {
     val p4d = p4dColors()
     val clipboard = LocalClipboardManager.current
     var menuOpen by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
+
+    val imagePaths = remember(content) {
+        extractReferencedRelativePaths(content).filter {
+            it.substringAfterLast('.', "").lowercase(Locale.ROOT) in IMAGE_EXTS
+        }
+    }
+    val citations = remember(content) { extractCitations(content) }
     val shape = RoundedCornerShape(
-        topStart = 6.dp,
-        topEnd = 12.dp,
-        bottomEnd = 4.dp,
-        bottomStart = 12.dp,
+        topStart = 20.dp,
+        topEnd = 20.dp,
+        bottomEnd = 6.dp,
+        bottomStart = 20.dp,
     )
 
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val bubbleMaxWidth = maxWidth * 0.88f
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 12.dp),
+    ) {
+        val bubbleMaxWidth = maxWidth * 0.84f
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Box {
-                Box(
+                Column(
                     modifier = Modifier
                         .widthIn(max = bubbleMaxWidth)
                         .clip(shape)
-                        .background(p4d.wishBg)
-                        .border(1.dp, p4d.wishBorder, shape)
-                        .drawWithContent {
-                            drawContent()
-                            drawRect(
-                                color = p4d.brand,
-                                topLeft = Offset.Zero,
-                                size = Size(2.5.dp.toPx(), size.height),
-                            )
-                        }
+                        .background(p4d.bubble)
                         .combinedClickable(
                             onClick = {},
                             onLongClick = { menuOpen = true },
                         )
-                        .padding(start = 14.dp, end = 13.dp, top = 10.dp, bottom = 10.dp),
+                        .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = content,
-                        fontSize = 15.sp,
+                        text = buildInlineMarkdownString(
+                            text = content,
+                            p4d = p4d,
+                            highlightSkills = true,
+                            searchHighlight = searchHighlight,
+                        ),
+                        fontSize = P4dTypeScale.primary,
                         lineHeight = 24.sp,
-                        color = p4d.text,
+                        color = p4d.t1,
                     )
+
+                    if (imagePaths.isNotEmpty() && onOpenFile != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            imagePaths.take(2).forEach { imgPath ->
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .aspectRatio(16f / 10f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(p4d.codeBg)
+                                        .clickable(role = Role.Button) { onOpenFile(imgPath, imagePaths) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(8.dp),
+                                    ) {
+                                        Icon(P4dIcons.Image, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.accent)
+                                        Text(
+                                            text = imgPath.substringAfterLast('/'),
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = p4d.codeT,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    citations.forEach { cite ->
+                        val relPath = cite.substringBefore('#')
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = onOpenFile != null && RemoteFileTransfer.validateRelativePath(relPath) != null) {
+                                    onOpenFile?.invoke(relPath, listOf(relPath))
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(P4dIcons.Link, contentDescription = null, modifier = Modifier.size(15.dp), tint = p4d.accent)
+                            Text(
+                                text = cite.substringAfterLast('/'),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                color = p4d.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
+
                 DropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
-                    containerColor = p4d.floating,
+                    containerColor = p4d.elev,
                 ) {
                     DropdownMenuItem(
-                        text = { Text("复制", color = p4d.text) },
-                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = p4d.textMuted) },
+                        text = { Text("复制", color = p4d.t1) },
+                        leadingIcon = { Icon(P4dIcons.Copy, null, Modifier.size(18.dp), tint = p4d.t2) },
                         onClick = {
                             menuOpen = false
                             copyBoundedToClipboard(clipboard, content)
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("选择", color = p4d.text) },
-                        leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp), tint = p4d.textMuted) },
+                        text = { Text("选择文本", color = p4d.t1) },
+                        leadingIcon = { Icon(P4dIcons.File, null, Modifier.size(18.dp), tint = p4d.t2) },
                         onClick = {
                             menuOpen = false
                             selecting = true
@@ -183,10 +263,19 @@ internal fun UserMessageBubble(content: String) {
     }
 }
 
+/**
+ * 1:1 with `.msg-ai` in `wo188-mobile-redesign-opus.html`:
+ * Bubble-free full-width editorial reader (`padding(horizontal = 20.dp)`),
+ * clean 24dp Harness avatar + model name + timestamp header, full Markdown body.
+ */
 @Composable
 internal fun AssistantMessageRow(
     content: String,
     isStreaming: Boolean,
+    harness: String? = null,
+    modelLabel: String? = null,
+    timestamp: String = "",
+    searchHighlight: EntrySearchHighlight? = null,
     canOpenFiles: Boolean = true,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
 ) {
@@ -200,41 +289,71 @@ internal fun AssistantMessageRow(
         else extractReferencedRelativePaths(content)
     }
 
-    Box(Modifier.fillMaxWidth()) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+    ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 800.dp)
+                .fillMaxWidth()
                 .combinedClickable(
                     enabled = !isStreaming && content.isNotBlank(),
                     onClick = {},
                     onLongClick = { menuOpen = true },
                 ),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Subtle assistant meta header (`24dp` circular Harness avatar + model/harness name + time)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HarnessAvatar(
+                    harness = harness,
+                    size = 24.dp,
+                    ringColor = p4d.bg,
+                )
+                Text(
+                    text = modelLabel?.takeIf { it.isNotBlank() } ?: harnessDisplayName(harness),
+                    fontSize = P4dTypeScale.secondary,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p4d.t1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (timestamp.isNotBlank()) {
+                    Text(
+                        text = timestamp,
+                        fontSize = P4dTypeScale.secondary,
+                        color = p4d.t3,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+
             if (content.isNotBlank()) {
-                MarkdownContent(text = content, selectable = false)
+                MarkdownContent(
+                    text = content,
+                    selectable = false,
+                    searchHighlight = searchHighlight,
+                    onOpenImagePath = { path -> onOpenFile?.invoke(path, referencedFiles) },
+                )
             }
             if (isStreaming && content.isBlank()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    DeliveryLoadingMark(14, p4d.sigRun)
-                    Text("正在生成回复…", fontSize = 13.sp, color = p4d.textFaint)
+                    P4dTypingDots(color = p4d.blue)
+                    Text("正在生成回复", fontSize = P4dTypeScale.secondary, color = p4d.t3)
                 }
             }
 
-            // Inline referenced file attachment cards (1:1 `.att-grid` / `.att-card`)
             if (referencedFiles.isNotEmpty() && onOpenFile != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "消息提及的工作区文件（点此预览或下载）",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = p4d.textFaint,
-                    )
                     referencedFiles.forEach { relPath ->
-                        InlineFileAttachmentCard(
+                        InlineFileLinkRow(
                             relativePath = relPath,
                             onClick = { onOpenFile(relPath, referencedFiles) },
                         )
@@ -242,22 +361,23 @@ internal fun AssistantMessageRow(
                 }
             }
         }
+
         DropdownMenu(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
-            containerColor = p4d.floating,
+            containerColor = p4d.elev,
         ) {
             DropdownMenuItem(
-                text = { Text("复制", color = p4d.text) },
-                leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp), tint = p4d.textMuted) },
+                text = { Text("复制", color = p4d.t1) },
+                leadingIcon = { Icon(P4dIcons.Copy, null, Modifier.size(18.dp), tint = p4d.t2) },
                 onClick = {
                     menuOpen = false
                     copyBoundedToClipboard(clipboard, content)
                 },
             )
             DropdownMenuItem(
-                text = { Text("选择", color = p4d.text) },
-                leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp), tint = p4d.textMuted) },
+                text = { Text("选择文本", color = p4d.t1) },
+                leadingIcon = { Icon(P4dIcons.File, null, Modifier.size(18.dp), tint = p4d.t2) },
                 onClick = {
                     menuOpen = false
                     selecting = true
@@ -272,82 +392,83 @@ internal fun AssistantMessageRow(
 }
 
 @Composable
-private fun InlineFileAttachmentCard(
+private fun InlineFileLinkRow(
     relativePath: String,
     onClick: () -> Unit,
 ) {
     val p4d = p4dColors()
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = p4d.panel,
-        border = BorderStroke(1.dp, p4d.line),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(p4d.fill)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            FileExtBadge(relativePath)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Icon(P4dIcons.File, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.t3)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = relativePath.substringAfterLast('/'),
+                fontSize = P4dTypeScale.secondary,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                color = p4d.t1,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val parent = relativePath.substringBeforeLast('/', "")
+            if (parent.isNotBlank()) {
                 Text(
-                    text = relativePath.substringAfterLast('/'),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = p4d.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = relativePath,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = p4d.textFaint,
+                    text = parent,
+                    fontSize = P4dTypeScale.badge,
+                    color = p4d.t3,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            P4dEngineTag(text = "查看")
         }
+        Icon(P4dIcons.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = p4d.t3)
     }
 }
 
 @Composable
 internal fun MessageSelectionSheet(text: String, dismiss: () -> Unit) {
     val p4d = p4dColors()
-    P4dSheet(dismiss = dismiss, containerColor = p4d.floating) {
+    P4dSheet(dismiss = dismiss, containerColor = p4d.elev) {
         CenterAlignedTopAppBar(
-            title = { Text("选择文本", maxLines = 1, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = p4d.text) },
+            title = { Text("选择文本", maxLines = 1, fontSize = P4dTypeScale.nav, fontWeight = FontWeight.SemiBold, color = p4d.t1) },
             expandedHeight = 48.dp,
             windowInsets = WindowInsets(0),
             colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent),
             actions = {
                 TextButton(onClick = dismiss) {
-                    Text("完成", color = p4d.accentInk, fontWeight = FontWeight.SemiBold)
+                    Text("完成", color = p4d.accent, fontWeight = FontWeight.SemiBold)
                 }
             },
         )
-        HorizontalDivider(thickness = 1.dp, color = p4d.line)
+        P4dHairline(color = p4d.sep)
         SelectionContainer(Modifier.weight(1f, fill = false)) {
             Text(
                 text = text,
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                fontSize = 15.sp,
-                lineHeight = 24.sp,
-                color = p4d.text,
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                fontSize = P4dTypeScale.primary,
+                lineHeight = 26.sp,
+                color = p4d.t1,
             )
         }
     }
 }
 
 /**
- * 1:1 with `.proc-group` in `android-v2-design-demo.html`:
- * Collapsible timeline with 1.5dp `p4d.lineStrong` left rail.
+ * 1:1 with `.proc` + `.steps` in `wo188-mobile-redesign-opus.html`:
+ * Collapses tool calls & reasoning by default into a single 40dp compact pill bar (`p4d.fill`, `12dp` radius).
+ * Smoothly expands into timeline steps (7dp colored dots + 1dp vertical connector) and inline red/green Diff cards!
  */
 @Composable
 internal fun ProcessGroupView(
@@ -357,87 +478,89 @@ internal fun ProcessGroupView(
     onOpenTool: (ToolCallRecord) -> Unit,
 ) {
     val p4d = p4dColors()
-    var expanded by remember(groupKey) { mutableStateOf(isRunning) }
-    val latest = records.lastOrNull()
-    val headerTitle = remember(records, isRunning) {
-        if (isRunning && latest != null) {
-            val prefix = if (latest.isThinking) "正在思考" else "正在${toolActionLabel(latest)}"
-            val detail = latest.summary.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
-            if (detail.isNotEmpty() && detail != prefix) "$prefix · $detail" else prefix
-        } else {
-            val thinkCount = records.count { it.isThinking }
-            val toolCount = records.size - thinkCount
-            when {
-                thinkCount > 0 && toolCount > 0 -> "已思考并调用 $toolCount 次工具"
-                thinkCount > 0 -> "已深度思考"
-                toolCount == 1 -> "${toolActionLabel(records.first())} · ${records.first().summary.take(28)}"
-                else -> "已完成 $toolCount 步工具调用"
-            }
-        }
-    }
+    var expanded by remember(groupKey) { mutableStateOf(false) }
+    val chevronAngle by animateFloatAsState(if (expanded) 180f else 0f, tween(300), label = "proc-chev")
+    val totalDurationMs = remember(records) { records.mapNotNull { it.durationMs }.sum() }
 
-    var pulse by remember { mutableFloatStateOf(1f) }
-    if (isRunning && motionOn()) {
-        LaunchedEffect(Unit) {
-            while (true) {
-                pulse = (0.68 + 0.32 * (0.5 + 0.5 * sin(System.nanoTime() / 1e9 * 3.2))).toFloat()
-                delay(50)
-            }
+    val headerTitle = remember(records, isRunning) {
+        val latest = records.lastOrNull()
+        if (isRunning && latest != null) {
+            if (latest.isThinking) "正在思考" else "正在${toolActionLabel(latest)}"
+        } else {
+            "已完成 ${records.size} 个步骤"
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .drawWithContent {
-                drawContent()
-                drawRect(
-                    color = p4d.lineStrong,
-                    topLeft = Offset.Zero,
-                    size = Size(1.5.dp.toPx(), size.height),
-                )
-            }
-            .padding(start = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 16.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 24.dp)
-                .clickable(role = Role.Button) { expanded = !expanded },
+                .height(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(p4d.fill)
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(start = 12.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = p4d.textFaint,
-            )
+            if (isRunning) {
+                WorkingMark(16.dp, p4d.blue)
+            } else {
+                Icon(
+                    imageVector = P4dIcons.CheckCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = p4d.green,
+                )
+            }
             Text(
                 text = headerTitle,
-                modifier = Modifier
-                    .weight(1f)
-                    .graphicsLayer { alpha = if (isRunning) pulse else 1f },
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
+                modifier = Modifier.weight(1f),
+                fontSize = P4dTypeScale.secondary,
+                fontWeight = FontWeight.Medium,
+                color = p4d.t2,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                color = p4d.textFaint,
+            )
+            if (totalDurationMs > 0L) {
+                Text(
+                    text = formatDurationShort(totalDurationMs),
+                    fontSize = P4dTypeScale.secondary,
+                    color = p4d.t3,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+            }
+            Icon(
+                imageVector = P4dIcons.ChevronDown,
+                contentDescription = if (expanded) "收起步骤" else "展开步骤",
+                modifier = Modifier
+                    .size(16.dp)
+                    .rotate(chevronAngle),
+                tint = p4d.t3,
             )
         }
 
-        if (expanded) {
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(340)) + fadeIn(tween(200)),
+            exit = shrinkVertically(tween(260)) + fadeOut(tween(150)),
+        ) {
             Column(
-                modifier = Modifier.padding(start = 2.dp, top = 2.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 4.dp, top = 14.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                records.forEach { record ->
-                    if (record.isThinking) {
-                        ThoughtTimelineRow(record)
-                    } else {
-                        ToolCallTimelineRow(record) { onOpenTool(record) }
-                    }
+                records.forEachIndexed { idx, record ->
+                    ProcessStepRow(
+                        record = record,
+                        isLast = idx == records.lastIndex,
+                        onOpenTool = { onOpenTool(record) },
+                    )
                 }
             }
         }
@@ -445,104 +568,129 @@ internal fun ProcessGroupView(
 }
 
 @Composable
-private fun ThoughtTimelineRow(record: ToolCallRecord) {
-    val p4d = p4dColors()
-    var open by remember(record.id) { mutableStateOf(record.expanded) }
-    val detailText = when (val p = record.payload) {
-        is ToolPayload.Text -> p.detail
-        else -> ""
-    }.ifBlank { record.summary }
-    val summaryLine = detailText.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().replace("**", "").trim()
-
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 22.dp)
-                .clickable(role = Role.Button) { open = !open },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(Icons.Rounded.Psychology, null, Modifier.size(14.dp), tint = p4d.textFaint)
-            Text("思考", fontSize = 12.5.sp, color = p4d.textMuted)
-            if (!open && summaryLine.isNotEmpty()) {
-                ProcessDot()
-                Text(
-                    text = summaryLine,
-                    modifier = Modifier.weight(1f),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = p4d.textFaint,
-                )
-            }
-        }
-        if (open && detailText.isNotBlank()) {
-            SelectionContainer {
-                Text(
-                    text = detailText,
-                    modifier = Modifier.padding(start = 20.dp, top = 2.dp, bottom = 2.dp),
-                    fontSize = 13.sp,
-                    lineHeight = 20.sp,
-                    color = p4d.textMuted,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToolCallTimelineRow(record: ToolCallRecord, onOpen: () -> Unit) {
+private fun ProcessStepRow(
+    record: ToolCallRecord,
+    isLast: Boolean,
+    onOpenTool: () -> Unit,
+) {
     val p4d = p4dColors()
     val isError = record.status.equals("Failed", ignoreCase = true) || record.status.equals("Error", ignoreCase = true)
-    val dotColor = if (isError) p4d.bad else p4d.good
-    val textColor = if (isError) p4d.bad else p4d.textMuted
-    val detail = record.summary.takeIf { it.isNotBlank() } ?: when (val p = record.payload) {
+    val dotColor = when {
+        isError -> p4d.red
+        record.isThinking -> p4d.accent
+        else -> p4d.green
+    }
+    val sub = record.summary.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: when (val p = record.payload) {
         is ToolPayload.Command -> p.command
         is ToolPayload.ReadResult -> p.path
         is ToolPayload.Diff -> p.files.firstOrNull()?.path
         is ToolPayload.Text -> p.detail.lineSequence().firstOrNull()
-    }
+    }.orEmpty()
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 22.dp)
-            .clickable(role = Role.Button, onClick = onOpen),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .drawBehind {
+                val dotR = 3.5.dp.toPx()
+                val cx = 6.5.dp.toPx()
+                val cy = 10.dp.toPx()
+                drawCircle(color = dotColor, radius = dotR, center = Offset(cx, cy))
+                if (!isLast) {
+                    drawLine(
+                        color = p4d.sepStrong,
+                        start = Offset(cx, cy + dotR + 6.dp.toPx()),
+                        end = Offset(cx, size.height + 10.dp.toPx()),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+            }
+            .padding(start = 22.dp),
     ) {
-        P4dStatusDot(color = dotColor, size = 5.5.dp)
-        Text(
-            text = toolActionLabel(record),
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            color = textColor,
-            maxLines = 1,
-        )
-        if (!detail.isNullOrBlank()) {
-            ProcessDot()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button, onClick = onOpenTool),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Text(
-                text = detail,
+                text = toolStepTitle(record),
                 modifier = Modifier.weight(1f),
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = P4dTypeScale.secondary,
+                fontWeight = FontWeight.Medium,
+                color = if (isError) p4d.red else p4d.t1,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                color = p4d.textFaint,
+            )
+            record.durationMs?.takeIf { it > 0L }?.let { ms ->
+                Text(
+                    text = formatDurationShort(ms),
+                    fontSize = P4dTypeScale.secondary,
+                    color = p4d.t3,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+            }
+        }
+        val diffPayload = record.payload as? ToolPayload.Diff
+        if (diffPayload != null && diffPayload.files.isNotEmpty()) {
+            diffPayload.files.take(3).forEach { file ->
+                CompactMobileDiffCard(file = file, onInspectFull = onOpenTool)
+            }
+        } else if (sub.isNotBlank()) {
+            Text(
+                text = sub,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .clickable(role = Role.Button, onClick = onOpenTool),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.5.sp,
+                color = p4d.t3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
+/** Ultra-compact single-line resolved record shown in transcript once an approval/question is completed. */
 @Composable
-private fun ProcessDot() {
-    Box(
-        Modifier
-            .padding(horizontal = 1.dp)
-            .size(2.dp)
-            .background(p4dColors().textGhost, CircleShape),
-    )
+internal fun ResolvedInteractionPill(card: InteractionCard) {
+    val p4d = p4dColors()
+    val rejected = card.resolutionLabel?.contains("拒绝") == true || card.resolutionLabel?.contains("取消") == true
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(p4d.fill)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(if (rejected) p4d.redTint else p4d.green.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (rejected) P4dIcons.X else P4dIcons.Check,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = if (rejected) p4d.red else p4d.green,
+            )
+        }
+        Text(
+            text = card.resolutionLabel ?: card.title,
+            modifier = Modifier.weight(1f),
+            fontSize = P4dTypeScale.secondary,
+            fontWeight = FontWeight.Medium,
+            color = p4d.t2,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
@@ -557,11 +705,9 @@ internal fun RunningStatusRow(actionSummary: String, startedAtMs: Long?) {
     }
     val label = remember(actionSummary, startedAtMs, now) {
         val base = actionSummary.ifBlank { "执行中" }
-        if (startedAtMs == null) "$base ···"
-        else "$base · 用时 ${formatDurationZh(maxOf(1_000L, now - startedAtMs))}"
+        if (startedAtMs == null) base
+        else "$base · ${formatDurationZh(maxOf(1_000L, now - startedAtMs))}"
     }
-
-    // P2-R1-14: Calm Demo `.pulse` opacity transition instead of bright sweeping shimmer band
     var pulseAlpha by remember { mutableFloatStateOf(1f) }
     val moving = motionOn()
     LaunchedEffect(moving) {
@@ -575,21 +721,21 @@ internal fun RunningStatusRow(actionSummary: String, startedAtMs: Long?) {
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        HorizontalDivider(thickness = 1.dp, color = p4d.lineSubtle)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            P4dStatusDot(color = p4d.sigRun, pulse = true, size = 6.dp)
-            Text(
-                text = label,
-                modifier = Modifier.graphicsLayer { alpha = pulseAlpha },
-                fontSize = 13.sp,
-                color = p4d.sigRun,
-                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-            )
-        }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        P4dTypingDots(color = p4d.blue)
+        Text(
+            text = label,
+            modifier = Modifier.graphicsLayer { alpha = pulseAlpha },
+            fontSize = P4dTypeScale.secondary,
+            color = p4d.blue,
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+        )
     }
 }
 
@@ -602,43 +748,30 @@ internal fun TurnChangesSummaryCard(
     onOpen: () -> Unit,
 ) {
     val p4d = p4dColors()
-    Surface(
-        onClick = onOpen,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
-        color = p4d.panel,
-        border = BorderStroke(1.dp, p4d.line),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(p4d.fill)
+            .clickable(role = Role.Button, onClick = onOpen)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .heightIn(min = 52.dp)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(p4d.inset)
-                    .border(1.dp, p4d.line, RoundedCornerShape(6.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.Description, null, Modifier.size(18.dp), tint = p4d.accentInk)
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = singleFileName ?: "本轮已变更 $fileCount 个文件",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = p4d.text,
-                )
-                FileChangeCounts(additions, deletions)
-            }
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(16.dp), tint = p4d.textFaint)
-        }
+        Icon(P4dIcons.File, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.t3)
+        Text(
+            text = singleFileName ?: "已变更 $fileCount 个文件",
+            modifier = Modifier.weight(1f),
+            fontSize = P4dTypeScale.secondary,
+            fontWeight = FontWeight.Medium,
+            color = p4d.t1,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        FileChangeCounts(additions, deletions)
+        Icon(P4dIcons.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = p4d.t3)
     }
 }
 
@@ -648,10 +781,10 @@ internal fun SystemNoticeRow(content: String) {
         text = content,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        fontSize = 12.sp,
-        lineHeight = 18.sp,
-        color = p4dColors().textFaint,
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        color = p4dColors().t3,
         textAlign = TextAlign.Center,
     )
 }
@@ -674,22 +807,20 @@ internal fun ToolDetailSheet(
         )
         return
     }
-    P4dSheet(dismiss = dismiss, containerColor = p4d.floating) {
+    P4dSheet(dismiss = dismiss, containerColor = p4d.elev) {
         SheetHeader(
-            title = "${toolActionLabel(record)} · ${record.toolName}",
+            title = toolStepTitle(record),
             dismiss = dismiss,
             action = if (payload is ToolPayload.ReadResult && canReadFiles && onOpenFile != null && RemoteFileTransfer.validateRelativePath(payload.path) != null) {
                 {
                     TextButton(onClick = { onOpenFile(payload.path) }) {
-                        Text("查看原件", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p4d.accentInk)
+                        Text("查看原件", fontSize = P4dTypeScale.secondary, fontWeight = FontWeight.SemiBold, color = p4d.accent)
                     }
                 }
             } else null,
         )
         when (val p = payload) {
-            is ToolPayload.Diff -> {
-                Text("无差异内容", Modifier.padding(20.dp), color = p4d.textMuted)
-            }
+            is ToolPayload.Diff -> Text("无差异内容", Modifier.padding(20.dp), color = p4d.t3)
             is ToolPayload.Command -> {
                 Column(
                     modifier = Modifier
@@ -717,9 +848,9 @@ internal fun ToolDetailSheet(
                             append(p.path)
                             if (!p.lineRange.isNullOrBlank()) append(" (${p.lineRange})")
                         },
-                        fontSize = 12.5.sp,
+                        fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = p4d.textMuted,
+                        color = p4d.t3,
                     )
                     MarkdownCodeBlock(p.preview, language = p.path.substringAfterLast('.', "text"))
                 }
@@ -731,10 +862,10 @@ internal fun ToolDetailSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        fontSize = 13.5.sp,
-                        lineHeight = 20.sp,
-                        color = p4d.text,
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        fontSize = P4dTypeScale.secondary,
+                        lineHeight = 22.sp,
+                        color = p4d.t1,
                     )
                 }
             }
@@ -742,33 +873,21 @@ internal fun ToolDetailSheet(
     }
 }
 
-private fun toolIcon(record: ToolCallRecord?): ImageVector {
-    if (record == null) return Icons.Rounded.Code
-    if (record.isThinking) return Icons.Rounded.Psychology
-    val name = record.toolName.lowercase(Locale.ROOT)
-    return when {
-        name.contains("bash") || name.contains("shell") || name.contains("exec") || name.contains("cmd") || name.contains("command") ->
-            Icons.Rounded.Terminal
-        name.contains("edit") || name.contains("patch") || name.contains("write") ->
-            Icons.Rounded.Edit
-        name.contains("read") || name.contains("view") ->
-            Icons.Rounded.Visibility
-        name.contains("grep") || name.contains("glob") || name.contains("search") || name.contains("find") ->
-            Icons.Rounded.Search
-        else -> Icons.Rounded.Code
-    }
-}
-
 private fun toolActionLabel(record: ToolCallRecord): String {
     if (record.isThinking) return "思考"
     val name = record.toolName.lowercase(Locale.ROOT)
     return when {
-        name.contains("bash") || name.contains("shell") || name.contains("exec") || name.contains("command") -> "exec"
-        name.contains("edit") || name.contains("patch") -> "edit_file"
-        name.contains("write") -> "write_file"
-        name.contains("read") || name.contains("view") -> "read_file"
-        name.contains("grep") || name.contains("search") -> "search"
-        name.contains("glob") || name.contains("find") -> "find"
-        else -> record.toolName.ifBlank { "tool" }
+        name.contains("bash") || name.contains("shell") || name.contains("exec") || name.contains("command") -> "运行命令"
+        name.contains("edit") || name.contains("patch") -> "修改文件"
+        name.contains("write") -> "写入文件"
+        name.contains("read") || name.contains("view") -> "读取源码"
+        name.contains("grep") || name.contains("search") -> "检索代码"
+        name.contains("glob") || name.contains("find") -> "查找文件"
+        else -> record.toolName.ifBlank { "调用工具" }
     }
+}
+
+private fun toolStepTitle(record: ToolCallRecord): String {
+    if (record.isThinking) return "思考分析"
+    return toolActionLabel(record)
 }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,24 +18,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
@@ -44,136 +34,162 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocket4d.mobile.ui.theme.P4dSpace
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 
 enum class P4dHomeTab(val label: String) {
     Sessions("会话"),
-    Hosts("主机"),
+    Hosts("电脑"),
     Search("搜索"),
     Settings("设置"),
 }
 
+private data class OpusTabItem(
+    val id: String,
+    val label: String,
+    val icon: ImageVector,
+    val selected: Boolean,
+    val badgeCount: Int = 0,
+    val badgeExact: Boolean = true,
+    val onClick: () -> Unit,
+)
+
 /**
- * 1:1 with `.tabbar` in `android-v2-design-demo.html`:
- * Flat 56dp bar on `p4d.panel`, 1dp `p4d.line` hairline divider above,
- * warm amber `p4d.accentInk` active tint, `p4d.textFaint` idle tint,
- * and warm amber `p4d.brand` / `p4d.brandFg` badge pill.
+ * 1:1 with `.tabbar` in `wo188-mobile-redesign-opus.html`:
+ * Translucent frosted `p4d.bar`, 0.5dp `p4d.sep` top hairline, 49dp content height + safe-bottom,
+ * 3 focused navigation destinations: `会话` (with compact 18dp accent badge) · `阅读` · `电脑`.
  */
 @Composable
 internal fun HomeTabBar(
     selection: P4dHomeTab,
     attentionCount: Int,
     attentionCountIsExact: Boolean = true,
-    offlineHostCount: Int,
+    offlineHostCount: Int = 0,
     onSelect: (P4dHomeTab) -> Unit,
+    onOpenReader: () -> Unit = {},
 ) {
     val p4d = p4dColors()
+    val items = listOf(
+        OpusTabItem(
+            id = "sessions",
+            label = "会话",
+            icon = P4dIcons.Chat,
+            selected = selection != P4dHomeTab.Hosts,
+            badgeCount = attentionCount,
+            badgeExact = attentionCountIsExact,
+            onClick = { onSelect(P4dHomeTab.Sessions) },
+        ),
+        OpusTabItem(
+            id = "reader",
+            label = "阅读",
+            icon = P4dIcons.Reader,
+            selected = false,
+            onClick = onOpenReader,
+        ),
+        OpusTabItem(
+            id = "hosts",
+            label = "电脑",
+            icon = P4dIcons.Monitor,
+            selected = selection == P4dHomeTab.Hosts,
+            badgeCount = 0,
+            onClick = { onSelect(P4dHomeTab.Hosts) },
+        ),
+    )
 
-    Surface(Modifier.fillMaxWidth(), color = p4d.panel) {
-        // P2-R1-02: Border-box exact 56dp height (1dp hairline included inside the 56dp total)
-        Column(
-            Modifier
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p4d.bar),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(P4dSpace.hairline)
+                .background(p4d.sep),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
                 .navigationBarsPadding()
-                .height(56.dp),
+                .height(49.dp)
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
+            Row(
                 modifier = Modifier
+                    .widthIn(max = 520.dp)
                     .fillMaxWidth()
-                    .height(1.dp)
-                    .background(p4d.line),
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center,
+                    .fillMaxHeight()
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = 600.dp)
-                        .fillMaxWidth()
-                        .fillMaxHeight()
-                        .selectableGroup(),
-                ) {
-                    P4dHomeTab.entries.forEach { tab ->
-                        val chosen = tab == selection
-                        val tint = if (chosen) p4d.accentInk else p4d.textFaint
-                        val badgeCount = when (tab) {
-                            P4dHomeTab.Sessions -> attentionCount
-                            P4dHomeTab.Hosts -> offlineHostCount
-                            else -> 0
-                        }
-                        val badgeExact = if (tab == P4dHomeTab.Sessions) attentionCountIsExact else true
-                        val badgeText = when {
-                            badgeCount > 99 -> "99+"
-                            !badgeExact -> "${badgeCount}+"
-                            else -> badgeCount.toString()
-                        }
-                        val badgeBg = if (tab == P4dHomeTab.Hosts) p4d.bad else p4d.brand
-                        val icon = when (tab) {
-                            P4dHomeTab.Sessions -> if (chosen) Icons.Rounded.ChatBubble else Icons.Outlined.ChatBubbleOutline
-                            P4dHomeTab.Hosts -> if (chosen) Icons.Rounded.Computer else Icons.Outlined.Computer
-                            P4dHomeTab.Search -> if (chosen) Icons.Rounded.Search else Icons.Outlined.Search
-                            P4dHomeTab.Settings -> if (chosen) Icons.Rounded.Settings else Icons.Outlined.Settings
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .semantics { if (badgeCount > 0) stateDescription = badgeText }
-                                .selectable(
-                                    selected = chosen,
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    role = Role.Tab,
-                                    onClick = { onSelect(tab) },
-                                ),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                        ) {
-                            Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = tab.label,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = tint,
-                                )
-                                if (badgeCount > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .offset(x = 10.dp, y = (-4).dp)
-                                            .heightIn(min = 15.dp)
-                                            .widthIn(min = 15.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(badgeBg)
-                                            .padding(horizontal = 4.dp)
-                                            .clearAndSetSemantics {},
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = badgeText,
-                                            color = p4d.brandFg,
-                                            fontSize = 10.sp,
-                                            lineHeight = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                                        )
-                                    }
+                items.forEach { tab ->
+                    val tint = if (tab.selected) p4d.accent else p4d.t3
+                    val badgeText = when {
+                        tab.badgeCount > 99 -> "99+"
+                        !tab.badgeExact -> "${tab.badgeCount}+"
+                        else -> tab.badgeCount.toString()
+                    }
+                    Column(
+                        modifier = Modifier
+                            .widthIn(min = 84.dp)
+                            .fillMaxHeight()
+                            .semantics { if (tab.badgeCount > 0) stateDescription = badgeText }
+                            .selectable(
+                                selected = tab.selected,
+                                interactionSource = remember(tab.id) { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Tab,
+                                onClick = tab.onClick,
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                    ) {
+                        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                modifier = Modifier.size(26.dp),
+                                tint = tint,
+                            )
+                            if (tab.badgeCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 10.dp, y = (-3).dp)
+                                        .heightIn(min = 18.dp)
+                                        .widthIn(min = 18.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(p4d.bg)
+                                        .padding(2.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(p4d.accent)
+                                        .padding(horizontal = 4.dp)
+                                        .clearAndSetSemantics {},
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        color = p4d.onAccent,
+                                        fontSize = P4dTypeScale.badge,
+                                        lineHeight = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                    )
                                 }
                             }
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                text = tab.label,
-                                color = tint,
-                                fontSize = 11.sp,
-                                lineHeight = 13.sp,
-                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                            )
                         }
+                        Text(
+                            text = tab.label,
+                            color = tint,
+                            fontSize = P4dTypeScale.badge,
+                            lineHeight = 13.sp,
+                            fontWeight = if (tab.selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
                     }
                 }
             }

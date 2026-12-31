@@ -3,13 +3,13 @@
 package com.pocket4d.mobile.ui
 
 import androidx.activity.BackEventCompat
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,7 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,18 +37,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -66,22 +60,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.P4dViewModel
 import com.pocket4d.mobile.ThreadDetailUiState
+import com.pocket4d.mobile.data.InteractionPayload
 import com.pocket4d.mobile.data.SequencedTranscriptItem
 import com.pocket4d.mobile.data.ThreadKey
 import com.pocket4d.mobile.data.ThreadRunState
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.TranscriptItem
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -96,7 +97,7 @@ private sealed interface DisplayTranscriptEntry {
         override val anchorSeq: Long get() = seq
     }
 
-    data class Assistant(val seq: Long, val content: String, val isStreaming: Boolean) : DisplayTranscriptEntry {
+    data class Assistant(val seq: Long, val content: String, val timestamp: String, val isStreaming: Boolean) : DisplayTranscriptEntry {
         override val key: String get() = "a-$seq"
         override val anchorSeq: Long get() = seq
     }
@@ -106,7 +107,7 @@ private sealed interface DisplayTranscriptEntry {
         override val anchorSeq: Long get() = firstSeq
     }
 
-    data class Interaction(val seq: Long, val item: TranscriptItem.Interaction) : DisplayTranscriptEntry {
+    data class ResolvedInteraction(val seq: Long, val item: TranscriptItem.Interaction) : DisplayTranscriptEntry {
         override val key: String get() = "i-$seq-${item.card.id}"
         override val anchorSeq: Long get() = seq
     }
@@ -142,11 +143,15 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
             }
             is TranscriptItem.AssistantMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.Assistant(entry.itemSeq, item.content, item.isStreaming))
+                out.add(DisplayTranscriptEntry.Assistant(entry.itemSeq, item.content, item.timestamp, item.isStreaming))
             }
             is TranscriptItem.Interaction -> {
-                flushTools()
-                out.add(DisplayTranscriptEntry.Interaction(entry.itemSeq, item))
+                // Pending approval/question forms are moved out of the chat stream into the collapsible BottomSheet!
+                // Only resolved interaction records stay as sleek single-line audit pills in the stream.
+                if (!item.card.isPending) {
+                    flushTools()
+                    out.add(DisplayTranscriptEntry.ResolvedInteraction(entry.itemSeq, item))
+                }
             }
             is TranscriptItem.SystemNotice -> {
                 flushTools()
@@ -159,12 +164,13 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
 }
 
 /**
- * 1:1 with View 2 (`view-thread`) in `android-v2-design-demo.html`:
- * - Top AppBar on `p4d.panel` with `⑂ 子会话 N` secondary panel trigger & files/controls actions
- * - Contextual Ancestor Return Bar (`p4d.beacon`) when viewing a sub-session, with clickable
- *   breadcrumb levels and friendly truncation hint when `pathComplete == false`
- * - Wish Slip user message cards, collapsible process timeline, inline file attachment cards
- * - Unified Native 4-Format File Viewer & Secondary Sub-sessions BottomSheet
+ * 1:1 with `#screen-thread` in `wo188-mobile-redesign-opus.html`:
+ * - Minimal single-row translucent Top Bar (Back | clickable Title+Host/Workspace opening Sub-sessions & Files sheet | Model Capsule | Search)
+ * - Scroll-triggered 0.5dp hairline divider on Top Bar
+ * - Warm user bubbles, collapsed single-line process bars with inline red/green Diff cards, bubble-free full-width Markdown reader
+ * - Auto-slide-up collapsible Approval & Multi-Question BottomSheet + 0dp-when-zero bottom amber strip
+ * - Telegram-style In-Thread Search (top search bar + bottom count / `↑/↓` / `仅我的提问` bar + highlight + centered scroll)
+ * - Bottom compact composer with restrained expand button ↔ zero-loss synced Fullscreen Markdown Writer
  */
 @Composable
 fun ThreadDetailScreen(viewModel: P4dViewModel) {
@@ -173,17 +179,19 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
     val subSessionsState by viewModel.subSessionsState.collectAsState()
     val fileViewerState by viewModel.fileViewerState.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
+    val hosts by viewModel.hosts.collectAsState()
     val draftsByThread by viewModel.draftsByThread.collectAsState()
 
     val p4d = p4dColors()
 
-    // P1-R3-01: Include `detailSessionRevision` in Compose key so revocation resets local sheets & `inspectedTool`!
     key(state.hostId, state.threadId, state.detailSessionRevision) {
         val threadKey = remember(state.hostId, state.threadId) { ThreadKey(state.hostId, state.threadId) }
         val savedAnchor = remember(state.hostId, state.threadId) {
             viewModel.getScrollAnchor(state.hostId, state.threadId)
         }
         val coroutine = rememberCoroutineScope()
+        val focusManager = LocalFocusManager.current
+        val searchFocus = remember { FocusRequester() }
         val listState = rememberLazyListState(
             initialFirstVisibleItemIndex = savedAnchor?.firstVisibleIndex ?: 0,
             initialFirstVisibleItemScrollOffset = savedAnchor?.firstVisibleOffset ?: 0,
@@ -191,10 +199,20 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val density = LocalDensity.current
 
         val draft = draftsByThread[threadKey].orEmpty()
+        var attachedSkills by remember(state.hostId, state.threadId) { mutableStateOf(emptyList<String>()) }
+        var showModelSheet by remember { mutableStateOf(false) }
         var showControlsSheet by remember { mutableStateOf(false) }
         var showFilesSheet by remember { mutableStateOf(false) }
         var filesInitialTab by remember { mutableIntStateOf(1) }
         var inspectedTool by remember { mutableStateOf<ToolCallRecord?>(null) }
+        var writerOpen by remember { mutableStateOf(false) }
+        var pendingSheetOpen by remember { mutableStateOf(false) }
+
+        // Telegram-style in-thread search state
+        var searchOpen by remember { mutableStateOf(false) }
+        var searchQuery by remember { mutableStateOf("") }
+        var searchUserOnly by remember { mutableStateOf(false) }
+        var searchActiveIndex by remember { mutableIntStateOf(0) }
 
         val summary = state.summary
         val isRunning = summary?.state?.isRunning == true
@@ -203,23 +221,72 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             if (isRunning) System.currentTimeMillis() else null
         }
 
+        val hostName = remember(hosts, state.hostId) {
+            hosts.firstOrNull { it.hostId == state.hostId }?.displayName ?: "电脑"
+        }
         val workspaceName = remember(homeState.workspaces, state.sharedWorkspaceId, summary?.sharedWorkspaceId) {
             val wsId = state.sharedWorkspaceId ?: summary?.sharedWorkspaceId
             homeState.workspaces.firstOrNull { it.sharedWorkspaceId == wsId }?.name
         }
 
+        // Collect all live pending Approval & Question cards from transcript
+        val pendingCards = remember(state.items) {
+            state.items.mapNotNull { (it.item as? TranscriptItem.Interaction)?.card }.filter { it.isPending }
+        }
+        val pendingApprovals = remember(pendingCards) {
+            pendingCards.filter { it.payload is InteractionPayload.Approval }
+        }
+        val pendingQuestions = remember(pendingCards) {
+            pendingCards.filter { it.payload is InteractionPayload.Question }
+        }
+        val pendingQuestionPromptCount = remember(pendingQuestions) {
+            pendingQuestions.sumOf { card ->
+                val q = (card.payload as InteractionPayload.Question).detail
+                q.prompts.size.coerceAtLeast(1)
+            }
+        }
+        val refApprovalsCount = remember(state.pendingInteractions) {
+            state.pendingInteractions.count { !it.kind.equals("question", ignoreCase = true) }
+        }
+        val refQuestionsCount = remember(state.pendingInteractions) {
+            state.pendingInteractions.count { it.kind.equals("question", ignoreCase = true) }
+        }
+        val pendingStripState = remember(
+            pendingApprovals.size,
+            pendingQuestions.size,
+            pendingQuestionPromptCount,
+            refApprovalsCount,
+            refQuestionsCount,
+        ) {
+            computePendingStripState(
+                pendingApprovalsCount = maxOf(pendingApprovals.size, refApprovalsCount),
+                pendingQuestionsCount = maxOf(pendingQuestions.size, refQuestionsCount),
+                questionPromptCount = maxOf(pendingQuestionPromptCount, refQuestionsCount),
+            )
+        }
+
+        // Auto slide-up pending interaction sheet when entering a thread with pending items
+        val pendingBatchKey = remember(state.hostId, state.threadId, pendingCards) {
+            if (pendingCards.isEmpty()) ""
+            else "${state.hostId}:${state.threadId}:${pendingCards.joinToString(",") { it.id }}"
+        }
+        LaunchedEffect(pendingBatchKey) {
+            if (pendingBatchKey.isNotEmpty() && PendingSheetAutoOpenTracker.claim(pendingBatchKey)) {
+                delay(280)
+                if (!searchOpen && !writerOpen) {
+                    pendingSheetOpen = true
+                }
+            }
+        }
+        LaunchedEffect(pendingStripState.totalPendingCount) {
+            if (pendingStripState.totalPendingCount == 0) {
+                pendingSheetOpen = false
+            }
+        }
+
         val entries = remember(state.items) { groupTranscriptItems(state.items) }
         val lastEntryIndex = entries.size + (if (isRunning) 1 else 0) + (if (filesState.changes.isNotEmpty() && !isRunning) 1 else 0) - 1
 
-        val availableModels = remember(state.capabilities, summary?.harness) {
-            val harness = summary?.harness.orEmpty()
-            state.capabilities?.modelsByHarness?.entries
-                ?.firstOrNull { it.key.equals(harness, ignoreCase = true) }
-                ?.value
-                .orEmpty()
-        }
-
-        // P1-R1-16: Strict `== true` capability checks (never default-allow when capabilities == null!)
         val canReadFiles = state.capabilities?.canReadFiles == true
         val canReadDiff = state.capabilities?.canReadDiff == true
         val canResolveApproval = state.capabilities?.canApprove == true
@@ -229,18 +296,6 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val canChangeConfig = state.capabilities?.canChangeConfig == true
         val canFetchOriginal = state.capabilities?.supportsFileBytes == true
 
-        // P1-R2-04: Hide sub-sessions button ONLY when authoritatively confirmed 0 children;
-        // keep entry clickable whenever count is unknown, loading, incomplete, or on legacy hosts.
-        val subCount = state.rootRollup?.childCount ?: state.rootRollup?.directChildCount
-        val subPending = state.rootRollup?.attentionChildCount ?: 0
-        val subRunning = state.rootRollup?.runningChildCount ?: 0
-        val confirmedZeroSubSessions = !state.isSubSession &&
-            !state.isLoadingPath &&
-            !state.rootRollupIncomplete &&
-            state.rootRollup != null &&
-            subCount == 0
-        val showSubSessionsButton = !confirmedZeroSubSessions
-
         val showAnchorExhaustedBanner = state.anchorRestoreExhausted &&
             !state.isLocatingPending &&
             !state.pendingLocateExhausted
@@ -248,6 +303,46 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             (if (state.isLocatingPending) 1 else 0) +
             (if (state.pendingLocateExhausted && !state.isLocatingPending) 1 else 0) +
             (if (showAnchorExhaustedBanner) 1 else 0)
+
+        // Compute in-thread search matches
+        val searchResult = remember(entries, headerItemCount, searchQuery, searchUserOnly, searchActiveIndex) {
+            val searchable = entries.mapIndexedNotNull { idx, entry ->
+                when (entry) {
+                    is DisplayTranscriptEntry.User -> SearchableMessage(entry.key, headerItemCount + idx, true, entry.content)
+                    is DisplayTranscriptEntry.Assistant -> SearchableMessage(entry.key, headerItemCount + idx, false, entry.content)
+                    is DisplayTranscriptEntry.Notice -> SearchableMessage(entry.key, headerItemCount + idx, false, entry.content)
+                    else -> null
+                }
+            }
+            val raw = ThreadSearchEngine.search(searchable, searchQuery, searchUserOnly)
+            if (raw.hits.isEmpty()) raw
+            else raw.copy(activeIndex = searchActiveIndex.coerceIn(0, raw.hits.lastIndex))
+        }
+
+        // Focus search input when opening search
+        LaunchedEffect(searchOpen) {
+            if (searchOpen) {
+                delay(80)
+                runCatching { searchFocus.requestFocus() }
+            } else {
+                focusManager.clearFocus()
+            }
+        }
+
+        // Reset active hit index when query or scope changes
+        LaunchedEffect(searchQuery, searchUserOnly) {
+            searchActiveIndex = 0
+        }
+
+        // Smooth scroll to center the active hit whenever searchActiveIndex or hits change
+        LaunchedEffect(searchOpen, searchResult.activeHit) {
+            val hit = searchResult.activeHit ?: return@LaunchedEffect
+            if (!searchOpen) return@LaunchedEffect
+            val viewportH = listState.layoutInfo.viewportSize.height
+            val centerOffset = if (viewportH > 0) -(viewportH * 0.35f).toInt() else 0
+            listState.animateScrollToItem(hit.itemIndex, centerOffset)
+        }
+
         val latestEntries by rememberUpdatedState(entries)
         val latestHeaderCount by rememberUpdatedState(headerItemCount)
         val latestState by rememberUpdatedState(state)
@@ -261,14 +356,16 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             )
         }
         var dragging by remember(state.hostId, state.threadId) { mutableStateOf(false) }
-        // P2-R4-01: Never mark `landed = true` while transcript is still empty / restoring saved itemSeq!
         var landed by remember(state.hostId, state.threadId) { mutableStateOf(false) }
 
         DisposableEffect(state.hostId, state.threadId) {
-            onDispose {
-                viewModel.flushPersistedScrollAnchors()
-            }
+            onDispose { viewModel.flushPersistedScrollAnchors() }
         }
+
+        val headerScrolled by remember {
+            derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 4 }
+        }
+        val headerHairlineAlpha by animateFloatAsState(if (headerScrolled) 1f else 0f, tween(220), label = "hdr-sep")
 
         val awayFromEnd by remember {
             derivedStateOf {
@@ -286,8 +383,6 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 listState.interactionSource.interactions.collect {
                     if (it is DragInteraction.Start) {
                         dragging = true
-                        // If user manually scrolls while an exhausted restore/locate banner is shown,
-                        // unlock landed state so older-history top loading & fresh anchor saving work!
                         val cur = latestState
                         if (!landed && !cur.isLoading && !cur.isRestoringAnchor && !cur.isLocatingPending && latestEntries.isNotEmpty()) {
                             landed = true
@@ -303,8 +398,6 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     .collect { (byHand, moving, more) -> if (byHand && moving) following = !more }
             }
             launch {
-                // P2-R4-01: Pause writeback while transcript is empty or anchor/pending restore is active,
-                // and ONLY persist when the current visible item resolves a non-null `itemSeq`!
                 snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
                     .distinctUntilChanged()
                     .collect { (idx, off) ->
@@ -331,35 +424,25 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             }
         }
 
-        // P1-R2-12 / P1-R3-08 / P2-R4-01: Restore saved `itemSeq` anchor ONLY when no pending interaction locate holds priority
         LaunchedEffect(state.hostId, state.threadId, state.anchorTargetSeq, state.pendingLocateTargetSeq, state.isLocatingPending, entries.size) {
             if (state.pendingLocateTargetSeq != null || state.isLocatingPending) return@LaunchedEffect
             val targetSeq = state.anchorTargetSeq ?: return@LaunchedEffect
             if (entries.isEmpty()) return@LaunchedEffect
-            val entryIdx = entries.indexOfFirst { it.anchorSeq >= targetSeq }
-                .takeIf { it >= 0 } ?: entries.lastIndex
+            val entryIdx = entries.indexOfFirst { it.anchorSeq >= targetSeq }.takeIf { it >= 0 } ?: entries.lastIndex
             following = false
             listState.scrollToItem(headerItemCount + entryIdx, state.anchorTargetOffset)
             landed = true
             viewModel.clearAnchorTarget()
         }
 
-        // P1-R2-05: Scroll directly to the located pending interaction card once found
         LaunchedEffect(state.hostId, state.threadId, state.pendingLocateTargetSeq, entries.size) {
-            val targetSeq = state.pendingLocateTargetSeq ?: return@LaunchedEffect
-            if (entries.isEmpty()) return@LaunchedEffect
-            val exactIdx = entries.indexOfFirst {
-                it is DisplayTranscriptEntry.Interaction && it.seq == targetSeq
+            if (state.pendingLocateTargetSeq != null) {
+                pendingSheetOpen = true
+                landed = true
+                viewModel.clearPendingLocateTarget()
             }
-            val entryIdx = if (exactIdx >= 0) exactIdx
-            else entries.indexOfFirst { it.anchorSeq >= targetSeq }.takeIf { it >= 0 } ?: entries.lastIndex
-            following = false
-            listState.animateScrollToItem(headerItemCount + entryIdx)
-            landed = true
-            viewModel.clearPendingLocateTarget()
         }
 
-        // P2-R4-01: Only auto-scroll to bottom when NO saved `itemSeq` anchor or pending locate is active/exhausted!
         LaunchedEffect(
             state.hostId,
             state.threadId,
@@ -397,11 +480,44 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 }
         }
 
+        val currentHarness = summary?.harness ?: "agy"
+        val currentModelShort = remember(summary?.modelId, currentHarness) {
+            summary?.modelId?.takeIf { it.isNotBlank() }?.let { ModelCatalogEngine.shortModelLabel(it) }
+                ?: harnessDisplayName(currentHarness)
+        }
+        val writerModelLabel = remember(summary?.modelId, summary?.thinkingLevel, currentHarness) {
+            val m = summary?.modelId?.takeIf { it.isNotBlank() } ?: harnessDisplayName(currentHarness)
+            val t = ModelCatalogEngine.effortLabel(summary?.thinkingLevel)
+            "$m · $t"
+        }
+
+        fun exitSearch() {
+            searchOpen = false
+            searchQuery = ""
+            searchUserOnly = false
+            searchActiveIndex = 0
+            focusManager.clearFocus()
+        }
+
+        fun sendCurrentMessage() {
+            val body = draft.trim()
+            val skillsPrefix = attachedSkills.joinToString(" ")
+            val composed = listOf(skillsPrefix, body).filter { it.isNotBlank() }.joinToString(" ")
+            if (composed.isNotEmpty()) {
+                following = true
+                attachedSkills = emptyList()
+                viewModel.sendMessage(composed)
+            }
+        }
+
+        BackHandler(enabled = searchOpen) { exitSearch() }
+
         val backProgress = remember { Animatable(0f) }
         var backFromLeft by remember { mutableStateOf(true) }
         val backMoving by remember { derivedStateOf { backProgress.value > 0f } }
-        val backEnabled = !showControlsSheet && !showFilesSheet && inspectedTool == null &&
-            !subSessionsState.isOpen && !fileViewerState.isOpen
+        val backEnabled = !searchOpen && !writerOpen && !showModelSheet && !showControlsSheet &&
+            !showFilesSheet && inspectedTool == null && !subSessionsState.isOpen &&
+            !fileViewerState.isOpen && !pendingSheetOpen
 
         PredictiveBackHandler(enabled = backEnabled) { events ->
             var seen = false
@@ -422,6 +538,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(p4d.bg)
                 .then(
                     if (!backMoving) Modifier
                     else Modifier.graphicsLayer {
@@ -436,227 +553,205 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     }
                 ),
         ) {
-            Scaffold(
-                containerColor = p4d.bg,
-                topBar = {
-                    Column {
-                        // 1:1 border-box `.appbar`: total 48dp INCLUDING 1dp bottom hairline, 4dp title inset, controls folded into QuickConfigBar
-                        Surface(color = p4d.panel) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // ---- Minimal Single-Row Translucent Top Bar (`.t-head`) ----
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p4d.bar)
+                        .statusBarsPadding(),
+                ) {
+                    if (!searchOpen) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .padding(start = 2.dp, end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            P4dIconButton(
+                                icon = P4dIcons.ChevronLeft,
+                                contentDescription = "返回",
+                                iconSize = 24.dp,
+                                onClick = { viewModel.navigateBackInDetail() },
+                            )
+
+                            // Clickable Title + Host/Workspace subtitle -> opens Sub-sessions & Files half-sheet!
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .statusBarsPadding()
-                                    .height(48.dp),
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(role = Role.Button) {
+                                        viewModel.openFilesDrawer()
+                                        viewModel.openSubSessionsSheet()
+                                    }
+                                    .padding(horizontal = 6.dp),
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
+                                    fontSize = P4dTypeScale.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.2).sp,
+                                    color = p4d.t1,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val subLine = listOfNotNull(hostName, workspaceName).joinToString(" · ")
+                                if (subLine.isNotBlank()) {
+                                    Text(
+                                        text = subLine,
+                                        fontSize = 13.sp,
+                                        color = p4d.t3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            // Top Bar Model Capsule (`.model-chip`) -> opens 3-Tier Model Picker
+                            Box(
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .clickable(role = Role.Button) { showModelSheet = true },
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f)
-                                        .padding(horizontal = 10.dp),
+                                        .height(32.dp)
+                                        .widthIn(max = 132.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(p4d.fill)
+                                        .padding(start = 4.dp, end = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    IconButton(
-                                        onClick = { viewModel.navigateBackInDetail() },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.AutoMirrored.Rounded.ArrowBack,
-                                            contentDescription = "返回",
-                                            modifier = Modifier.size(20.dp),
-                                            tint = p4d.text,
-                                        )
-                                    }
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(horizontal = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
-                                            maxLines = 1,
-                                            fontSize = 16.sp,
-                                            lineHeight = 20.sp,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = p4d.text,
-                                        )
-                                        val subLine = remember(summary, workspaceName) {
-                                            listOfNotNull(
-                                                summary?.harness?.let(::harnessDisplayName),
-                                                summary?.modelId?.takeIf { it.isNotBlank() },
-                                                workspaceName?.takeIf { it.isNotBlank() },
-                                            ).joinToString(" · ")
-                                        }
-                                        if (subLine.isNotBlank()) {
-                                            Text(
-                                                text = subLine,
-                                                maxLines = 1,
-                                                fontSize = 11.5.sp,
-                                                lineHeight = 14.sp,
-                                                overflow = TextOverflow.Ellipsis,
-                                                color = p4d.textMuted,
-                                            )
-                                        }
-                                    }
-
-                                    // Secondary Panel Entry: `⑂ 子会话 N` (`P2-R1-08`: 9dp horizontal pad, 12sp)
-                                    if (showSubSessionsButton) {
-                                        val hasAlert = subPending > 0
-                                        val btnShape = RoundedCornerShape(6.dp)
-                                        Row(
-                                            modifier = Modifier
-                                                .height(28.dp)
-                                                .clip(btnShape)
-                                                .background(if (hasAlert) p4d.cautionSoft else p4d.inset)
-                                                .border(1.dp, if (hasAlert) p4d.brand else p4d.lineStrong, btnShape)
-                                                .clickable { viewModel.openSubSessionsSheet() }
-                                                .padding(horizontal = 9.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        ) {
-                                            val dotColor = when {
-                                                hasAlert -> p4d.caution
-                                                subRunning > 0 -> p4d.sigRun
-                                                (subCount ?: 0) > 0 -> p4d.good
-                                                else -> p4d.textFaint
-                                            }
-                                            P4dStatusDot(color = dotColor, pulse = !hasAlert && subRunning > 0, size = 5.5.dp)
-                                            val label = when {
-                                                state.rootRollupIncomplete -> "⑂ 子会话"
-                                                (subCount ?: 0) > 0 -> "⑂ 子会话 $subCount"
-                                                else -> "⑂ 子会话"
-                                            }
-                                            Text(
-                                                text = label,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (hasAlert) p4d.accentInk else p4d.text,
-                                                maxLines = 1,
-                                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                                            )
-                                        }
-                                    }
-
-                                    if (canReadFiles || canReadDiff) {
-                                        IconButton(
-                                            onClick = {
-                                                filesInitialTab = if (canReadFiles) 1 else 0
-                                                viewModel.openFilesDrawer()
-                                                showFilesSheet = true
-                                            },
-                                            modifier = Modifier.size(34.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Description, contentDescription = "文件与变更", modifier = Modifier.size(19.dp), tint = p4d.text)
-                                        }
-                                    }
+                                    HarnessAvatar(
+                                        harness = currentHarness,
+                                        size = 24.dp,
+                                        ringColor = p4d.bg,
+                                    )
+                                    Text(
+                                        text = currentModelShort,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = p4d.t1,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Icon(
+                                        imageVector = P4dIcons.ChevronDown,
+                                        contentDescription = "切换模型",
+                                        modifier = Modifier.size(14.dp),
+                                        tint = p4d.t3,
+                                    )
                                 }
-                                Box(Modifier.fillMaxWidth().height(1.dp).background(p4d.line))
                             }
-                        }
 
-                        // P1-R1-16: Surface capability failure visibly with one-tap retry instead of silently allowing/hiding
-                        if (state.capabilities == null && !state.capabilitiesError.isNullOrBlank()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(p4d.badSoft)
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "权限配置暂不可用，受限操作已锁定",
-                                    modifier = Modifier.weight(1f),
-                                    fontSize = 11.5.sp,
-                                    color = p4d.bad,
-                                )
-                                Text(
-                                    text = "重试",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = p4d.accentInk,
-                                    modifier = Modifier.clickable { viewModel.retryDetailCapabilities() },
-                                )
-                            }
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(p4d.line))
-                        }
-
-                        // Contextual Ancestor Return Bar when viewing a Sub-session (1:1 `.sub-banner`)
-                        if (state.isSubSession || state.pathLoadFailed) {
-                            AncestorReturnBanner(
-                                state = state,
-                                onJumpToAncestor = { idx -> viewModel.navigateToAncestor(idx) },
-                                onRetryPath = { viewModel.retryCurrentThreadPath() },
-                                onLoadMoreAncestors = { viewModel.loadMoreAncestors() },
-                                onReturnMain = {
-                                    if (state.detailStack.size > 1) {
-                                        viewModel.popToRootThread()
-                                    } else {
-                                        viewModel.navigateHome()
-                                    }
-                                },
+                            // Search magnifying glass button
+                            P4dIconButton(
+                                icon = P4dIcons.Search,
+                                contentDescription = "在对话中搜索",
+                                iconSize = 22.dp,
+                                onClick = { searchOpen = true },
                             )
                         }
-                    }
-                },
-                bottomBar = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(p4d.bg)
-                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-                    ) {
-                        Box(Modifier.fillMaxWidth().height(1.dp).background(p4d.lineSubtle))
-                        // P2-R1-06: Dock padding calibrated to Demo (14dp horizontal, 6dp top, 12dp bottom)
-                        Column(
+                    } else {
+                        // In-Thread Search Top Bar (`.t-search`)
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 12.dp),
+                                .height(52.dp)
+                                .padding(start = 12.dp, end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (summary != null) {
-                                QuickConfigUpwardBar(
-                                    harness = summary.harness,
-                                    currentModel = summary.modelId,
-                                    currentThinking = summary.thinkingLevel,
-                                    availableModels = availableModels,
-                                    canChangeConfig = canChangeConfig,
-                                    onOpenControls = { showControlsSheet = true },
-                                    onUpdateConfig = { modelId, thinking ->
-                                        viewModel.updateThreadConfig(modelId, thinking)
-                                    },
-                                )
-                            }
-                            FloatingIslandComposer(
-                                text = draft,
-                                enabled = canSendMessage,
-                                canStop = canStop,
-                                isRunning = isRunning,
-                                isSending = state.isSending,
-                                placeholder = when {
-                                    state.capabilities == null -> "正在校准主机权限…"
-                                    !canSendMessage -> "当前为只读权限"
-                                    state.isSubSession -> "发消息控制子会话 (${harnessDisplayName(summary?.harness)})…"
-                                    else -> "发消息给当前会话…"
-                                },
-                                onTextChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
-                                onSend = {
-                                    val toSend = draft.trim()
-                                    if (toSend.isNotEmpty()) {
-                                        following = true
-                                        viewModel.sendMessage(toSend)
+                            OpusSearchField(
+                                value = searchQuery,
+                                placeholder = "在对话中搜索",
+                                focusRequester = searchFocus,
+                                modifier = Modifier.weight(1f),
+                                onValueChange = { searchQuery = it },
+                                onClear = { searchQuery = "" },
+                                onSubmit = {
+                                    if (searchResult.totalCount > 0) {
+                                        searchActiveIndex = searchResult.step(1).activeIndex
                                     }
                                 },
-                                onStop = { viewModel.stopCurrentThread() },
                             )
+                            Box(
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(role = Role.Button, onClick = ::exitSearch)
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "取消",
+                                    fontSize = P4dTypeScale.primary,
+                                    fontWeight = FontWeight.Medium,
+                                    color = p4d.accent,
+                                )
+                            }
                         }
                     }
-                },
-            ) { insets ->
+
+                    // 0.5dp hairline appears ONLY after scrolling!
+                    P4dHairline(
+                        modifier = Modifier.alpha(if (searchOpen) 1f else headerHairlineAlpha),
+                        color = p4d.sep,
+                    )
+                }
+
+                // Capability warning strip if permissions failed to load
+                if (state.capabilities == null && !state.capabilitiesError.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p4d.redTint)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "权限配置暂不可用，受限操作已锁定",
+                            modifier = Modifier.weight(1f),
+                            fontSize = 13.sp,
+                            color = p4d.red,
+                        )
+                        Text(
+                            text = "重试",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.accent,
+                            modifier = Modifier.clickable { viewModel.retryDetailCapabilities() },
+                        )
+                    }
+                    P4dHairline(color = p4d.sep)
+                }
+
+                // Compact Sub-session Return Banner when viewing a delegated child thread
+                if (state.isSubSession || state.pathLoadFailed) {
+                    AncestorReturnBanner(
+                        state = state,
+                        onJumpToAncestor = { idx -> viewModel.navigateToAncestor(idx) },
+                        onRetryPath = { viewModel.retryCurrentThreadPath() },
+                        onLoadMoreAncestors = { viewModel.loadMoreAncestors() },
+                        onReturnMain = {
+                            if (state.detailStack.size > 1) viewModel.popToRootThread()
+                            else viewModel.navigateHome()
+                        },
+                    )
+                }
+
+                // ---- Transcript Reader Stream ----
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(insets),
+                        .fillMaxWidth()
+                        .weight(1f),
                 ) {
                     when {
                         state.isLoading && entries.isEmpty() -> {
@@ -677,39 +772,16 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
-                                        Icon(
-                                            Icons.Rounded.ErrorOutline,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(30.dp),
-                                            tint = p4d.bad,
-                                        )
-                                        Text(
-                                            text = "会话加载失败或不可用",
-                                            fontSize = 15.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = p4d.text,
-                                        )
-                                        Text(
-                                            text = state.errorMessage.orEmpty(),
-                                            fontSize = 13.sp,
-                                            color = p4d.textMuted,
-                                        )
+                                        Icon(P4dIcons.Info, contentDescription = null, modifier = Modifier.size(28.dp), tint = p4d.red)
+                                        Text("会话加载失败", fontSize = P4dTypeScale.nav, fontWeight = FontWeight.SemiBold, color = p4d.t1)
+                                        Text(state.errorMessage.orEmpty(), fontSize = P4dTypeScale.secondary, color = p4d.t2)
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             OutlinedButton(onClick = { viewModel.navigateBackInDetail() }) {
-                                                Text("返回", color = p4d.text)
+                                                Text("返回", color = p4d.t1)
                                             }
                                             Button(
-                                                onClick = {
-                                                    viewModel.openThread(
-                                                        hostId = state.hostId,
-                                                        threadId = state.threadId,
-                                                        sharedWorkspaceId = state.sharedWorkspaceId,
-                                                    )
-                                                },
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = p4d.brand,
-                                                    contentColor = p4d.brandFg,
-                                                ),
+                                                onClick = { viewModel.openThread(state.hostId, state.threadId, state.sharedWorkspaceId) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = p4d.accent, contentColor = p4d.onAccent),
                                             ) {
                                                 Text("重试", fontWeight = FontWeight.SemiBold)
                                             }
@@ -719,44 +791,28 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             }
                         }
                         entries.isEmpty() && !isRunning -> {
-                            // P2-R1-14: Restrained direct empty state copy
                             Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = "暂无对话记录",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = p4d.textMuted,
-                                    )
-                                    Text(
-                                        text = if (canSendMessage) "在下方输入消息即可继续当前会话" else "当前会话处于只读查看模式",
-                                        fontSize = 12.5.sp,
-                                        color = p4d.textFaint,
-                                    )
-                                }
+                                Text(
+                                    text = if (canSendMessage) "在下方发消息开始对话" else "当前为只读模式",
+                                    fontSize = P4dTypeScale.primary,
+                                    color = p4d.t3,
+                                )
                             }
                         }
                         else -> {
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 state = listState,
-                                contentPadding = PaddingValues(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = 14.dp,
-                                    bottom = 20.dp,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp),
+                                verticalArrangement = Arrangement.spacedBy(20.dp),
                             ) {
                                 state.errorMessage?.let { err ->
                                     item("error") {
                                         Text(
                                             text = err,
-                                            fontSize = 13.sp,
-                                            color = p4d.bad,
+                                            modifier = Modifier.padding(horizontal = 20.dp),
+                                            fontSize = P4dTypeScale.secondary,
+                                            color = p4d.red,
                                         )
                                     }
                                 }
@@ -768,78 +824,73 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             horizontalArrangement = Arrangement.Center,
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            DeliveryLoadingMark(14, p4d.caution)
-                                            Text(
-                                                text = "  正在回溯历史以定位待处理交互卡片…",
-                                                fontSize = 12.sp,
-                                                color = p4d.accentInk,
-                                            )
+                                            DeliveryLoadingMark(14, p4d.accent)
+                                            Text("  正在加载待处理项…", fontSize = 13.sp, color = p4d.accent)
                                         }
                                     }
                                 } else if (state.pendingLocateExhausted) {
-                                    // P1-R2-05: Interactive continuation trigger when pending card lies beyond first auto-backfill batch
                                     item("locate-pending-more") {
-                                        val bannerShape = RoundedCornerShape(8.dp)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(bannerShape)
-                                                .background(p4d.beacon)
-                                                .border(1.dp, p4d.wishBorder, bannerShape)
+                                                .padding(horizontal = 16.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p4d.accentTint)
                                                 .clickable { viewModel.continueLocatingPendingInteractions() }
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Text(
-                                                text = "待处理交互位于更早历史中",
-                                                fontSize = 12.sp,
-                                                color = p4d.accentInk,
-                                            )
-                                            Text(
-                                                text = "继续向上查找 ›",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = p4d.brand,
-                                            )
+                                            Text("待处理项位于更早历史中", fontSize = P4dTypeScale.secondary, color = p4d.t1)
+                                            Text("继续查找", fontSize = P4dTypeScale.secondary, fontWeight = FontWeight.SemiBold, color = p4d.accent)
                                         }
                                     }
                                 } else if (showAnchorExhaustedBanner) {
-                                    // P2-R3-03: Interactive continuation trigger when persisted scroll anchor lies deeper than 15 pages
                                     item("restore-anchor-more") {
-                                        val bannerShape = RoundedCornerShape(8.dp)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(bannerShape)
-                                                .background(p4d.panel)
-                                                .border(1.dp, p4d.lineStrong, bannerShape)
+                                                .padding(horizontal = 16.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p4d.fill)
                                                 .clickable { viewModel.continueRestoringScrollAnchor() }
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Text(
-                                                text = "上次阅读位置位于更早历史中",
-                                                fontSize = 12.sp,
-                                                color = p4d.textMuted,
-                                            )
-                                            Text(
-                                                text = "继续定位 ›",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = p4d.accentInk,
-                                            )
+                                            Text("上次阅读位置位于更早历史中", fontSize = P4dTypeScale.secondary, color = p4d.t2)
+                                            Text("继续定位", fontSize = P4dTypeScale.secondary, fontWeight = FontWeight.SemiBold, color = p4d.accent)
                                         }
                                     }
                                 }
 
                                 items(entries, key = { it.key }) { entry ->
+                                    val entryHighlight = remember(searchOpen, searchQuery, searchUserOnly, searchResult.activeHit, entry.key) {
+                                        if (!searchOpen || searchQuery.isBlank()) null
+                                        else if (searchUserOnly && entry !is DisplayTranscriptEntry.User) null
+                                        else {
+                                            val activeOcc = searchResult.activeHit
+                                                ?.takeIf { it.entryKey == entry.key }
+                                                ?.occurrenceInEntry
+                                            EntrySearchHighlight(query = searchQuery, activeOccurrenceInEntry = activeOcc)
+                                        }
+                                    }
+
                                     when (entry) {
-                                        is DisplayTranscriptEntry.User -> UserMessageBubble(entry.content)
+                                        is DisplayTranscriptEntry.User -> UserMessageBubble(
+                                            content = entry.content,
+                                            searchHighlight = entryHighlight,
+                                            onOpenFile = if (canReadFiles || canFetchOriginal) {
+                                                { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
+                                            } else null,
+                                        )
                                         is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
                                             content = entry.content,
                                             isStreaming = entry.isStreaming,
+                                            harness = summary?.harness,
+                                            modelLabel = summary?.modelId?.takeIf { it.isNotBlank() },
+                                            timestamp = entry.timestamp,
+                                            searchHighlight = entryHighlight,
                                             canOpenFiles = canReadFiles || canFetchOriginal,
                                             onOpenFile = { path, siblings ->
                                                 viewModel.openNativeFileViewer(path, siblingPaths = siblings)
@@ -851,21 +902,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             isRunning = isRunning && entry == entries.lastOrNull(),
                                             onOpenTool = { inspectedTool = it },
                                         )
-                                        is DisplayTranscriptEntry.Interaction -> InteractionCardView(
-                                            card = entry.item.card,
-                                            isResolving = state.isResolvingInteractionId == entry.item.card.id,
-                                            canResolveApproval = canResolveApproval,
-                                            canAnswerQuestion = canAnswerQuestion,
-                                            onResolveApproval = { approved, forSession ->
-                                                viewModel.resolveApproval(entry.item.card.id, approved, forSession)
-                                            },
-                                            onResolveSingleQuestion = { opts, freeText, cancel ->
-                                                viewModel.resolveSingleQuestion(entry.item.card.id, opts, freeText, cancel)
-                                            },
-                                            onResolveMultiQuestion = { answers, cancel ->
-                                                viewModel.resolveMultiQuestion(entry.item.card.id, answers, cancel)
-                                            },
-                                        )
+                                        is DisplayTranscriptEntry.ResolvedInteraction -> ResolvedInteractionPill(entry.item.card)
                                         is DisplayTranscriptEntry.Notice -> SystemNoticeRow(entry.content)
                                     }
                                 }
@@ -891,12 +928,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
 
                                 if (isRunning) {
                                     item("running-status") {
-                                        Box(Modifier.padding(top = 2.dp)) {
-                                            RunningStatusRow(
-                                                actionSummary = runActionSummary,
-                                                startedAtMs = runStartedAt,
-                                            )
-                                        }
+                                        RunningStatusRow(
+                                            actionSummary = runActionSummary,
+                                            startedAtMs = runStartedAt,
+                                        )
                                     }
                                 }
                             }
@@ -906,14 +941,15 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     if (state.isLoadingOlder) {
                         DeliveryLoadingMark(
                             size = 18,
-                            color = p4d.textFaint,
+                            color = p4d.t3,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 8.dp),
                         )
                     }
 
-                    val showLatest = awayFromEnd && !following
+                    // Scroll-to-latest pill
+                    val showLatest = awayFromEnd && !following && !searchOpen
                     val latestAlpha by animateFloatAsState(if (showLatest) 1f else 0f, tween(200), label = "latest")
                     if (latestAlpha > 0f) {
                         Surface(
@@ -935,32 +971,140 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                     scaleY = 0.85f + 0.15f * latestAlpha
                                 },
                             shape = CircleShape,
-                            color = p4d.floating,
-                            shadowElevation = 4.dp,
-                            border = BorderStroke(1.dp, p4d.lineStrong),
+                            color = p4d.elev,
+                            shadowElevation = 6.dp,
+                            border = BorderStroke(0.5.dp, p4d.sepStrong),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "回到最新消息", modifier = Modifier.size(20.dp), tint = p4d.text)
+                                Icon(P4dIcons.ChevronDown, contentDescription = "回到最新消息", modifier = Modifier.size(20.dp), tint = p4d.t1)
                             }
                         }
                     }
                 }
+
+                // ---- Bottom Bar: either Telegram In-Thread Search Bar OR Compact Dock ----
+                if (searchOpen) {
+                    InThreadSearchBottomBar(
+                        userOnly = searchUserOnly,
+                        countLabel = searchResult.countLabel,
+                        hasHits = searchResult.totalCount > 0,
+                        onToggleUserOnly = { searchUserOnly = !searchUserOnly },
+                        onPrev = {
+                            if (searchResult.totalCount > 0) {
+                                searchActiveIndex = searchResult.step(-1).activeIndex
+                            }
+                        },
+                        onNext = {
+                            if (searchResult.totalCount > 0) {
+                                searchActiveIndex = searchResult.step(1).activeIndex
+                            }
+                        },
+                    )
+                } else {
+                    OpusComposerDock(
+                        text = draft,
+                        attachedSkills = attachedSkills,
+                        pendingStripState = pendingStripState,
+                        enabled = canSendMessage,
+                        canStop = canStop,
+                        canReadFiles = canReadFiles,
+                        isRunning = isRunning,
+                        isSending = state.isSending,
+                        placeholder = when {
+                            state.capabilities == null -> "正在校准主机权限…"
+                            !canSendMessage -> "当前为只读权限"
+                            else -> "给 $currentModelShort 发消息"
+                        },
+                        onTextChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
+                        onAddSkill = { sk ->
+                            if (sk !in attachedSkills) attachedSkills = attachedSkills + sk
+                            else viewModel.showToast("$sk 已添加")
+                        },
+                        onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                        onOpenPendingSheet = {
+                            if (pendingCards.isNotEmpty()) pendingSheetOpen = true
+                            else viewModel.continueLocatingPendingInteractions()
+                        },
+                        onOpenFiles = {
+                            filesInitialTab = 1
+                            viewModel.openFilesDrawer()
+                            showFilesSheet = true
+                        },
+                        onOpenControls = { showControlsSheet = true },
+                        onOpenExpandedWriter = { writerOpen = true },
+                        onSend = ::sendCurrentMessage,
+                        onStop = { viewModel.stopCurrentThread() },
+                    )
+                }
             }
+
+            // Fullscreen Expanded Markdown Writer Overlay (zero-loss bidirectional draft & skill sync)
+            FullscreenMarkdownWriterOverlay(
+                visible = writerOpen,
+                draftText = draft,
+                attachedSkills = attachedSkills,
+                harness = currentHarness,
+                modelDisplayLabel = writerModelLabel,
+                canSend = canSendMessage && !state.isSending,
+                onDraftChange = { viewModel.updateDraft(state.hostId, state.threadId, it) },
+                onAddSkill = { sk ->
+                    if (sk !in attachedSkills) attachedSkills = attachedSkills + sk
+                    else viewModel.showToast("$sk 已添加")
+                },
+                onRemoveSkill = { sk -> attachedSkills = attachedSkills - sk },
+                onOpenModelPicker = { showModelSheet = true },
+                onSend = ::sendCurrentMessage,
+                onCollapse = { writerOpen = false },
+            )
+        }
+
+        // ---- Secondary Sheets & Overlays ----
+
+        if (pendingSheetOpen && pendingCards.isNotEmpty()) {
+            PendingInteractionBottomSheet(
+                pendingApprovals = pendingApprovals,
+                pendingQuestions = pendingQuestions,
+                resolvingInteractionId = state.isResolvingInteractionId,
+                canResolveApproval = canResolveApproval,
+                canAnswerQuestion = canAnswerQuestion,
+                onResolveApproval = { id, approved, forSession ->
+                    viewModel.resolveApproval(id, approved, forSession)
+                },
+                onResolveSingleQuestion = { id, opts, freeText, cancel ->
+                    viewModel.resolveSingleQuestion(id, opts, freeText, cancel)
+                },
+                onResolveMultiQuestion = { id, answers, cancel ->
+                    viewModel.resolveMultiQuestion(id, answers, cancel)
+                },
+                onCollapse = { pendingSheetOpen = false },
+            )
+        }
+
+        if (showModelSheet) {
+            ThreeTierModelPickerSheet(
+                capabilities = state.capabilities,
+                currentHarness = summary?.harness,
+                currentModel = summary?.modelId,
+                currentThinking = summary?.thinkingLevel,
+                canChangeConfig = canChangeConfig,
+                onApplySelection = { harnessId, modelId, thinking ->
+                    val currentNorm = normalizeHarnessKey(summary?.harness)
+                    if (harnessId == currentNorm || summary?.harness.isNullOrBlank()) {
+                        viewModel.updateThreadConfig(modelId, thinking)
+                    } else {
+                        viewModel.showToast("已切换预览至 $harnessId · $modelId（新建会话可切换 Harness）")
+                    }
+                },
+                onDismiss = { showModelSheet = false },
+            )
         }
 
         if (showControlsSheet) {
             ConversationControlsSheet(
-                currentModel = summary?.modelId,
-                currentThinking = summary?.thinkingLevel,
-                availableModels = availableModels,
                 isRunning = isRunning,
-                canChangeConfig = canChangeConfig,
                 canStop = canStop,
                 canReadFiles = canReadFiles,
                 canReadDiff = canReadDiff,
-                onUpdateConfig = { modelId, thinking ->
-                    viewModel.updateThreadConfig(modelId, thinking)
-                },
                 onStop = { viewModel.stopCurrentThread() },
                 onOpenChanges = {
                     filesInitialTab = 0
@@ -1008,13 +1152,14 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             val rootSub = listOfNotNull(
                 rootSummary?.harness?.let(::harnessDisplayName),
                 rootSummary?.modelId?.takeIf { it.isNotBlank() },
-                if (subSessionsState.rootPathComplete) "顶层协调会话" else "当前最高可见上级",
             ).joinToString(" · ")
             SubSessionsSheet(
                 state = subSessionsState,
+                filesState = filesState,
                 activeThreadId = state.threadId,
                 rootSummarySubtitle = rootSub,
                 workspaces = homeState.workspaces,
+                canReadFiles = canReadFiles || canFetchOriginal,
                 onSelectFilter = { viewModel.setSubSessionFilterMode(it) },
                 onToggleExpand = { viewModel.toggleSubSessionParentExpanded(it) },
                 onLoadMore = { viewModel.loadMoreSubSessionChildren(it) },
@@ -1026,6 +1171,14 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     viewModel.popToRootThread()
                 },
                 onOpenChild = { row, path -> viewModel.openChildFromSubSessionsSheet(row, path) },
+                onOpenFile = { path ->
+                    viewModel.openNativeFileViewer(path, siblingPaths = filesState.changes.map { it.relativePath })
+                },
+                onOpenFullFilesDrawer = {
+                    filesInitialTab = 1
+                    viewModel.openFilesDrawer()
+                    showFilesSheet = true
+                },
                 onDismiss = { viewModel.closeSubSessionsSheet() },
             )
         }
@@ -1063,10 +1216,89 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
 }
 
 /**
- * 1:1 with `.sub-banner` in `android-v2-design-demo.html` (`P1-R1-14`, `P2-R1-08`):
- * Restrained warm-beacon ancestry return bar with clickable breadcrumb hierarchy,
- * honest failure/depth-limit/truncation copy, upward continuation trigger, and 8dp×3dp Return button.
+ * 1:1 with `.searchbar` in `wo188-mobile-redesign-opus.html`:
+ * Replaces bottom composer dock while in-thread search is active:
+ * `仅我的提问` pill toggle | hit counter (`cur / total`) | `↑` & `↓` 44dp step buttons.
  */
+@Composable
+private fun InThreadSearchBottomBar(
+    userOnly: Boolean,
+    countLabel: String,
+    hasHits: Boolean,
+    onToggleUserOnly: () -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+) {
+    val p4d = p4dColors()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p4d.bar)
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+    ) {
+        P4dHairline(color = p4d.sep)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .padding(start = 8.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (userOnly) p4d.accentTint else androidx.compose.ui.graphics.Color.Transparent)
+                    .clickable(role = Role.Switch, onClick = onToggleUserOnly)
+                    .padding(start = 8.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = P4dIcons.Person,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = if (userOnly) p4d.accent else p4d.t2,
+                )
+                Text(
+                    text = "仅我的提问",
+                    fontSize = P4dTypeScale.secondary,
+                    fontWeight = FontWeight.Medium,
+                    color = if (userOnly) p4d.accent else p4d.t2,
+                )
+            }
+
+            Text(
+                text = countLabel,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 6.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                fontSize = P4dTypeScale.secondary,
+                color = p4d.t2,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            )
+
+            P4dIconButton(
+                icon = P4dIcons.ChevronUp,
+                contentDescription = "上一个",
+                enabled = hasHits,
+                iconSize = 22.dp,
+                onClick = onPrev,
+            )
+            P4dIconButton(
+                icon = P4dIcons.ChevronDown,
+                contentDescription = "下一个",
+                enabled = hasHits,
+                iconSize = 22.dp,
+                onClick = onNext,
+            )
+        }
+    }
+}
+
+/** Clean Opus sub-session ancestry bar (zero unicode symbols; uses vector `P4dIcons.Branch`). */
 @Composable
 private fun AncestorReturnBanner(
     state: ThreadDetailUiState,
@@ -1076,167 +1308,83 @@ private fun AncestorReturnBanner(
     onReturnMain: () -> Unit,
 ) {
     val p4d = p4dColors()
-    val summary = state.summary
-    val harness = harnessDisplayName(summary?.harness)
-    val stateLabel = summary?.state?.label() ?: "子会话"
     val stack = state.detailStack
-
     val returnLabel = when {
-        state.pathComplete && stack.size > 1 -> "↩ 返回主会话"
-        !state.pathComplete && stack.size > 1 -> "↩ 返回可见上级"
-        else -> "↩ 返回列表"
+        state.pathLoadFailed && stack.size <= 1 -> "重试路径"
+        state.pathComplete && stack.size > 1 -> "返回主会话"
+        !state.pathComplete && stack.size > 1 -> "返回上级"
+        else -> "返回列表"
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(p4d.beacon),
+            .background(p4d.accentTint),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 7.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = if (state.isSubSession) {
-                        "⑂ L${state.depth} 子会话 · $harness ($stateLabel)"
-                    } else {
-                        "⑂ 层级路径状态异常"
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p4d.accentInk,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
+            Icon(P4dIcons.Branch, contentDescription = null, modifier = Modifier.size(16.dp), tint = p4d.accent)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (stack.size > 1) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         stack.forEachIndexed { idx, node ->
                             val isCurrent = idx == stack.lastIndex
-                            val fallbackLabel = when {
-                                idx == 0 && state.pathComplete -> "主会话"
-                                idx == 0 -> "可见上级"
-                                else -> "L$idx"
-                            }
                             Text(
-                                text = node.title?.takeIf { it.isNotBlank() } ?: fallbackLabel,
-                                fontSize = 11.sp,
+                                text = node.title?.takeIf { it.isNotBlank() } ?: if (idx == 0) "主会话" else "子会话",
+                                fontSize = 13.sp,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isCurrent) p4d.text else p4d.textMuted,
+                                color = if (isCurrent) p4d.t1 else p4d.t2,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .then(
-                                        if (!isCurrent) {
-                                            Modifier
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .clickable { onJumpToAncestor(idx) }
-                                                .padding(horizontal = 2.dp)
-                                        } else Modifier
-                                    ),
+                                modifier = Modifier.clickable(enabled = !isCurrent) { onJumpToAncestor(idx) },
                             )
                             if (!isCurrent) {
-                                Text("›", fontSize = 11.sp, color = p4d.textFaint)
+                                Icon(P4dIcons.ChevronRight, contentDescription = null, modifier = Modifier.size(12.dp), tint = p4d.t3)
                             }
                         }
                     }
                 } else {
                     Text(
-                        text = when {
-                            state.pathLoadFailed -> "未能拉取祖先层级路径，点右侧可重试"
-                            !state.pathComplete -> "上级路径因权限边界、归档或异常环截断"
-                            else -> "独立委派子会话"
-                        },
-                        fontSize = 11.sp,
-                        color = p4d.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = if (state.pathLoadFailed) "层级路径加载失败" else "子会话视图",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.accent,
                     )
                 }
-
-                if (state.pathLoadFailed && stack.size > 1) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "提示：服务端路径校准失败，当前仅展示本地已知层级",
-                            modifier = Modifier.weight(1f, fill = false),
-                            fontSize = 10.5.sp,
-                            color = p4d.textFaint,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "重试校准",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p4d.accentInk,
-                            modifier = Modifier.clickable(onClick = onRetryPath),
-                        )
-                    }
-                } else if (state.pathTruncatedAtLimit) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "已达单次 64 层查询上限",
-                            fontSize = 10.5.sp,
-                            color = p4d.textFaint,
-                        )
-                        Text(
-                            text = "向上续查",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p4d.accentInk,
-                            modifier = Modifier.clickable(onClick = onLoadMoreAncestors),
-                        )
-                    }
-                } else if (!state.pathComplete && stack.size > 1) {
+                if (state.pathTruncatedAtLimit) {
                     Text(
-                        text = "提示：更早祖先因权限边界、归档或异常环截断，仅展示连续可见层级",
-                        fontSize = 10.5.sp,
-                        color = p4d.textFaint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "向上续查更早层级",
+                        fontSize = 12.sp,
+                        color = p4d.accent,
+                        modifier = Modifier.clickable(onClick = onLoadMoreAncestors),
                     )
                 }
             }
-
-            // P2-R1-08 / P1-R4-05: Retry current path always starts from current target (not upward pagination!)
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(p4d.brand)
-                    .clickable(onClick = if (state.pathLoadFailed && stack.size <= 1) onRetryPath else onReturnMain)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p4d.accent)
+                    .clickable(role = Role.Button, onClick = if (state.pathLoadFailed && stack.size <= 1) onRetryPath else onReturnMain)
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (state.pathLoadFailed && stack.size <= 1) "重试路径" else returnLabel,
-                    fontSize = 11.5.sp,
+                    text = returnLabel,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = p4d.brandFg,
-                    maxLines = 1,
+                    color = p4d.onAccent,
                 )
             }
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(p4d.wishBorder),
-        )
+        P4dHairline(color = p4d.sep)
     }
 }

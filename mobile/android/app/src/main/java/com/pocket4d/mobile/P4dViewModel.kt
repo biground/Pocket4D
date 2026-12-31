@@ -333,6 +333,24 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _pinnedThreadIds = MutableStateFlow(migrateInitialPins())
     val pinnedThreadIds: StateFlow<Set<String>> = _pinnedThreadIds.asStateFlow()
 
+    private val _archivedThreadIds = MutableStateFlow(
+        uiPrefs.getStringSet(KEY_ARCHIVED_THREADS, emptySet()).orEmpty().toSet()
+    )
+    val archivedThreadIds: StateFlow<Set<String>> = _archivedThreadIds.asStateFlow()
+
+    private val _manualUnreadThreadIds = MutableStateFlow(
+        uiPrefs.getStringSet(KEY_MANUAL_UNREAD_THREADS, emptySet()).orEmpty().toSet()
+    )
+    val manualUnreadThreadIds: StateFlow<Set<String>> = _manualUnreadThreadIds.asStateFlow()
+
+    private val _manualReadThreadIds = MutableStateFlow(
+        uiPrefs.getStringSet(KEY_MANUAL_READ_THREADS, emptySet()).orEmpty().toSet()
+    )
+    val manualReadThreadIds: StateFlow<Set<String>> = _manualReadThreadIds.asStateFlow()
+
+    private val _inlineSubSessions = MutableStateFlow<Map<String, SubSessionChildrenPage>>(emptyMap())
+    val inlineSubSessions: StateFlow<Map<String, SubSessionChildrenPage>> = _inlineSubSessions.asStateFlow()
+
     private val _searchHistory = MutableStateFlow(
         uiPrefs.getString("search_history", "").orEmpty()
             .split('\n')
@@ -1253,7 +1271,142 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val next = if (alreadyPinned) current - scopedKey else current + scopedKey
         _pinnedThreadIds.value = next
         uiPrefs.edit().putStringSet("pinned_threads", next).apply()
-        showToast(if (!alreadyPinned) "已置顶会话" else "已取消置顶", P4dToastKind.Success)
+        showToast(if (!alreadyPinned) "已置顶" else "已取消置顶", P4dToastKind.Success)
+    }
+
+    fun isThreadArchived(hostId: String, threadId: String): Boolean =
+        "$hostId:$threadId" in _archivedThreadIds.value
+
+    fun archiveThread(hostId: String, threadId: String) {
+        val scopedKey = "$hostId:$threadId"
+        val next = _archivedThreadIds.value + scopedKey
+        _archivedThreadIds.value = next
+        uiPrefs.edit().putStringSet(KEY_ARCHIVED_THREADS, next).apply()
+        showToast("已归档", P4dToastKind.Information)
+    }
+
+    fun unarchiveThread(hostId: String, threadId: String) {
+        val scopedKey = "$hostId:$threadId"
+        val next = _archivedThreadIds.value - scopedKey
+        _archivedThreadIds.value = next
+        uiPrefs.edit().putStringSet(KEY_ARCHIVED_THREADS, next).apply()
+    }
+
+    fun toggleThreadReadState(hostId: String, threadId: String, currentlyUnread: Boolean) {
+        val scopedKey = "$hostId:$threadId"
+        if (currentlyUnread) {
+            val nextUnread = _manualUnreadThreadIds.value - scopedKey
+            val nextRead = _manualReadThreadIds.value + scopedKey
+            _manualUnreadThreadIds.value = nextUnread
+            _manualReadThreadIds.value = nextRead
+            uiPrefs.edit()
+                .putStringSet(KEY_MANUAL_UNREAD_THREADS, nextUnread)
+                .putStringSet(KEY_MANUAL_READ_THREADS, nextRead)
+                .apply()
+            showToast("已标为已读", P4dToastKind.Information)
+        } else {
+            val nextUnread = _manualUnreadThreadIds.value + scopedKey
+            val nextRead = _manualReadThreadIds.value - scopedKey
+            _manualUnreadThreadIds.value = nextUnread
+            _manualReadThreadIds.value = nextRead
+            uiPrefs.edit()
+                .putStringSet(KEY_MANUAL_UNREAD_THREADS, nextUnread)
+                .putStringSet(KEY_MANUAL_READ_THREADS, nextRead)
+                .apply()
+            showToast("已标为未读", P4dToastKind.Information)
+        }
+    }
+
+    fun markThreadReadOnOpen(hostId: String, threadId: String) {
+        val scopedKey = "$hostId:$threadId"
+        if (scopedKey in _manualUnreadThreadIds.value) {
+            val nextUnread = _manualUnreadThreadIds.value - scopedKey
+            _manualUnreadThreadIds.value = nextUnread
+            uiPrefs.edit().putStringSet(KEY_MANUAL_UNREAD_THREADS, nextUnread).apply()
+        }
+    }
+
+    fun loadInlineSubSessions(hostId: String, parentThreadId: String, sharedWorkspaceId: String?) {
+        val key = "$hostId:$parentThreadId"
+        val existing = _inlineSubSessions.value[key]
+        if (existing != null && (existing.isLoading || existing.rows.isNotEmpty())) return
+        _inlineSubSessions.update { it + (key to SubSessionChildrenPage(isLoading = true)) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.listThreadIndex(
+                    hostId = hostId,
+                    view = ThreadIndexView.CHILDREN,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                    parentThreadId = parentThreadId,
+                    limit = 20,
+                )
+            }.onSuccess { res ->
+                _inlineSubSessions.update {
+                    it + (
+                        key to SubSessionChildrenPage(
+                            rows = res.rows,
+                            nextCursor = res.nextCursor,
+                            hasMore = res.hasMore,
+                            isLoading = false,
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _inlineSubSessions.update {
+                    it + (key to SubSessionChildrenPage(isLoading = false, errorMessage = err.message ?: "加载子会话失败"))
+                }
+            }
+        }
+    }
+
+    fun openSubSessionsSheetForRow(row: RemoteThreadIndexRow) {
+        val summary = row.summary
+        cancelSubSessionsJobs()
+        val sheetGen = subSessionsGen.incrementAndGet()
+        val protoCaps = getHostProtocolCapabilities(summary.hostId)
+        val isLegacy = protoCaps != null && !protoCaps.supportsThreadIndex
+
+        _subSessionsState.value = SubSessionsState(
+            isOpen = true,
+            rootHostId = summary.hostId,
+            rootThreadId = summary.threadId,
+            rootTitle = summary.title,
+            rootWorkspaceId = summary.sharedWorkspaceId,
+            rootPathComplete = true,
+            filterMode = SubSessionFilterMode.ALL,
+            expandedParents = setOf(summary.threadId),
+            isLegacyIncomplete = isLegacy,
+            automationAnchorSink = automationAnchorSink,
+        )
+        if (isLegacy) {
+            scanLegacySubTreeSingleFlight(expectedSheetGen = sheetGen, targetPages = 1, appendNextPage = false)
+        } else {
+            loadChildrenForParent(parentThreadId = summary.threadId, cursor = null, expectedSheetGen = sheetGen)
+        }
+    }
+
+    fun openLatestReadableThread(): Boolean {
+        val active = _threadState.value
+        if (active.hostId.isNotBlank() && active.threadId.isNotBlank()) {
+            openThread(active.hostId, active.threadId, active.sharedWorkspaceId, active.summary?.title)
+            return true
+        }
+        val firstRow = _homeState.value.mainRows.firstOrNull { !isThreadArchived(it.summary.hostId, it.summary.threadId) }
+            ?: _homeState.value.indexRows.firstOrNull { !isThreadArchived(it.summary.hostId, it.summary.threadId) }
+        if (firstRow != null) {
+            val s = firstRow.summary
+            openThread(s.hostId, s.threadId, s.sharedWorkspaceId, s.title)
+            return true
+        }
+        val savedHost = uiPrefs.getString(KEY_LAST_DETAIL_HOST, null)
+        val savedThread = uiPrefs.getString(KEY_LAST_DETAIL_THREAD, null)
+        val savedWs = uiPrefs.getString(KEY_LAST_DETAIL_WS, null)
+        if (!savedHost.isNullOrBlank() && !savedThread.isNullOrBlank() && hostStore.findHost(savedHost) != null) {
+            openThread(savedHost, savedThread, savedWs, null)
+            return true
+        }
+        showToast("暂无可阅读的会话", P4dToastKind.Information)
+        return false
     }
 
     fun updateDraft(hostId: String, threadId: String, text: String) {
@@ -8181,6 +8334,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val KEY_THEME_PREF = "p4d_theme_preference"
+        private const val KEY_ARCHIVED_THREADS = "p4d_archived_threads"
+        private const val KEY_MANUAL_UNREAD_THREADS = "p4d_manual_unread_threads"
+        private const val KEY_MANUAL_READ_THREADS = "p4d_manual_read_threads"
         private const val KEY_SAVED_DOWNLOADS_COUNT = "p4d_saved_downloads_count"
         private const val KEY_ACTIVE_HOME_TAB = "p4d_active_home_tab"
         private const val KEY_LAST_DETAIL_HOST = "p4d_last_detail_host"

@@ -1,9 +1,9 @@
 package com.pocket4d.mobile.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,11 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -34,43 +30,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.data.RemoteThreadSummary
 import com.pocket4d.mobile.ui.theme.p4dColors
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** Restrained Pocket4D v7.2 swipe action colors. */
-internal object SwipeColors {
-    val complete = Color(0xFF1D5940)
-    val read = Color(0xFF2F5080)
-    val accent = Color(0xFF77400D)
-    val delete = Color(0xFF90342E)
-}
+private val OpusEase = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
 
 internal data class RevealAction(
     val title: String,
@@ -80,164 +65,143 @@ internal data class RevealAction(
     val perform: () -> Unit,
 )
 
-internal fun swipeDestination(
-    start: Float,
-    offset: Float,
-    velocity: Float,
-    unit: Float,
-    trailing: Float,
-    dp: Float,
-): Float {
-    val travel = offset - start
-    if (start < 0f && (travel > 18f * dp || (travel > 4f * dp && velocity > 180f * dp))) return 0f
-    if (start > 0f && (travel < -18f * dp || (travel < -4f * dp && velocity < -180f * dp))) return 0f
-    if (offset > unit / 2f) return unit
-    if (offset < -55f * dp) return -trailing
-    return 0f
+/**
+ * Telegram rubber-band damping formula matching `wo188-mobile-redesign-opus.html`:
+ * - Beyond `-maxWidth`: 0.25x rubber-band damping
+ * - Past `0` (right over-drag): 0.20x rubber-band damping
+ */
+internal fun dampedSwipeOffset(rawOffset: Float, maxWidth: Float): Float = when {
+    rawOffset < -maxWidth -> -maxWidth + (rawOffset + maxWidth) * 0.25f
+    rawOffset > 0f -> rawOffset * 0.20f
+    else -> rawOffset
+}
+
+internal fun shouldSnapSwipeOpen(
+    currentOffset: Float,
+    velocityPxPerSec: Float,
+    maxWidth: Float,
+    density: Float,
+): Boolean {
+    val fastLeft = velocityPxPerSec < -350f * density
+    val fastRight = velocityPxPerSec > 350f * density
+    if (fastLeft) return true
+    if (fastRight) return false
+    return currentOffset < -maxWidth * 0.38f
 }
 
 /**
- * 1:1 port of dudu SwipeRevealRow: smooth horizontal swipe revealing trailing actions
- * and optional leading full-swipe action.
+ * 1:1 with `.swipe` + `.swipe-actions` (`216dp` = `3 × 72dp`) in `wo188-mobile-redesign-opus.html`:
+ * Full-height Telegram-style damped left-swipe strip with rubber-band physics & velocity snap.
  */
 @Composable
-internal fun SwipeRevealRow(
-    leading: RevealAction?,
-    trailing: List<RevealAction>,
+internal fun TelegramSwipeRow(
+    actions: List<RevealAction>,
     enabled: Boolean,
-    revealed: Boolean? = null,
-    onReveal: (Boolean) -> Unit = {},
+    revealed: Boolean,
+    onReveal: (Boolean) -> Unit,
+    actionWidth: Dp = 72.dp,
     content: @Composable (close: () -> Boolean) -> Unit,
 ) {
+    if (actions.isEmpty()) {
+        content { false }
+        return
+    }
     val density = LocalDensity.current
     val dp = density.density
-    val unit = 84f * dp
-    val trailingWidth = unit * trailing.size
+    val totalActionWidthDp = actionWidth * actions.size
+    val totalWidthPx = with(density) { totalActionWidthDp.toPx() }
     val scope = rememberCoroutineScope()
     val offset = remember { Animatable(0f) }
-    val collapse = remember { Animatable(0f) }
-    val word = remember { Animatable(1f) }
-    var width by remember { mutableIntStateOf(0) }
-    var height by remember { mutableIntStateOf(0) }
-    var start by remember { mutableFloatStateOf(0f) }
-    var drag by remember { mutableStateOf<Float?>(null) }
-    var completing by remember { mutableStateOf(false) }
-    val free = rememberUpdatedState(enabled)
-    val displayed = drag ?: offset.value
-    val armed = completing || (leading != null && start >= 0f && width > 0 && displayed >= width * 2f / 3f)
-    val toEdge by animateFloatAsState(
-        targetValue = if (armed) 1f else 0f,
-        animationSpec = tween(200, easing = LinearOutSlowInEasing),
-        label = "swipe-armed",
-    )
+    var rawDrag by remember { mutableFloatStateOf(0f) }
+    var dragging by remember { mutableStateOf(false) }
+
+    val displayed = if (dragging) dampedSwipeOffset(rawDrag, totalWidthPx) else offset.value
 
     fun close(): Boolean {
-        val wasOpen = displayed != 0f
-        if (wasOpen && !completing) {
+        val wasOpen = revealed || abs(displayed) > 1f
+        if (wasOpen) {
             onReveal(false)
-            scope.launch { offset.animateTo(0f, tween(220, easing = FastOutSlowInEasing)) }
+            scope.launch { offset.animateTo(0f, tween(340, easing = OpusEase)) }
         }
         return wasOpen
     }
 
-    suspend fun finish() {
-        val action = leading ?: return
-        if (completing || !free.value || width == 0) return
-        completing = true
-        onReveal(false)
-        offset.animateTo(width.toFloat(), tween(180, easing = LinearOutSlowInEasing))
-        word.animateTo(0f, tween(60, easing = LinearOutSlowInEasing))
-        collapse.animateTo(1f, tween(220, easing = FastOutSlowInEasing))
-        action.perform()
-        withTimeoutOrNull(400) { snapshotFlow { free.value }.first { !it } }
-        offset.snapTo(0f)
-        collapse.snapTo(0f)
-        word.snapTo(1f)
-        completing = false
-    }
-
-    LaunchedEffect(revealed) {
-        if (revealed == false && !completing && drag == null && offset.value != 0f) {
-            offset.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+    LaunchedEffect(revealed, totalWidthPx) {
+        if (!dragging) {
+            val target = if (revealed) -totalWidthPx else 0f
+            if (abs(offset.value - target) > 0.5f) {
+                offset.animateTo(target, tween(340, easing = OpusEase))
+            }
         }
     }
 
     LaunchedEffect(enabled) {
-        if (!enabled && !completing && offset.value != 0f) {
-            drag = null
+        if (!enabled && abs(offset.value) > 0.5f) {
+            dragging = false
             onReveal(false)
-            offset.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+            offset.animateTo(0f, tween(260, easing = OpusEase))
         }
     }
 
     Box(
-        Modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .then(
-                if (completing && height > 0) {
-                    Modifier.height(with(density) { (height * (1f - collapse.value)).toDp() })
-                } else {
-                    Modifier
-                }
-            )
+            .height(IntrinsicSize.Min)
             .clipToBounds()
-            .onSizeChanged { width = it.width }
             .semantics {
                 if (enabled) {
-                    customActions = (listOfNotNull(leading) + trailing)
-                        .filter { it.enabled }
-                        .map { action -> CustomAccessibilityAction(action.title) { action.perform(); true } }
+                    customActions = actions.filter { it.enabled }.map { act ->
+                        CustomAccessibilityAction(act.title) {
+                            close()
+                            act.perform()
+                            true
+                        }
+                    }
                 }
             },
     ) {
-        if (displayed > 0f && leading != null) {
-            Box(Modifier.matchParentSize()) {
-                Box(
-                    Modifier
+        // Full-height trailing Telegram action strip behind sliding surface
+        if (displayed < -0.5f) {
+            val revealWidthPx = (-displayed).coerceAtLeast(0f)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(with(density) { revealWidthPx.toDp() })
+                    .clipToBounds(),
+            ) {
+                Row(
+                    modifier = Modifier
                         .fillMaxHeight()
-                        .width(with(density) { displayed.toDp() })
-                        .clipToBounds(),
+                        .wrapContentWidth(Alignment.End, unbounded = true)
+                        .width(with(density) { maxOf(totalWidthPx, revealWidthPx).toDp() }),
                 ) {
-                    Box(
-                        Modifier
-                            .fillMaxHeight()
-                            .wrapContentWidth(Alignment.Start, unbounded = true)
-                            .width(with(density) { max(unit, displayed).toDp() })
-                            .background(leading.color.copy(alpha = 1f - collapse.value))
-                            .clickable(enabled = enabled && !completing) { scope.launch { finish() } },
-                    ) {
-                        RevealBlock(
-                            action = leading,
+                    actions.forEach { action ->
+                        Column(
                             modifier = Modifier
-                                .width(84.dp)
+                                .weight(1f)
                                 .fillMaxHeight()
-                                .offset { IntOffset((toEdge * max(0f, displayed - unit)).roundToInt(), 0) }
-                                .alpha(word.value),
-                        )
-                    }
-                }
-            }
-        } else if (displayed < 0f && trailing.isNotEmpty()) {
-            Box(Modifier.matchParentSize()) {
-                Box(
-                    Modifier
-                        .align(Alignment.CenterEnd)
-                        .fillMaxHeight()
-                        .width(with(density) { (-displayed).toDp() })
-                        .clipToBounds(),
-                ) {
-                    Row(Modifier.fillMaxHeight().wrapContentWidth(Alignment.End, unbounded = true)) {
-                        trailing.forEach { action ->
-                            RevealBlock(
-                                action = action,
-                                modifier = Modifier
-                                    .width(84.dp)
-                                    .fillMaxHeight()
-                                    .background(action.color)
-                                    .clickable(enabled = enabled && action.enabled) {
-                                        close()
-                                        action.perform()
-                                    },
+                                .background(action.color)
+                                .clickable(enabled = enabled && action.enabled, role = Role.Button) {
+                                    close()
+                                    action.perform()
+                                },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                        ) {
+                            Icon(
+                                imageVector = action.icon,
+                                contentDescription = action.title,
+                                modifier = Modifier.size(24.dp),
+                                tint = Color.White,
+                            )
+                            Text(
+                                text = action.title,
+                                fontSize = 13.sp,
+                                lineHeight = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -245,35 +209,39 @@ internal fun SwipeRevealRow(
             }
         }
 
+        // Sliding foreground row surface
         Box(
-            Modifier
-                .wrapContentHeight(Alignment.CenterVertically, unbounded = true)
-                .onSizeChanged { if (!completing) height = it.height }
+            modifier = Modifier
+                .fillMaxWidth()
                 .offset { IntOffset(displayed.roundToInt(), 0) }
                 .draggable(
                     state = rememberDraggableState { delta ->
-                        val next = ((drag ?: offset.value) + delta)
-                            .coerceIn(-trailingWidth, if (leading != null) width.toFloat() else 0f)
-                        drag = next
-                        if (abs(next) > 8f * dp && revealed == false) onReveal(true)
+                        rawDrag += delta
+                        if (rawDrag < -8f * dp && !revealed) {
+                            onReveal(true)
+                        }
                     },
                     orientation = Orientation.Horizontal,
-                    enabled = enabled && !completing && (leading != null || trailing.isNotEmpty()),
+                    enabled = enabled,
                     onDragStarted = {
-                        offset.stop()
-                        start = offset.value
-                        drag = offset.value
+                        scope.launch { offset.stop() }
+                        rawDrag = offset.value
+                        dragging = true
                     },
                     onDragStopped = { velocity ->
-                        val end = drag ?: offset.value
-                        offset.snapTo(end)
-                        drag = null
-                        if (leading != null && start >= 0f && width > 0 && end >= width * 2f / 3f) {
-                            scope.launch { finish() }
-                        } else {
-                            val target = swipeDestination(start, end, velocity, unit, trailingWidth, dp)
-                            onReveal(target != 0f)
-                            offset.animateTo(target, tween(220, easing = FastOutSlowInEasing))
+                        val snappedCur = dampedSwipeOffset(rawDrag, totalWidthPx)
+                        dragging = false
+                        val open = shouldSnapSwipeOpen(snappedCur, velocity, totalWidthPx, dp)
+                        onReveal(open)
+                        scope.launch {
+                            offset.snapTo(snappedCur)
+                            offset.animateTo(
+                                targetValue = if (open) -totalWidthPx else 0f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                            )
                         }
                     },
                 ),
@@ -283,52 +251,50 @@ internal fun SwipeRevealRow(
     }
 }
 
-@Composable
-private fun RevealBlock(action: RevealAction, modifier: Modifier) {
-    val fg = p4dColors().brandFg
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(20.dp), tint = fg)
-        Spacer(Modifier.height(4.dp))
-        Text(action.title, fontSize = 13.sp, lineHeight = 16.sp, color = fg, maxLines = 1)
-    }
-}
-
-/** Board conversation row swipe wrapper matching dudu HomeSwipeRow.kt. */
+/**
+ * 1:1 with Telegram 3-action session swipe in `wo188-mobile-redesign-opus.html`:
+ * `置顶 / 取消置顶` (`swPin`) · `已读 / 未读` (`swRead`) · `归档` (`swArchive`)
+ */
 @Composable
 internal fun HomeSwipeRow(
     thread: RemoteThreadSummary,
     pinned: Boolean,
+    isUnread: Boolean,
     enabled: Boolean,
     onPinToggle: () -> Unit,
-    onStop: (() -> Unit)? = null,
+    onToggleRead: () -> Unit,
+    onArchive: () -> Unit,
     revealed: Boolean,
     onReveal: (Boolean) -> Unit,
     content: @Composable (() -> Boolean) -> Unit,
 ) {
     val p4d = p4dColors()
-    val trailing = buildList {
-        if (thread.state.isRunning && onStop != null) {
-            add(RevealAction("停止", Icons.Rounded.StopCircle, p4d.bad, perform = onStop))
-        }
-        add(
-            RevealAction(
-                title = if (pinned) "取消置顶" else "置顶",
-                icon = Icons.Rounded.PushPin,
-                color = p4d.brand,
-                perform = onPinToggle,
-            )
-        )
-    }
-    SwipeRevealRow(
-        leading = null,
-        trailing = trailing,
+    val actions = listOf(
+        RevealAction(
+            title = if (pinned) "取消置顶" else "置顶",
+            icon = if (pinned) P4dIcons.Unpin else P4dIcons.Pin,
+            color = p4d.swPin,
+            perform = onPinToggle,
+        ),
+        RevealAction(
+            title = if (isUnread) "已读" else "未读",
+            icon = if (isUnread) P4dIcons.Read else P4dIcons.Unread,
+            color = p4d.swRead,
+            perform = onToggleRead,
+        ),
+        RevealAction(
+            title = "归档",
+            icon = P4dIcons.Archive,
+            color = p4d.swArchive,
+            perform = onArchive,
+        ),
+    )
+    TelegramSwipeRow(
+        actions = actions,
         enabled = enabled,
         revealed = revealed,
         onReveal = onReveal,
+        actionWidth = 72.dp,
         content = content,
     )
 }
@@ -340,7 +306,7 @@ internal data class RowSwipeAction(
     val perform: () -> Unit,
 )
 
-/** 1:1 port of dudu SwipeMenuRow for computer list deletion. */
+/** Swipe row for iOS grouped Computers list (e.g. unbind action). */
 @Composable
 internal fun SwipeMenuRow(
     actions: List<RowSwipeAction>,
@@ -349,87 +315,12 @@ internal fun SwipeMenuRow(
     onReveal: (Boolean) -> Unit,
     content: @Composable (close: () -> Boolean) -> Unit,
 ) {
-    if (actions.isEmpty()) {
-        content { false }
-        return
-    }
-    val unit = with(LocalDensity.current) { 76.dp.toPx() }
-    val offset = remember { Animatable(0f) }
-    val scope = rememberCoroutineScope()
-    var drag by remember { mutableStateOf<Float?>(null) }
-
-    LaunchedEffect(revealed, unit, actions.size) {
-        offset.animateTo(if (revealed) -unit * actions.size else 0f, tween(180))
-    }
-
-    fun close(): Boolean {
-        val wasOpen = revealed || offset.value < -1f
-        if (wasOpen) {
-            onReveal(false)
-            scope.launch { offset.animateTo(0f, tween(180)) }
-        }
-        return wasOpen
-    }
-
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .clipToBounds()
-            .semantics {
-                if (enabled) {
-                    customActions = actions.map { action ->
-                        CustomAccessibilityAction(action.title) { close(); action.perform(); true }
-                    }
-                }
-            },
-    ) {
-        if ((drag ?: offset.value) < 0f) {
-            Row(Modifier.align(Alignment.CenterEnd).fillMaxHeight()) {
-                actions.forEach { action ->
-                    Surface(
-                        onClick = { close(); action.perform() },
-                        enabled = enabled,
-                        color = action.color,
-                        modifier = Modifier.width(76.dp).fillMaxHeight(),
-                    ) {
-                        val fg = p4dColors().brandFg
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(action.icon, contentDescription = action.title, modifier = Modifier.size(19.dp), tint = fg)
-                            Spacer(Modifier.height(5.dp))
-                            Text(action.title, color = fg, fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-        }
-        Box(
-            Modifier
-                .offset { IntOffset((drag ?: offset.value).roundToInt(), 0) }
-                .draggable(
-                    state = rememberDraggableState { delta ->
-                        drag = ((drag ?: offset.value) + delta).coerceIn(-unit * actions.size, 0f)
-                    },
-                    orientation = Orientation.Horizontal,
-                    enabled = enabled,
-                    onDragStarted = {
-                        offset.stop()
-                        drag = offset.value
-                    },
-                    onDragStopped = {
-                        val end = drag ?: offset.value
-                        offset.snapTo(end)
-                        drag = null
-                        val open = end < -unit * 0.45f
-                        onReveal(open)
-                        offset.animateTo(if (open) -unit * actions.size else 0f, tween(180))
-                    },
-                ),
-        ) {
-            content(::close)
-        }
-    }
+    TelegramSwipeRow(
+        actions = actions.map { RevealAction(it.title, it.icon, it.color, perform = it.perform) },
+        enabled = enabled,
+        revealed = revealed,
+        onReveal = onReveal,
+        actionWidth = 76.dp,
+        content = content,
+    )
 }

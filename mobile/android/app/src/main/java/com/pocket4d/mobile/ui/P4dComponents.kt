@@ -10,16 +10,20 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -31,26 +35,26 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
@@ -70,11 +74,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -82,6 +88,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
@@ -89,6 +96,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -114,7 +122,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.pocket4d.mobile.R
 import com.pocket4d.mobile.data.RemoteThreadIndexRow
 import com.pocket4d.mobile.data.RemoteThreadSummary
-import com.pocket4d.mobile.ui.theme.P4dColors
+import com.pocket4d.mobile.ui.theme.P4dSpace
+import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 import com.pocket4d.mobile.ui.theme.p4dIsDark
 import kotlinx.coroutines.delay
@@ -125,58 +134,149 @@ import java.util.Date
 import java.util.Locale
 
 // ---------------------------------------------------------------------------
-// Restrained 4-tone Architectural Avatar Tiles (1:1 with android-v2-design-demo.html)
+// Harness Marks & Circular Avatars (1:1 with wo188-mobile-redesign-opus.html)
 // ---------------------------------------------------------------------------
 
-internal fun avatarInitials(title: String): String {
-    val value = title.trim()
-    if (value.isEmpty()) return "魔"
-    Regex("^[A-Za-z0-9]+").find(value)?.value?.let {
-        return (if (it.length <= 3) it else it.take(2)).uppercase(Locale.ROOT)
-    }
-    Regex("^\\p{IsHan}{1,2}").find(value)?.let { return it.value }
-    val count = minOf(value.codePointCount(0, value.length), 2)
-    return String(value.codePoints().limit(2).toArray(), 0, count)
-}
+internal data class P4dAgentMark(
+    val id: String,
+    val displayName: String,
+    @DrawableRes val drawable: Int,
+    val invertInDark: Boolean = false,
+    val isPixelArt: Boolean = false,
+)
 
-internal fun avatarToneIndex(title: String): Int {
-    var hash = 0L
-    title.codePoints().forEach { hash = (hash * 31 + it) and 0xffffffffL }
-    return (hash % 4).toInt()
-}
-
-private data class TilePalette(val bg: Color, val fg: Color, val border: Color)
-
-private fun resolveTilePalette(p4d: P4dColors, index: Int): TilePalette = when (index) {
-    0 -> TilePalette(p4d.accentSoft, p4d.accentInk, p4d.wishBorder)
-    1 -> TilePalette(p4d.sigRunSoft, p4d.sigRun, p4d.line)
-    2 -> TilePalette(p4d.goodSoft, p4d.good, p4d.line)
-    else -> TilePalette(p4d.raised, p4d.text, p4d.line)
-}
-
-@Composable
-internal fun TitleTile(title: String, size: Int) {
-    val p4d = p4dColors()
-    val palette = resolveTilePalette(p4d, avatarToneIndex(title))
-    val shape = RoundedCornerShape(10.dp)
-    Box(
-        modifier = Modifier
-            .size(size.dp)
-            .clip(shape)
-            .background(palette.bg)
-            .border(1.dp, palette.border, shape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = avatarInitials(title),
-            fontSize = (size * 0.33f).sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.fg,
-            maxLines = 1,
+/** CSS `filter: invert(1) brightness(0.93)` matrix for dark-mode Codex PNG icon. */
+private val CODEX_DARK_INVERT_FILTER: ColorFilter = ColorFilter.colorMatrix(
+    ColorMatrix(
+        floatArrayOf(
+            -0.93f, 0f, 0f, 0f, 237.15f,
+            0f, -0.93f, 0f, 0f, 237.15f,
+            0f, 0f, -0.93f, 0f, 237.15f,
+            0f, 0f, 0f, 1f, 0f,
         )
+    )
+)
+
+internal fun normalizeHarnessKey(harness: String?): String {
+    val key = harness?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    return when {
+        key.contains("codex") || key.contains("openai") -> "codex"
+        key == "pi" || key.contains("pi-") || key.startsWith("pi ") -> "pi"
+        key.contains("agy") || key.contains("antigravity") -> "agy"
+        else -> "agy"
     }
 }
 
+internal fun resolveAgentMark(harness: String?): P4dAgentMark? {
+    val key = harness?.trim()?.lowercase(Locale.ROOT) ?: return null
+    return when {
+        key.contains("codex") || key.contains("openai") ->
+            P4dAgentMark("codex", "codex", R.drawable.agent_codex, invertInDark = true)
+        key == "pi" || key.contains("pi-") || key.startsWith("pi ") ->
+            P4dAgentMark("pi", "pi", R.drawable.agent_pi, invertInDark = false, isPixelArt = true)
+        key.contains("agy") || key.contains("antigravity") ->
+            P4dAgentMark("agy", "agy", R.drawable.agent_antigravity, invertInDark = false)
+        else -> null
+    }
+}
+
+internal fun harnessDisplayName(harness: String?): String = when (normalizeHarnessKey(harness)) {
+    "codex" -> "codex"
+    "pi" -> "pi"
+    else -> harness?.takeIf { it.isNotBlank() && resolveAgentMark(it) == null } ?: "agy"
+}
+
+internal fun delegationPhaseLabel(phase: String?): String? = when (phase?.trim()?.lowercase(Locale.ROOT)) {
+    "registered" -> "已登记"
+    "dispatching" -> "派发中"
+    "accepted" -> "已受理"
+    "succeeded" -> "已完成"
+    "failed" -> "失败"
+    "cancelled" -> "已取消"
+    "unknown_dispatch" -> "派发未确认"
+    else -> null
+}
+
+/**
+ * Renders the authentic Orca Harness PNG from `drawable-nodpi`:
+ * - `agent_antigravity` (`agy`)
+ * - `agent_codex` (`codex`, automatically soft-white inverted in Dark theme)
+ * - `agent_pi` (`pi`, scaled cleanly)
+ */
+@Composable
+internal fun AgentLogo(
+    harness: String?,
+    size: Int = 20,
+    modifier: Modifier = Modifier,
+) {
+    val mark = resolveAgentMark(harness) ?: P4dAgentMark("agy", "agy", R.drawable.agent_antigravity)
+    val isDark = p4dIsDark()
+    val effectiveSize = if (mark.isPixelArt) (size * 0.88f).dp else size.dp
+    Image(
+        painter = painterResource(mark.drawable),
+        contentDescription = mark.displayName,
+        contentScale = ContentScale.Fit,
+        modifier = modifier.size(effectiveSize),
+        colorFilter = if (mark.invertInDark && isDark) CODEX_DARK_INVERT_FILTER else null,
+    )
+}
+
+internal enum class HarnessAvatarStatus {
+    None,
+    Running,
+    Attention,
+}
+
+/**
+ * Circular Harness Avatar (44dp for flat session rows, 24dp for sub-sessions/chips/AI meta).
+ * Matches `.av` / `.sub-av` / `.model-chip-av` / `.ai-av` in `wo188-mobile-redesign-opus.html`.
+ */
+@Composable
+internal fun HarnessAvatar(
+    harness: String?,
+    size: Dp = 44.dp,
+    status: HarnessAvatarStatus = HarnessAvatarStatus.None,
+    ringColor: Color = p4dColors().bg,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    val iconPx = when {
+        size >= 48.dp -> 28
+        size >= 40.dp -> 24
+        size >= 30.dp -> 18
+        else -> 15
+    }
+    val dotOuter = when {
+        size >= 40.dp -> 14.dp
+        else -> 10.dp
+    }
+    val dotRing = if (size >= 40.dp) 2.5.dp else 2.dp
+
+    Box(modifier = modifier.size(size)) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(p4d.avatar),
+            contentAlignment = Alignment.Center,
+        ) {
+            AgentLogo(harness = harness, size = iconPx)
+        }
+        if (status != HarnessAvatarStatus.None) {
+            val dotColor = if (status == HarnessAvatarStatus.Attention) p4d.accent else p4d.green
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(dotOuter)
+                    .background(ringColor, CircleShape)
+                    .padding(dotRing)
+                    .background(dotColor, CircleShape),
+            )
+        }
+    }
+}
+
+/** Compatibility wrappers so secondary screens (`Search`, `Sidebar`) share the circular Harness avatar. */
 @Composable
 internal fun TitleAvatar(
     thread: RemoteThreadSummary,
@@ -184,56 +284,240 @@ internal fun TitleAvatar(
     hasPendingDescendant: Boolean = false,
     hasRunningDescendant: Boolean = false,
 ) {
-    val statusKind = when {
-        thread.selfNeedsAttention || hasPendingDescendant -> "pending"
-        thread.state.isRunning || hasRunningDescendant -> "running"
-        else -> "idle"
+    val status = when {
+        thread.selfNeedsAttention || hasPendingDescendant -> HarnessAvatarStatus.Attention
+        thread.state.isRunning || hasRunningDescendant -> HarnessAvatarStatus.Running
+        else -> HarnessAvatarStatus.None
     }
-    Box(Modifier.size(size.dp)) {
-        TitleTile(thread.title, size)
-        AvatarStatusDot(status = statusKind)
-    }
+    HarnessAvatar(
+        harness = thread.harness,
+        size = size.dp,
+        status = status,
+        ringColor = p4dColors().bg,
+    )
 }
 
 @Composable
-internal fun BoxScope.AvatarStatusDot(status: String) {
-    if (status != "pending" && status != "running") return
-    val p4d = p4dColors()
-    val dotColor = if (status == "pending") p4d.caution else p4d.sigRun
-    val pulseAlpha = if (status == "running" && motionOn()) {
-        rememberInfiniteTransition(label = "dot-pulse").animateFloat(
-            initialValue = 1f,
-            targetValue = 0.42f,
-            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-            label = "dot-alpha",
-        ).value
-    } else {
-        1f
+internal fun AgentAvatar(harness: String?, state: String, size: Int = 24) {
+    val status = when (state) {
+        "processing" -> HarnessAvatarStatus.Running
+        "unread" -> HarnessAvatarStatus.Attention
+        else -> HarnessAvatarStatus.None
     }
-    // P2-R1-03: 9dp outer diameter (2dp halo border + 5dp dot) matching Demo `.status-dot`
-    Box(
-        modifier = Modifier
-            .align(Alignment.TopEnd)
-            .offset(x = 2.dp, y = (-2).dp)
-            .size(9.dp)
-            .background(p4d.panel, CircleShape)
-            .padding(2.dp)
-            .graphicsLayer { alpha = pulseAlpha }
-            .background(dotColor, CircleShape),
+    HarnessAvatar(
+        harness = harness,
+        size = size.dp,
+        status = status,
+        ringColor = p4dColors().elev,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Shared Opus Controls (>= 44dp touch targets, sliding segmented control, hairlines)
+// ---------------------------------------------------------------------------
+
+/** 44dp minimum hit-target icon button matching `.icon-btn`. */
+@Composable
+internal fun P4dIconButton(
+    icon: ImageVector,
+    contentDescription: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    tint: Color = p4dColors().t1,
+    iconSize: Dp = 22.dp,
+) {
+    val p4d = p4dColors()
+    val resolvedTint = if (enabled) tint else p4d.t4
+    Box(
+        modifier = modifier
+            .size(P4dSpace.touchMin)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(iconSize),
+            tint = resolvedTint,
+        )
+    }
+}
+
+/** 30dp visual circle with 44dp hit target matching `.close-btn`. */
+@Composable
+internal fun P4dCloseCircleButton(
+    onClick: () -> Unit,
+    icon: ImageVector = P4dIcons.X,
+    contentDescription: String = "关闭",
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val p4d = p4dColors()
+    Box(
+        modifier = modifier
+            .size(P4dSpace.touchMin)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(p4d.fill2),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(16.dp),
+                tint = if (enabled) p4d.t2 else p4d.t4,
+            )
+        }
+    }
+}
+
+/** 0.5dp Opus hairline divider. */
+@Composable
+internal fun P4dHairline(
+    modifier: Modifier = Modifier,
+    color: Color = p4dColors().sep,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(P4dSpace.hairline)
+            .background(color),
+    )
+}
+
+/**
+ * 1:1 with `.seg` in `wo188-mobile-redesign-opus.html`:
+ * iOS segmented control with smooth sliding thumb (`--seg-bg` / `--seg-thumb`).
+ */
+@Composable
+internal fun P4dSegmentedControl(
+    count: Int,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    itemHeight: Dp = 34.dp,
+    itemContent: @Composable RowScope.(index: Int, selected: Boolean) -> Unit,
+) {
+    if (count <= 0) return
+    val p4d = p4dColors()
+    val safeIndex = selectedIndex.coerceIn(0, count - 1)
+    val trackShape = RoundedCornerShape(10.dp)
+    val thumbShape = RoundedCornerShape(8.dp)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .clip(trackShape)
+            .background(p4d.segBg)
+            .padding(2.dp),
+    ) {
+        val segWidth = maxWidth / count
+        val thumbOffset by animateDpAsState(
+            targetValue = segWidth * safeIndex,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+            label = "seg-thumb",
+        )
+
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .width(segWidth)
+                .height(itemHeight)
+                .shadow(
+                    elevation = if (p4dIsDark()) 1.dp else 2.dp,
+                    shape = thumbShape,
+                    ambientColor = Color.Black.copy(alpha = 0.25f),
+                    spotColor = Color.Black.copy(alpha = 0.25f),
+                )
+                .clip(thumbShape)
+                .background(p4d.segThumb),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (index in 0 until count) {
+                val selected = index == safeIndex
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(itemHeight)
+                        .clip(thumbShape)
+                        .clickable(
+                            interactionSource = remember(index) { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Tab,
+                        ) { onSelect(index) }
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                ) {
+                    itemContent(index, selected)
+                }
+            }
+        }
+    }
+}
+
+/** Animated 3-dot typing indicator matching `.typing` in `wo188-mobile-redesign-opus.html`. */
+@Composable
+internal fun P4dTypingDots(
+    color: Color = p4dColors().blue,
+    modifier: Modifier = Modifier,
+) {
+    val animate = motionOn()
+    val transition = if (animate) rememberInfiniteTransition(label = "typing") else null
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (idx in 0..2) {
+            val phase = transition?.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200, delayMillis = idx * 160, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "dot-$idx",
+            )?.value ?: 0.5f
+            val active = if (phase < 0.3f) phase / 0.3f else if (phase < 0.6f) (0.6f - phase) / 0.3f else 0f
+            Box(
+                modifier = Modifier
+                    .size(4.dp)
+                    .graphicsLayer {
+                        alpha = 0.32f + 0.68f * active
+                        translationY = (-2.dp.toPx()) * active
+                    }
+                    .background(color, CircleShape),
+            )
+        }
+    }
 }
 
 @Composable
 internal fun P4dStatusDot(
     color: Color,
     pulse: Boolean = false,
-    size: Dp = 6.dp,
+    size: Dp = 7.dp,
 ) {
     val alpha = if (pulse && motionOn()) {
         rememberInfiniteTransition(label = "status-dot").animateFloat(
             initialValue = 1f,
-            targetValue = 0.42f,
-            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
             label = "status-dot-alpha",
         ).value
     } else {
@@ -247,7 +531,7 @@ internal fun P4dStatusDot(
     )
 }
 
-/** 1:1 with `.eng-tag` in android-v2-design-demo.html (18dp height, 4dp radius, 1px hairline). */
+/** Compact neutral tag used in secondary detail sheets & file viewers. */
 @Composable
 internal fun P4dEngineTag(
     text: String,
@@ -257,32 +541,32 @@ internal fun P4dEngineTag(
     borderColor: Color? = null,
 ) {
     val p4d = p4dColors()
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(6.dp)
     Box(
         modifier = modifier
-            .height(18.dp)
+            .height(20.dp)
             .clip(shape)
-            .background(backgroundColor ?: p4d.inset)
-            .border(1.dp, borderColor ?: p4d.line, shape)
-            .padding(horizontal = 5.dp),
+            .background(backgroundColor ?: p4d.fill)
+            .then(
+                if (borderColor != null) Modifier.border(P4dSpace.hairline, borderColor, shape)
+                else Modifier
+            )
+            .padding(horizontal = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
-            fontSize = 10.sp,
-            lineHeight = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = textColor ?: p4d.textMuted,
+            fontSize = P4dTypeScale.badge,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium,
+            color = textColor ?: p4d.t2,
             maxLines = 1,
             style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
         )
     }
 }
 
-/**
- * 1:1 with `.sub-micro` in android-v2-design-demo.html:
- * Ultra-restrained 19dp micro pill on main thread rows for descendant rollup / merged runs.
- */
+/** Compact sub-session counter capsule using vector `P4dIcons.Branch` (zero unicode symbols). */
 @Composable
 internal fun P4dSubSessionMicroPill(
     row: RemoteThreadIndexRow,
@@ -291,148 +575,32 @@ internal fun P4dSubSessionMicroPill(
     val p4d = p4dColors()
     val total = row.childCount ?: row.directChildCount ?: 0
     val pending = row.attentionChildCount ?: 0
-    val running = row.runningChildCount ?: 0
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(11.dp)
 
-    when {
-        total > 0 -> {
-            val (bg, border, fg, dotColor) = when {
-                pending > 0 -> QuadColor(p4d.cautionSoft, p4d.wishBorder, p4d.accentInk, p4d.caution)
-                running > 0 -> QuadColor(p4d.sigRunSoft, p4d.line, p4d.sigRun, p4d.sigRun)
-                else -> QuadColor(p4d.inset, p4d.line, p4d.textMuted, null)
-            }
-            // P2-R1-03: Concise Demo `.sub-micro` running pill (`⑂ $total` with 6dp running dot) to preserve summary space
-            val label = when {
-                pending > 0 -> "⑂ $total · $pending 待处理"
-                else -> "⑂ $total"
-            }
-            Row(
-                modifier = modifier
-                    .height(19.dp)
-                    .clip(shape)
-                    .background(bg)
-                    .border(1.dp, border, shape)
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (dotColor != null) {
-                    P4dStatusDot(color = dotColor, pulse = pending == 0 && running > 0, size = 6.dp)
-                }
-                Text(
-                    text = label,
-                    fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = if (pending > 0) FontWeight.SemiBold else FontWeight.Medium,
-                    color = fg,
-                    maxLines = 1,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                )
-            }
-        }
-        row.automationRunCount > 1 -> {
-            Row(
-                modifier = modifier
-                    .height(19.dp)
-                    .clip(shape)
-                    .background(p4d.inset)
-                    .border(1.dp, p4d.line, shape)
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "↻ ${row.automationRunCount} 次归并",
-                    fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    color = p4d.textMuted,
-                    maxLines = 1,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                )
-            }
-        }
-    }
-}
-
-private data class QuadColor(val bg: Color, val border: Color, val fg: Color, val dot: Color?)
-
-// ---------------------------------------------------------------------------
-// Agent Marks (Pocket4D harnesses: Codex / Pi / Agy)
-// ---------------------------------------------------------------------------
-
-internal data class P4dAgentMark(
-    val displayName: String,
-    @DrawableRes val drawable: Int,
-    val inkTint: Boolean = false,
-)
-
-internal fun resolveAgentMark(harness: String?): P4dAgentMark? {
-    val key = harness?.trim()?.lowercase(Locale.ROOT) ?: return null
-    return when {
-        key.contains("codex") || key.contains("openai") ->
-            P4dAgentMark("Codex", R.drawable.agent_codex, inkTint = true)
-        key == "pi" || key.contains("pi-") || key.startsWith("pi ") ->
-            P4dAgentMark("Pi", R.drawable.agent_pi, inkTint = false)
-        key.contains("agy") || key.contains("antigravity") ->
-            P4dAgentMark("Agy", R.drawable.agent_antigravity, inkTint = false)
-        else -> null
-    }
-}
-
-internal fun harnessDisplayName(harness: String?): String =
-    resolveAgentMark(harness)?.displayName ?: harness?.takeIf { it.isNotBlank() } ?: "Agent"
-
-internal fun delegationPhaseLabel(phase: String?): String? = when (phase?.trim()?.lowercase(Locale.ROOT)) {
-    "registered" -> "已登记"
-    "dispatching" -> "派发中"
-    "accepted" -> "已受理"
-    "succeeded" -> "已完成"
-    "failed" -> "失败"
-    "cancelled" -> "已取消"
-    "unknown_dispatch" -> "派发未确认"
-    else -> null
-}
-
-@Composable
-internal fun AgentLogo(harness: String?, size: Int = 20) {
-    val mark = resolveAgentMark(harness)
-    val p4d = p4dColors()
-    if (mark != null) {
-        Image(
-            painter = painterResource(mark.drawable),
-            contentDescription = mark.displayName,
-            modifier = Modifier.size(size.dp),
-            colorFilter = if (mark.inkTint) {
-                ColorFilter.tint(p4d.text)
-            } else {
-                null
-            },
-        )
-    } else {
-        Box(
-            modifier = Modifier
-                .size(size.dp)
-                .background(p4d.inset, CircleShape)
-                .border(1.dp, p4d.line, CircleShape),
-            contentAlignment = Alignment.Center,
+    if (total > 0) {
+        Row(
+            modifier = modifier
+                .height(22.dp)
+                .clip(shape)
+                .background(if (pending > 0) p4d.accentTint else p4d.fill)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(
-                text = harnessDisplayName(harness).take(1).uppercase(Locale.ROOT),
-                fontSize = (size * 0.52f).sp,
-                fontWeight = FontWeight.SemiBold,
-                color = p4d.textMuted,
+            Icon(
+                imageVector = P4dIcons.Branch,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = if (pending > 0) p4d.accent else p4d.t2,
             )
-        }
-    }
-}
-
-@Composable
-internal fun AgentAvatar(harness: String?, state: String, size: Int = 20) {
-    Box(Modifier.size(size.dp), contentAlignment = Alignment.Center) {
-        AgentLogo(harness, (size * 0.9f).toInt())
-        if (state == "processing") {
-            AvatarStatusDot("running")
-        } else if (state == "unread") {
-            AvatarStatusDot("pending")
+            Text(
+                text = total.toString(),
+                fontSize = P4dTypeScale.badge,
+                fontWeight = FontWeight.Medium,
+                color = if (pending > 0) p4d.accent else p4d.t2,
+                maxLines = 1,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            )
         }
     }
 }
@@ -480,7 +648,7 @@ private fun ringRotation(): State<Float> {
         rememberInfiniteTransition(label = "ring").animateFloat(
             initialValue = 0f,
             targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
             label = "ring-angle",
         )
     } else {
@@ -488,14 +656,13 @@ private fun ringRotation(): State<Float> {
     }
 }
 
-/** 28% arc, 30% track, 1 linear turn per second. */
 @Composable
-internal fun WorkingMark(size: Dp, color: Color = p4dColors().sigRun) {
+internal fun WorkingMark(size: Dp, color: Color = p4dColors().blue) {
     val rotation = ringRotation()
     Canvas(Modifier.size(size).graphicsLayer { rotationZ = rotation.value }) {
-        val line = 1.5.dp.toPx()
+        val line = 1.75.dp.toPx()
         val radius = (this.size.minDimension - line).coerceAtLeast(0f) / 2f
-        drawCircle(color.copy(alpha = color.alpha * 0.3f), radius, style = Stroke(line))
+        drawCircle(color.copy(alpha = color.alpha * 0.25f), radius, style = Stroke(line))
         drawArc(
             color = color,
             startAngle = 0f,
@@ -508,11 +675,10 @@ internal fun WorkingMark(size: Dp, color: Color = p4dColors().sigRun) {
     }
 }
 
-/** Thin fading sweep arc used for loading indicators. */
 @Composable
 internal fun DeliveryLoadingMark(
     size: Int = 22,
-    color: Color = p4dColors().brand,
+    color: Color = p4dColors().accent,
     modifier: Modifier = Modifier,
 ) {
     val rotation = ringRotation()
@@ -522,8 +688,8 @@ internal fun DeliveryLoadingMark(
         val brush = Brush.sweepGradient(
             0f to color.copy(alpha = 0f),
             0.08f to color.copy(alpha = 0f),
-            0.24f to color.copy(alpha = color.alpha * 0.2f),
-            0.62f to color.copy(alpha = color.alpha * 0.7f),
+            0.24f to color.copy(alpha = color.alpha * 0.22f),
+            0.62f to color.copy(alpha = color.alpha * 0.72f),
             1f to color,
             center = center,
         )
@@ -535,20 +701,20 @@ internal fun DeliveryLoadingMark(
                 useCenter = false,
                 topLeft = center - Offset(radius, radius),
                 size = Size(radius * 2f, radius * 2f),
-                style = Stroke(1.8f * unit, cap = StrokeCap.Round),
+                style = Stroke(1.75f * unit, cap = StrokeCap.Round),
             )
         }
     }
 }
 
 @Composable
-internal fun TickMark(size: Dp = 13.dp, stroke: Dp = 2.2.dp, color: Color = p4dColors().brandFg) {
+internal fun TickMark(size: Dp = 14.dp, stroke: Dp = 2.2.dp, color: Color = p4dColors().onAccent) {
     Canvas(Modifier.size(size)) {
         val unit = this.size.minDimension / 24f
         val path = Path().apply {
-            moveTo(4f * unit, 12f * unit)
-            lineTo(9f * unit, 17f * unit)
-            lineTo(20f * unit, 6f * unit)
+            moveTo(5f * unit, 12.5f * unit)
+            lineTo(9.5f * unit, 17f * unit)
+            lineTo(19f * unit, 7.5f * unit)
         }
         drawPath(path, color, style = Stroke(width = stroke.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
@@ -606,28 +772,28 @@ internal fun UpwardPanel(
 }
 
 // ---------------------------------------------------------------------------
-// Non-blocking Floating Toast (1:1 with .toast in android-v2-design-demo.html)
+// Island-style Floating Toast (1:1 with `.toast` in wo188-mobile-redesign-opus.html)
 // ---------------------------------------------------------------------------
 
 enum class P4dToastKind(val millis: Long) {
-    Success(2_500L),
-    Error(4_200L),
-    Information(2_600L),
-    Warning(3_500L),
+    Success(2_000L),
+    Error(3_500L),
+    Information(2_000L),
+    Warning(2_800L),
 }
 
 data class P4dToast(
     val id: Long = System.nanoTime(),
     val text: String,
     val kind: P4dToastKind = P4dToastKind.Information,
-    val showsClose: Boolean = true,
+    val showsClose: Boolean = false,
 )
 
 @Composable
 fun P4dToastOverlay(
     toast: P4dToast?,
     onDismiss: (Long) -> Unit,
-    bottomPadding: Dp = 74.dp,
+    bottomPadding: Dp = 84.dp,
 ) {
     var shown by remember { mutableStateOf<P4dToast?>(null) }
     if (toast != null) shown = toast
@@ -636,19 +802,17 @@ fun P4dToastOverlay(
         delay(current.kind.millis)
         onDismiss(current.id)
     }
-    val slideOffsetPx = with(LocalDensity.current) { 10.dp.roundToPx() }
-    // P2-R1-12: 1:1 with Demo `.toast` (`left: 16px; right: 16px; bottom: 74px; 160ms; translateY(10px)`)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(bottom = bottomPadding, start = 16.dp, end = 16.dp),
-        contentAlignment = Alignment.BottomCenter,
+            .statusBarsPadding()
+            .padding(top = 10.dp, start = 24.dp, end = 24.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
         AnimatedVisibility(
             visible = toast != null,
-            enter = slideInVertically(tween(160)) { slideOffsetPx } + fadeIn(tween(160)),
-            exit = slideOutVertically(tween(160)) { slideOffsetPx } + fadeOut(tween(160)),
+            enter = scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.82f) + fadeIn(tween(180)),
+            exit = scaleOut(tween(180), targetScale = 0.88f) + fadeOut(tween(160)),
         ) {
             shown?.let { message ->
                 P4dToastCapsule(message) { onDismiss(message.id) }
@@ -660,58 +824,45 @@ fun P4dToastOverlay(
 @Composable
 private fun P4dToastCapsule(toast: P4dToast, dismiss: () -> Unit) {
     val p4d = p4dColors()
-    val shape = RoundedCornerShape(8.dp)
     val dotColor = when (toast.kind) {
-        P4dToastKind.Success -> p4d.good
-        P4dToastKind.Error -> p4d.bad
-        P4dToastKind.Warning -> p4d.caution
-        P4dToastKind.Information -> p4d.brand
-    }
-    val borderColor = when (toast.kind) {
-        P4dToastKind.Error -> p4d.bad
-        else -> p4d.brand
+        P4dToastKind.Success -> p4d.green
+        P4dToastKind.Error -> p4d.red
+        P4dToastKind.Warning -> p4d.accent
+        P4dToastKind.Information -> null
     }
     Surface(
         modifier = Modifier
-            .fillMaxWidth()
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        shape = shape,
-        color = p4d.floating,
-        border = BorderStroke(1.dp, borderColor),
-        shadowElevation = 6.dp,
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .clickable(onClick = dismiss),
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFF0A0A0C),
+        border = BorderStroke(P4dSpace.hairline, Color.White.copy(alpha = 0.12f)),
+        shadowElevation = 10.dp,
     ) {
         Row(
-            modifier = Modifier.padding(
-                start = 13.dp,
-                end = if (toast.showsClose) 8.dp else 13.dp,
-                top = 10.dp,
-                bottom = 10.dp,
-            ),
+            modifier = Modifier
+                .defaultMinSize(minWidth = 122.dp, minHeight = 36.dp)
+                .padding(horizontal = 18.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            P4dStatusDot(color = dotColor, size = 7.dp)
+            if (dotColor != null) {
+                P4dStatusDot(color = dotColor, size = 7.dp)
+            }
             Text(
                 text = toast.text,
-                modifier = Modifier.weight(1f),
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp,
+                fontSize = P4dTypeScale.secondary,
                 fontWeight = FontWeight.Medium,
-                color = p4d.text,
+                color = Color(0xFFF5F5F5),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (toast.showsClose) {
-                IconButton(onClick = dismiss, modifier = Modifier.size(24.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭提示", modifier = Modifier.size(14.dp), tint = p4d.textMuted)
-                }
-            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Sheet, InsetCard, Section, SettingsCardRow, OptionLine (Pocket4D v7.2 Hairlines)
+// Sheet, iOS Grouped Card, Section, Cells (1:1 with wo188-mobile-redesign-opus.html)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -720,15 +871,15 @@ private fun SheetHandle() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 4.dp),
+            .height(18.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
                 .width(36.dp)
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(p4d.lineStrong),
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(p4d.t4.copy(alpha = 0.8f)),
         )
     }
 }
@@ -736,18 +887,17 @@ private fun SheetHandle() {
 @Composable
 internal fun P4dSheet(
     dismiss: () -> Unit,
-    containerColor: Color = p4dColors().floating,
+    containerColor: Color = p4dColors().elev,
+    scrimColor: Color = p4dColors().scrim,
     canDismiss: Boolean = true,
-    cornerRadius: Dp = 20.dp,
+    cornerRadius: Dp = 22.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val p4d = p4dColors()
-    // 1:1 Demo `.sheet`: 20dp top radius, total sheet height INCLUDING top border & handle capped at 78%
-    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) dismiss() },
         containerColor = containerColor,
-        scrimColor = p4d.scrim,
+        scrimColor = scrimColor,
         tonalElevation = 0.dp,
         shape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius),
         sheetState = rememberModalBottomSheetState(
@@ -761,12 +911,6 @@ internal fun P4dSheet(
                 .fillMaxWidth()
                 .heightIn(max = maxHeight),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(p4d.lineStrong),
-            )
             SheetHandle()
             content()
         }
@@ -777,56 +921,71 @@ internal fun P4dSheet(
 internal fun SheetHeader(
     title: String,
     subtitle: String? = null,
+    countBadge: String? = null,
     dismiss: () -> Unit,
+    dismissIcon: ImageVector = P4dIcons.X,
     enabled: Boolean = true,
     action: (@Composable () -> Unit)? = null,
 ) {
     val p4d = p4dColors()
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 44.dp)
+            .padding(start = 16.dp, end = 6.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
                     text = title,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    fontSize = 15.5.sp,
+                    fontSize = P4dTypeScale.nav,
                     fontWeight = FontWeight.SemiBold,
-                    color = p4d.text,
+                    letterSpacing = (-0.25).sp,
+                    color = p4d.t1,
                 )
-                if (!subtitle.isNullOrBlank()) {
+                if (!countBadge.isNullOrBlank()) {
                     Text(
-                        text = subtitle,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        fontSize = 11.5.sp,
-                        color = p4d.textMuted,
+                        text = countBadge,
+                        fontSize = P4dTypeScale.primary,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.t3,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
             }
-            action?.invoke()
-            IconButton(onClick = dismiss, enabled = enabled, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp), tint = p4d.textMuted)
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = P4dTypeScale.secondary,
+                    color = p4d.t3,
+                )
             }
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(p4d.line),
-        )
+        action?.invoke()
+        if (action == null) {
+            P4dCloseCircleButton(
+                onClick = dismiss,
+                icon = dismissIcon,
+                enabled = enabled,
+            )
+        }
     }
 }
 
+/** 1:1 with `.group` (`border-radius: 14px; background: var(--group)`). */
 @Composable
 internal fun InsetCard(
     modifier: Modifier = Modifier,
-    radius: Int = 12,
+    radius: Int = 14,
     containerColor: Color? = null,
     borderColor: Color? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -834,39 +993,40 @@ internal fun InsetCard(
     val p4d = p4dColors()
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = containerColor ?: p4d.panel,
+        color = containerColor ?: p4d.group,
         shape = RoundedCornerShape(radius.dp),
-        border = BorderStroke(1.dp, borderColor ?: p4d.line),
+        border = borderColor?.let { BorderStroke(P4dSpace.hairline, it) },
     ) {
         Column(content = content)
     }
 }
 
+/** 1:1 with `.section-label` (`13px`, `--t3`, `500`, `padding: 0 16px`). */
 @Composable
 internal fun SectionLabel(
     title: String,
     trailing: String? = null,
-    top: Int = 14,
+    top: Int = 16,
 ) {
     val p4d = p4dColors()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = top.dp, start = 4.dp, end = 4.dp, bottom = 6.dp),
+            .padding(top = top.dp, start = 16.dp, end = 16.dp, bottom = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            color = p4d.textFaint,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = p4d.t3,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
         )
         if (!trailing.isNullOrBlank()) {
             Text(
                 text = trailing,
-                color = p4d.textFaint,
-                fontSize = 11.sp,
+                color = p4d.t3,
+                fontSize = P4dTypeScale.badge,
                 fontFamily = FontFamily.Monospace,
             )
         }
@@ -879,7 +1039,7 @@ internal fun SettingsCardRow(
     title: String,
     subtitle: String? = null,
     enabled: Boolean = true,
-    titleColor: Color = p4dColors().text,
+    titleColor: Color = p4dColors().t1,
     leading: (@Composable () -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
     action: (() -> Unit)? = null,
@@ -888,19 +1048,19 @@ internal fun SettingsCardRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = 52.dp)
             .then(if (action != null) Modifier.clickable(enabled = enabled, onClick = action) else Modifier)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-            if (leading != null) leading() else Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = titleColor)
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            if (leading != null) leading() else Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = titleColor)
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                fontSize = 14.5.sp,
+                fontSize = P4dTypeScale.primary,
                 fontWeight = FontWeight.Medium,
                 color = titleColor,
                 maxLines = 1,
@@ -909,9 +1069,8 @@ internal fun SettingsCardRow(
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    color = p4d.textMuted,
+                    fontSize = P4dTypeScale.secondary,
+                    color = p4d.t3,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -935,27 +1094,26 @@ internal fun OptionLine(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (action != null) Modifier.clickable(enabled = enabled, onClick = action) else Modifier)
-            .heightIn(min = 50.dp)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         leading?.invoke()
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                fontSize = 14.5.sp,
-                lineHeight = 20.sp,
-                color = if (enabled) p4d.text else p4d.textFaint,
+                fontSize = P4dTypeScale.primary,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) p4d.t1 else p4d.t4,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (!detail.isNullOrBlank()) {
                 Text(
                     text = detail,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    color = p4d.textMuted,
+                    fontSize = P4dTypeScale.secondary,
+                    color = p4d.t3,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -965,10 +1123,10 @@ internal fun OptionLine(
             trailing()
         } else if (action != null) {
             Icon(
-                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                P4dIcons.ChevronRight,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
-                tint = p4d.textFaint,
+                tint = p4d.t4,
             )
         }
     }
@@ -981,7 +1139,7 @@ internal fun OptionLine(
 @Composable
 internal fun Modifier.pressShade(interaction: MutableInteractionSource): Modifier {
     val pressed by interaction.collectIsPressedAsState()
-    val overlay = if (p4dIsDark()) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.04f)
+    val overlay = p4dColors().press
     return drawWithContent {
         drawContent()
         if (pressed) drawRect(overlay)
@@ -990,7 +1148,7 @@ internal fun Modifier.pressShade(interaction: MutableInteractionSource): Modifie
 
 @Composable
 internal fun highlightedText(text: String, phrase: String): AnnotatedString {
-    val accent = p4dColors().accentInk
+    val p4d = p4dColors()
     val terms = phrase.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (terms.isEmpty() || text.isEmpty()) return AnnotatedString(text)
     val lower = text.lowercase(Locale.ROOT)
@@ -1016,7 +1174,7 @@ internal fun highlightedText(text: String, phrase: String): AnnotatedString {
         var pos = 0
         for (r in merged) {
             if (r.first > pos) append(text.substring(pos, r.first))
-            withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) {
+            withStyle(SpanStyle(color = p4d.accent, fontWeight = FontWeight.SemiBold, background = p4d.hit)) {
                 append(text.substring(r.first, r.last + 1))
             }
             pos = r.last + 1
@@ -1069,6 +1227,12 @@ internal fun formatDurationZh(ms: Long): String {
         seconds == 0L -> "${minutes}分"
         else -> "${minutes}分${seconds}秒"
     }
+}
+
+internal fun formatDurationShort(ms: Long): String {
+    if (ms < 1000L) return "${ms}ms"
+    val tenths = (ms / 100L)
+    return "${tenths / 10}.${tenths % 10}s"
 }
 
 internal fun formatByteSize(bytes: Long): String = when {
