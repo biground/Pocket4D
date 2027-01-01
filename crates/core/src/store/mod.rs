@@ -6471,6 +6471,36 @@ impl WorkbenchDb {
         Ok(out)
     }
 
+    /// Lists all persisted [`ImageAttachment`] rows belonging strictly to `thread_id` (`WO-208`).
+    pub fn list_thread_message_attachments(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ImageAttachment>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attachment_id, rel_path, mime_type, byte_len, width, height, sha256, file_name
+             FROM message_attachments
+             WHERE thread_id = ?1
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(ImageAttachment {
+                id: row.get(0)?,
+                rel_path: row.get(1)?,
+                mime_type: row.get(2)?,
+                byte_len: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                width: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                height: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                sha256: row.get(6)?,
+                file_name: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Loads one versioned [`DraftPayload`] by `thread_id` (`None` = empty-state draft).
     pub fn load_draft(&self, thread_id: Option<&str>) -> Result<Option<DraftPayload>, StoreError> {
         let Some(rec) = self.load_draft_record(thread_id)? else {

@@ -508,6 +508,7 @@ internal fun MarkdownContent(
     compact: Boolean = false,
     selectable: Boolean = true,
     searchHighlight: EntrySearchHighlight? = null,
+    imageContext: MarkdownImageLoadContext? = null,
     onOpenImagePath: ((String) -> Unit)? = null,
     onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
@@ -542,6 +543,7 @@ internal fun MarkdownContent(
                 compact = compact,
                 selectable = selectable,
                 searchHighlight = blockHighlights.getOrNull(index),
+                imageContext = imageContext,
                 onExpandTable = { rows -> lightboxTable = rows },
                 onExpandFigure = { caption, src ->
                     when {
@@ -550,6 +552,7 @@ internal fun MarkdownContent(
                         else -> lightboxFigure = caption to src
                     }
                 },
+                onOpenImagePath = onOpenImagePath,
                 onOpenRemoteFile = onOpenRemoteFile,
             )
         }
@@ -578,8 +581,10 @@ internal fun MarkdownBlockItem(
     compact: Boolean = false,
     selectable: Boolean = true,
     searchHighlight: EntrySearchHighlight? = null,
+    imageContext: MarkdownImageLoadContext? = null,
     onExpandTable: ((List<List<String>>) -> Unit)? = null,
     onExpandFigure: ((caption: String, src: String) -> Unit)? = null,
+    onOpenImagePath: ((String) -> Unit)? = null,
     onOpenRemoteFile: ((String) -> Unit)? = null,
 ) {
     val p4d = p4dColors()
@@ -637,11 +642,23 @@ internal fun MarkdownBlockItem(
         "figure" -> MarkdownFigureCard(
             caption = block.text,
             src = block.language,
+            imageContext = imageContext,
             onClick = { onExpandFigure?.invoke(block.text, block.language) },
         )
         "rule" -> P4dHairline(color = p4d.sepStrong)
         else -> {
             val heading = block.kind.toIntOrNull()
+            val inlineImages = remember(block.text, imageContext) {
+                if (heading != null || imageContext == null || !imageContext.canLoadWorkspaceImages || !block.text.contains("![")) {
+                    emptyList()
+                } else {
+                    extractInlineMarkdownImages(
+                        markdown = block.text,
+                        workspaceRootPath = imageContext.workspaceRootPath,
+                        workspaceName = imageContext.workspaceName,
+                    ).filter { it.isRaster }
+                }
+            }
             val paragraph: @Composable () -> Unit = {
                 Text(
                     text = buildInlineMarkdownString(
@@ -675,7 +692,39 @@ internal fun MarkdownBlockItem(
                     color = p4d.t1,
                 )
             }
-            if (selectable) SelectionContainer { paragraph() } else paragraph()
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (selectable) SelectionContainer { paragraph() } else paragraph()
+                if (inlineImages.isNotEmpty() && imageContext != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        inlineImages.take(4).forEach { imgRef ->
+                            val label = imgRef.alt.ifBlank { imgRef.resolvedRelativePath.substringAfterLast('/') }
+                            RemoteChatImageThumbnail(
+                                hostId = imageContext.hostId,
+                                sharedWorkspaceId = imageContext.sharedWorkspaceId,
+                                primaryPath = imgRef.resolvedRelativePath,
+                                displayName = label,
+                                maxWidthDp = if (inlineImages.size == 1) 204f else 156f,
+                                maxHeightDp = if (inlineImages.size == 1) 180f else 136f,
+                                enabled = imageContext.canLoadWorkspaceImages,
+                                onClick = {
+                                    when {
+                                        onOpenImagePath != null -> onOpenImagePath(imgRef.resolvedRelativePath)
+                                        onOpenRemoteFile != null -> onOpenRemoteFile(imgRef.rawUrl)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1091,9 +1140,59 @@ private fun MarkdownMathBlock(rawLatex: String) {
 private fun MarkdownFigureCard(
     caption: String,
     src: String,
+    imageContext: MarkdownImageLoadContext? = null,
     onClick: () -> Unit,
 ) {
     val p4d = p4dColors()
+    val resolvedRelPath = remember(src, imageContext) {
+        if (imageContext == null || !imageContext.canLoadWorkspaceImages || isWebOrExternalLink(src)) {
+            null
+        } else {
+            val resolved = resolveRemoteFileLink(
+                rawUrl = src,
+                workspaceRootPath = imageContext.workspaceRootPath,
+                workspaceName = imageContext.workspaceName,
+            ) ?: if (!imageContext.workspaceRootPath.isNullOrBlank() && !imageContext.workspaceName.isNullOrBlank()) {
+                resolveRemoteFileLink(
+                    rawUrl = src,
+                    workspaceRootPath = null,
+                    workspaceName = imageContext.workspaceName,
+                )
+            } else {
+                null
+            }
+            resolved?.takeIf { isRasterImagePath(it) }
+        }
+    }
+
+    if (resolvedRelPath != null && imageContext != null) {
+        val label = caption.ifBlank { extractFileNameFromLink(src).ifBlank { resolvedRelPath.substringAfterLast('/') } }
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.Start,
+        ) {
+            RemoteChatImageThumbnail(
+                hostId = imageContext.hostId,
+                sharedWorkspaceId = imageContext.sharedWorkspaceId,
+                primaryPath = resolvedRelPath,
+                displayName = label,
+                maxWidthDp = 216f,
+                maxHeightDp = 192f,
+                enabled = imageContext.canLoadWorkspaceImages,
+                onClick = onClick,
+            )
+            if (caption.isNotBlank()) {
+                Text(
+                    text = caption,
+                    modifier = Modifier.padding(top = 6.dp),
+                    fontSize = 13.sp,
+                    color = p4d.t3,
+                )
+            }
+        }
+        return
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()

@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -149,8 +150,14 @@ internal fun UserMessageBubble(
     content: String,
     images: List<RemoteImageAttachment> = emptyList(),
     searchHighlight: EntrySearchHighlight? = null,
+    hostId: String = "",
+    sharedWorkspaceId: String? = null,
+    threadId: String = "",
+    canReadThread: Boolean = false,
+    canLoadWorkspaceImages: Boolean = false,
     workspaceRootPath: String? = null,
     workspaceName: String? = null,
+    onOpenAttachmentImage: ((attachment: RemoteImageAttachment, siblings: List<RemoteImageAttachment>) -> Unit)? = null,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
     onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
 ) {
@@ -213,37 +220,73 @@ internal fun UserMessageBubble(
                     }
 
                     if (images.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val canLoadAttThumbs = canReadThread &&
+                            hostId.isNotBlank() &&
+                            !sharedWorkspaceId.isNullOrBlank() &&
+                            threadId.isNotBlank()
+                        val (thumbMaxW, thumbMaxH) = if (images.size == 1) {
+                            192f to 176f
+                        } else {
+                            132f to 116f
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             images.forEach { img ->
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(p4d.fill)
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = P4dIcons.Image,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = p4d.accent,
+                                val origVirtual = buildThreadAttachmentVirtualPath(threadId, img.relPath)
+                                val thumbVirtual = buildThreadAttachmentThumbVirtualPath(threadId, img.sha256)
+                                    ?: origVirtual
+                                if (canLoadAttThumbs && thumbVirtual != null) {
+                                    RemoteChatImageThumbnail(
+                                        hostId = hostId,
+                                        sharedWorkspaceId = sharedWorkspaceId!!,
+                                        primaryPath = thumbVirtual,
+                                        fallbackPath = origVirtual,
+                                        displayName = img.displayName,
+                                        knownWidth = img.width,
+                                        knownHeight = img.height,
+                                        maxWidthDp = thumbMaxW,
+                                        maxHeightDp = thumbMaxH,
+                                        enabled = true,
+                                        onClick = { onOpenAttachmentImage?.invoke(img, images) },
                                     )
-                                    Text(
-                                        text = img.displayName,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = p4d.t1,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (img.byteLen > 0L) {
-                                        Text(
-                                            text = formatUploadByteSize(img.byteLen),
-                                            fontSize = 11.sp,
-                                            color = p4d.t3,
-                                            maxLines = 1,
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(p4d.fill)
+                                            .clickable(enabled = onOpenAttachmentImage != null) {
+                                                onOpenAttachmentImage?.invoke(img, images)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = P4dIcons.Image,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = p4d.accent,
                                         )
+                                        Text(
+                                            text = img.displayName,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = p4d.t1,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (img.byteLen > 0L) {
+                                            Text(
+                                                text = formatUploadByteSize(img.byteLen),
+                                                fontSize = 11.sp,
+                                                color = p4d.t3,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -251,34 +294,52 @@ internal fun UserMessageBubble(
                     }
 
                     if (imagePaths.isNotEmpty() && onOpenFile != null) {
+                        val canLoadWsThumbs = canLoadWorkspaceImages &&
+                            hostId.isNotBlank() &&
+                            !sharedWorkspaceId.isNullOrBlank()
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            imagePaths.take(2).forEach { imgPath ->
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(16f / 10f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(p4d.codeBg)
-                                        .clickable(role = Role.Button) { onOpenFile(imgPath, imagePaths) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier.padding(8.dp),
+                            imagePaths.take(4).forEach { imgPath ->
+                                if (canLoadWsThumbs && isRasterImagePath(imgPath)) {
+                                    RemoteChatImageThumbnail(
+                                        hostId = hostId,
+                                        sharedWorkspaceId = sharedWorkspaceId!!,
+                                        primaryPath = imgPath,
+                                        displayName = imgPath.substringAfterLast('/'),
+                                        maxWidthDp = if (imagePaths.size == 1) 188f else 132f,
+                                        maxHeightDp = if (imagePaths.size == 1) 160f else 112f,
+                                        enabled = true,
+                                        onClick = { onOpenFile(imgPath, imagePaths) },
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .widthIn(min = 120.dp, max = 160.dp)
+                                            .aspectRatio(16f / 10f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(p4d.codeBg)
+                                            .clickable(role = Role.Button) { onOpenFile(imgPath, imagePaths) },
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Icon(P4dIcons.Image, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.accent)
-                                        Text(
-                                            text = imgPath.substringAfterLast('/'),
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = p4d.codeT,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(8.dp),
+                                        ) {
+                                            Icon(P4dIcons.Image, contentDescription = null, modifier = Modifier.size(18.dp), tint = p4d.accent)
+                                            Text(
+                                                text = imgPath.substringAfterLast('/'),
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = p4d.codeT,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -356,6 +417,7 @@ internal fun AssistantMessageRow(
     searchHighlight: EntrySearchHighlight? = null,
     workspaceRootPath: String? = null,
     workspaceName: String? = null,
+    imageContext: MarkdownImageLoadContext? = null,
     canOpenFiles: Boolean = true,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
     onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
@@ -368,6 +430,20 @@ internal fun AssistantMessageRow(
     val referencedFiles = remember(content, isStreaming, canOpenFiles, workspaceRootPath, workspaceName) {
         if (isStreaming || !canOpenFiles || onOpenFile == null) emptyList()
         else extractReferencedRelativePaths(content, workspaceRootPath, workspaceName)
+    }
+    val inlineMarkdownRasterPaths = remember(content, isStreaming, imageContext) {
+        if (isStreaming || imageContext == null || !imageContext.canLoadWorkspaceImages) {
+            emptySet()
+        } else {
+            extractInlineMarkdownImages(
+                markdown = content,
+                workspaceRootPath = imageContext.workspaceRootPath,
+                workspaceName = imageContext.workspaceName,
+            ).filter { it.isRaster }.map { it.resolvedRelativePath }.toSet()
+        }
+    }
+    val extraReferencedFiles = remember(referencedFiles, inlineMarkdownRasterPaths) {
+        referencedFiles.filterNot { it in inlineMarkdownRasterPaths }
     }
 
     Box(
@@ -418,6 +494,7 @@ internal fun AssistantMessageRow(
                     text = content,
                     selectable = false,
                     searchHighlight = searchHighlight,
+                    imageContext = if (!isStreaming) imageContext else null,
                     onOpenImagePath = { path -> onOpenFile?.invoke(path, referencedFiles) },
                     onOpenRemoteFile = if (canOpenFiles) {
                         onOpenRemoteFile?.let { cb ->
@@ -436,9 +513,9 @@ internal fun AssistantMessageRow(
                 }
             }
 
-            if (referencedFiles.isNotEmpty() && onOpenFile != null) {
+            if (extraReferencedFiles.isNotEmpty() && onOpenFile != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    referencedFiles.forEach { relPath ->
+                    extraReferencedFiles.forEach { relPath ->
                         InlineFileLinkRow(
                             relativePath = relPath,
                             onClick = { onOpenFile(relPath, referencedFiles) },

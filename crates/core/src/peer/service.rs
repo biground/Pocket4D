@@ -1211,7 +1211,13 @@ async fn dispatch_server_request(
             }
 
             let root_path = PathBuf::from(&scope.local_root);
-            let rel_path = req.relative_path.clone();
+            let disk_rel_path = scope
+                .disk_relative_path
+                .clone()
+                .unwrap_or_else(|| req.relative_path.clone());
+            let response_rel_path = scope.response_relative_path.clone();
+            let attachment_thread_id = scope.attachment_thread_id.clone();
+            let attachment_disk_rel_path = scope.disk_relative_path.clone();
             let expected_rev = req.expected_revision.clone();
             let grant_id = scope.grant_id.clone();
             let grant_version = scope.grant_version;
@@ -1225,7 +1231,7 @@ async fn dispatch_server_request(
                 move || -> Result<ScopedFileChunkRead, ScopedFsError> {
                     let chunk_req = ScopedFileChunkRequest {
                         workspace_root: &root_path,
-                        relative_path: &rel_path,
+                        relative_path: &disk_rel_path,
                         offset,
                         length,
                         expected_revision: expected_rev.as_deref(),
@@ -1263,13 +1269,15 @@ async fn dispatch_server_request(
             };
 
             // Final authorization gate in CoreWorker (grant / version / expiry /
-            // `allow_read_file_bytes` / workspace binding) executes strictly AFTER all blocking
-            // disk I/O completes; upon approval, encode and return immediately (`P1-R3-02`).
+            // capability / workspace or thread-attachment binding) executes strictly AFTER all
+            // blocking disk I/O completes; upon approval, encode and return immediately (`P1-R3-02`).
             let verify_params = serde_json::to_value(VerifyFileBytesGrantParams {
                 shared_workspace_id: scope.shared_workspace_id.clone(),
                 grant_id: scope.grant_id.clone(),
                 grant_version: scope.grant_version,
                 root_identity: scope.root_identity.clone(),
+                attachment_thread_id,
+                attachment_disk_rel_path,
             })
             .unwrap_or_else(|_| json!({}));
             let verify_reply = backend
@@ -1301,7 +1309,7 @@ async fn dispatch_server_request(
                 serde_json::to_value(RemoteReadFileBytesResponse {
                     host_id: scope.host_id,
                     shared_workspace_id: scope.shared_workspace_id,
-                    relative_path: chunk.relative_path,
+                    relative_path: response_rel_path.unwrap_or(chunk.relative_path),
                     revision: chunk.revision,
                     offset: chunk.offset,
                     bytes_read,
@@ -2785,6 +2793,9 @@ mod tests {
                                 grant_id: "pgr-1".into(),
                                 grant_version: 1,
                                 grant_expires_at_ms: None,
+                                disk_relative_path: None,
+                                response_relative_path: None,
+                                attachment_thread_id: None,
                             })
                             .unwrap(),
                         ),

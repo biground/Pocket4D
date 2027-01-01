@@ -115,12 +115,13 @@ pub fn may_contain_footnote(text: &str) -> bool {
     text.contains("[^")
 }
 
-/// Combined fast-path gate determining whether WO-163 rich Markdown plugins should be attached.
+/// Combined fast-path gate determining whether WO-163 / WO-208 rich Markdown plugins should be attached.
 pub fn may_contain_rich_markdown(text: &str) -> bool {
     may_contain_diagram_block(text)
         || may_contain_diff_block(text)
         || may_contain_github_callout(text)
         || may_contain_footnote(text)
+        || crate::thread::image_lightbox::may_contain_markdown_image(text)
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
@@ -3868,7 +3869,7 @@ pub fn attach_rich_markdown_extensions(
     }
 
     // 2. Fallback plugin for titled/nested Callouts, Mermaid & SVG diagrams, FootnoteDefinition,
-    //    and unified diff/patch semantic blocks.
+    //    unified diff/patch semantic blocks, and WO-208 local Markdown image thumbnails.
     extensions
         .plugin(TitledCalloutPlugin {
             item_id: item_id.clone(),
@@ -3884,7 +3885,15 @@ pub fn attach_rich_markdown_extensions(
         .plugin(FootnoteDefinitionPlugin {
             single_tilde_escapes,
         })
-        .plugin(DiffCodePlugin { item_id, shell })
+        .plugin(DiffCodePlugin {
+            item_id: item_id.clone(),
+            shell: shell.clone(),
+        })
+        .plugin(crate::thread::image_lightbox::LocalImageBlockPlugin {
+            item_id: item_id.clone(),
+            shell: shell.clone(),
+        })
+        .plugin(crate::thread::image_lightbox::LocalImageInlinePlugin { item_id, shell })
 }
 
 #[cfg(test)]

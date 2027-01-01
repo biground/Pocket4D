@@ -64,12 +64,14 @@ pub use annotations::{
 pub use attachments::{
     FilePathAttachment, ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
     MAX_IMAGE_ATTACHMENT_DIMENSION, MAX_IMAGE_ATTACHMENT_PIXELS, MAX_IMAGES_PER_MESSAGE,
-    MAX_TOTAL_IMAGE_ATTACHMENT_BYTES, THUMBNAIL_MAX_EDGE, attachments_dir_for_db_path,
+    MAX_TOTAL_IMAGE_ATTACHMENT_BYTES, THREAD_ATTACHMENT_VIRTUAL_PREFIX, THUMBNAIL_MAX_EDGE,
+    attachments_dir_for_db_path, build_thread_attachment_virtual_path,
     compose_prompt_with_file_paths, encode_bounded_thumbnail_png, format_byte_size,
-    ingest_image_bytes, is_supported_image_file_extension, load_thumbnail_png_bytes,
-    normalize_supported_mime_type, resolve_attachment_path, sha256_hex, sha256_hex_file,
-    split_trailing_file_paths, validate_draft_image_addition, validate_image_attachments_batch,
-    validate_image_dimensions, validate_relative_attachment_path,
+    ingest_image_bytes, is_supported_image_file_extension, is_thread_attachment_virtual_request,
+    load_thumbnail_png_bytes, normalize_supported_mime_type, parse_thread_attachment_virtual_path,
+    resolve_attachment_path, sha256_hex, sha256_hex_file, split_trailing_file_paths,
+    validate_draft_image_addition, validate_image_attachments_batch, validate_image_dimensions,
+    validate_relative_attachment_path,
 };
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,

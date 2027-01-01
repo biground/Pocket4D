@@ -1121,6 +1121,7 @@ impl WorkbenchShell {
         self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
         self.table_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.diagram_lightbox.update(cx, |lb, cx| lb.close(cx));
+        self.chat_image_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.right_files.panel.focus_change_path = None;
         self.right_files.panel.presented_changes = None;
         self.right_files.panel.changes_revision =
@@ -1137,6 +1138,8 @@ impl WorkbenchShell {
             }
         }
         self.prune_unused_draft_thumbnails(cx);
+        let active_lightbox_image_id = self.active_chat_image_lightbox_image_id(cx);
+        crate::thread::image_lightbox::clear_local_image_thumb_cache(active_lightbox_image_id, cx);
     }
 
     /// Releases draft thumbnail assets that are no longer referenced by the active composer draft.
