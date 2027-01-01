@@ -121,7 +121,7 @@ use crate::model::{
     validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
-pub use crate::peer::FEATURE_CONTEXT_PROPOSALS_V1;
+pub use crate::peer::{FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1};
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
     DEFAULT_REMOTE_FILE_CHUNK_BYTES,
@@ -133,10 +133,12 @@ use crate::peer::{
     MAX_REMOTE_UPLOAD_CHUNK_BYTES, METHOD_ARCHIVE_THREAD, METHOD_CREATE_THREAD,
     METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_FORK_THREAD,
     METHOD_GET_CAPABILITIES, METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES,
-    METHOD_LIST_CONTEXT_PROPOSALS, METHOD_LIST_DIR, METHOD_LIST_SCHEDULED_TASKS,
+    METHOD_LIST_CONTEXT_PROPOSALS, METHOD_LIST_DIR, METHOD_LIST_PINNED_OUTPUTS,
+    METHOD_LIST_SCHEDULED_TASKS,
     METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,
     METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RENAME_THREAD,
-    METHOD_RESOLVE_CONTEXT_PROPOSAL, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
+    METHOD_RESOLVE_CONTEXT_PROPOSAL, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_PINNED_OUTPUT,
+    METHOD_SET_THREAD_PINNED,
     METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
     METHOD_TOGGLE_SCHEDULED_TASK, METHOD_UNARCHIVE_THREAD, METHOD_UPDATE_THREAD_CONFIG,
     METHOD_UPLOAD_ATTACHMENT_BEGIN, METHOD_UPLOAD_ATTACHMENT_CHUNK,
@@ -153,12 +155,14 @@ use crate::peer::{
     RemoteGetCapabilitiesParams, RemoteHostThreadsPage, RemoteHostViewManager,
     RemoteIndexWatchSignal, RemoteListChangesParams, RemoteListChangesResponse,
     RemoteListContextProposalsParams, RemoteListContextProposalsResponse, RemoteListDirParams,
-    RemoteListDirResponse, RemoteListScheduledTasksParams, RemoteListScheduledTasksResponse,
+    RemoteListDirResponse, RemoteListPinnedOutputsParams, RemoteListScheduledTasksParams,
+    RemoteListScheduledTasksResponse, RemotePinnedOutputAction, RemotePinnedOutputsResponse,
     RemoteReadFileBytesParams, RemoteReadFileBytesResponse, RemoteReadFileParams,
     RemoteReadFileResponse, RemoteRenameThreadParams, RemoteRenameThreadResponse,
     RemoteResolveContextProposalParams, RemoteResolveContextProposalResponse, RemoteResyncReason,
     RemoteRunScheduledTaskParams, RemoteRunScheduledTaskResponse, RemoteScheduledTaskSummary,
-    RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteSharedWorkspaceInfo,
+    RemoteSetPinnedOutputParams, RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse,
+    RemoteSharedWorkspaceInfo,
     RemoteThreadCancelParams, RemoteThreadPathNode, RemoteThreadSendParams,
     RemoteToggleScheduledTaskParams, RemoteToggleScheduledTaskResponse,
     RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse, RemoteUpdateThreadConfigParams,

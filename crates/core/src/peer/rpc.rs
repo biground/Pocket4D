@@ -85,6 +85,10 @@ pub const METHOD_UPLOAD_ATTACHMENT_COMMIT: &str = "upload_attachment_commit";
 pub const METHOD_LIST_CONTEXT_PROPOSALS: &str = "list_context_proposals";
 /// Resolves (approve fact / approve credential guide / ignore) a pending context proposal (`WO-207`).
 pub const METHOD_RESOLVE_CONTEXT_PROPOSAL: &str = "resolve_context_proposal";
+/// Lists pinned reading-bookmark messages for an authorized remote thread (`WO-209`).
+pub const METHOD_LIST_PINNED_OUTPUTS: &str = "list_pinned_outputs";
+/// Pins, unpins, or clears pinned messages for an authorized remote thread (`WO-209`).
+pub const METHOD_SET_PINNED_OUTPUT: &str = "set_pinned_output";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
@@ -109,6 +113,7 @@ pub const FEATURE_DELEGATION_ROUTES_V1: &str = "delegation_routes_v1";
 pub const FEATURE_ATTACHMENT_UPLOAD_V1: &str = "attachment_upload_v1";
 pub const FEATURE_LIVE_CATALOG_REFRESH_V1: &str = "live_catalog_refresh_v1";
 pub const FEATURE_CONTEXT_PROPOSALS_V1: &str = "context_proposals_v1";
+pub const FEATURE_PINNED_OUTPUTS_V1: &str = "pinned_outputs_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -353,6 +358,13 @@ pub enum RemoteThreadViewUpdate {
         pending_count: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pending_proposals: Vec<crate::context::ContextProposal>,
+    },
+    /// Pinned message bookmarks changed on the subscribed remote thread (`WO-209`).
+    /// Emitted only to connections that opted into `pinned_outputs_v1` so older clients never fail decoding.
+    PinnedOutputsUpdated {
+        thread_id: String,
+        #[serde(default)]
+        pinned_outputs: Vec<crate::model::ThreadPinnedOutput>,
     },
 }
 
@@ -1086,6 +1098,49 @@ pub struct RemoteResolveContextProposalResponse {
     pub already_resolved: bool,
     #[serde(default)]
     pub pending_proposals: Vec<crate::context::ContextProposal>,
+}
+
+/// Strict request payload for Peer RPC `list_pinned_outputs` (`WO-209`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteListPinnedOutputsParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+}
+
+/// Response returned by Peer RPC `list_pinned_outputs` and `set_pinned_output` (`WO-209`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePinnedOutputsResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub pinned_outputs: Vec<crate::model::ThreadPinnedOutput>,
+}
+
+/// Strictly typed mutation action sent over Peer RPC `set_pinned_output` (`WO-209`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemotePinnedOutputAction {
+    Pin {
+        item_id: String,
+        item_seq: i64,
+        preview_text: String,
+    },
+    Unpin {
+        item_id: String,
+    },
+    Clear,
+}
+
+/// Strict request payload for Peer RPC `set_pinned_output` (`WO-209`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSetPinnedOutputParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub action: RemotePinnedOutputAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

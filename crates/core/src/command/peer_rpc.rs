@@ -734,6 +734,7 @@ impl CoreWorker {
         }
         if grant.has_capability(PeerCapabilityKind::ReadThread) {
             features.push(FEATURE_CONTEXT_PROPOSALS_V1.to_string());
+            features.push(FEATURE_PINNED_OUTPUTS_V1.to_string());
         }
         RemoteCapabilitiesResponse {
             host_id: local_host_id,
@@ -3810,6 +3811,166 @@ impl CoreWorker {
                         err.to_string(),
                     ),
                 }
+            }
+            METHOD_LIST_PINNED_OUTPUTS => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteListPinnedOutputsParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.db.list_thread_pinned_outputs(&meta.id) {
+                    Ok(pinned_outputs) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemotePinnedOutputsResponse {
+                            host_id: local_host_id,
+                            thread_id: meta.id,
+                            pinned_outputs,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_SET_PINNED_OUTPUT => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteSetPinnedOutputParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let updated_pinned = match req.action {
+                    RemotePinnedOutputAction::Pin {
+                        item_id,
+                        item_seq,
+                        preview_text,
+                    } => {
+                        let trimmed_item_id = item_id.trim();
+                        if trimmed_item_id.is_empty() || trimmed_item_id.len() > 256 {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                "item_id must be a non-empty string within 256 bytes",
+                            );
+                        }
+                        if item_seq <= 0 {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                "item_seq must be a positive integer",
+                            );
+                        }
+                        let actual_seq = match self
+                            .db
+                            .get_transcript_item_seq_by_id(&meta.id, trimmed_item_id)
+                        {
+                            Ok(Some(seq)) => seq,
+                            Ok(None) => {
+                                return PeerRpcControlReply::err(
+                                    404,
+                                    "not_found",
+                                    "transcript item not found",
+                                );
+                            }
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        };
+                        match self.db.pin_thread_output(
+                            &meta.id,
+                            trimmed_item_id,
+                            actual_seq,
+                            &preview_text,
+                            now,
+                        ) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    RemotePinnedOutputAction::Unpin { item_id } => {
+                        let trimmed_item_id = item_id.trim();
+                        if trimmed_item_id.is_empty() || trimmed_item_id.len() > 256 {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                "item_id must be a non-empty string within 256 bytes",
+                            );
+                        }
+                        match self.db.unpin_thread_output(&meta.id, trimmed_item_id) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    RemotePinnedOutputAction::Clear => {
+                        match self.db.clear_thread_pinned_outputs(&meta.id) {
+                            Ok(_) => Vec::new(),
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                };
+                self.emit(CoreEvent::ThreadPinnedOutputsUpdated {
+                    thread_id: meta.id.clone(),
+                    pinned_outputs: updated_pinned.clone(),
+                });
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemotePinnedOutputsResponse {
+                        host_id: local_host_id,
+                        thread_id: meta.id,
+                        pinned_outputs: updated_pinned,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
             }
             METHOD_LIST_DIR => {
                 let grant = match self.authorize_peer_request(
