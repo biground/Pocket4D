@@ -356,6 +356,16 @@ impl CoreWorker {
         required_caps: &[PeerCapabilityKind],
         now: i64,
     ) -> Result<PeerPermissionGrant, Box<PeerRpcControlReply>> {
+        let raw_grant = self.authorize_peer_request_raw(ctx, required_caps, now)?;
+        Ok(self.effective_peer_grant(raw_grant, now))
+    }
+
+    fn authorize_peer_request_raw(
+        &self,
+        ctx: &PeerContext,
+        required_caps: &[PeerCapabilityKind],
+        now: i64,
+    ) -> Result<PeerPermissionGrant, Box<PeerRpcControlReply>> {
         let norm_fp = normalize_sha256_hex(&ctx.caller_fp).map_err(|_| {
             Box::new(PeerRpcControlReply::err(
                 403,
@@ -616,8 +626,9 @@ impl CoreWorker {
     }
 
     /// Computes the effective [`PeerPermissionGrant`] enforcing the WO-206 grant security boundary
-    /// (invoked strictly in harness/model scope RPCs — `get_capabilities`, `create_thread`,
-    /// `update_thread_config` — never in hot-path `authorize_peer_request`):
+    /// uniformly across every Peer RPC path via [`Self::authorize_peer_request`], backed by a
+    /// short-TTL epoch-invalidated O(1) cache in [`PeerRuntimeShared`] so hot-path RPCs perform
+    /// zero repeated SQLite / PATH / registry probes:
     /// - When `grant.allow_all_workspaces == false` (restricted scoped guest grant): returns `grant`
     ///   strictly unchanged with ZERO relaxation of `allowed_harnesses` or `allowed_models`.
     /// - When `grant.allow_all_workspaces == true` with a restricted harness subset (e.g., only
@@ -630,6 +641,10 @@ impl CoreWorker {
         if !grant.allow_all_workspaces {
             return grant;
         }
+        if let Some(cached) = self.peer_shared.cached_effective_peer_grant(&grant) {
+            return cached;
+        }
+        let cache_epoch = self.peer_shared.live_catalog_epoch();
         let allow_live_harness_discovery = Self::is_unrestricted_personal_harness_grant(&grant);
         let mut merged_harnesses = Vec::new();
         let mut merged_models = BTreeMap::new();
@@ -671,11 +686,14 @@ impl CoreWorker {
             }
         }
 
-        PeerPermissionGrant {
+        let effective = PeerPermissionGrant {
             allowed_harnesses: merged_harnesses,
             allowed_models: merged_models,
-            ..grant
-        }
+            ..grant.clone()
+        };
+        self.peer_shared
+            .store_effective_peer_grant(grant, cache_epoch, effective.clone());
+        effective
     }
 
     fn build_capabilities_response(
@@ -768,7 +786,7 @@ impl CoreWorker {
             )));
             return;
         }
-        let raw_grant = match self.authorize_peer_request(ctx, &[], now) {
+        let raw_grant = match self.authorize_peer_request_raw(ctx, &[], now) {
             Ok(g) => g,
             Err(reply) => {
                 let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
@@ -794,10 +812,9 @@ impl CoreWorker {
             None
         };
 
-        let allow_live_harness_discovery = Self::is_unrestricted_personal_harness_grant(&raw_grant);
-        let mut grant = self.effective_peer_grant(raw_grant.clone(), now);
         let local_host_id = self.host_identity.host_id().to_string();
-        if !req.refresh || !grant.allow_all_workspaces {
+        if !req.refresh || !raw_grant.allow_all_workspaces {
+            let grant = self.effective_peer_grant(raw_grant, now);
             let resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
                 PeerRpcControlReply::ok(
@@ -807,17 +824,21 @@ impl CoreWorker {
             return;
         }
 
+        // Force-refresh immediately invalidates cached effective grants before re-probing live catalogs.
+        self.peer_shared.bump_live_catalog_epoch();
+        let allow_live_harness_discovery = Self::is_unrestricted_personal_harness_grant(&raw_grant);
+
         // Fast local file refresh for Pi models.json (<1ms, non-blocking) only when Pi is allowed.
-        if (allow_live_harness_discovery || grant.allowed_harnesses.contains(&HarnessKind::Pi))
+        if (allow_live_harness_discovery || raw_grant.allowed_harnesses.contains(&HarnessKind::Pi))
             && (!matches!(self.pi_mode, CorePiMode::Disabled) || self.pi_factory.is_some())
         {
             let pi_json_models = read_pi_models_json_catalog();
             if !pi_json_models.is_empty() {
                 self.peer_shared
                     .set_live_catalog_models(HarnessKind::Pi, pi_json_models);
-                grant = self.effective_peer_grant(raw_grant.clone(), now);
             }
         }
+        let grant = self.effective_peer_grant(raw_grant, now);
 
         let codex_allowed =
             allow_live_harness_discovery || grant.allowed_harnesses.contains(&HarnessKind::Codex);
@@ -1304,7 +1325,7 @@ impl CoreWorker {
             }
             METHOD_GET_CAPABILITIES => {
                 let grant = match self.authorize_peer_request(ctx, &[], now) {
-                    Ok(g) => self.effective_peer_grant(g, now),
+                    Ok(g) => g,
                     Err(reply) => return *reply,
                 };
                 let req: RemoteGetCapabilitiesParams = match parse_strict_rpc_params(params) {
@@ -1330,7 +1351,7 @@ impl CoreWorker {
                     &[PeerCapabilityKind::CreateThread, PeerCapabilityKind::Send],
                     now,
                 ) {
-                    Ok(g) => self.effective_peer_grant(g, now),
+                    Ok(g) => g,
                     Err(reply) => return *reply,
                 };
                 let req: RemoteCreateThreadParams = match parse_strict_rpc_params(params) {
@@ -1483,7 +1504,7 @@ impl CoreWorker {
                     &[PeerCapabilityKind::ChangeConfig],
                     now,
                 ) {
-                    Ok(g) => self.effective_peer_grant(g, now),
+                    Ok(g) => g,
                     Err(reply) => return *reply,
                 };
                 let req: RemoteUpdateThreadConfigParams = match parse_strict_rpc_params(params) {

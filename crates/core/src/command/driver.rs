@@ -1569,6 +1569,7 @@ impl CoreWorker {
             } => {
                 if let Some(raw_codex) = codex_models {
                     self.codex_catalog = raw_codex;
+                    self.peer_shared.bump_live_catalog_epoch();
                 }
                 if !models.is_empty() {
                     let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();

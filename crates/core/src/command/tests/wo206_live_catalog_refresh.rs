@@ -11,9 +11,10 @@ use serde_json::json;
 use super::super::*;
 use crate::model::{HarnessKind, ThinkingLevel};
 use crate::peer::{
-    HostIdentity, LivePeerTrustStore, PeerCapabilities, PeerGrantDraft, PeerMtlsConnector,
-    PeerRpcClient, RemoteCreateThreadParams, RemoteGetCapabilitiesParams,
-    RemoteUpdateThreadConfigParams, TrustedPeer,
+    HostIdentity, ListRemoteThreadsParams, LivePeerTrustStore, PeerCapabilities, PeerGrantDraft,
+    PeerMtlsConnector, PeerRpcClient, ReadRemoteThreadParams, RemoteCreateThreadParams,
+    RemoteGetCapabilitiesParams, RemoteThreadSendParams, RemoteUpdateThreadConfigParams,
+    TrustedPeer,
 };
 use crate::store::unix_epoch_ms;
 
@@ -867,7 +868,7 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
             assert_eq!(err.code, "permission_denied");
         }
 
-        // 3. update_thread_config on existing Pi / OpenCode threads MUST be strictly blocked (404 not_found)
+        // 3. update_thread_config and read_thread on existing Pi / OpenCode threads MUST be strictly blocked (404 not_found)
         for (ungranted_tid, model) in [
             (&pi_thread_id, "cpa/gpt-6.1-sol"),
             (&opencode_thread_id, "magpie/group/deepseek-flash"),
@@ -883,7 +884,45 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                 .expect_err("ungranted harness thread must be blocked in update_thread_config");
             assert_eq!(err.status_code, 404);
             assert_eq!(err.code, "not_found");
+
+            let read_err = client
+                .read_thread(&ReadRemoteThreadParams {
+                    shared_workspace_id: Some(sws_id.clone()),
+                    thread_id: ungranted_tid.clone(),
+                    view: "messages".to_string(),
+                    at_seq: None,
+                    cursor_seq: None,
+                    expected_sha256: None,
+                    before_seq: None,
+                    after_seq: None,
+                    limit: Some(20),
+                    max_bytes: None,
+                })
+                .await
+                .expect_err("ungranted harness thread must be blocked in read_thread");
+            assert_eq!(read_err.status_code, 404);
+            assert_eq!(read_err.code, "not_found");
         }
+
+        // 3b. list_threads MUST NOT expose ungranted Pi / OpenCode threads
+        let listed_subset = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                search: None,
+                cursor: None,
+                limit: Some(50),
+                top_level_only: None,
+            })
+            .await
+            .expect("subset list_threads succeeds");
+        assert!(
+            !listed_subset
+                .threads
+                .iter()
+                .any(|t| t.thread_id == pi_thread_id || t.thread_id == opencode_thread_id),
+            "subset grant must never leak ungranted Pi/OpenCode threads in list_threads: {:?}",
+            listed_subset.threads
+        );
 
         // 4. Allowed Codex harness still works for create_thread & update_thread_config
         let created_codex = client
@@ -912,6 +951,317 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
     });
 
     peer.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_thread() {
+    let dir = wo206_temp_dir("live-list-read-send");
+    let model_list_calls = Arc::new(AtomicUsize::new(0));
+    let model_list_calls_clone = Arc::clone(&model_list_calls);
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let calls = Arc::clone(&model_list_calls_clone);
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/wo206-r2",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "model/list" => {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let models = if n == 1 {
+                            json!([
+                                {
+                                    "id": "gpt-6.3-initial",
+                                    "model": "gpt-6.3-initial",
+                                    "displayName": "GPT-6.3 Initial",
+                                    "description": "Initial catalog snapshot",
+                                    "defaultReasoningEffort": "high",
+                                    "supportedReasoningEfforts": ["low", "medium", "high"],
+                                    "isDefault": true,
+                                    "hidden": false
+                                }
+                            ])
+                        } else {
+                            json!([
+                                {
+                                    "id": "gpt-6.5-live-refreshed",
+                                    "model": "gpt-6.5-live-refreshed",
+                                    "displayName": "GPT-6.5 Live Refreshed",
+                                    "description": "Refreshed catalog snapshot",
+                                    "defaultReasoningEffort": "high",
+                                    "supportedReasoningEfforts": ["low", "medium", "high"],
+                                    "isDefault": true,
+                                    "hidden": false
+                                }
+                            ])
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id.unwrap(),
+                                "result": { "data": models, "nextCursor": null }
+                            }),
+                        );
+                    }
+                    "thread/start" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-r2-thr-1" },
+                                "model": msg["params"]["model"].as_str().unwrap_or("gpt-6.5-live-refreshed"),
+                                "cwd": msg["params"]["cwd"]
+                            }
+                        }),
+                    ),
+                    "turn/start" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": { "turn": { "id": "turn-r2-1", "status": "completed", "items": [] } }
+                        }),
+                    ),
+                    _ => {}
+                }
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let server = spawn_peer_node(&dir, "server", Some(codex_factory));
+    let mobile = spawn_peer_node(&dir, "mobile", None);
+    mutually_pair(&server, &mobile);
+
+    let sws_id = open_shared_workspace(&server, &dir.join("ws-r2-live"), "sws-wo206-r2-live");
+
+    // Unrestricted personal-device grant with stale pairing-day models and legacy [Codex, Pi, Agy]
+    // (NO `gpt-6.5-live-refreshed` and NO `OpenCode` in the static grant!).
+    let mut static_models = BTreeMap::new();
+    static_models.insert(HarnessKind::Codex, vec!["stale-codex-model".to_string()]);
+    static_models.insert(HarnessKind::Pi, vec!["claude-sonnet-4".to_string()]);
+    static_models.insert(HarnessKind::Agy, vec!["gemini-2.5-pro".to_string()]);
+    set_peer_grant(
+        &server,
+        &mobile.host_id,
+        0,
+        true,
+        &[],
+        vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
+        static_models,
+        PeerCapabilities::all(),
+    );
+
+    // Load initial Codex catalog so Codex client is alive.
+    server
+        .handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Codex,
+        })
+        .unwrap();
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ModelsLoaded {
+            harness: HarnessKind::Codex,
+            models,
+        } if models.iter().any(|m| m.id == "gpt-6.3-initial") => Some(()),
+        _ => None,
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = connect_rpc_client(&mobile, &server).await;
+
+        // 1. Warm the effective-grant cache BEFORE live refresh & before OpenCode discovery.
+        let caps_before = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                refresh: false,
+            })
+            .await
+            .expect("warm effective grant cache");
+        assert!(
+            !caps_before
+                .models_by_harness
+                .get(&HarnessKind::Codex)
+                .map(|v| v.iter().any(|m| m == "gpt-6.5-live-refreshed"))
+                .unwrap_or(false)
+        );
+        let epoch_before = server.handle.peer_shared.live_catalog_epoch();
+
+        // 2. Force live refresh (discovers `gpt-6.5-live-refreshed`) AND seed live `OpenCode`
+        //    harness; both MUST bump `live_catalog_epoch` and invalidate the cached effective grant!
+        let caps_refreshed = client
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                refresh: true,
+            })
+            .await
+            .expect("refresh live capabilities");
+        assert!(
+            caps_refreshed
+                .models_by_harness
+                .get(&HarnessKind::Codex)
+                .map(|v| v.iter().any(|m| m == "gpt-6.5-live-refreshed"))
+                .unwrap_or(false),
+            "refreshed capabilities must expose gpt-6.5-live-refreshed"
+        );
+        server.handle.peer_shared.set_live_catalog_models(
+            HarnessKind::OpenCode,
+            vec!["magpie/group/deepseek-flash".to_string()],
+        );
+        assert!(
+            server.handle.peer_shared.live_catalog_epoch() > epoch_before,
+            "live catalog updates must bump live_catalog_epoch to invalidate cached effective grant"
+        );
+
+        // 3. Create one thread with the live-refreshed Codex model AND one with the live-discovered
+        //    OpenCode harness (neither present in the static pairing-day grant).
+        let created_codex = client
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6.5-live-refreshed".to_string()),
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "r2 regression live codex model".to_string(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".to_string()),
+            })
+            .await
+            .expect("create_thread with live-refreshed model succeeds");
+
+        let created_oc = client
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::OpenCode,
+                model_id: Some("magpie/group/deepseek-flash".to_string()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                first_prompt: "r2 regression live opencode harness".to_string(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".to_string()),
+            })
+            .await
+            .expect("create_thread with live-discovered OpenCode harness succeeds");
+
+        // 4. list_threads MUST include BOTH threads (previously filtered out by raw grant check!)
+        let listed = client
+            .list_threads(&ListRemoteThreadsParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                search: None,
+                cursor: None,
+                limit: Some(50),
+                top_level_only: None,
+            })
+            .await
+            .expect("list_threads succeeds");
+        let listed_ids: Vec<&str> = listed.threads.iter().map(|t| t.thread_id.as_str()).collect();
+        assert!(
+            listed_ids.contains(&created_codex.thread_id.as_str()),
+            "list_threads must include live-refreshed model thread {}, got {:?}",
+            created_codex.thread_id,
+            listed_ids
+        );
+        assert!(
+            listed_ids.contains(&created_oc.thread_id.as_str()),
+            "list_threads must include live-discovered OpenCode thread {}, got {:?}",
+            created_oc.thread_id,
+            listed_ids
+        );
+
+        // 5. read_thread MUST succeed (NOT 404!) on BOTH threads via authorize_peer_thread
+        let codex_read = client
+            .read_thread(&ReadRemoteThreadParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: created_codex.thread_id.clone(),
+                view: "messages".to_string(),
+                at_seq: None,
+                cursor_seq: None,
+                expected_sha256: None,
+                before_seq: None,
+                after_seq: None,
+                limit: Some(20),
+                max_bytes: None,
+            })
+            .await
+            .expect("read_thread must succeed (NOT 404) for live-refreshed model thread");
+        assert_eq!(
+            codex_read["thread_id"].as_str(),
+            Some(created_codex.thread_id.as_str())
+        );
+
+        let oc_read = client
+            .read_thread(&ReadRemoteThreadParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: created_oc.thread_id.clone(),
+                view: "messages".to_string(),
+                at_seq: None,
+                cursor_seq: None,
+                expected_sha256: None,
+                before_seq: None,
+                after_seq: None,
+                limit: Some(20),
+                max_bytes: None,
+            })
+            .await
+            .expect("read_thread must succeed (NOT 404) for live-discovered OpenCode thread");
+        assert_eq!(
+            oc_read["thread_id"].as_str(),
+            Some(created_oc.thread_id.as_str())
+        );
+
+        // 6. thread_send MUST also succeed (NOT 404!) on the live-refreshed model thread
+        let send_resp = client
+            .thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: created_codex.thread_id.clone(),
+                message: "follow-up on live-refreshed model thread".to_string(),
+                annotations: Vec::new(),
+                steer: false,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+            })
+            .await
+            .expect("thread_send must succeed (NOT 404) on live-refreshed model thread");
+        assert_eq!(
+            send_resp["thread_id"].as_str(),
+            Some(created_codex.thread_id.as_str())
+        );
+    });
+
+    mobile.handle.shutdown_sync();
     server.handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }

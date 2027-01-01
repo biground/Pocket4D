@@ -5,14 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 use tokio::sync::{Semaphore, oneshot};
 
+use super::grant::PeerPermissionGrant;
 use super::identity::{HostIdentity, HostIdentitySummary};
 use super::mtls::{LivePeerTrustStore, PeerMtlsAcceptor, PeerMtlsConnector};
 use super::relay_client::{
@@ -207,6 +208,16 @@ pub fn classify_endpoint_transport(endpoint: &str) -> PeerTransportKind {
     }
 }
 
+const EFFECTIVE_PEER_GRANT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct CachedEffectivePeerGrant {
+    raw_grant: PeerPermissionGrant,
+    live_catalog_epoch: u64,
+    cached_at: Instant,
+    effective_grant: PeerPermissionGrant,
+}
+
 /// Discovery mode metadata for an ACP harness registered on `CoreRuntime` (`WO-206`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpLiveDiscoverySpec {
@@ -226,6 +237,8 @@ pub struct PeerRuntimeShared {
     file_bytes_semaphore: Arc<Semaphore>,
     live_catalog_models: RwLock<BTreeMap<HarnessKind, Vec<String>>>,
     acp_discovery_specs: RwLock<BTreeMap<HarnessKind, AcpLiveDiscoverySpec>>,
+    live_catalog_epoch: AtomicU64,
+    effective_grant_cache: RwLock<HashMap<String, CachedEffectivePeerGrant>>,
 }
 
 impl Default for PeerRuntimeShared {
@@ -247,7 +260,67 @@ impl PeerRuntimeShared {
             file_bytes_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_FILE_BYTES_CONCURRENCY)),
             live_catalog_models: RwLock::new(BTreeMap::new()),
             acp_discovery_specs: RwLock::new(BTreeMap::new()),
+            live_catalog_epoch: AtomicU64::new(0),
+            effective_grant_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Monotonic epoch incremented whenever live harness/model catalogs or discovery specs change
+    /// (`WO-206`). Used to immediately invalidate cached effective peer grants on refresh.
+    pub fn live_catalog_epoch(&self) -> u64 {
+        self.live_catalog_epoch.load(Ordering::Acquire)
+    }
+
+    /// Increments [`Self::live_catalog_epoch`] and returns the new epoch value (`WO-206`).
+    pub fn bump_live_catalog_epoch(&self) -> u64 {
+        self.live_catalog_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Looks up a cached effective [`PeerPermissionGrant`] matching `raw_grant` and the current
+    /// `live_catalog_epoch` within [`EFFECTIVE_PEER_GRANT_CACHE_TTL`] (`WO-206`).
+    pub fn cached_effective_peer_grant(
+        &self,
+        raw_grant: &PeerPermissionGrant,
+    ) -> Option<PeerPermissionGrant> {
+        let epoch = self.live_catalog_epoch();
+        let guard = self
+            .effective_grant_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.get(&raw_grant.peer_id)?;
+        if entry.live_catalog_epoch == epoch
+            && entry.cached_at.elapsed() < EFFECTIVE_PEER_GRANT_CACHE_TTL
+            && entry.raw_grant == *raw_grant
+        {
+            Some(entry.effective_grant.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Caches a freshly computed effective [`PeerPermissionGrant`] tagged with the
+    /// `live_catalog_epoch` observed before computation (`WO-206`).
+    pub fn store_effective_peer_grant(
+        &self,
+        raw_grant: PeerPermissionGrant,
+        live_catalog_epoch: u64,
+        effective_grant: PeerPermissionGrant,
+    ) {
+        let peer_id = raw_grant.peer_id.clone();
+        self.effective_grant_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                peer_id,
+                CachedEffectivePeerGrant {
+                    raw_grant,
+                    live_catalog_epoch,
+                    cached_at: Instant::now(),
+                    effective_grant,
+                },
+            );
     }
 
     /// Stores the freshest deduplicated live model IDs observed for `harness` (`WO-206`).
@@ -266,6 +339,7 @@ impl PeerRuntimeShared {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(harness, deduped);
+        self.bump_live_catalog_epoch();
     }
 
     /// Returns the cached live model IDs for `harness` (`WO-206`).
@@ -292,6 +366,7 @@ impl PeerRuntimeShared {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(harness, spec);
+        self.bump_live_catalog_epoch();
     }
 
     /// Returns the registered ACP discovery specification for `harness`, if any (`WO-206`).

@@ -1152,6 +1152,7 @@ impl CoreWorker {
                 return;
             }
             UiCommand::RefreshModels { harness } => {
+                self.peer_shared.bump_live_catalog_epoch();
                 if harness == HarnessKind::Codex {
                     // R-010: never bypass the serial lifecycle queue during an in-flight reclaim.
                     if self.codex_lifecycle.is_reclaiming() {
