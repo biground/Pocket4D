@@ -53,6 +53,7 @@ import com.pocket4d.mobile.data.UpdateSource
 import com.pocket4d.mobile.service.P4dNotificationHelper
 import com.pocket4d.mobile.service.P4dRelayForegroundService
 import com.pocket4d.mobile.ui.MobileMessageQueueState
+import com.pocket4d.mobile.ui.OptimisticDraftSendLogic
 import com.pocket4d.mobile.ui.P4dHomeTab
 import com.pocket4d.mobile.ui.P4dToast
 import com.pocket4d.mobile.ui.P4dToastKind
@@ -7860,8 +7861,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * P1-R2-12: Captures `(sentText, sentDraftVersion)` so a delayed send response NEVER clears
-     * a brand-new draft typed by the user after switching away and returning!
+     * Optimistic instant clear + safe failure restore (`WO-206`):
+     * Immediately snapshots & clears the composer draft and sent attachments before dispatching
+     * the network RPC; on RPC failure, restores them ONLY if the user has not already started
+     * typing a new draft (`draftVersionByThread[key] == clearedDraftVersion` and draft is blank).
      */
     fun sendMessage(text: String, expectedDraftText: String = text.trim()) {
         val current = _threadState.value
@@ -7880,13 +7883,26 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val readyAttachments = pendingList.filter { it.isUploaded }
         val imageAttachments = readyAttachments.mapNotNull { it.imageAttachment }
         val fileAttachments = readyAttachments.mapNotNull { it.fileAttachment }
-        val sentAttachmentIds = readyAttachments.map { it.localId }.toSet()
 
         val trimmed = text.trim()
         if ((trimmed.isEmpty() && imageAttachments.isEmpty() && fileAttachments.isEmpty()) || current.isSending) return
         val gen = openGenerationCounter.get()
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
-        val sentDraftVersion = draftVersionByThread[key] ?: 0L
+
+        // Optimistically clear composer draft & sent attachments immediately before RPC roundtrip
+        val optimisticClear = OptimisticDraftSendLogic.applyOptimisticClear(
+            key = key,
+            draftsByThread = _draftsByThread.value,
+            currentDraftVersion = draftVersionByThread[key] ?: 0L,
+            pendingAttachmentsByThread = _pendingAttachmentsByThread.value,
+            sentAttachments = readyAttachments,
+            fallbackDraftText = expectedDraftText.ifBlank { trimmed },
+        )
+        draftVersionByThread[key] = optimisticClear.nextDraftVersion
+        _draftsByThread.value = optimisticClear.draftsByThread
+        _pendingAttachmentsByThread.value = optimisticClear.pendingAttachmentsByThread
+        val snapshot = optimisticClear.snapshot
+
         _messageQueueState.update { it.clearAutoDequeuePause(threadQueueKey(hostId, threadId)) }
         _composerAttachmentErrorByThread.update { it - key }
         _threadState.update { it.copy(isSending = true, errorMessage = null) }
@@ -7901,19 +7917,6 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     fileAttachments = fileAttachments,
                 )
             }.onSuccess {
-                // Only clear draft if it STILL matches the exact version & text we submitted!
-                if ((draftVersionByThread[key] ?: 0L) == sentDraftVersion &&
-                    _draftsByThread.value[key]?.trim() == expectedDraftText
-                ) {
-                    _draftsByThread.update { it - key }
-                }
-                if (sentAttachmentIds.isNotEmpty()) {
-                    _pendingAttachmentsByThread.update { map ->
-                        val list = map[key] ?: return@update map
-                        val remaining = list.filterNot { it.localId in sentAttachmentIds }
-                        if (remaining.isEmpty()) map - key else map + (key to remaining)
-                    }
-                }
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
                     _threadState.value.hostId != hostId ||
@@ -7921,14 +7924,31 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) return@onSuccess
                 _threadState.update { it.copy(isSending = false) }
             }.onFailure { err ->
+                if (RemoteFileTransfer.currentHostAuthGeneration(hostId) == startAuthGen) {
+                    val restored = OptimisticDraftSendLogic.restoreOnSendFailure(
+                        key = key,
+                        snapshot = snapshot,
+                        draftsByThread = _draftsByThread.value,
+                        currentDraftVersion = draftVersionByThread[key] ?: 0L,
+                        pendingAttachmentsByThread = _pendingAttachmentsByThread.value,
+                    )
+                    draftVersionByThread[key] = restored.nextDraftVersion
+                    _draftsByThread.value = restored.draftsByThread
+                    _pendingAttachmentsByThread.value = restored.pendingAttachmentsByThread
+                }
+                val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "发送失败"
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
                     _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
-                ) return@onFailure
-                _threadState.update {
-                    it.copy(isSending = false, errorMessage = err.message ?: "发送失败")
+                ) {
+                    showToast(errMsg, P4dToastKind.Error)
+                    return@onFailure
                 }
+                _threadState.update {
+                    it.copy(isSending = false, errorMessage = errMsg)
+                }
+                showToast(errMsg, P4dToastKind.Error)
             }
         }
     }

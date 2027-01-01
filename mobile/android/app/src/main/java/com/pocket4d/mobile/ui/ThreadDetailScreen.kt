@@ -575,6 +575,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             if (viewModel.sendOrEnqueueMessage(text = draft, skills = attachedSkills)) {
                 following = true
                 attachedSkills = emptyList()
+                writerOpen = false
             }
         }
 

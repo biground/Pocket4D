@@ -5,6 +5,7 @@ import com.pocket4d.mobile.data.PendingLocalAttachment
 import com.pocket4d.mobile.data.RemoteFilePathAttachment
 import com.pocket4d.mobile.data.RemoteImageAttachment
 import com.pocket4d.mobile.data.RemoteUploadPurpose
+import com.pocket4d.mobile.data.ThreadKey
 import com.pocket4d.mobile.data.ThreadRunState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -204,5 +205,107 @@ class MobileMessageQueueTest {
         assertEquals(2, steerRes.popped!!.attachments.size)
         val restored = steerRes.state.reinsert(key, steerRes.popped!!, index = steerRes.originalIndex)
         assertEquals(2, restored.queueFor(key)[1].attachments.size)
+    }
+
+    @Test
+    fun `wo206 optimistic clear removes draft and sent attachments immediately and restores safely when untouched`() {
+        val key = ThreadKey("host-1", "thr-1")
+        val otherKey = ThreadKey("host-1", "thr-other")
+        val uploadedImage = PendingLocalAttachment(
+            localId = "att-img-1",
+            purpose = RemoteUploadPurpose.IMAGE,
+            displayName = "shot.png",
+            byteLen = 1024L,
+            uploadedBytes = 1024L,
+            state = PendingAttachmentUploadState.UPLOADED,
+            imageAttachment = RemoteImageAttachment(
+                id = "img-1",
+                relPath = "img-1.png",
+                mimeType = "image/png",
+                byteLen = 1024L,
+                width = 64,
+                height = 64,
+                sha256 = "b".repeat(64),
+                fileName = "shot.png",
+            ),
+        )
+        val failedAttachment = uploadedImage.copy(
+            localId = "att-failed-keep",
+            state = PendingAttachmentUploadState.FAILED,
+        )
+
+        val cleared = OptimisticDraftSendLogic.applyOptimisticClear(
+            key = key,
+            draftsByThread = mapOf(key to "帮我检查移动端清空延迟", otherKey to "其他会话草稿"),
+            currentDraftVersion = 4L,
+            pendingAttachmentsByThread = mapOf(key to listOf(uploadedImage, failedAttachment)),
+            sentAttachments = listOf(uploadedImage),
+        )
+
+        // Immediately clears target draft & sent attachment while preserving other threads and unsent attachments
+        assertFalse(cleared.draftsByThread.containsKey(key))
+        assertEquals("其他会话草稿", cleared.draftsByThread[otherKey])
+        assertEquals(5L, cleared.nextDraftVersion)
+        assertEquals(listOf("att-failed-keep"), cleared.pendingAttachmentsByThread[key]?.map { it.localId })
+        assertEquals("帮我检查移动端清空延迟", cleared.snapshot.draftText)
+        assertEquals(5L, cleared.snapshot.clearedDraftVersion)
+
+        // On network failure while user has NOT typed a new draft -> restores both draft & sent attachment
+        val restored = OptimisticDraftSendLogic.restoreOnSendFailure(
+            key = key,
+            snapshot = cleared.snapshot,
+            draftsByThread = cleared.draftsByThread,
+            currentDraftVersion = cleared.nextDraftVersion,
+            pendingAttachmentsByThread = cleared.pendingAttachmentsByThread,
+        )
+        assertTrue(restored.restoredDraft)
+        assertTrue(restored.restoredAttachments)
+        assertEquals("帮我检查移动端清空延迟", restored.draftsByThread[key])
+        assertEquals(6L, restored.nextDraftVersion)
+        assertEquals(
+            listOf("att-img-1", "att-failed-keep"),
+            restored.pendingAttachmentsByThread[key]?.map { it.localId },
+        )
+    }
+
+    @Test
+    fun `wo206 send failure never overwrites a new draft typed by user while RPC was in flight`() {
+        val key = ThreadKey("host-1", "thr-2")
+        val uploadedFile = PendingLocalAttachment(
+            localId = "att-file-2",
+            purpose = RemoteUploadPurpose.FILE,
+            displayName = "notes.txt",
+            byteLen = 256L,
+            uploadedBytes = 256L,
+            state = PendingAttachmentUploadState.UPLOADED,
+            fileAttachment = RemoteFilePathAttachment(path = "/tmp/notes.txt", isDir = false),
+        )
+
+        val cleared = OptimisticDraftSendLogic.applyOptimisticClear(
+            key = key,
+            draftsByThread = mapOf(key to "第一条发出的消息"),
+            currentDraftVersion = 1L,
+            pendingAttachmentsByThread = mapOf(key to listOf(uploadedFile)),
+            sentAttachments = listOf(uploadedFile),
+        )
+        assertFalse(cleared.draftsByThread.containsKey(key))
+        assertFalse(cleared.pendingAttachmentsByThread.containsKey(key))
+
+        // Simulate user starting to type a brand-new message before the failed RPC returns
+        val userNewDrafts = cleared.draftsByThread + (key to "我已经在打新消息了")
+        val userNewVersion = cleared.nextDraftVersion + 1L
+
+        val afterFailure = OptimisticDraftSendLogic.restoreOnSendFailure(
+            key = key,
+            snapshot = cleared.snapshot,
+            draftsByThread = userNewDrafts,
+            currentDraftVersion = userNewVersion,
+            pendingAttachmentsByThread = cleared.pendingAttachmentsByThread,
+        )
+        assertFalse(afterFailure.restoredDraft)
+        assertFalse(afterFailure.restoredAttachments)
+        assertEquals("我已经在打新消息了", afterFailure.draftsByThread[key])
+        assertEquals(userNewVersion, afterFailure.nextDraftVersion)
+        assertTrue(afterFailure.pendingAttachmentsByThread[key].isNullOrEmpty())
     }
 }
