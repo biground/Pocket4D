@@ -7,6 +7,7 @@ pub mod annotations;
 pub mod context_proposals;
 pub mod find_bar;
 pub mod handoff;
+pub mod image_lightbox;
 pub mod math;
 pub mod pinned_capsule;
 pub mod prompt_rail;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, CursorStyle, Entity,
+    Animation, AnimationExt as _, AnyElement, Context, CursorStyle, Entity,
     FocusHandle, FollowMode, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
     div, img, list, prelude::FluentBuilder as _, px, svg,
@@ -5022,23 +5023,6 @@ fn render_thread_transcript_body(
     let main_width = metrics.main_width;
     let content_width = metrics.main_content_width;
     let list_shell = shell_weak.clone();
-    let viewer = window.use_keyed_state(
-        SharedString::from(format!("image-viewer-{}", thread.id)),
-        cx,
-        |_, cx| {
-            cx.new(|cx| {
-                cx.on_release(|view: &mut Lightbox, cx| {
-                    if let Some(image) = view.image.take() {
-                        image.remove_asset(cx);
-                    }
-                })
-                .detach();
-                Lightbox::default()
-            })
-        },
-    );
-    let viewer = viewer.read(cx).clone();
-    let image_view = viewer.clone();
     let running_footer_state = resolve_running_footer_state(thread);
     let last_active_user_msg_id: Option<String> =
         resolve_last_active_user_message_id(thread.state.is_running(), &thread.transcript)
@@ -6217,7 +6201,6 @@ fn render_thread_transcript_body(
                             text_view_state,
                             single_tilde_escapes,
                             &user_image_thumbs,
-                            &image_view,
                             &anchor_annotations,
                             &referenced_anchor_indices,
                             question_input,
@@ -6512,7 +6495,6 @@ fn render_thread_transcript_body(
                     ),
             )
         })
-        .child(viewer)
 }
 
 /// Main-content width resizer hit-zone width (DIP, `WO-063` / `WO-056`).
@@ -6868,7 +6850,6 @@ fn render_virtual_transcript_row(
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     user_image_thumbs: &[Option<Arc<Image>>],
-    viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -6934,7 +6915,6 @@ fn render_virtual_transcript_row(
                 text_view_state,
                 single_tilde_escapes,
                 user_image_thumbs,
-                viewer,
                 anchor_annotations,
                 referenced_anchor_indices,
                 question_input,
@@ -6971,7 +6951,6 @@ fn render_transcript_item(
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
     user_image_thumbs: &[Option<Arc<Image>>],
-    viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -7024,7 +7003,6 @@ fn render_transcript_item(
                     annotations,
                     images,
                     user_image_thumbs,
-                    viewer,
                     paired_peers,
                     text_view_state,
                     single_tilde_escapes,
@@ -7557,7 +7535,6 @@ fn render_user_message(
     annotations: &[DraftAnnotation],
     images: &[workbench_core::model::ImageAttachment],
     image_thumbs: &[Option<Arc<Image>>],
-    viewer: &Entity<Lightbox>,
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
@@ -7975,7 +7952,6 @@ fn render_user_message(
                                     item_id,
                                     images,
                                     image_thumbs,
-                                    viewer,
                                     shell.clone(),
                                 ))
                             })
@@ -8151,254 +8127,18 @@ fn render_user_message_edit_button(
         )
 }
 
-#[derive(Default)]
-struct Lightbox {
-    focus: Option<FocusHandle>,
-    restore: Option<FocusHandle>,
-    attachment: Option<workbench_core::model::ImageAttachment>,
-    image: Option<Arc<Image>>,
-    load: Option<Task<()>>,
-    zoom: usize,
-    pan: gpui::Point<gpui::Pixels>,
-    drag: Option<gpui::Point<gpui::Pixels>>,
-}
-
-impl Lightbox {
-    fn open(
-        &mut self,
-        attachment: workbench_core::model::ImageAttachment,
-        path: Option<std::path::PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.restore = window.focused(cx);
-        let focus = self.focus.get_or_insert_with(|| cx.focus_handle());
-        window.focus(focus, cx);
-        self.attachment = Some(attachment.clone());
-        self.zoom = 0;
-        self.pan = Default::default();
-        let read = cx.background_spawn(async move {
-            let path = path?;
-            let size = path.metadata().ok()?.len();
-            if size != attachment.byte_len
-                || size > workbench_core::model::MAX_IMAGE_ATTACHMENT_BYTES as u64
-            {
-                return None;
-            }
-            let bytes = std::fs::read(path).ok()?;
-            if workbench_core::model::sha256_hex(&bytes) != attachment.sha256 {
-                return None;
-            }
-            let format = match attachment.mime_type.as_str() {
-                "image/png" => gpui::ImageFormat::Png,
-                "image/jpeg" => gpui::ImageFormat::Jpeg,
-                "image/webp" => gpui::ImageFormat::Webp,
-                "image/gif" => gpui::ImageFormat::Gif,
-                _ => return None,
-            };
-            Some(Arc::new(Image::from_bytes(format, bytes)))
-        });
-        self.load = Some(cx.spawn(async move |weak, cx| {
-            let image = read.await;
-            let _ = weak.update(cx, |view, cx| {
-                view.image = image;
-                view.load = None;
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attachment = None;
-        self.load = None;
-        self.drag = None;
-        if let Some(image) = self.image.take() {
-            image.remove_asset(cx);
-        }
-        if let Some(focus) = self.restore.take() {
-            window.focus(&focus, cx);
-        }
-        cx.notify();
-    }
-
-    fn set_zoom(&mut self, zoom: usize, cx: &mut Context<Self>) {
-        if self.zoom != zoom || self.pan != Default::default() {
-            self.zoom = zoom;
-            self.pan = Default::default();
-            cx.notify();
-        }
-    }
-}
-
-impl gpui::Render for Lightbox {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (Some(att), Some(focus)) = (&self.attachment, &self.focus) else {
-            return div().absolute().into_any_element();
-        };
-        let theme = cx.global::<GpuiTheme>().clone();
-        let viewport = window.viewport_size();
-        let w = f32::from(viewport.width);
-        let h = f32::from(viewport.height);
-        let native = 1. / window.scale_factor();
-        let fit = ((w - 48.).max(1.) / att.width.max(1) as f32)
-            .min((h - 112.).max(1.) / att.height.max(1) as f32);
-        let scale = [fit, native, 1.5 * native, 2. * native][self.zoom];
-        let iw = att.width as f32 * scale;
-        let ih = att.height as f32 * scale;
-        let overlay = div()
-            .id("transcript-lightbox")
-            .track_focus(focus)
-            .occlude()
-            .relative()
-            .w(viewport.width)
-            .h(viewport.height)
-            .overflow_hidden()
-            .bg(gpui::rgba(0x08090ce6))
-            .on_key_down(cx.listener(|view, ev: &gpui::KeyDownEvent, window, cx| {
-                cx.stop_propagation();
-                match ev.keystroke.key.as_str() {
-                    "escape" => view.close(window, cx),
-                    "0" => view.set_zoom(0, cx),
-                    "+" | "=" => view.set_zoom((view.zoom + 1).min(3), cx),
-                    "-" => view.set_zoom(view.zoom.saturating_sub(1), cx),
-                    _ => {}
-                }
-            }))
-            .on_scroll(cx.listener(|view, ev: &gpui::ScrollEvent, _, cx| {
-                cx.stop_propagation();
-                let dy = ev.delta.pixel_delta(px(20.)).y;
-                if dy > px(0.) {
-                    view.set_zoom((view.zoom + 1).min(3), cx);
-                }
-                if dy < px(0.) {
-                    view.set_zoom(view.zoom.saturating_sub(1), cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, e: &gpui::MouseDownEvent, _, cx| {
-                    view.drag = Some(e.position - view.pan);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _, _, _| view.drag = None),
-            )
-            .on_mouse_move(cx.listener(move |view, e: &gpui::MouseMoveEvent, _, cx| {
-                if e.pressed_button != Some(MouseButton::Left) {
-                    view.drag = None;
-                    return;
-                }
-                if let Some(from) = view.drag {
-                    let mut pan = e.position - from;
-                    let dx = px(((iw - w) / 2. + 24.).max(0.));
-                    let dy = px(((ih - h) / 2. + 56.).max(0.));
-                    pan.x = pan.x.clamp(-dx, dx);
-                    pan.y = pan.y.clamp(-dy, dy);
-                    if pan != view.pan {
-                        view.pan = pan;
-                        cx.notify();
-                    }
-                }
-            }))
-            .when_some(self.image.clone(), |el, image| {
-                el.child(
-                    img(image)
-                        .absolute()
-                        .left(px((w - iw) / 2.) + self.pan.x)
-                        .top(px((h - ih) / 2. + 20.) + self.pan.y)
-                        .w(px(iw))
-                        .h(px(ih))
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
-            .when(self.image.is_none(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(h / 2.))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .text_color(gpui::rgb(0xffffff))
-                        .child(if self.load.is_some() {
-                            "正在读取原图…"
-                        } else {
-                            "原图缺失或校验失败"
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top(px(16.))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.))
-                            .bg(theme.raised)
-                            .rounded(px(12.))
-                            .p(px(5.))
-                            .shadow(theme.sh_floating.clone())
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text)
-                            .children(
-                                ["适配", "100%", "150%", "200%", "关闭 · Esc"]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, label)| {
-                                        div()
-                                            .id(("lightbox-control", i))
-                                            .cursor_pointer()
-                                            .rounded(px(6.))
-                                            .px(px(10.))
-                                            .py(px(6.))
-                                            .when(i == self.zoom, |el| el.bg(theme.active))
-                                            .hover(|s| s.bg(theme.hover))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                cx.stop_propagation();
-                                                if i == 4 {
-                                                    view.close(window, cx)
-                                                } else {
-                                                    view.set_zoom(i, cx)
-                                                }
-                                            }))
-                                            .child(label)
-                                    }),
-                            ),
-                    ),
-            );
-        gpui::deferred(
-            gpui::anchored()
-                .position(gpui::point(px(0.), px(0.)))
-                .child(overlay),
-        )
-        .with_priority(5)
-        .into_any_element()
-    }
-}
-
 fn render_user_message_images(
     theme: &GpuiTheme,
     slip: WishSlipColors,
     item_id: &str,
     images: &[workbench_core::model::ImageAttachment],
     image_thumbs: &[Option<Arc<Image>>],
-    viewer: &Entity<Lightbox>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let (thumb_w, thumb_h) = match images.len() {
-        1 => (240., 150.),
-        2..=4 => (112., 84.),
-        _ => (88., 66.),
+    let (max_w, max_h) = match images.len() {
+        1 => (220., 180.),
+        2..=4 => (164., 130.),
+        _ => (120., 96.),
     };
     div()
         .id(SharedString::from(format!("user-msg-images-{item_id}")))
@@ -8406,17 +8146,25 @@ fn render_user_message_images(
         .flex()
         .flex_row()
         .flex_wrap()
+        .items_start()
         .gap(px(6.))
         .children(images.iter().enumerate().map(|(idx, att)| {
             let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
+            let (thumb_w, thumb_h) =
+                image_lightbox::compute_aspect_thumbnail_size(att.width, att.height, max_w, max_h);
             let name = att.display_name();
             let tooltip_text = if thumb.is_some() {
-                format!("{name} · {}×{} · {}", att.width, att.height, att.format_size())
+                format!(
+                    "{name} · {}×{} · {}（点击查看大图）",
+                    att.width,
+                    att.height,
+                    att.format_size()
+                )
             } else {
                 format!("图片缺失 · {name}")
             };
-            let viewer = viewer.clone();
             let attachment = att.clone();
+            let thumb_for_open = thumb.clone();
             let shell = shell.clone();
 
             div()
@@ -8425,19 +8173,28 @@ fn render_user_message_images(
                 .tab_stop(true)
                 .focus_visible(|s| s.border_color(theme.brand))
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     let Some(shell) = shell.upgrade() else { return };
-                    let path = shell.read(cx).original_image_path(&attachment.rel_path);
-                    viewer.update(cx, |view, cx| {
-                        view.open(attachment.clone(), path, window, cx)
+                    shell.update(cx, |this, cx| {
+                        let path = this.original_image_path(&attachment.rel_path);
+                        let payload = image_lightbox::ChatImageLightboxPayload::from_attachment(
+                            &attachment,
+                            path,
+                            thumb_for_open.clone(),
+                        );
+                        this.open_chat_image_lightbox(payload, window, cx);
                     });
                 })
                 .rounded(theme.r_md)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(slip.chip_border)
-                .hover(|s| s.border_color(theme.brand.opacity(0.40)))
+                .hover(|s| s.border_color(theme.brand.opacity(0.45)))
                 .overflow_hidden()
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .child(match thumb {
@@ -8453,7 +8210,7 @@ fn render_user_message_images(
                             img(thumb_img)
                                 .w(px(thumb_w))
                                 .h(px(thumb_h))
-                                .object_fit(ObjectFit::Cover),
+                                .object_fit(ObjectFit::Contain),
                         ),
                     None => div()
                         .w(px(thumb_w))

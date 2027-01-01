@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -123,6 +124,7 @@ object RemoteFileTransfer {
     private const val PREVIEW_DIR_NAME = "peer-preview"
     private const val SHARE_DIR_NAME = "peer-share"
     private const val DOWNLOAD_SUBDIR = "Pocket4D"
+    private const val GALLERY_SUBDIR = "Pocket4D"
     private const val SHARE_RETENTION_MS = 30L * 60L * 1000L // 30 minutes runtime retention
     private const val PENDING_PREFS_NAME = "p4d_pending_downloads"
     private const val KEY_PENDING_URIS = "pending_mediastore_uris"
@@ -1024,6 +1026,185 @@ object RemoteFileTransfer {
         val maxStemBytes = (120 - suffixBytes).coerceAtLeast(12)
         val trimmedStem = truncateUtf8ByCodePoint(rawStem, maxStemBytes).trimEnd('.', ' ', '_').ifBlank { "file" }
         return "$trimmedStem$suffix"
+    }
+
+    /**
+     * Sanitizes a filename specifically for saving images to the Android Gallery (`Pictures/Pocket4D`)
+     * via MediaStore, binding the final extension strictly to a verified image MIME type (`WO-208`).
+     */
+    fun sanitizeImageGalleryFileName(rawName: String, verifiedMime: String): String {
+        val imageMime = when (verifiedMime.trim().lowercase(Locale.ROOT)) {
+            "image/png" -> "image/png"
+            "image/jpeg", "image/jpg" -> "image/jpeg"
+            "image/webp" -> "image/webp"
+            "image/gif" -> "image/gif"
+            "image/bmp" -> "image/bmp"
+            else -> "image/png"
+        }
+        return sanitizeDownloadFileName(rawName, imageMime)
+    }
+
+    /**
+     * Saves a verified cached raster image into the Android system Gallery (`Pictures/Pocket4D`)
+     * using `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` + `RELATIVE_PATH` + `IS_PENDING` on
+     * API 29+, and a safe public-Pictures fallback + `MediaScannerConnection` on API < 29 (`WO-208`).
+     */
+    suspend fun saveImageToGallery(
+        context: Context,
+        cached: CachedRemoteFile,
+        displayNameOverride: String? = null,
+        isStillValid: () -> Boolean = { true },
+    ): SavedDownloadResult = withContext(Dispatchers.IO) {
+        if (cached.format != RemoteFileFormat.IMAGE || cached.mimeType == "image/svg+xml") {
+            throw IllegalStateException("仅支持将位图图片保存到系统相册")
+        }
+        revalidateOriginal(context, cached)
+        coroutineContext.ensureActive()
+        check(isStillValid()) { "图片上下文已切换，已取消保存" }
+
+        val safeName = sanitizeImageGalleryFileName(
+            rawName = displayNameOverride?.takeIf { it.isNotBlank() } ?: cached.displayName,
+            verifiedMime = cached.mimeType,
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.applicationContext.contentResolver
+            val relDir = "${Environment.DIRECTORY_PICTURES}/$GALLERY_SUBDIR"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Images.Media.MIME_TYPE, cached.mimeType)
+                put(MediaStore.Images.Media.RELATIVE_PATH, relDir)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法在系统相册 Pictures/$GALLERY_SUBDIR 创建文件")
+
+            var published = false
+            var recorded = false
+            try {
+                recorded = recordPendingDownloadUri(context, uri)
+                if (!recorded) {
+                    throw IllegalStateException("无法写入相册保存恢复记录，已中止保存")
+                }
+
+                val expectedLen = cached.totalBytes
+                var copied = 0L
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(cached.file).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            if (!isStillValid()) throw IllegalStateException("图片上下文已切换，已中止保存")
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            copied += n
+                        }
+                        out.flush()
+                    }
+                } ?: throw IllegalStateException("无法打开系统相册输出流")
+
+                if (copied != expectedLen) {
+                    throw IllegalStateException("写入图片字节不完整（$copied / $expectedLen）")
+                }
+
+                coroutineContext.ensureActive()
+                if (!isStillValid()) throw IllegalStateException("图片上下文已切换，已中止发布")
+
+                val finalizeValues = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                val updated = resolver.update(uri, finalizeValues, null, null)
+                if (updated <= 0) {
+                    throw IllegalStateException("无法发布图片到系统相册")
+                }
+                published = true
+                removePendingDownloadUri(context, uri)
+
+                val actualName = queryDisplayName(context, uri) ?: safeName
+                SavedDownloadResult(
+                    uri = uri,
+                    displayName = actualName,
+                    locationLabel = "Pictures/$GALLERY_SUBDIR/$actualName",
+                    fileIdentity = cached.identity,
+                )
+            } finally {
+                if (!published) {
+                    val cleaned = deletePendingMediaStoreUriVerified(resolver, uri)
+                    if (recorded && cleaned) {
+                        removePendingDownloadUri(context, uri)
+                    }
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val publicPictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            val targetDir = File(publicPictures, GALLERY_SUBDIR).let { candidate ->
+                if ((candidate.exists() && candidate.canWrite()) || candidate.mkdirs()) {
+                    candidate
+                } else {
+                    val appPictures = context.applicationContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                        ?: context.applicationContext.filesDir
+                    File(appPictures, GALLERY_SUBDIR).apply { mkdirs() }
+                }
+            }
+            val destFile = resolveUniqueGalleryFile(targetDir, safeName)
+            val partFile = File(targetDir, ".${destFile.name}.${UUID.randomUUID().toString().take(8)}.part")
+            try {
+                val expectedLen = cached.totalBytes
+                var copied = 0L
+                FileOutputStream(partFile).use { out ->
+                    FileInputStream(cached.file).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            if (!isStillValid()) throw IllegalStateException("图片上下文已切换，已中止保存")
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            copied += n
+                        }
+                        out.flush()
+                    }
+                }
+                if (copied != expectedLen) {
+                    throw IllegalStateException("写入图片字节不完整（$copied / $expectedLen）")
+                }
+                if (!partFile.renameTo(destFile)) {
+                    partFile.copyTo(destFile, overwrite = true)
+                    partFile.delete()
+                }
+                MediaScannerConnection.scanFile(
+                    context.applicationContext,
+                    arrayOf(destFile.absolutePath),
+                    arrayOf(cached.mimeType),
+                    null,
+                )
+                SavedDownloadResult(
+                    uri = Uri.fromFile(destFile),
+                    displayName = destFile.name,
+                    locationLabel = "Pictures/$GALLERY_SUBDIR/${destFile.name}",
+                    fileIdentity = cached.identity,
+                )
+            } finally {
+                if (partFile.exists()) {
+                    runCatching { partFile.delete() }
+                }
+            }
+        }
+    }
+
+    private fun resolveUniqueGalleryFile(dir: File, safeName: String): File {
+        val initial = File(dir, safeName)
+        if (!initial.exists()) return initial
+        val dot = safeName.lastIndexOf('.')
+        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+        val ext = if (dot > 0) safeName.substring(dot) else ""
+        for (i in 1..999) {
+            val candidate = File(dir, "$stem ($i)$ext")
+            if (!candidate.exists()) return candidate
+        }
+        return File(dir, "${stem}_${UUID.randomUUID().toString().take(6)}$ext")
     }
 
     private fun truncateUtf8ByCodePoint(input: String, maxBytes: Int): String {

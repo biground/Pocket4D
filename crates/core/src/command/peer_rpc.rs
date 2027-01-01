@@ -3905,23 +3905,41 @@ impl CoreWorker {
                 }
             }
             METHOD_AUTHORIZE_FILE_BYTES => {
-                let grant = match self.authorize_peer_request(
-                    ctx,
-                    &[PeerCapabilityKind::ReadFiles],
-                    now,
-                ) {
-                    Ok(g) => g,
-                    Err(reply) => return *reply,
-                };
                 let req: RemoteReadFileBytesParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                match self.authorize_file_bytes_scope(&grant, &req.shared_workspace_id, &local_host_id) {
-                    Ok(scope) => PeerRpcControlReply::ok(
-                        serde_json::to_value(scope).unwrap_or_else(|_| serde_json::json!({})),
-                    ),
-                    Err(reply) => *reply,
+                if crate::model::is_thread_attachment_virtual_request(&req.relative_path) {
+                    match self.authorize_thread_attachment_file_bytes_scope(
+                        ctx,
+                        &req,
+                        &local_host_id,
+                        now,
+                    ) {
+                        Ok(scope) => PeerRpcControlReply::ok(
+                            serde_json::to_value(scope).unwrap_or_else(|_| serde_json::json!({})),
+                        ),
+                        Err(reply) => *reply,
+                    }
+                } else {
+                    let grant = match self.authorize_peer_request(
+                        ctx,
+                        &[PeerCapabilityKind::ReadFiles],
+                        now,
+                    ) {
+                        Ok(g) => g,
+                        Err(reply) => return *reply,
+                    };
+                    match self.authorize_file_bytes_scope(
+                        &grant,
+                        &req.shared_workspace_id,
+                        &local_host_id,
+                    ) {
+                        Ok(scope) => PeerRpcControlReply::ok(
+                            serde_json::to_value(scope).unwrap_or_else(|_| serde_json::json!({})),
+                        ),
+                        Err(reply) => *reply,
+                    }
                 }
             }
             METHOD_VERIFY_FILE_BYTES_GRANT => {
@@ -3929,29 +3947,42 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let authorized = self
-                    .authorize_peer_request(ctx, &[PeerCapabilityKind::ReadFiles], now)
-                    .ok()
-                    .filter(|g| g.grant_id == req.grant_id && g.version == req.grant_version)
-                    .and_then(|g| {
-                        self.authorize_file_bytes_scope(&g, &req.shared_workspace_id, &local_host_id)
+                let authorized = if let (Some(att_tid), Some(att_disk_rel)) = (
+                    req.attachment_thread_id.as_deref(),
+                    req.attachment_disk_rel_path.as_deref(),
+                ) {
+                    self.verify_thread_attachment_file_bytes_grant(
+                        ctx,
+                        &req.shared_workspace_id,
+                        &req.grant_id,
+                        req.grant_version,
+                        &req.root_identity,
+                        att_tid,
+                        att_disk_rel,
+                        now,
+                    )
+                } else {
+                    self.authorize_peer_request(ctx, &[PeerCapabilityKind::ReadFiles], now)
+                        .ok()
+                        .filter(|g| g.grant_id == req.grant_id && g.version == req.grant_version)
+                        .and_then(|g| {
+                            self.authorize_file_bytes_scope(
+                                &g,
+                                &req.shared_workspace_id,
+                                &local_host_id,
+                            )
                             .ok()
-                    })
-                    .is_some_and(|scope| constant_time_eq_ascii(&scope.root_identity, &req.root_identity));
+                        })
+                        .is_some_and(|scope| {
+                            constant_time_eq_ascii(&scope.root_identity, &req.root_identity)
+                        })
+                };
                 PeerRpcControlReply::ok(
                     serde_json::to_value(VerifyFileBytesGrantResponse { authorized })
                         .unwrap_or_else(|_| serde_json::json!({})),
                 )
             }
             METHOD_READ_FILE_BYTES => {
-                let grant = match self.authorize_peer_request(
-                    ctx,
-                    &[PeerCapabilityKind::ReadFiles],
-                    now,
-                ) {
-                    Ok(g) => g,
-                    Err(reply) => return *reply,
-                };
                 let req: RemoteReadFileBytesParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
@@ -3979,17 +4010,42 @@ impl CoreWorker {
                         "non-zero offset requires expected_revision",
                     );
                 }
-                let scope = match self.authorize_file_bytes_scope(
-                    &grant,
-                    &req.shared_workspace_id,
-                    &local_host_id,
-                ) {
-                    Ok(s) => s,
-                    Err(reply) => return *reply,
+                let scope = if crate::model::is_thread_attachment_virtual_request(&req.relative_path)
+                {
+                    match self.authorize_thread_attachment_file_bytes_scope(
+                        ctx,
+                        &req,
+                        &local_host_id,
+                        now,
+                    ) {
+                        Ok(s) => s,
+                        Err(reply) => return *reply,
+                    }
+                } else {
+                    let grant = match self.authorize_peer_request(
+                        ctx,
+                        &[PeerCapabilityKind::ReadFiles],
+                        now,
+                    ) {
+                        Ok(g) => g,
+                        Err(reply) => return *reply,
+                    };
+                    match self.authorize_file_bytes_scope(
+                        &grant,
+                        &req.shared_workspace_id,
+                        &local_host_id,
+                    ) {
+                        Ok(s) => s,
+                        Err(reply) => return *reply,
+                    }
                 };
+                let disk_rel_path = scope
+                    .disk_relative_path
+                    .as_deref()
+                    .unwrap_or(&req.relative_path);
                 let chunk_req = ScopedFileChunkRequest {
                     workspace_root: std::path::Path::new(&scope.local_root),
-                    relative_path: &req.relative_path,
+                    relative_path: disk_rel_path,
                     offset: req.offset,
                     length,
                     expected_revision: req.expected_revision.as_deref(),
@@ -4008,7 +4064,9 @@ impl CoreWorker {
                             serde_json::to_value(RemoteReadFileBytesResponse {
                                 host_id: scope.host_id,
                                 shared_workspace_id: scope.shared_workspace_id,
-                                relative_path: chunk.relative_path,
+                                relative_path: scope
+                                    .response_relative_path
+                                    .unwrap_or(chunk.relative_path),
                                 revision: chunk.revision,
                                 offset: chunk.offset,
                                 bytes_read,
@@ -4573,7 +4631,149 @@ impl CoreWorker {
             grant_id: grant.grant_id.clone(),
             grant_version: grant.version,
             grant_expires_at_ms: grant.expires_at_ms,
+            disk_relative_path: None,
+            response_relative_path: None,
+            attachment_thread_id: None,
         })
+    }
+
+    /// Authorizes reading a single recorded [`ImageAttachment`] (original or bounded thumbnail)
+    /// belonging strictly to an authorized thread via `read_file_bytes` (`WO-208`).
+    ///
+    /// Security invariants:
+    /// - Requires `ReadThread` + `authorize_peer_thread` (workspace-scoped grant verification).
+    /// - Rejects every traversal, absolute, UNC, ADS, NUL, or non-recorded path before disk I/O.
+    /// - Strictly confines disk reads to `self.db.attachments_dir()` pinned by live OS root
+    ///   identity, and ONLY allows exact matches against `message_attachments` recorded for the
+    ///   authorized `thread_id` (zero cross-thread or arbitrary `attachments_dir` reads).
+    fn authorize_thread_attachment_file_bytes_scope(
+        &self,
+        ctx: &PeerContext,
+        req: &RemoteReadFileBytesParams,
+        local_host_id: &str,
+        now: i64,
+    ) -> Result<AuthorizedFileBytesScope, Box<PeerRpcControlReply>> {
+        let canonical_virtual = match crate::peer::normalize_scoped_relative_path(&req.relative_path)
+        {
+            Ok(p) => p,
+            Err(err) => return Err(Box::new(scoped_fs_file_bytes_error_reply(err))),
+        };
+        let Some((thread_id, inner_rel)) =
+            crate::model::parse_thread_attachment_virtual_path(&canonical_virtual)
+        else {
+            return Err(Box::new(PeerRpcControlReply::err(
+                400,
+                "invalid_path",
+                "invalid thread attachment path",
+            )));
+        };
+
+        let grant = self.authorize_peer_request(ctx, &[PeerCapabilityKind::ReadThread], now)?;
+        let (meta, workspace) = self.authorize_peer_thread(
+            &grant,
+            thread_id,
+            Some(&req.shared_workspace_id),
+            now,
+        )?;
+
+        let attachments = match self.db.list_thread_message_attachments(&meta.id) {
+            Ok(list) => list,
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+
+        let matched = attachments.into_iter().find_map(|att| {
+            if att.rel_path == inner_rel {
+                Some((att, false))
+            } else if att.thumbnail_rel_path() == inner_rel {
+                Some((att, true))
+            } else {
+                None
+            }
+        });
+        let Some((matched_att, is_thumb)) = matched else {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "not_found: requested thread image attachment does not exist",
+            )));
+        };
+
+        let attachments_root = self.db.attachments_dir();
+        if is_thumb {
+            let thumb_disk = crate::model::resolve_attachment_path(attachments_root, inner_rel);
+            if thumb_disk.as_ref().is_ok_and(|p| !p.is_file()) {
+                let _ = crate::model::load_thumbnail_png_bytes(attachments_root, &matched_att);
+            }
+        }
+
+        let root_identity = match crate::peer::compute_workspace_root_identity(attachments_root) {
+            Ok(id) if !id.trim().is_empty() => id,
+            Err(err) => return Err(Box::new(scoped_fs_file_bytes_error_reply(err))),
+            Ok(_) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "attachments root identity could not be verified",
+                )));
+            }
+        };
+
+        Ok(AuthorizedFileBytesScope {
+            host_id: local_host_id.to_string(),
+            shared_workspace_id: workspace.shared_workspace_id,
+            local_root: attachments_root.to_string_lossy().to_string(),
+            root_identity,
+            grant_id: grant.grant_id,
+            grant_version: grant.version,
+            grant_expires_at_ms: grant.expires_at_ms,
+            disk_relative_path: Some(inner_rel.to_string()),
+            response_relative_path: Some(canonical_virtual),
+            attachment_thread_id: Some(meta.id),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_thread_attachment_file_bytes_grant(
+        &self,
+        ctx: &PeerContext,
+        shared_workspace_id: &str,
+        grant_id: &str,
+        grant_version: i64,
+        expected_root_identity: &str,
+        thread_id: &str,
+        disk_rel_path: &str,
+        now: i64,
+    ) -> bool {
+        let Ok(grant) = self.authorize_peer_request(ctx, &[PeerCapabilityKind::ReadThread], now)
+        else {
+            return false;
+        };
+        if grant.grant_id != grant_id || grant.version != grant_version {
+            return false;
+        }
+        let Ok((meta, _ws)) =
+            self.authorize_peer_thread(&grant, thread_id, Some(shared_workspace_id), now)
+        else {
+            return false;
+        };
+        let Ok(attachments) = self.db.list_thread_message_attachments(&meta.id) else {
+            return false;
+        };
+        let still_owned = attachments
+            .iter()
+            .any(|att| att.rel_path == disk_rel_path || att.thumbnail_rel_path() == disk_rel_path);
+        if !still_owned {
+            return false;
+        }
+        crate::peer::compute_workspace_root_identity(self.db.attachments_dir())
+            .ok()
+            .is_some_and(|root_id| constant_time_eq_ascii(&root_id, expected_root_identity))
     }
 
     fn collect_persisted_confirmed_changes(

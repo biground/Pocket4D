@@ -249,6 +249,7 @@ data class FileViewerUiState(
     val hostId: String = "",
     val sharedWorkspaceId: String = "",
     val relativePath: String = "",
+    val displayNameOverride: String? = null,
     val siblingPaths: List<String> = emptyList(),
     val isLoading: Boolean = false,
     val receivedBytes: Long = 0L,
@@ -2118,6 +2119,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         lastConnectedHostEpoch.remove(hostId)
         cancelAttachmentUploadsForHost(hostId)
         RemoteFileTransfer.clearHostCache(app, hostId)
+        com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
         clearHostCapabilities(hostId)
         navigationGen.incrementAndGet()
         deepLinkJob?.cancel()
@@ -3370,6 +3372,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             val hostPrefix = "$hostId:"
             lastObservedRunStateByThread.keys.removeAll { it.startsWith(hostPrefix) }
             RemoteFileTransfer.clearHostCache(app, hostId)
+        com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
             runCatching { PeerClient.disconnectHost(hostId) }
             hostStore.removeHost(hostId)
             resetHomeAndSearchStateForHostSwitch()
@@ -5952,6 +5955,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     lastConnectedHostEpoch.remove(hostId)
                     clearHostCapabilities(hostId)
                     RemoteFileTransfer.clearHostCache(app, hostId)
+        com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
                     purgeActiveThreadDetailForInaccessibleOrRevoked(
                         hostId = hostId,
                         threadId = threadId,
@@ -8708,6 +8712,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         forceRefresh: Boolean = false,
         preferFullOriginal: Boolean = false,
         siblingPaths: List<String> = emptyList(),
+        displayNameOverride: String? = null,
     ) {
         val current = _threadState.value
         val wsId = current.sharedWorkspaceId ?: current.summary?.sharedWorkspaceId
@@ -8736,6 +8741,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
         val gen = fileViewerGen.incrementAndGet()
         val hostId = current.hostId
+        val isThreadAttachment = com.pocket4d.mobile.ui.isThreadAttachmentVirtualPath(validPath)
         val scopedCachedCaps = getCachedCapabilities(hostId, wsId)
 
         _fileViewerState.value = FileViewerUiState(
@@ -8744,6 +8750,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             hostId = hostId,
             sharedWorkspaceId = wsId,
             relativePath = validPath,
+            displayNameOverride = displayNameOverride?.takeIf { it.isNotBlank() },
             siblingPaths = resolvedSiblings,
             isLoading = true,
             receivedBytes = 0L,
@@ -8754,7 +8761,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         fileTransferJob = viewModelScope.launch {
             // P1-R2-11 / P1-R3-02 / P1-R4-02: Strictly query and cache workspace-scoped capabilities;
             // NEVER fall back to a pre-fetch snapshot when refresh fails or epoch/authGen advanced!
-            val capsAttempt = if (forceRefresh || scopedCachedCaps == null || !scopedCachedCaps.supportsFileBytes) {
+            val capsAttempt = if (forceRefresh || scopedCachedCaps == null || (!isThreadAttachment && !scopedCachedCaps.supportsFileBytes)) {
                 fetchAndStoreScopedCapabilities(hostId, wsId)
             } else {
                 Result.success(scopedCachedCaps)
@@ -8776,6 +8783,34 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                     )
                 }
+                return@launch
+            }
+
+            // WO-208: Thread image attachments (.p4d-thread-attachments/<thread_id>/<rel_path>) are
+            // strictly authorized by ReadThread + thread ownership on the host without requiring ReadFiles.
+            if (isThreadAttachment) {
+                if (!effectiveCaps.canReadThread) {
+                    _fileViewerState.update { st ->
+                        if (st.viewerGen != gen) st
+                        else st.copy(
+                            isLoading = false,
+                            error = RemoteFileException(
+                                kind = RemoteFileErrorKind.PERMISSION_DENIED_FILE_BYTES,
+                                code = "permission_denied",
+                                message = "桌面端未授予读取该会话的权限，无法查看会话图片附件。",
+                                canFallbackToTextPreview = false,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                fetchOriginalForCurrentGen(
+                    gen = gen,
+                    hostId = hostId,
+                    sharedWorkspaceId = wsId,
+                    validPath = validPath,
+                    forceRefresh = forceRefresh,
+                )
                 return@launch
             }
 
@@ -8853,6 +8888,81 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         maxBytes = RemoteFileTransfer.EXPANDED_TEXT_PREVIEW_BYTES,
                     )
                 }
+            }
+        }
+    }
+
+    fun openThreadImageAttachmentViewer(
+        attachment: RemoteImageAttachment,
+        siblings: List<RemoteImageAttachment> = emptyList(),
+    ) {
+        val current = _threadState.value
+        val threadId = current.threadId
+        if (threadId.isBlank()) {
+            showToast("当前会话上下文不可用，无法打开图片", P4dToastKind.Warning)
+            return
+        }
+        val virtualPath = com.pocket4d.mobile.ui.buildThreadAttachmentVirtualPath(threadId, attachment.relPath)
+        if (virtualPath == null) {
+            showToast("图片附件路径无效", P4dToastKind.Warning)
+            return
+        }
+        val siblingPaths = siblings.mapNotNull {
+            com.pocket4d.mobile.ui.buildThreadAttachmentVirtualPath(threadId, it.relPath)
+        }
+        openNativeFileViewer(
+            relativePath = virtualPath,
+            preferFullOriginal = true,
+            siblingPaths = siblingPaths,
+            displayNameOverride = attachment.displayName,
+        )
+    }
+
+    fun saveCurrentViewerImageToGallery() {
+        val st = _fileViewerState.value
+        if (!st.isOpen || st.isSavingDownload) return
+        val cached = st.cachedFile
+        if (cached == null || cached.format != RemoteFileFormat.IMAGE || cached.mimeType == "image/svg+xml") {
+            showToast("原图尚未加载完成或格式不支持保存到相册", P4dToastKind.Warning)
+            return
+        }
+        val gen = st.viewerGen
+        val expectedIdentity = cached.identity
+        val displayNameOverride = st.displayNameOverride
+        fileSaveJob?.cancel()
+        _fileViewerState.update {
+            if (it.viewerGen == gen) it.copy(isSavingDownload = true) else it
+        }
+        fileSaveJob = viewModelScope.launch {
+            val isStillValid = {
+                fileViewerGen.get() == gen &&
+                    _fileViewerState.value.isOpen &&
+                    _fileViewerState.value.cachedFile?.identity == expectedIdentity
+            }
+            try {
+                val saved = RemoteFileTransfer.saveImageToGallery(
+                    context = app,
+                    cached = cached,
+                    displayNameOverride = displayNameOverride,
+                    isStillValid = isStillValid,
+                )
+                if (!isStillValid()) return@launch
+                _fileViewerState.update { cur ->
+                    if (cur.viewerGen == gen && cur.cachedFile?.identity == expectedIdentity) {
+                        cur.copy(isSavingDownload = false, savedResult = saved)
+                    } else cur
+                }
+                showToast("已保存到相册", P4dToastKind.Success)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RemoteFileException) {
+                handleExportRemoteFileError(gen, cached, e, isShare = false)
+            } catch (err: Throwable) {
+                if (fileViewerGen.get() != gen) return@launch
+                _fileViewerState.update { cur ->
+                    if (cur.viewerGen == gen) cur.copy(isSavingDownload = false) else cur
+                }
+                showToast(err.message ?: "保存到相册失败", P4dToastKind.Error)
             }
         }
     }

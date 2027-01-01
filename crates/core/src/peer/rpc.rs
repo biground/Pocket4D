@@ -1703,6 +1703,16 @@ pub(crate) struct AuthorizedFileBytesScope {
     pub grant_version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_expires_at_ms: Option<i64>,
+    /// Actual path relative to `local_root` for `scoped_fs` when serving a virtual path such as a
+    /// thread-scoped image attachment (`WO-208`). `None` reads `req.relative_path` directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_relative_path: Option<String>,
+    /// Canonical relative path echoed back in `RemoteReadFileBytesResponse.relative_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_relative_path: Option<String>,
+    /// Authorized `thread_id` when serving a thread-scoped image attachment (`WO-208`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1711,6 +1721,10 @@ pub(crate) struct VerifyFileBytesGrantParams {
     pub grant_id: String,
     pub grant_version: i64,
     pub root_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_disk_rel_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -361,6 +361,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val entries = remember(state.items) { groupTranscriptItems(state.items) }
         val lastEntryIndex = entries.size + (if (isRunning) 1 else 0) + (if (filesState.changes.isNotEmpty() && !isRunning) 1 else 0) - 1
 
+        val canReadThread = state.capabilities?.canReadThread == true
         val canReadFiles = state.capabilities?.canReadFiles == true
         val canReadDiff = state.capabilities?.canReadDiff == true
         val canResolveApproval = state.capabilities?.canApprove == true
@@ -370,6 +371,25 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val canStop = state.capabilities?.canStop == true
         val canChangeConfig = state.capabilities?.canChangeConfig == true
         val canFetchOriginal = state.capabilities?.supportsFileBytes == true
+        val activeSharedWorkspaceId = state.sharedWorkspaceId ?: summary?.sharedWorkspaceId
+        val markdownImageContext = remember(
+            state.hostId,
+            activeSharedWorkspaceId,
+            workspaceRootPath,
+            workspaceName,
+            canReadFiles,
+            canFetchOriginal,
+        ) {
+            activeSharedWorkspaceId?.takeIf { it.isNotBlank() && state.hostId.isNotBlank() }?.let { wsId ->
+                MarkdownImageLoadContext(
+                    hostId = state.hostId,
+                    sharedWorkspaceId = wsId,
+                    workspaceRootPath = workspaceRootPath,
+                    workspaceName = workspaceName,
+                    canLoadWorkspaceImages = canReadFiles && canFetchOriginal,
+                )
+            }
+        }
 
         val showAnchorExhaustedBanner = state.anchorRestoreExhausted &&
             !state.isLocatingPending &&
@@ -984,8 +1004,16 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                                     content = entry.content,
                                                     images = entry.images,
                                                     searchHighlight = entryHighlight,
+                                                    hostId = state.hostId,
+                                                    sharedWorkspaceId = activeSharedWorkspaceId,
+                                                    threadId = state.threadId,
+                                                    canReadThread = canReadThread,
+                                                    canLoadWorkspaceImages = canReadFiles && canFetchOriginal,
                                                     workspaceRootPath = workspaceRootPath,
                                                     workspaceName = workspaceName,
+                                                    onOpenAttachmentImage = { att, siblings ->
+                                                        viewModel.openThreadImageAttachmentViewer(att, siblings)
+                                                    },
                                                     onOpenFile = if (canReadFiles || canFetchOriginal) {
                                                         { path, siblings -> viewModel.openNativeFileViewer(path, siblingPaths = siblings) }
                                                     } else null,
@@ -1004,6 +1032,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             searchHighlight = entryHighlight,
                                             workspaceRootPath = workspaceRootPath,
                                             workspaceName = workspaceName,
+                                            imageContext = markdownImageContext,
                                             canOpenFiles = canReadFiles || canFetchOriginal,
                                             onOpenFile = { path, siblings ->
                                                 viewModel.openNativeFileViewer(path, siblingPaths = siblings)
@@ -1403,6 +1432,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 onLoadTextFallback = { viewModel.loadLegacyTextPreviewInViewer() },
                 onCancelLoad = { viewModel.cancelFileViewerLoad() },
                 onSaveDownloadsApi29Plus = { viewModel.saveCurrentViewerFileToDownloadsApi29Plus() },
+                onSaveImageToGallery = { viewModel.saveCurrentViewerImageToGallery() },
                 onPrepareSafExport = { viewModel.prepareSafExport() },
                 onClearPendingSafExport = { viewModel.clearPendingSafExport() },
                 onSaveSafUri = { uri -> viewModel.saveCurrentViewerFileToSafUri(uri) },

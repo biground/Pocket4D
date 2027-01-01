@@ -31,6 +31,9 @@ pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
 pub const MAX_TOTAL_IMAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum width/height (in pixels) of generated UI thumbnails.
 pub const THUMBNAIL_MAX_EDGE: u32 = 240;
+/// Strictly-jailed virtual path prefix used by Peer RPC `read_file_bytes` to read a thread's own
+/// recorded [`ImageAttachment`] original or thumbnail bytes from host `attachments_dir` (`WO-208`).
+pub const THREAD_ATTACHMENT_VIRTUAL_PREFIX: &str = ".p4d-thread-attachments";
 
 static ATTACHMENT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -280,6 +283,74 @@ pub fn validate_relative_attachment_path(rel_path: &str) -> Result<(), String> {
 pub fn resolve_attachment_path(attachments_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     validate_relative_attachment_path(rel_path)?;
     Ok(attachments_root.join(rel_path))
+}
+
+/// Returns `true` when `relative_path` targets the virtual thread-attachment namespace
+/// (`.p4d-thread-attachments/...`), even if malformed or containing traversal segments, so callers
+/// never fall back to workspace file serving (`WO-208`).
+pub fn is_thread_attachment_virtual_request(relative_path: &str) -> bool {
+    let trimmed = relative_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let first = normalized
+        .split('/')
+        .find(|seg| !seg.is_empty() && *seg != ".")
+        .unwrap_or("");
+    first == THREAD_ATTACHMENT_VIRTUAL_PREFIX
+}
+
+/// Builds a canonical virtual `read_file_bytes` relative path for one thread's image attachment or
+/// thumbnail (`WO-208`): `.p4d-thread-attachments/<thread_id>/<rel_path>`.
+pub fn build_thread_attachment_virtual_path(
+    thread_id: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    let tid = thread_id.trim();
+    if tid.is_empty()
+        || tid == "."
+        || tid == ".."
+        || tid.contains('/')
+        || tid.contains('\\')
+        || tid.contains(':')
+        || tid.contains('\0')
+        || tid.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("非法的会话 ID".to_string());
+    }
+    validate_relative_attachment_path(rel_path)?;
+    let clean_rel = rel_path.trim().replace('\\', "/");
+    Ok(format!("{THREAD_ATTACHMENT_VIRTUAL_PREFIX}/{tid}/{clean_rel}"))
+}
+
+/// Parses a strictly-canonicalized virtual thread-attachment path
+/// `.p4d-thread-attachments/<thread_id>/<rel_path>` into `(thread_id, rel_path)` (`WO-208`).
+///
+/// Rejects traversal (`..`), empty segments, colons, backslashes, NUL/control bytes, and
+/// single-segment paths.
+pub fn parse_thread_attachment_virtual_path(relative_path: &str) -> Option<(&str, &str)> {
+    if relative_path.contains('\\')
+        || relative_path.contains(':')
+        || relative_path.contains('\0')
+        || relative_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let rest = relative_path.strip_prefix(THREAD_ATTACHMENT_VIRTUAL_PREFIX)?;
+    let rest = rest.strip_prefix('/')?;
+    let (thread_id, inner_rel) = rest.split_once('/')?;
+    if thread_id.is_empty() || thread_id == "." || thread_id == ".." || inner_rel.is_empty() {
+        return None;
+    }
+    if inner_rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    validate_relative_attachment_path(inner_rel).ok()?;
+    Some((thread_id, inner_rel))
 }
 
 /// Normalizes supported image MIME types (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
@@ -1025,5 +1096,52 @@ mod tests {
         // Regular prose untouched.
         let prose = "fix\n\n此会话卡住的原因，以及修复方案";
         assert_eq!(split_trailing_file_paths(prose), (prose, Vec::new()));
+    }
+
+    #[test]
+    fn wo208_thread_attachment_virtual_path_validation() {
+        let built = build_thread_attachment_virtual_path("thr-42", "img-abcdef0123456789.png")
+            .expect("valid original virtual path");
+        assert_eq!(
+            built,
+            ".p4d-thread-attachments/thr-42/img-abcdef0123456789.png"
+        );
+        assert!(is_thread_attachment_virtual_request(&built));
+        assert_eq!(
+            parse_thread_attachment_virtual_path(&built),
+            Some(("thr-42", "img-abcdef0123456789.png"))
+        );
+
+        let thumb = build_thread_attachment_virtual_path("thr-42", "thumbs/abcdef0123456789.png")
+            .expect("valid thumbnail virtual path");
+        assert_eq!(
+            parse_thread_attachment_virtual_path(&thumb),
+            Some(("thr-42", "thumbs/abcdef0123456789.png"))
+        );
+
+        // Traversal & malformed virtual paths must be detected as virtual requests and rejected.
+        for bad in [
+            ".p4d-thread-attachments/../workbench.db",
+            ".p4d-thread-attachments/thr-42/../secret.png",
+            ".p4d-thread-attachments/thr-42/thumbs/../../secret.png",
+            ".p4d-thread-attachments/thr-42/C:/Windows/win.ini",
+            ".p4d-thread-attachments/thr-42/",
+            ".p4d-thread-attachments/thr-42",
+            ".p4d-thread-attachments//img.png",
+            ".p4d-thread-attachments/thr-42/a\\b.png",
+        ] {
+            assert!(
+                is_thread_attachment_virtual_request(bad),
+                "must recognize virtual prefix for {bad}"
+            );
+            assert!(
+                parse_thread_attachment_virtual_path(bad).is_none(),
+                "must reject malformed virtual path: {bad}"
+            );
+        }
+
+        // Normal workspace paths must not be classified as thread attachment virtual paths.
+        assert!(!is_thread_attachment_virtual_request("docs/diagram.png"));
+        assert!(!is_thread_attachment_virtual_request("src/main.rs"));
     }
 }

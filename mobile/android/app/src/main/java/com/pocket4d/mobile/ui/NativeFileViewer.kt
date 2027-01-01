@@ -104,12 +104,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -182,6 +184,7 @@ internal fun NativeFileViewerOverlay(
     onLoadTextFallback: () -> Unit,
     onCancelLoad: () -> Unit,
     onSaveDownloadsApi29Plus: () -> Unit,
+    onSaveImageToGallery: (() -> Unit)? = null,
     onPrepareSafExport: () -> CachedRemoteFile?,
     onClearPendingSafExport: () -> Unit,
     onSaveSafUri: (Uri) -> Unit,
@@ -222,7 +225,8 @@ internal fun NativeFileViewerOverlay(
         }
     }
 
-    val fileName = state.cachedFile?.displayName
+    val fileName = state.displayNameOverride?.takeIf { it.isNotBlank() }
+        ?: state.cachedFile?.displayName
         ?: state.relativePath.substringAfterLast('/').ifBlank { "文件预览" }
     val format = state.cachedFile?.format ?: state.legacyFormat
 
@@ -372,7 +376,12 @@ internal fun NativeFileViewerOverlay(
                                     onCopy = { text -> safeCopyToClipboard(text, "已复制 SVG 源码到剪贴板") },
                                 )
                             } else {
-                                ImageViewerStage(cached = cached)
+                                ImageViewerStage(
+                                    cached = cached,
+                                    displayName = fileName,
+                                    isSaving = state.isSavingDownload,
+                                    onSaveToGallery = onSaveImageToGallery,
+                                )
                             }
                             RemoteFileFormat.PDF -> PdfViewerStage(
                                 cached = cached,
@@ -1094,8 +1103,14 @@ private fun clampImageOffset(
 }
 
 @Composable
-private fun ImageViewerStage(cached: CachedRemoteFile) {
+private fun ImageViewerStage(
+    cached: CachedRemoteFile,
+    displayName: String = cached.displayName,
+    isSaving: Boolean = false,
+    onSaveToGallery: (() -> Unit)? = null,
+) {
     val p4d = p4dColors()
+    val haptic = LocalHapticFeedback.current
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val imageInsetPx = with(density) { 12.dp.toPx() }
@@ -1111,6 +1126,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
     var offset by remember(cached.identity) { mutableStateOf(Offset.Zero) }
     var containerSize by remember(cached.identity) { mutableStateOf(IntSize.Zero) }
     var showCheckerboard by remember(cached.identity) { mutableStateOf(false) }
+    var showImageActionsSheet by remember(cached.identity) { mutableStateOf(false) }
 
     val latestDecoded by rememberUpdatedState(decoded)
 
@@ -1189,7 +1205,7 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                 .weight(1f)
                 .clipToBounds()
                 .onSizeChanged { containerSize = it }
-                .pointerInput(cached.identity) {
+                .pointerInput(cached.identity, onSaveToGallery != null) {
                     detectTapGestures(
                         onDoubleTap = { tapPos ->
                             if (scale > 1.05f) {
@@ -1202,6 +1218,12 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                                 val focusDelta = (center - tapPos) * (nextScale - 1f)
                                 scale = nextScale
                                 offset = clampForCurrent(focusDelta, nextScale, size)
+                            }
+                        },
+                        onLongPress = {
+                            if (onSaveToGallery != null && latestDecoded != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                showImageActionsSheet = true
                             }
                         },
                     )
@@ -1265,8 +1287,9 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     ) {
                         val sampleNote = if (info.sampleSize > 1) " · 采样 1/${info.sampleSize}" else ""
+                        val longPressHint = if (onSaveToGallery != null) " · 长按保存到相册" else ""
                         Text(
-                            text = "${info.displayWidth}×${info.displayHeight} px · ${cached.mimeType.substringAfter('/').uppercase()} · ${formatByteSize(cached.totalBytes)}$sampleNote · 双击复位",
+                            text = "${info.displayWidth}×${info.displayHeight} px · ${cached.mimeType.substringAfter('/').uppercase()} · ${formatByteSize(cached.totalBytes)}$sampleNote · 双击缩放$longPressHint",
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             color = p4d.textMuted,
@@ -1274,6 +1297,82 @@ private fun ImageViewerStage(cached: CachedRemoteFile) {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    if (showImageActionsSheet && onSaveToGallery != null) {
+        val info = decoded
+        val subtitle = buildString {
+            if (info != null) {
+                append("${info.displayWidth}×${info.displayHeight} px · ")
+            }
+            append(formatByteSize(cached.totalBytes))
+            append(" · 保存至 Pictures/Pocket4D")
+        }
+        P4dSheet(
+            dismiss = { showImageActionsSheet = false },
+            containerColor = p4d.floating,
+        ) {
+            SheetHeader(
+                title = displayName,
+                subtitle = subtitle,
+                dismiss = { showImageActionsSheet = false },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    onClick = {
+                        showImageActionsSheet = false
+                        onSaveToGallery()
+                    },
+                    enabled = !isSaving,
+                    shape = RoundedCornerShape(10.dp),
+                    color = p4d.panel,
+                    border = BorderStroke(1.dp, p4d.line),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                            tint = p4d.accentInk,
+                        )
+                        Text(
+                            text = if (isSaving) "正在保存到相册…" else "保存到相册",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p4d.text,
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = { showImageActionsSheet = false },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, p4d.line),
+                ) {
+                    Text(
+                        text = "取消",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p4d.textMuted,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
             }
         }
     }

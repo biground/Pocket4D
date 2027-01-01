@@ -84,6 +84,7 @@ use crate::right_panel::{
     FilesSubTab, ReviewSubTab, RightPanelViewTab, ScratchpadPanelState, SessionSubTab,
 };
 use crate::right_panel::files::RightPanelFilesState;
+use crate::thread::image_lightbox::{ChatImageLightbox, ChatImageLightboxPayload};
 use crate::thread::rich_markdown::{DiagramLightbox, DiagramLightboxPayload};
 use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
@@ -1593,6 +1594,7 @@ pub struct WorkbenchShell {
     right_files: RightPanelFilesState,
     table_lightbox: Entity<TableLightbox>,
     diagram_lightbox: Entity<DiagramLightbox>,
+    chat_image_lightbox: Entity<ChatImageLightbox>,
     last_right_panel_visible: bool,
     last_viewport_width: f32,
     resizing_right: bool,
@@ -1930,8 +1932,9 @@ impl WorkbenchShell {
         let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
         let right_files = RightPanelFilesState::new(cx);
         let shell = cx.weak_entity();
-        let table_lightbox = cx.new(|_| TableLightbox::new(shell));
+        let table_lightbox = cx.new(|_| TableLightbox::new(shell.clone()));
         let diagram_lightbox = cx.new(|_| DiagramLightbox::new());
+        let chat_image_lightbox = cx.new(|_| ChatImageLightbox::new(shell));
 
         let mut prediction_enabled = crate::theme::prompt_prediction_enabled(cx);
         let mut prediction_harness = crate::theme::prompt_prediction_harness(cx);
@@ -3187,6 +3190,7 @@ impl WorkbenchShell {
             right_files,
             table_lightbox,
             diagram_lightbox,
+            chat_image_lightbox,
             last_right_panel_visible,
             last_viewport_width: vw,
             resizing_right: false,
