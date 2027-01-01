@@ -2,8 +2,9 @@
 //! direct-first with automatic Relay WSS fallback, cross-host watch callbacks, and live remote
 //! thread view streaming (`M6-04` / `M6-05` / `M7-03`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -32,9 +33,9 @@ use super::service::{
 use super::tailnet::is_tailnet_ip;
 use super::PeerError;
 use crate::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, MAX_INITIAL_USER_BACKFILL_ITEMS, MIN_INITIAL_TRANSCRIPT_ITEMS,
-    PeerTransportKind, PendingInteractionRef, SequencedTranscriptItem, TranscriptPage,
-    is_user_or_parent_prompt_item,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, MAX_INITIAL_USER_BACKFILL_ITEMS,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, PeerTransportKind, PendingInteractionRef,
+    SequencedTranscriptItem, TranscriptPage, is_user_or_parent_prompt_item,
 };
 
 const DIRECT_ENDPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -206,6 +207,13 @@ pub fn classify_endpoint_transport(endpoint: &str) -> PeerTransportKind {
     }
 }
 
+/// Discovery mode metadata for an ACP harness registered on `CoreRuntime` (`WO-206`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpLiveDiscoverySpec {
+    AutoDiscover { override_path: Option<PathBuf> },
+    CustomLaunch,
+}
+
 /// Shared lock-free / RwLock snapshot of peer networking state exposed on [`crate::command::CoreHandle`].
 pub struct PeerRuntimeShared {
     host_identity: RwLock<Option<HostIdentity>>,
@@ -216,6 +224,8 @@ pub struct PeerRuntimeShared {
     relay_state: RwLock<RelayRegistrationState>,
     peer_active_transports: RwLock<HashMap<String, PeerTransportKind>>,
     file_bytes_semaphore: Arc<Semaphore>,
+    live_catalog_models: RwLock<BTreeMap<HarnessKind, Vec<String>>>,
+    acp_discovery_specs: RwLock<BTreeMap<HarnessKind, AcpLiveDiscoverySpec>>,
 }
 
 impl Default for PeerRuntimeShared {
@@ -235,7 +245,62 @@ impl PeerRuntimeShared {
             relay_state: RwLock::new(RelayRegistrationState::Disabled),
             peer_active_transports: RwLock::new(HashMap::new()),
             file_bytes_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_FILE_BYTES_CONCURRENCY)),
+            live_catalog_models: RwLock::new(BTreeMap::new()),
+            acp_discovery_specs: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Stores the freshest deduplicated live model IDs observed for `harness` (`WO-206`).
+    pub fn set_live_catalog_models(&self, harness: HarnessKind, models: Vec<String>) {
+        let mut deduped = Vec::new();
+        for raw in models {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        if deduped.is_empty() {
+            return;
+        }
+        self.live_catalog_models
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(harness, deduped);
+    }
+
+    /// Returns the cached live model IDs for `harness` (`WO-206`).
+    pub fn live_catalog_models(&self, harness: HarnessKind) -> Vec<String> {
+        self.live_catalog_models
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&harness)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns a snapshot of all cached live model lists keyed by [`HarnessKind`] (`WO-206`).
+    pub fn all_live_catalog_models(&self) -> BTreeMap<HarnessKind, Vec<String>> {
+        self.live_catalog_models
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Registers an enabled ACP harness discovery specification from `CoreRuntimeConfig` (`WO-206`).
+    pub fn set_acp_discovery_spec(&self, harness: HarnessKind, spec: AcpLiveDiscoverySpec) {
+        self.acp_discovery_specs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(harness, spec);
+    }
+
+    /// Returns the registered ACP discovery specification for `harness`, if any (`WO-206`).
+    pub fn acp_discovery_spec(&self, harness: HarnessKind) -> Option<AcpLiveDiscoverySpec> {
+        self.acp_discovery_specs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&harness)
+            .cloned()
     }
 
     /// Host-wide shared concurrency semaphore for `read_file_bytes` shared across both direct TCP

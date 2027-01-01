@@ -824,6 +824,10 @@ impl CoreWorker {
         let (models, levels, current_model, current_thinking) =
             project_acp_config_options(harness, config_options, available_models, fallback_current_model);
         if !models.is_empty() {
+            self.peer_shared.set_live_catalog_models(
+                harness,
+                models.iter().map(|m| m.id.clone()).collect(),
+            );
             self.emit(CoreEvent::ModelsLoaded { harness, models });
         }
         if !levels.is_empty() {
@@ -855,6 +859,10 @@ impl CoreWorker {
             )
             && !models.is_empty()
         {
+            self.peer_shared.set_live_catalog_models(
+                HarnessKind::OpenCode,
+                models.iter().map(|m| m.id.clone()).collect(),
+            );
             self.emit(CoreEvent::ModelsLoaded {
                 harness: HarnessKind::OpenCode,
                 models,

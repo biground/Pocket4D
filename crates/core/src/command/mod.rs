@@ -122,7 +122,8 @@ use crate::model::{
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
-    ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle, DEFAULT_REMOTE_FILE_CHUNK_BYTES,
+    AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
+    DEFAULT_REMOTE_FILE_CHUNK_BYTES,
     FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1,
     FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, GetThreadPathParams,
     GetThreadPathResponse, HostIdentity, HostIdentitySummary, ListRemoteThreadsParams,
@@ -1016,6 +1017,7 @@ impl CoreRuntime {
         let agy_quota_mode = config.agy_mode.clone();
         let opencode_mode = config.opencode_mode.clone();
         let mut acp_factories: BTreeMap<HarnessKind, AgyClientFactory> = BTreeMap::new();
+        let mut acp_discovery_specs: Vec<(HarnessKind, AcpLiveDiscoverySpec)> = Vec::new();
         for (kind, mode) in [
             (HarnessKind::OpenCode, &config.opencode_mode),
             (HarnessKind::QwenCode, &config.qwen_mode),
@@ -1023,6 +1025,20 @@ impl CoreRuntime {
             (HarnessKind::Omp, &config.omp_mode),
             (HarnessKind::Cline, &config.cline_mode),
         ] {
+            match mode {
+                CoreAgyMode::Disabled => {}
+                CoreAgyMode::AutoDiscover { override_path } => {
+                    acp_discovery_specs.push((
+                        kind,
+                        AcpLiveDiscoverySpec::AutoDiscover {
+                            override_path: override_path.clone(),
+                        },
+                    ));
+                }
+                CoreAgyMode::CustomLaunch(_) => {
+                    acp_discovery_specs.push((kind, AcpLiveDiscoverySpec::CustomLaunch));
+                }
+            }
             if let Some(factory) = acp_factory_from_mode(kind, mode) {
                 acp_factories.insert(kind, factory);
             }
@@ -1036,6 +1052,9 @@ impl CoreRuntime {
         let worker_control = control.clone();
         let credentials = SessionCredentialRegistry::new();
         let peer_shared = Arc::new(PeerRuntimeShared::new());
+        for (kind, spec) in acp_discovery_specs {
+            peer_shared.set_acp_discovery_spec(kind, spec);
+        }
         let worker_peer_shared = Arc::clone(&peer_shared);
         let mcp_bridge_shared = Arc::new(crate::mcp_bridge::McpBridgeSharedState::new(
             String::new(),
@@ -1813,6 +1832,12 @@ enum WorkerAsyncResult {
         thread_id: String,
         chain: crate::model::HandoffChainSnapshot,
         stitched_prefix_episodes: Vec<crate::model::StitchedEpisodeData>,
+    },
+    /// Completed bounded non-blocking live model catalog refresh triggered by Peer RPC (`WO-206`).
+    LiveCatalogRefreshed {
+        harness: HarnessKind,
+        codex_models: Option<Vec<CodexModelInfo>>,
+        models: Vec<ModelOption>,
     },
 }
 

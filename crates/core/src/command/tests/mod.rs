@@ -20,6 +20,7 @@ mod wo192_async_schedule_wake;
 mod wo195_remote_upload;
 mod wo197_watch_notify;
 mod wo202_remote_streaming;
+mod wo206_live_catalog_refresh;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

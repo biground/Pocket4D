@@ -261,14 +261,11 @@ where
 }
 
 fn parse_harness_kind_str(raw: &str) -> Result<HarnessKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "codex" => Ok(HarnessKind::Codex),
-        "pi" => Ok(HarnessKind::Pi),
-        "agy" => Ok(HarnessKind::Agy),
-        _ => Err(format!(
-            "unknown harness '{raw}', expected one of: Codex/codex, Pi/pi, Agy/agy"
-        )),
-    }
+    HarnessKind::from_code(raw).ok_or_else(|| {
+        format!(
+            "unknown harness '{raw}', expected one of: Codex/codex, Pi/pi, Agy/agy, OpenCode/opencode, QwenCode/qwen, Kilo/kilo, Omp/omp, Cline/cline"
+        )
+    })
 }
 
 fn deserialize_opt_thinking_level<'de, D>(
@@ -329,6 +326,8 @@ pub enum BridgeCommand {
         host_id: String,
         #[serde(default)]
         shared_workspace_id: Option<String>,
+        #[serde(default)]
+        refresh: bool,
     },
     ListThreads {
         host_id: String,
@@ -860,10 +859,12 @@ impl MobilePeerBridge {
         &self,
         host_id: &str,
         shared_workspace_id: Option<String>,
+        refresh: bool,
     ) -> Result<RemoteCapabilitiesResponse, BridgeError> {
         let client = self.ensure_client(host_id)?;
         let params = RemoteGetCapabilitiesParams {
             shared_workspace_id,
+            refresh,
         };
         let resp = self.runtime.block_on(client.get_capabilities(&params))?;
         Ok(resp)
@@ -1734,7 +1735,8 @@ impl MobilePeerBridge {
             BridgeCommand::GetCapabilities {
                 host_id,
                 shared_workspace_id,
-            } => wrap_res(self.get_capabilities(&host_id, shared_workspace_id)),
+                refresh,
+            } => wrap_res(self.get_capabilities(&host_id, shared_workspace_id, refresh)),
             BridgeCommand::ListThreads {
                 host_id,
                 shared_workspace_id,

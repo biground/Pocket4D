@@ -10,6 +10,146 @@ use crate::peer::{
     RemoteResolveInteractionResponse, constant_time_eq_ascii,
 };
 
+const PEER_CAPABILITIES_REFRESH_OVERALL_TIMEOUT: Duration = Duration::from_secs(4);
+const PEER_CAPABILITIES_CODEX_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+const PEER_CAPABILITIES_OPENCODE_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PI_MODELS_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Parses a Pi `models.json` document (`~/.pi/agent/models.json`) into deduplicated canonical
+/// `provider/model_id` references (`WO-206`).
+///
+/// Supports both array-shaped (`"models": [{ "id": "..." }]`) and object-shaped
+/// (`"models": { "<model_id>": { ... } }`) provider entries.
+pub(crate) fn parse_pi_models_json(raw: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(providers) = root.get("providers").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_model = |provider: &str, raw_id: &str| {
+        let p = provider.trim();
+        let id = raw_id.trim();
+        if p.is_empty() || id.is_empty() {
+            return;
+        }
+        let canonical = if id
+            .get(..p.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(p))
+            && id.as_bytes().get(p.len()) == Some(&b'/')
+        {
+            id.to_string()
+        } else {
+            format!("{p}/{id}")
+        };
+        if !out.iter().any(|existing| existing == &canonical) {
+            out.push(canonical);
+        }
+    };
+
+    for (provider_name, provider_val) in providers {
+        let Some(models_val) = provider_val.get("models") else {
+            continue;
+        };
+        if let Some(arr) = models_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_model(provider_name, s);
+                } else if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+                    push_model(provider_name, id);
+                }
+            }
+        } else if let Some(obj) = models_val.as_object() {
+            for model_id in obj.keys() {
+                push_model(provider_name, model_id);
+            }
+        }
+    }
+    out
+}
+
+/// Reads Pi's local `models.json` (`$PI_CODING_AGENT_DIR/models.json` or `~/.pi/agent/models.json`)
+/// with a strict 2 MiB file-size cap (`WO-206`).
+fn read_pi_models_json_catalog() -> Vec<String> {
+    let path = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("models.json"))
+        .or_else(|| {
+            std::env::home_dir().map(|home| home.join(".pi").join("agent").join("models.json"))
+        });
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PI_MODELS_JSON_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_pi_models_json(&raw)
+}
+
+fn fallback_live_model_id_for_harness(harness: HarnessKind) -> String {
+    ModelOption::default_catalog()
+        .into_iter()
+        .find(|m| m.harness == harness)
+        .map(|m| m.id)
+        .unwrap_or_else(|| match harness {
+            HarnessKind::Codex => "gpt-5.4".to_string(),
+            HarnessKind::Agy => "gemini-2.5-pro".to_string(),
+            HarnessKind::OpenCode => "opencode/big-pickle".to_string(),
+            HarnessKind::QwenCode => "group/deepseek-flash".to_string(),
+            HarnessKind::Kilo => "magpie/group/deepseek-flash".to_string(),
+            HarnessKind::Omp => "magpie/group/deepseek-flash".to_string(),
+            HarnessKind::Cline => "group/deepseek-flash".to_string(),
+            HarnessKind::Pi => "claude-sonnet-4".to_string(),
+        })
+}
+
+fn push_unique_model_id(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn merge_refreshed_models_into_response(
+    resp: &mut RemoteCapabilitiesResponse,
+    harness: HarnessKind,
+    fresh_models: &[String],
+) {
+    let mut merged = Vec::new();
+    for m in fresh_models {
+        push_unique_model_id(&mut merged, m);
+    }
+    if merged.is_empty() {
+        return;
+    }
+    if let Some(existing) = resp.models_by_harness.get(&harness) {
+        for m in existing {
+            push_unique_model_id(&mut merged, m);
+        }
+    }
+    resp.models_by_harness.insert(harness, merged);
+    if !resp.harnesses.contains(&harness) {
+        let mut ordered: Vec<HarnessKind> = HarnessKind::ALL
+            .into_iter()
+            .filter(|h| resp.harnesses.contains(h) || *h == harness)
+            .collect();
+        for h in &resp.harnesses {
+            if !ordered.contains(h) {
+                ordered.push(*h);
+            }
+        }
+        resp.harnesses = ordered;
+    }
+}
+
 /// Trims a [`crate::model::TranscriptPage`] to fit within `budget_bytes` while preserving
 /// contiguous pagination anchors (`P1-R3-03`):
 /// - Forward (`after_seq`) pages pop from the tail and mark BOTH `has_more = true` and
@@ -281,7 +421,474 @@ impl CoreWorker {
                 )));
             }
         }
-        Ok(grant)
+        Ok(self.effective_peer_grant(grant, now))
+    }
+
+    fn acp_probe_key_for_harness(harness: HarnessKind) -> String {
+        if harness == HarnessKind::Agy {
+            "__agy-catalog-probe__".to_string()
+        } else {
+            format!("__{}-catalog-probe__", harness.code())
+        }
+    }
+
+    fn collect_cached_acp_models_for_harness(&self, harness: HarnessKind, now: i64) -> Vec<String> {
+        let mut out = Vec::new();
+        let probe_key = Self::acp_probe_key_for_harness(harness);
+        let mut push_from_key = |key: &str| {
+            let opts = self
+                .agy_config_options
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let avail = self
+                .agy_available_models
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if opts.is_empty() && avail.is_empty() {
+                return;
+            }
+            let (projected, _, _, _) = project_acp_config_options(harness, opts, avail, None);
+            for model in projected {
+                push_unique_model_id(&mut out, &model.id);
+            }
+        };
+
+        push_from_key(&probe_key);
+
+        for (tid, client) in &self.agy_clients {
+            if client.harness() == harness {
+                push_from_key(tid);
+            }
+        }
+
+        let mut candidate_keys: BTreeSet<&str> = BTreeSet::new();
+        for k in self.agy_config_options.keys() {
+            candidate_keys.insert(k.as_str());
+        }
+        for k in self.agy_available_models.keys() {
+            candidate_keys.insert(k.as_str());
+        }
+        for key in candidate_keys {
+            if key == probe_key
+                || (key.starts_with("__") && key.ends_with("-catalog-probe__"))
+                || self.agy_clients.contains_key(key)
+            {
+                continue;
+            }
+            if self.acp_harness_for_thread(key, now) == harness {
+                push_from_key(key);
+            }
+        }
+        out
+    }
+
+    fn is_harness_installed_or_configured(&self, harness: HarnessKind, now: i64) -> bool {
+        if !self.peer_shared.live_catalog_models(harness).is_empty() {
+            return true;
+        }
+        match harness {
+            HarnessKind::Codex => {
+                if self.codex_client.is_some() || !self.codex_catalog.is_empty() {
+                    return true;
+                }
+                match &self.codex_mode {
+                    CoreCodexMode::Disabled => self.codex_factory.is_some(),
+                    CoreCodexMode::CustomLaunch(_) => true,
+                    CoreCodexMode::AutoDiscover { override_path } => {
+                        crate::process::discover_codex_binary(override_path.as_deref()).is_some()
+                    }
+                }
+            }
+            HarnessKind::Pi => {
+                if !self.pi_clients.is_empty() || !self.pi_catalog.is_empty() {
+                    return true;
+                }
+                match &self.pi_mode {
+                    CorePiMode::Disabled => self.pi_factory.is_some(),
+                    CorePiMode::CustomLaunch(_) => true,
+                    CorePiMode::AutoDiscover { override_path } => {
+                        crate::process::discover_pi_binary(override_path.as_deref()).is_some()
+                    }
+                }
+            }
+            HarnessKind::Agy => {
+                if !self.collect_cached_acp_models_for_harness(HarnessKind::Agy, now).is_empty()
+                    || self
+                        .agy_clients
+                        .values()
+                        .any(|c| c.harness() == HarnessKind::Agy)
+                {
+                    return true;
+                }
+                match &self.agy_quota_mode {
+                    CoreAgyMode::Disabled => self.agy_factory.is_some(),
+                    CoreAgyMode::CustomLaunch(_) => true,
+                    CoreAgyMode::AutoDiscover { override_path } => {
+                        crate::process::discover_agy_binary(override_path.as_deref()).is_some()
+                    }
+                }
+            }
+            HarnessKind::OpenCode
+            | HarnessKind::QwenCode
+            | HarnessKind::Kilo
+            | HarnessKind::Omp
+            | HarnessKind::Cline => {
+                if !self.collect_cached_acp_models_for_harness(harness, now).is_empty()
+                    || self.agy_clients.values().any(|c| c.harness() == harness)
+                {
+                    return true;
+                }
+                match self.peer_shared.acp_discovery_spec(harness) {
+                    Some(AcpLiveDiscoverySpec::CustomLaunch) => true,
+                    Some(AcpLiveDiscoverySpec::AutoDiscover { override_path }) => {
+                        crate::process::discover_acp_binary_for_harness(
+                            harness,
+                            override_path.as_deref(),
+                        )
+                        .is_some()
+                    }
+                    None => self.acp_factories.contains_key(&harness),
+                }
+            }
+        }
+    }
+
+    fn collect_live_catalog_models_for_harness(&self, harness: HarnessKind, now: i64) -> Vec<String> {
+        let mut models = Vec::new();
+        // 1. Freshest refreshed cache shared across Peer RPC & desktop RefreshModels.
+        for id in self.peer_shared.live_catalog_models(harness) {
+            push_unique_model_id(&mut models, &id);
+        }
+        // 2. Live in-memory CoreWorker harness catalogs.
+        match harness {
+            HarnessKind::Codex => {
+                for m in &self.codex_catalog {
+                    if m.hidden {
+                        continue;
+                    }
+                    let id = if !m.model.trim().is_empty() {
+                        m.model.as_str()
+                    } else {
+                        m.id.as_str()
+                    };
+                    push_unique_model_id(&mut models, id);
+                }
+            }
+            HarnessKind::Pi => {
+                for m in &self.pi_catalog {
+                    push_unique_model_id(&mut models, &m.model_ref());
+                }
+                if models.is_empty()
+                    && (!matches!(self.pi_mode, CorePiMode::Disabled) || self.pi_factory.is_some())
+                {
+                    for id in read_pi_models_json_catalog() {
+                        push_unique_model_id(&mut models, &id);
+                    }
+                }
+            }
+            h if h.is_acp() => {
+                for id in self.collect_cached_acp_models_for_harness(h, now) {
+                    push_unique_model_id(&mut models, &id);
+                }
+            }
+            _ => {}
+        }
+        // 3. Persisted host default model for this harness when available.
+        if let Ok(cfg) = self.db.get_harness_default_config(harness)
+            && let Some(ref default_model) = cfg.model_id
+        {
+            push_unique_model_id(&mut models, default_model);
+        }
+        models
+    }
+
+    /// Computes the effective [`PeerPermissionGrant`] enforcing the WO-206 grant security boundary:
+    /// - When `grant.allow_all_workspaces == false` (restricted scoped guest grant): returns `grant`
+    ///   strictly unchanged with ZERO relaxation of `allowed_harnesses` or `allowed_models`.
+    /// - When `grant.allow_all_workspaces == true` (full personal device grant): dynamically merges
+    ///   live discovered harnesses and freshest available models ahead of static grant snapshots.
+    fn effective_peer_grant(&self, grant: PeerPermissionGrant, now: i64) -> PeerPermissionGrant {
+        if !grant.allow_all_workspaces {
+            return grant;
+        }
+        let mut merged_harnesses = Vec::new();
+        let mut merged_models = BTreeMap::new();
+
+        for harness in HarnessKind::ALL {
+            let in_static = grant.allowed_harnesses.contains(&harness);
+            let live_models = self.collect_live_catalog_models_for_harness(harness, now);
+            let installed = self.is_harness_installed_or_configured(harness, now);
+            if !in_static && !installed && live_models.is_empty() {
+                continue;
+            }
+
+            let mut combined = Vec::new();
+            for m in &live_models {
+                push_unique_model_id(&mut combined, m);
+            }
+            if let Some(static_models) = grant.allowed_models.get(&harness) {
+                for m in static_models {
+                    push_unique_model_id(&mut combined, m);
+                }
+            }
+            if combined.is_empty() && installed {
+                for opt in ModelOption::default_catalog() {
+                    if opt.harness == harness {
+                        push_unique_model_id(&mut combined, &opt.id);
+                    }
+                }
+                if combined.is_empty() {
+                    push_unique_model_id(&mut combined, &fallback_live_model_id_for_harness(harness));
+                }
+            }
+            if !combined.is_empty() {
+                merged_harnesses.push(harness);
+                merged_models.insert(harness, combined);
+            }
+        }
+
+        PeerPermissionGrant {
+            allowed_harnesses: merged_harnesses,
+            allowed_models: merged_models,
+            ..grant
+        }
+    }
+
+    fn build_capabilities_response(
+        &self,
+        local_host_id: String,
+        resolved_sw_id: Option<String>,
+        grant: &PeerPermissionGrant,
+    ) -> RemoteCapabilitiesResponse {
+        let mut harnesses = Vec::new();
+        let mut models_by_harness = BTreeMap::new();
+        for harness in &grant.allowed_harnesses {
+            if let Some(models) = grant.allowed_models.get(harness) {
+                let mut cleaned = Vec::new();
+                for m in models {
+                    push_unique_model_id(&mut cleaned, m);
+                }
+                if !cleaned.is_empty() {
+                    harnesses.push(*harness);
+                    models_by_harness.insert(*harness, cleaned);
+                }
+            }
+        }
+        let mut features = Vec::new();
+        if grant.has_capability(PeerCapabilityKind::ListThreads) {
+            features.push(FEATURE_THREAD_INDEX_V1.to_string());
+            features.push(FEATURE_THREAD_INDEX_EVENTS_V1.to_string());
+        }
+        if grant.has_capability(PeerCapabilityKind::CreateThread)
+            && grant.has_capability(PeerCapabilityKind::Send)
+        {
+            features.push(FEATURE_CREATION_INTENT_V1.to_string());
+        }
+        if grant.has_capability(PeerCapabilityKind::ReadFiles) {
+            features.push(FEATURE_FILE_BYTES_V1.to_string());
+        }
+        if grant.has_capability(PeerCapabilityKind::Send) {
+            features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
+        }
+        RemoteCapabilitiesResponse {
+            host_id: local_host_id,
+            shared_workspace_id: resolved_sw_id,
+            harnesses,
+            models_by_harness,
+            capabilities: grant.capabilities.wire_compat_projection(),
+            features,
+        }
+    }
+
+    fn resolve_opencode_cli_refresh_target(&self, now: i64) -> Option<(PathBuf, Option<PathBuf>, Vec<(String, String)>)> {
+        let (bin, extra_env) = match &self.opencode_mode {
+            CoreOpenCodeMode::Disabled => return None,
+            CoreOpenCodeMode::AutoDiscover { override_path } => {
+                let bin = crate::process::discover_opencode_binary(override_path.as_deref())?;
+                (bin, Vec::new())
+            }
+            CoreOpenCodeMode::CustomLaunch(cfg) => (cfg.program.clone(), cfg.env.clone()),
+        };
+        let cwd = self
+            .db
+            .list_projects(now)
+            .ok()
+            .and_then(|projects| {
+                projects
+                    .into_iter()
+                    .map(|p| PathBuf::from(p.path))
+                    .find(|p| p.is_dir())
+            })
+            .or_else(|| std::env::current_dir().ok());
+        Some((bin, cwd, extra_env))
+    }
+
+    /// Control-plane Peer RPC entrypoint supporting non-blocking bounded async live catalog refresh
+    /// for `get_capabilities(refresh = true)` without ever blocking or deadlocking `CoreWorker` (`WO-206`).
+    pub(super) fn handle_peer_rpc_control_call(
+        &mut self,
+        ctx: &PeerContext,
+        method: &str,
+        params: serde_json::Value,
+        reply_tx: ControlOneshotSender<Result<ControlResponse, ControlError>>,
+        now: i64,
+    ) {
+        if method != METHOD_GET_CAPABILITIES {
+            let reply = self.handle_peer_rpc_call(ctx, method, params, now);
+            let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
+            return;
+        }
+        if let Err(rej) = audit_remote_json_value(&params) {
+            let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason),
+            )));
+            return;
+        }
+        let mut grant = match self.authorize_peer_request(ctx, &[], now) {
+            Ok(g) => g,
+            Err(reply) => {
+                let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
+                return;
+            }
+        };
+        let req: RemoteGetCapabilitiesParams = match parse_strict_rpc_params(params) {
+            Ok(v) => v,
+            Err(reply) => {
+                let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
+                return;
+            }
+        };
+        let resolved_sw_id = if let Some(ref sw_id) = req.shared_workspace_id {
+            match self.authorize_peer_workspace(&grant, sw_id) {
+                Ok(ws) => Some(ws.shared_workspace_id),
+                Err(reply) => {
+                    let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let local_host_id = self.host_identity.host_id().to_string();
+        if !req.refresh || !grant.allow_all_workspaces {
+            let resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
+            let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
+                ),
+            )));
+            return;
+        }
+
+        // Fast local file refresh for Pi models.json (<1ms, non-blocking).
+        if !matches!(self.pi_mode, CorePiMode::Disabled) || self.pi_factory.is_some() {
+            let pi_json_models = read_pi_models_json_catalog();
+            if !pi_json_models.is_empty() {
+                self.peer_shared
+                    .set_live_catalog_models(HarnessKind::Pi, pi_json_models);
+                grant = self.effective_peer_grant(grant, now);
+            }
+        }
+
+        let codex_rpc = if !self.codex_lifecycle.is_reclaiming() {
+            self.codex_client
+                .as_ref()
+                .and_then(|client| client.rpc_handle().ok())
+        } else {
+            None
+        };
+        let opencode_target = self.resolve_opencode_cli_refresh_target(now);
+        let base_resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
+
+        if codex_rpc.is_none() && opencode_target.is_none() {
+            let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(base_resp).unwrap_or_else(|_| serde_json::json!({})),
+                ),
+            )));
+            return;
+        }
+
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let async_tx = self.async_result_tx.clone();
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let mut resp = base_resp;
+            let codex_fut = async move {
+                let Some(rpc) = codex_rpc else {
+                    return None;
+                };
+                tokio::task::spawn_blocking(move || {
+                    rpc.list_all_models_with_timeout(PEER_CAPABILITIES_CODEX_REFRESH_TIMEOUT)
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+            let opencode_fut = async move {
+                let Some((bin, cwd, extra_env)) = opencode_target else {
+                    return None;
+                };
+                tokio::task::spawn_blocking(move || {
+                    list_opencode_models_via_cli(
+                        &bin,
+                        cwd.as_deref(),
+                        &extra_env,
+                        PEER_CAPABILITIES_OPENCODE_REFRESH_TIMEOUT,
+                    )
+                    .ok()
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+
+            if let Ok((codex_res, opencode_res)) = tokio::time::timeout(
+                PEER_CAPABILITIES_REFRESH_OVERALL_TIMEOUT,
+                async { tokio::join!(codex_fut, opencode_fut) },
+            )
+            .await
+            {
+                if let Some(raw_codex) = codex_res {
+                    let models: Vec<ModelOption> = raw_codex
+                        .iter()
+                        .filter(|m| !m.hidden)
+                        .map(CodexModelInfo::to_model_option)
+                        .collect();
+                    let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+                    if !ids.is_empty() {
+                        peer_shared.set_live_catalog_models(HarnessKind::Codex, ids.clone());
+                        merge_refreshed_models_into_response(&mut resp, HarnessKind::Codex, &ids);
+                        let _ = async_tx.try_send(WorkerAsyncResult::LiveCatalogRefreshed {
+                            harness: HarnessKind::Codex,
+                            codex_models: Some(raw_codex),
+                            models,
+                        });
+                    }
+                }
+                if let Some(oc_models) = opencode_res
+                    && !oc_models.is_empty()
+                {
+                    let ids: Vec<String> = oc_models.iter().map(|m| m.id.clone()).collect();
+                    peer_shared.set_live_catalog_models(HarnessKind::OpenCode, ids.clone());
+                    merge_refreshed_models_into_response(&mut resp, HarnessKind::OpenCode, &ids);
+                    let _ = async_tx.try_send(WorkerAsyncResult::LiveCatalogRefreshed {
+                        harness: HarnessKind::OpenCode,
+                        codex_models: None,
+                        models: oc_models,
+                    });
+                }
+            }
+
+            let reply = PeerRpcControlReply::ok(
+                serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
+            );
+            let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
+        });
     }
 
     fn authorize_peer_workspace(
@@ -678,47 +1285,9 @@ impl CoreWorker {
                 } else {
                     None
                 };
-                let mut harnesses = Vec::new();
-                let mut models_by_harness = BTreeMap::new();
-                for harness in &grant.allowed_harnesses {
-                    if let Some(models) = grant.allowed_models.get(harness) {
-                        let cleaned: Vec<String> = models
-                            .iter()
-                            .map(|m| m.trim().to_string())
-                            .filter(|m| !m.is_empty())
-                            .collect();
-                        if !cleaned.is_empty() {
-                            harnesses.push(*harness);
-                            models_by_harness.insert(*harness, cleaned);
-                        }
-                    }
-                }
-                let mut features = Vec::new();
-                if grant.has_capability(PeerCapabilityKind::ListThreads) {
-                    features.push(FEATURE_THREAD_INDEX_V1.to_string());
-                    features.push(FEATURE_THREAD_INDEX_EVENTS_V1.to_string());
-                }
-                if grant.has_capability(PeerCapabilityKind::CreateThread)
-                    && grant.has_capability(PeerCapabilityKind::Send)
-                {
-                    features.push(FEATURE_CREATION_INTENT_V1.to_string());
-                }
-                if grant.has_capability(PeerCapabilityKind::ReadFiles) {
-                    features.push(FEATURE_FILE_BYTES_V1.to_string());
-                }
-                if grant.has_capability(PeerCapabilityKind::Send) {
-                    features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
-                }
+                let resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
                 PeerRpcControlReply::ok(
-                    serde_json::to_value(RemoteCapabilitiesResponse {
-                        host_id: local_host_id,
-                        shared_workspace_id: resolved_sw_id,
-                        harnesses,
-                        models_by_harness,
-                        capabilities: grant.capabilities.wire_compat_projection(),
-                        features,
-                    })
-                    .unwrap_or_else(|_| serde_json::json!({})),
+                    serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({})),
                 )
             }
             METHOD_CREATE_THREAD => {
@@ -4673,6 +5242,7 @@ impl CoreWorker {
                 let capabilities = client
                     .get_capabilities(&RemoteGetCapabilitiesParams {
                         shared_workspace_id: None,
+                        refresh: false,
                     })
                     .await?;
 

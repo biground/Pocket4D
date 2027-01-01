@@ -1562,6 +1562,39 @@ impl CoreWorker {
                     });
                 }
             }
+            WorkerAsyncResult::LiveCatalogRefreshed {
+                harness,
+                codex_models,
+                models,
+            } => {
+                if let Some(raw_codex) = codex_models {
+                    self.codex_catalog = raw_codex;
+                }
+                if !models.is_empty() {
+                    let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+                    self.peer_shared.set_live_catalog_models(harness, ids);
+                    let mut union_levels: Vec<ThinkingLevel> = Vec::new();
+                    for model in &models {
+                        for &lvl in &model.supported_thinking_levels {
+                            if !union_levels.contains(&lvl) {
+                                union_levels.push(lvl);
+                            }
+                        }
+                    }
+                    let ordered_levels: Vec<ThinkingLevel> = ThinkingLevel::ALL
+                        .iter()
+                        .copied()
+                        .filter(|lvl| union_levels.contains(lvl))
+                        .collect();
+                    self.emit(CoreEvent::ModelsLoaded { harness, models });
+                    if !ordered_levels.is_empty() {
+                        self.emit(CoreEvent::ThinkingLevelsLoaded {
+                            harness,
+                            levels: ordered_levels,
+                        });
+                    }
+                }
+            }
         }
     }
 

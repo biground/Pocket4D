@@ -150,6 +150,10 @@ impl CoreWorker {
                 .into_iter()
                 .map(|m| m.to_model_option())
                 .collect();
+            self.peer_shared.set_live_catalog_models(
+                HarnessKind::Pi,
+                models.iter().map(|m| m.id.clone()).collect(),
+            );
             self.emit(CoreEvent::ModelsLoaded {
                 harness: HarnessKind::Pi,
                 models,

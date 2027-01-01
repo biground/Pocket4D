@@ -190,9 +190,8 @@ impl CoreWorker {
                     caller_fp,
                     conn_id,
                 };
-                Ok(ControlResponse::PeerRpcResult(
-                    self.handle_peer_rpc_call(&ctx, &method, params, now),
-                ))
+                self.handle_peer_rpc_control_call(&ctx, &method, params, reply_tx, now);
+                return;
             }
             ControlRequest::HasActivePeerInvite => Ok(ControlResponse::HasActivePeerInvite(
                 self.db.has_active_peer_invite(now).unwrap_or(false),

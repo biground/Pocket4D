@@ -143,12 +143,12 @@ pub use upload::{
     validate_remote_send_file_attachments, validate_remote_send_image_attachments,
 };
 pub use runtime::{
-    ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget,
-    PeerNetworkRuntime, PeerRuntimeShared, RemoteIndexWatchSignal, RemoteViewStreamSignal,
-    classify_endpoint_transport, connect_peer_endpoints, connect_peer_with_fallback,
-    connect_peer_with_fallback_with_token, relay_token_for_target_url,
-    send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
-    spawn_remote_thread_stream_task,
+    AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
+    ConnectedPeerClient, PeerDialTarget, PeerNetworkRuntime, PeerRuntimeShared,
+    RemoteIndexWatchSignal, RemoteViewStreamSignal, classify_endpoint_transport,
+    connect_peer_endpoints, connect_peer_with_fallback, connect_peer_with_fallback_with_token,
+    relay_token_for_target_url, send_watch_terminal_callback,
+    spawn_remote_thread_index_watch_task, spawn_remote_thread_stream_task,
 };
 pub use service::{
     PeerInviteRedeemError, PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics,

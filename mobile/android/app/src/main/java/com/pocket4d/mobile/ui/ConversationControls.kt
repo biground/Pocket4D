@@ -1,31 +1,34 @@
 @file:OptIn(
     androidx.compose.material3.ExperimentalMaterial3Api::class,
-    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
 )
 
 package com.pocket4d.mobile.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,11 +49,11 @@ import com.pocket4d.mobile.ui.theme.P4dTypeScale
 import com.pocket4d.mobile.ui.theme.p4dColors
 
 /**
- * 1:1 with `#modelSheetBackdrop` in `wo188-mobile-redesign-opus.html`:
- * Strict 3-Tier Linked Model Picker:
- * 1) Harness sliding segmented slider (`agy` / `codex` / `pi` with real PNG icons)
- * 2) Real-time synchronized model list for the selected Harness
- * 3) Real-time synchronized legal thinking efforts (auto-clamps unsupported efforts with amber info hint)
+ * 3-Tier Linked Model Picker (`WO-188` / `WO-206`):
+ * 1) Harness selector (segmented control up to 4; single-line horizontal scroll bar for 5+)
+ * 2) Scrollable LazyColumn model list with search (> 5 models), full model names/IDs & provider subtitles
+ * 3) Real-time synchronized legal thinking efforts (auto-clamps unsupported efforts)
+ * 4) Crisp Refresh action in header wired to live host catalog refresh
  */
 @Composable
 internal fun ThreeTierModelPickerSheet(
@@ -59,11 +62,13 @@ internal fun ThreeTierModelPickerSheet(
     currentModel: String?,
     currentThinking: String?,
     canChangeConfig: Boolean = true,
+    isRefreshingCapabilities: Boolean = false,
+    onRefreshCapabilities: () -> Unit = {},
     onApplySelection: (harnessId: String, modelId: String, thinkingLevel: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val p4d = p4dColors()
-    var pickerState by remember(capabilities, currentHarness, currentModel, currentThinking) {
+    var pickerState by remember {
         mutableStateOf(
             ModelCatalogEngine.initialState(
                 capabilities = capabilities,
@@ -73,39 +78,61 @@ internal fun ThreeTierModelPickerSheet(
             )
         )
     }
+    LaunchedEffect(capabilities) {
+        pickerState = ModelCatalogEngine.reconcileCatalog(pickerState, capabilities)
+    }
+    var searchQuery by remember { mutableStateOf("") }
+    LaunchedEffect(pickerState.selectedHarnessId) {
+        searchQuery = ""
+    }
 
     val harnesses = pickerState.catalog
     val activeHarnessIndex = harnesses.indexOfFirst { it.id == pickerState.selectedHarnessId }.coerceAtLeast(0)
+    val allModels = pickerState.activeHarness.models
+    val showSearch = allModels.size > 5
+    val filteredModels = remember(allModels, searchQuery) {
+        ModelCatalogEngine.filterModels(allModels, searchQuery)
+    }
     val legalEfforts = pickerState.legalEfforts
     val activeEffortIndex = legalEfforts.indexOfFirst { it.id == pickerState.selectedEffortId }.coerceAtLeast(0)
 
     P4dSheet(dismiss = onDismiss, containerColor = p4d.elev) {
         SheetHeader(
             title = "模型",
+            countBadge = "${allModels.size}",
             dismiss = onDismiss,
             action = {
-                Box(
-                    modifier = Modifier
-                        .height(44.dp)
-                        .clickable(role = Role.Button) {
-                            if (canChangeConfig) {
-                                onApplySelection(
-                                    pickerState.selectedHarnessId,
-                                    pickerState.selectedModelId,
-                                    pickerState.selectedEffortId,
-                                )
-                            }
-                            onDismiss()
-                        }
-                        .padding(horizontal = 10.dp),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = "完成",
-                        fontSize = P4dTypeScale.primary,
-                        fontWeight = FontWeight.SemiBold,
-                        color = p4d.accent,
+                    PickerRefreshButton(
+                        isRefreshing = isRefreshingCapabilities,
+                        onClick = onRefreshCapabilities,
                     )
+                    Box(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .clickable(role = Role.Button) {
+                                if (canChangeConfig) {
+                                    onApplySelection(
+                                        pickerState.selectedHarnessId,
+                                        pickerState.selectedModelId,
+                                        pickerState.selectedEffortId,
+                                    )
+                                }
+                                onDismiss()
+                            }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "完成",
+                            fontSize = P4dTypeScale.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p4d.accent,
+                        )
+                    }
                 }
             },
         )
@@ -114,8 +141,8 @@ internal fun ThreeTierModelPickerSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
             if (!canChangeConfig) {
@@ -127,7 +154,7 @@ internal fun ThreeTierModelPickerSheet(
                 )
             }
 
-            // Tier 1: Harness selector (segmented control up to 4 harnesses; compact FlowRow chips for 5+)
+            // Tier 1: Harness selector (segmented control up to 4; compact horizontal strip for 5+)
             SectionLabel("Harness", top = 4)
             if (harnesses.size <= 4) {
                 P4dSegmentedControl(
@@ -155,9 +182,11 @@ internal fun ThreeTierModelPickerSheet(
                     )
                 }
             } else {
-                FlowRow(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     harnesses.forEach { h ->
                         val selected = h.id == pickerState.selectedHarnessId
@@ -191,58 +220,73 @@ internal fun ThreeTierModelPickerSheet(
                 }
             }
 
-            // Tier 2: Synchronized models for the selected Harness
-            SectionLabel("模型", top = 20)
-            InsetCard {
-                pickerState.activeHarness.models.forEachIndexed { idx, model ->
-                    if (idx > 0) {
-                        P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+            // Tier 2: Scrollable LazyColumn model list with search (> 5 models) and full names/IDs
+            SectionLabel(
+                title = "模型",
+                trailing = if (searchQuery.isNotBlank()) "${filteredModels.size}/${allModels.size}" else "${allModels.size}",
+                top = 14,
+            )
+            if (showSearch) {
+                OpusSearchField(
+                    value = searchQuery,
+                    placeholder = "搜索模型名称或 Provider",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    onValueChange = { searchQuery = it },
+                    onClear = { searchQuery = "" },
+                )
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 320.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p4d.group),
+                contentPadding = PaddingValues(vertical = 2.dp),
+            ) {
+                if (filteredModels.isEmpty()) {
+                    item("empty-models") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (searchQuery.isNotBlank()) "没有匹配的模型" else "暂无可用模型",
+                                fontSize = P4dTypeScale.secondary,
+                                color = p4d.t3,
+                            )
+                        }
                     }
-                    val selected = model.id == pickerState.selectedModelId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 54.dp)
-                            .clickable(enabled = canChangeConfig, role = Role.Button) {
+                } else {
+                    itemsIndexed(
+                        items = filteredModels,
+                        key = { _, m -> m.id },
+                    ) { idx, model ->
+                        if (idx > 0) {
+                            P4dHairline(modifier = Modifier.padding(start = 16.dp), color = p4d.sep)
+                        }
+                        val selected = model.id.equals(pickerState.selectedModelId, ignoreCase = true)
+                        ModelPickerOptionRow(
+                            model = model,
+                            selected = selected,
+                            enabled = canChangeConfig,
+                            onClick = {
                                 val next = ModelCatalogEngine.selectModel(pickerState, model.id)
                                 pickerState = next
                                 onApplySelection(next.selectedHarnessId, next.selectedModelId, next.selectedEffortId)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = model.name,
-                                fontSize = P4dTypeScale.primary,
-                                fontWeight = FontWeight.Medium,
-                                color = p4d.t1,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = model.description,
-                                fontSize = P4dTypeScale.secondary,
-                                color = p4d.t3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (selected) {
-                            Icon(
-                                imageVector = P4dIcons.Check,
-                                contentDescription = "已选模型",
-                                modifier = Modifier.size(22.dp),
-                                tint = p4d.accent,
-                            )
-                        }
+                            },
+                        )
                     }
                 }
             }
 
             // Tier 3: Legal thinking efforts for the selected Model (auto-clamped)
-            SectionLabel("思考强度", top = 20)
+            SectionLabel("思考强度", top = 14)
             P4dSegmentedControl(
                 count = legalEfforts.size,
                 selectedIndex = activeEffortIndex,
@@ -281,7 +325,7 @@ internal fun ThreeTierModelPickerSheet(
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(16.dp))
         }
     }
 }

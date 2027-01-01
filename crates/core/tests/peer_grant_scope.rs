@@ -1505,6 +1505,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
         let caps = client_a
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-p0".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities for sws-p0");
@@ -1523,6 +1524,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
         let unauth_ws_caps = client_a
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-other".into()),
+                refresh: false,
             })
             .await
             .expect_err("ungranted workspace capabilities must return 404");
@@ -2722,6 +2724,7 @@ fn wo177_unrestricted_peer_dynamically_sees_new_workspaces_and_threads_while_res
         let open_caps = client_open
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some(w2_sw_id.clone()),
+                refresh: false,
             })
             .await
             .expect("open get_capabilities on W2");

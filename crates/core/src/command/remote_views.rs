@@ -79,6 +79,7 @@ impl CoreWorker {
                         && let Ok(capabilities) = client
                             .get_capabilities(&RemoteGetCapabilitiesParams {
                                 shared_workspace_id: None,
+                                refresh: false,
                             })
                             .await
                     {
@@ -275,6 +276,7 @@ impl CoreWorker {
                 let supports_creation_intent = client
                     .get_capabilities(&RemoteGetCapabilitiesParams {
                         shared_workspace_id: Some(sw_for_rpc),
+                        refresh: false,
                     })
                     .await
                     .ok()
@@ -365,6 +367,7 @@ impl CoreWorker {
         };
         let params = RemoteGetCapabilitiesParams {
             shared_workspace_id,
+            refresh: false,
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();

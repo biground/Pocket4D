@@ -230,4 +230,119 @@ class ModelPickerLogicTest {
         assertTrue(shouldSnapSwipeOpen(-20f, -500f, maxW, 1f))
         assertFalse(shouldSnapSwipeOpen(-180f, 500f, maxW, 1f))
     }
+
+    @Test
+    fun `wo206 shortModelLabel produces unique readable labels without 12-char truncation or Neon collisions`() {
+        val geminiVariants = listOf(
+            "gemini-4-neon",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-helium",
+            "gemini-helium",
+        )
+        val geminiLabels = geminiVariants.map { ModelCatalogEngine.shortModelLabel(it) }
+        // Zero duplicate labels and zero ugly 12-char stubs
+        assertEquals(geminiVariants.size, geminiLabels.toSet().size)
+        assertEquals("Gemini 4 Neon", ModelCatalogEngine.shortModelLabel("gemini-4-neon"))
+        assertEquals("Gemini 4 Neon XHigh", ModelCatalogEngine.shortModelLabel("gemini-4-neon-xhigh"))
+        assertEquals("Gemini 4 Carbon", ModelCatalogEngine.shortModelLabel("gemini-4-carbon"))
+        assertEquals("Gemini 4 Hydrogen", ModelCatalogEngine.shortModelLabel("gemini-4-hydrogen"))
+        assertEquals("Gemini 4 Helium", ModelCatalogEngine.shortModelLabel("gemini-4-helium"))
+        assertEquals("Gemini Helium", ModelCatalogEngine.shortModelLabel("gemini-helium"))
+        assertFalse(geminiLabels.any { it.contains("gemini-4-car") || it.contains("gemini-4-hyd") || it.contains("gemini-heliu") })
+
+        // OpenCode / Kilo / Qwen / Cline / Pi provider-prefixed models keep distinct readable labels
+        assertEquals("Big Pickle", ModelCatalogEngine.shortModelLabel("opencode/big-pickle"))
+        assertEquals("Qwen3 Coder 480b", ModelCatalogEngine.shortModelLabel("qwen3-coder-480b"))
+        assertEquals("DeepSeek V4.1 Flash FREE", ModelCatalogEngine.shortModelLabel("magpie/birdman/deepseek-v4.1-flash-FREE"))
+        assertEquals("GPT-6.1 Sol", ModelCatalogEngine.shortModelLabel("cpa/gpt-6.1-sol"))
+        assertEquals("GPT-6.1 Terra", ModelCatalogEngine.shortModelLabel("cpa/gpt-6.1-terra"))
+
+        // Provider extraction preserves provider paths cleanly
+        assertEquals("magpie/group", ModelCatalogEngine.extractModelProvider("magpie/group/deepseek-flash"))
+        assertEquals("openai", ModelCatalogEngine.extractModelProvider("openai/gpt-5.4"))
+        assertEquals("Google", ModelCatalogEngine.extractModelProvider("gemini-4-carbon"))
+        assertEquals("Anthropic", ModelCatalogEngine.extractModelProvider("claude-opus-4-6"))
+        assertEquals("Qwen", ModelCatalogEngine.extractModelProvider("qwen3-coder-plus"))
+
+        // Same leaf model across two providers in one harness is disambiguated automatically
+        val caps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("OpenCode", "Kilo", "QwenCode", "Cline"),
+            modelsByHarness = mapOf(
+                "OpenCode" to listOf("magpie/deepseek-flash", "openrouter/deepseek-flash"),
+                "Kilo" to listOf("anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-5"),
+                "QwenCode" to listOf("qwen3-coder-plus", "qwen3-coder-480b"),
+                "Cline" to listOf("group/deepseek-flash", "openai/gpt-5.4"),
+            ),
+        )
+        val catalog = ModelCatalogEngine.buildCatalog(caps)
+        val ocModels = catalog.first { it.id == "opencode" }.models
+        assertEquals(2, ocModels.map { it.shortName }.toSet().size)
+        assertTrue(ocModels.all { it.name == it.id })
+        assertTrue(ocModels.any { it.shortName.contains("magpie") })
+        assertTrue(ocModels.any { it.shortName.contains("openrouter") })
+
+        // Search filtering works across full ID, provider, and readable label
+        val filtered = ModelCatalogEngine.filterModels(ocModels, "openrouter flash")
+        assertEquals(listOf("openrouter/deepseek-flash"), filtered.map { it.id })
+    }
+
+    @Test
+    fun `wo206 reconcileCatalog preserves user selection when capabilities refresh asynchronously`() {
+        val initialCaps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Codex", "Agy"),
+            modelsByHarness = mapOf(
+                "Codex" to listOf("gpt-5.4", "gpt-5.3-codex"),
+                "Agy" to listOf("gemini-4-neon", "gemini-4-carbon"),
+            ),
+        )
+        val start = ModelCatalogEngine.initialState(
+            capabilities = initialCaps,
+            currentHarness = "Agy",
+            currentModelId = "gemini-4-carbon",
+            currentThinkingLevel = "high",
+        )
+        assertEquals("agy", start.selectedHarnessId)
+        assertEquals("gemini-4-carbon", start.selectedModelId)
+        assertEquals("high", start.selectedEffortId)
+
+        // Background refresh adds OpenCode, QwenCode, and newer Gemini models while keeping gemini-4-carbon
+        val refreshedCaps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Codex", "Agy", "OpenCode", "QwenCode"),
+            modelsByHarness = mapOf(
+                "Codex" to listOf("gpt-6.4-live", "gpt-5.4"),
+                "Agy" to listOf("gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"),
+                "OpenCode" to listOf("magpie/group/deepseek-flash"),
+                "QwenCode" to listOf("qwen3-coder-plus"),
+            ),
+        )
+        val preserved = ModelCatalogEngine.reconcileCatalog(start, refreshedCaps)
+        assertEquals("agy", preserved.selectedHarnessId)
+        assertEquals("gemini-4-carbon", preserved.selectedModelId)
+        assertEquals("high", preserved.selectedEffortId)
+        assertNull(preserved.clampNote)
+        assertEquals(listOf("agy", "codex", "opencode", "qwen"), preserved.catalog.map { it.id })
+
+        // If a previously selected model disappears on refresh, falls back cleanly to first model in same harness
+        val shrunkCaps = RemoteCapabilities(
+            hostId = "win-main",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Agy", "OpenCode"),
+            modelsByHarness = mapOf(
+                "Agy" to listOf("gemini-4-hydrogen"),
+                "OpenCode" to listOf("magpie/group/deepseek-flash"),
+            ),
+        )
+        val fallback = ModelCatalogEngine.reconcileCatalog(preserved, shrunkCaps)
+        assertEquals("agy", fallback.selectedHarnessId)
+        assertEquals("gemini-4-hydrogen", fallback.selectedModelId)
+        assertEquals("high", fallback.selectedEffortId)
+    }
 }

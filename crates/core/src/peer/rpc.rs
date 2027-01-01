@@ -494,6 +494,10 @@ impl RemoteThreadSummary {
 pub struct RemoteGetCapabilitiesParams {
     #[serde(default)]
     pub shared_workspace_id: Option<String>,
+    /// When `true`, asks the host to trigger a fast bounded refresh of live harness/model catalogs
+    /// before responding (100% backwards-compatible with older clients that omit this field, `WO-206`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh: bool,
 }
 
 /// Caller-scoped effective capabilities trimmed strictly by the active [`super::PeerPermissionGrant`] (`WO-119C-1`).

@@ -130,6 +130,7 @@ data class HomeUiState(
     val workspaces: List<RemoteSharedWorkspaceInfo> = emptyList(),
     val capabilities: RemoteCapabilities? = null,
     val capabilitiesError: String? = null,
+    val isRefreshingCapabilities: Boolean = false,
     val mainRows: List<RemoteThreadIndexRow> = emptyList(),
     val mainHasMore: Boolean = false,
     val indexRows: List<RemoteThreadIndexRow> = emptyList(),
@@ -316,6 +317,7 @@ data class ThreadDetailUiState(
     val errorMessage: String? = null,
     val capabilities: RemoteCapabilities? = null,
     val capabilitiesError: String? = null,
+    val isRefreshingCapabilities: Boolean = false,
 ) {
     val isSubSession: Boolean
         get() = detailStack.size > 1 || (!pathComplete && !pathLoadFailed) || (summary?.isMarkedDelegated == true)
@@ -476,6 +478,12 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toast = MutableStateFlow<P4dToast?>(null)
     val toast: StateFlow<P4dToast?> = _toast.asStateFlow()
+
+    // WO-206: Live capabilities refresh indicator shared by NewSessionSheet and in-thread model switcher
+    private val _isRefreshingCapabilities = MutableStateFlow(false)
+    val isRefreshingCapabilities: StateFlow<Boolean> = _isRefreshingCapabilities.asStateFlow()
+    private val refreshCapabilitiesOpGen = AtomicLong(0L)
+    private var refreshCapabilitiesJob: Job? = null
 
     // WO-199 / WO-203: Android in-app one-tap self-update state & mirror source preference
     val currentAppVersion: String = AppUpdater.readCurrentVersionName(app)
@@ -716,6 +724,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         hostId: String,
         sharedWorkspaceId: String?,
         expectedDetailCapReqGen: Long? = null,
+        forceRefresh: Boolean = false,
+        preserveExistingOnFailure: Boolean = false,
+        updateHomeWhenUnfiltered: Boolean = false,
     ): Result<RemoteCapabilities> {
         val preLiveStatus = try {
             PeerClient.hostConnectionStatus(hostId)
@@ -734,7 +745,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val reqScopeGen = scopeCapReqGenFor(hostId, sharedWorkspaceId).incrementAndGet()
         val startedConnected = hostStatuses.value[hostId]?.connected != false
         val res = try {
-            Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId))
+            Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId, refresh = forceRefresh))
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -744,10 +755,14 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             // P1-R11-01: If an owned Detail calibration genuinely fails, advance this scope's
             // high-water mark so any EARLIER in-flight Home/auxiliary response (`reqScopeGen < this`)
             // can neither pollute `capabilityCache` nor revive older permissive caps!
-            if (expectedDetailCapReqGen != null && detailCapabilitiesReqGen.get() == expectedDetailCapReqGen) {
-                advanceCapabilityScopeHighWater(hostId, sharedWorkspaceId, reqScopeGen)
-                capabilityCache.entries.removeAll { (k, v) ->
-                    k.hostId == hostId && k.sharedWorkspaceId == sharedWorkspaceId && v.scopeReqGen < reqScopeGen
+            // WO-206: For manual/background capability refresh, preserve existing usable cache on
+            // transient network errors (only purge if auth/visibility was revoked).
+            if (!preserveExistingOnFailure || isAuthOrVisibilityRevokedError(err)) {
+                if (expectedDetailCapReqGen != null && detailCapabilitiesReqGen.get() == expectedDetailCapReqGen) {
+                    advanceCapabilityScopeHighWater(hostId, sharedWorkspaceId, reqScopeGen)
+                    capabilityCache.entries.removeAll { (k, v) ->
+                        k.hostId == hostId && k.sharedWorkspaceId == sharedWorkspaceId && v.scopeReqGen < reqScopeGen
+                    }
                 }
             }
             return Result.failure(err)
@@ -773,6 +788,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             startedConnected = startedConnected,
             caps = caps,
             expectedDetailCapReqGen = expectedDetailCapReqGen,
+            updateHomeWhenUnfiltered = updateHomeWhenUnfiltered,
         )
         if (stored) {
             return Result.success(caps)
@@ -849,6 +865,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         startedConnected: Boolean,
         caps: RemoteCapabilities,
         expectedDetailCapReqGen: Long? = null,
+        updateHomeWhenUnfiltered: Boolean = false,
     ): Boolean {
         val curServiceEpoch = currentHostEpoch(hostId)
         val scopeHighWater = capabilityScopeMinAllowedGen[hostId to sharedWorkspaceId] ?: 0L
@@ -881,10 +898,94 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 caps = caps,
             )
         }
-        if (selectedHostId.value == hostId && _homeState.value.selectedWorkspaceId == sharedWorkspaceId) {
+        val homeMatchesScope = _homeState.value.selectedWorkspaceId == sharedWorkspaceId ||
+            (updateHomeWhenUnfiltered && _homeState.value.selectedWorkspaceId == null)
+        if (selectedHostId.value == hostId && homeMatchesScope) {
             _homeState.update { it.copy(capabilities = caps, capabilitiesError = null) }
         }
         return true
+    }
+
+    /**
+     * WO-206: Bypasses in-memory capability cache, calls `PeerClient.getCapabilities(..., refresh = forceRefresh)`,
+     * updates both `capabilityCache` and `_homeState` / `_threadState`, and exposes
+     * [isRefreshingCapabilities]. Never wipes existing usable capabilities on transient network error!
+     */
+    fun refreshCapabilities(
+        hostId: String? = selectedHostId.value,
+        sharedWorkspaceId: String? = null,
+        forceRefresh: Boolean = true,
+        showFeedbackToast: Boolean = false,
+    ) {
+        val targetHostId = hostId?.takeIf { it.isNotBlank() } ?: selectedHostId.value ?: return
+        val opGen = refreshCapabilitiesOpGen.incrementAndGet()
+        refreshCapabilitiesJob?.cancel()
+
+        val activeDetail = _threadState.value
+        val targetsActiveDetail = _route.value is P4dRoute.ThreadDetail &&
+            activeDetail.hostId == targetHostId &&
+            activeDetail.subscriptionId != null &&
+            !activeDetail.isLoading &&
+            !activeDetail.isAccessRevokedOrInaccessible
+        val effectiveWsId = sharedWorkspaceId?.takeIf { it.isNotBlank() }
+            ?: if (targetsActiveDetail) activeDetail.sharedWorkspaceId else _homeState.value.selectedWorkspaceId
+        val detailMatchesScope = targetsActiveDetail && activeDetail.sharedWorkspaceId == effectiveWsId
+        val detailCapReqGen = if (detailMatchesScope) detailCapabilitiesReqGen.incrementAndGet() else null
+
+        _isRefreshingCapabilities.value = true
+        if (selectedHostId.value == targetHostId) {
+            _homeState.update { it.copy(isRefreshingCapabilities = true) }
+        }
+        if (targetsActiveDetail) {
+            _threadState.update { st ->
+                if (st.hostId == targetHostId) st.copy(isRefreshingCapabilities = true) else st
+            }
+        }
+
+        refreshCapabilitiesJob = viewModelScope.launch {
+            try {
+                val result = fetchAndStoreScopedCapabilities(
+                    hostId = targetHostId,
+                    sharedWorkspaceId = effectiveWsId,
+                    expectedDetailCapReqGen = detailCapReqGen,
+                    forceRefresh = forceRefresh,
+                    preserveExistingOnFailure = true,
+                    updateHomeWhenUnfiltered = true,
+                )
+                if (refreshCapabilitiesOpGen.get() != opGen) return@launch
+                result.onSuccess { caps ->
+                    if (showFeedbackToast) {
+                        val harnessCount = caps.harnesses.size
+                        val modelCount = caps.modelsByHarness.values.sumOf { it.size }
+                        showToast(
+                            text = "已刷新模型目录（$harnessCount 个引擎 · $modelCount 个模型）",
+                            kind = P4dToastKind.Success,
+                        )
+                    }
+                }.onFailure { err ->
+                    val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "刷新模型列表失败"
+                    if (selectedHostId.value == targetHostId && _homeState.value.capabilities == null) {
+                        _homeState.update { it.copy(capabilitiesError = errMsg) }
+                    }
+                    if (detailMatchesScope && _threadState.value.capabilities == null) {
+                        _threadState.update { st ->
+                            if (st.hostId == targetHostId && st.capabilities == null) {
+                                st.copy(capabilitiesError = errMsg)
+                            } else st
+                        }
+                    }
+                    if (showFeedbackToast) {
+                        showToast("刷新失败：$errMsg", P4dToastKind.Warning)
+                    }
+                }
+            } finally {
+                if (refreshCapabilitiesOpGen.get() == opGen) {
+                    _isRefreshingCapabilities.value = false
+                    _homeState.update { it.copy(isRefreshingCapabilities = false) }
+                    _threadState.update { it.copy(isRefreshingCapabilities = false) }
+                }
+            }
+        }
     }
 
     /**
