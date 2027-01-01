@@ -226,7 +226,15 @@ fun HomeScreen(viewModel: P4dViewModel) {
                     onArchive = { hId, tId -> viewModel.archiveThread(hId, tId) },
                     onLoadInlineChildren = { hId, tid, wsId -> viewModel.loadInlineSubSessions(hId, tid, wsId) },
                     onOpenSubSheetForRow = { row -> viewModel.openSubSessionsSheetForRow(row) },
-                    onOpenNewSession = { showNewSessionSheet = true },
+                    onOpenNewSession = {
+                        showNewSessionSheet = true
+                        viewModel.refreshCapabilities(
+                            hostId = currentHost?.hostId,
+                            sharedWorkspaceId = homeState.selectedWorkspaceId,
+                            forceRefresh = true,
+                            showFeedbackToast = false,
+                        )
+                    },
                     onOpenThread = { thread ->
                         viewModel.markThreadReadOnOpen(thread.hostId, thread.threadId)
                         viewModel.openThread(thread.hostId, thread.threadId, thread.sharedWorkspaceId, thread.title)
@@ -242,7 +250,16 @@ fun HomeScreen(viewModel: P4dViewModel) {
             initialWorkspaceId = homeState.selectedWorkspaceId,
             capabilities = homeState.capabilities,
             isCreating = homeState.isCreatingThread,
+            isRefreshingCapabilities = homeState.isRefreshingCapabilities,
             errorMessage = homeState.errorMessage,
+            onRefreshCapabilities = { wsId ->
+                viewModel.refreshCapabilities(
+                    hostId = currentHost?.hostId,
+                    sharedWorkspaceId = wsId.takeIf { it.isNotBlank() } ?: homeState.selectedWorkspaceId,
+                    forceRefresh = true,
+                    showFeedbackToast = true,
+                )
+            },
             onDismiss = { showNewSessionSheet = false },
             onCreate = { wsId, harness, modelId, thinking, prompt ->
                 showNewSessionSheet = false

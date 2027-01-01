@@ -53,6 +53,7 @@ import com.pocket4d.mobile.data.UpdateSource
 import com.pocket4d.mobile.service.P4dNotificationHelper
 import com.pocket4d.mobile.service.P4dRelayForegroundService
 import com.pocket4d.mobile.ui.MobileMessageQueueState
+import com.pocket4d.mobile.ui.OptimisticDraftSendLogic
 import com.pocket4d.mobile.ui.P4dHomeTab
 import com.pocket4d.mobile.ui.P4dToast
 import com.pocket4d.mobile.ui.P4dToastKind
@@ -130,6 +131,7 @@ data class HomeUiState(
     val workspaces: List<RemoteSharedWorkspaceInfo> = emptyList(),
     val capabilities: RemoteCapabilities? = null,
     val capabilitiesError: String? = null,
+    val isRefreshingCapabilities: Boolean = false,
     val mainRows: List<RemoteThreadIndexRow> = emptyList(),
     val mainHasMore: Boolean = false,
     val indexRows: List<RemoteThreadIndexRow> = emptyList(),
@@ -316,6 +318,7 @@ data class ThreadDetailUiState(
     val errorMessage: String? = null,
     val capabilities: RemoteCapabilities? = null,
     val capabilitiesError: String? = null,
+    val isRefreshingCapabilities: Boolean = false,
 ) {
     val isSubSession: Boolean
         get() = detailStack.size > 1 || (!pathComplete && !pathLoadFailed) || (summary?.isMarkedDelegated == true)
@@ -476,6 +479,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toast = MutableStateFlow<P4dToast?>(null)
     val toast: StateFlow<P4dToast?> = _toast.asStateFlow()
+
+    // WO-206: Monotonic job/generation tracking for live capabilities refresh
+    private val refreshCapabilitiesOpGen = AtomicLong(0L)
+    private var refreshCapabilitiesJob: Job? = null
 
     // WO-199 / WO-203: Android in-app one-tap self-update state & mirror source preference
     val currentAppVersion: String = AppUpdater.readCurrentVersionName(app)
@@ -716,6 +723,9 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         hostId: String,
         sharedWorkspaceId: String?,
         expectedDetailCapReqGen: Long? = null,
+        forceRefresh: Boolean = false,
+        preserveExistingOnFailure: Boolean = false,
+        updateHomeWhenUnfiltered: Boolean = false,
     ): Result<RemoteCapabilities> {
         val preLiveStatus = try {
             PeerClient.hostConnectionStatus(hostId)
@@ -734,20 +744,35 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val reqScopeGen = scopeCapReqGenFor(hostId, sharedWorkspaceId).incrementAndGet()
         val startedConnected = hostStatuses.value[hostId]?.connected != false
         val res = try {
-            Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId))
+            Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId, refresh = forceRefresh))
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            Result.failure(t)
+            if (forceRefresh && isUnsupportedRefreshFieldError(t)) {
+                // WO-206 P1-2: Legacy host rejected unknown `refresh` field -> retry once with refresh = false
+                try {
+                    Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId, refresh = false))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (retryErr: Throwable) {
+                    Result.failure(retryErr)
+                }
+            } else {
+                Result.failure(t)
+            }
         }
         val caps = res.getOrElse { err ->
             // P1-R11-01: If an owned Detail calibration genuinely fails, advance this scope's
             // high-water mark so any EARLIER in-flight Home/auxiliary response (`reqScopeGen < this`)
             // can neither pollute `capabilityCache` nor revive older permissive caps!
-            if (expectedDetailCapReqGen != null && detailCapabilitiesReqGen.get() == expectedDetailCapReqGen) {
-                advanceCapabilityScopeHighWater(hostId, sharedWorkspaceId, reqScopeGen)
-                capabilityCache.entries.removeAll { (k, v) ->
-                    k.hostId == hostId && k.sharedWorkspaceId == sharedWorkspaceId && v.scopeReqGen < reqScopeGen
+            // WO-206: For manual/background capability refresh, preserve existing usable cache on
+            // transient network errors (only purge if auth/visibility was revoked).
+            if (!preserveExistingOnFailure || isAuthOrVisibilityRevokedError(err)) {
+                if (expectedDetailCapReqGen != null && detailCapabilitiesReqGen.get() == expectedDetailCapReqGen) {
+                    advanceCapabilityScopeHighWater(hostId, sharedWorkspaceId, reqScopeGen)
+                    capabilityCache.entries.removeAll { (k, v) ->
+                        k.hostId == hostId && k.sharedWorkspaceId == sharedWorkspaceId && v.scopeReqGen < reqScopeGen
+                    }
                 }
             }
             return Result.failure(err)
@@ -773,6 +798,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             startedConnected = startedConnected,
             caps = caps,
             expectedDetailCapReqGen = expectedDetailCapReqGen,
+            updateHomeWhenUnfiltered = updateHomeWhenUnfiltered,
         )
         if (stored) {
             return Result.success(caps)
@@ -849,6 +875,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         startedConnected: Boolean,
         caps: RemoteCapabilities,
         expectedDetailCapReqGen: Long? = null,
+        updateHomeWhenUnfiltered: Boolean = false,
     ): Boolean {
         val curServiceEpoch = currentHostEpoch(hostId)
         val scopeHighWater = capabilityScopeMinAllowedGen[hostId to sharedWorkspaceId] ?: 0L
@@ -881,10 +908,110 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 caps = caps,
             )
         }
-        if (selectedHostId.value == hostId && _homeState.value.selectedWorkspaceId == sharedWorkspaceId) {
+        val homeMatchesScope = _homeState.value.selectedWorkspaceId == sharedWorkspaceId ||
+            (updateHomeWhenUnfiltered && _homeState.value.selectedWorkspaceId == null)
+        if (selectedHostId.value == hostId && homeMatchesScope) {
             _homeState.update { it.copy(capabilities = caps, capabilitiesError = null) }
         }
         return true
+    }
+
+    /**
+     * WO-206: Bypasses in-memory capability cache, calls `PeerClient.getCapabilities(..., refresh = ...)`
+     * (sending `refresh = true` only when `forceRefresh` is requested and the host has not advertised
+     * lack of `live_catalog_refresh_v1`, with automatic one-shot `refresh = false` fallback for
+     * legacy hosts), updates `capabilityCache` and `_homeState` / `_threadState`, and never wipes
+     * existing usable capabilities on transient network error.
+     */
+    fun refreshCapabilities(
+        hostId: String? = selectedHostId.value,
+        sharedWorkspaceId: String? = null,
+        forceRefresh: Boolean = true,
+        showFeedbackToast: Boolean = false,
+    ) {
+        val targetHostId = hostId?.takeIf { it.isNotBlank() } ?: selectedHostId.value ?: return
+        val opGen = refreshCapabilitiesOpGen.incrementAndGet()
+        refreshCapabilitiesJob?.cancel()
+
+        val activeDetail = _threadState.value
+        val targetsActiveDetail = _route.value is P4dRoute.ThreadDetail &&
+            activeDetail.hostId == targetHostId &&
+            activeDetail.subscriptionId != null &&
+            !activeDetail.isLoading &&
+            !activeDetail.isAccessRevokedOrInaccessible
+        val effectiveWsId = sharedWorkspaceId?.takeIf { it.isNotBlank() }
+            ?: if (targetsActiveDetail) activeDetail.sharedWorkspaceId else _homeState.value.selectedWorkspaceId
+        val detailMatchesScope = targetsActiveDetail && activeDetail.sharedWorkspaceId == effectiveWsId
+        val detailCapReqGen = if (detailMatchesScope) detailCapabilitiesReqGen.incrementAndGet() else null
+        val existingCaps = getCachedCapabilities(targetHostId, effectiveWsId)
+            ?: getHostProtocolCapabilities(targetHostId)
+            ?: (if (targetsActiveDetail) activeDetail.capabilities else null)
+            ?: (if (selectedHostId.value == targetHostId) _homeState.value.capabilities else null)
+        val shouldSendRefresh = forceRefresh && existingCaps?.supportsLiveCatalogRefresh != false
+
+        if (selectedHostId.value == targetHostId) {
+            _homeState.update { it.copy(isRefreshingCapabilities = true) }
+        }
+        if (targetsActiveDetail) {
+            _threadState.update { st ->
+                if (st.hostId == targetHostId) st.copy(isRefreshingCapabilities = true) else st
+            }
+        }
+
+        refreshCapabilitiesJob = viewModelScope.launch {
+            try {
+                val result = fetchAndStoreScopedCapabilities(
+                    hostId = targetHostId,
+                    sharedWorkspaceId = effectiveWsId,
+                    expectedDetailCapReqGen = detailCapReqGen,
+                    forceRefresh = shouldSendRefresh,
+                    preserveExistingOnFailure = true,
+                    updateHomeWhenUnfiltered = true,
+                )
+                if (refreshCapabilitiesOpGen.get() != opGen) return@launch
+                result.onSuccess { caps ->
+                    if (showFeedbackToast) {
+                        val harnessCount = caps.harnesses.size
+                        val modelCount = caps.modelsByHarness.values.sumOf { it.size }
+                        showToast(
+                            text = "已刷新模型目录（$harnessCount 个引擎 · $modelCount 个模型）",
+                            kind = P4dToastKind.Success,
+                        )
+                    }
+                }.onFailure { err ->
+                    val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "刷新模型列表失败"
+                    if (selectedHostId.value == targetHostId && _homeState.value.capabilities == null) {
+                        _homeState.update { it.copy(capabilitiesError = errMsg) }
+                    }
+                    if (detailMatchesScope && _threadState.value.capabilities == null) {
+                        _threadState.update { st ->
+                            if (st.hostId == targetHostId && st.capabilities == null) {
+                                st.copy(capabilitiesError = errMsg)
+                            } else st
+                        }
+                    }
+                    if (showFeedbackToast) {
+                        showToast("刷新失败：$errMsg", P4dToastKind.Warning)
+                    }
+                }
+            } finally {
+                if (refreshCapabilitiesOpGen.get() == opGen) {
+                    _homeState.update { it.copy(isRefreshingCapabilities = false) }
+                    _threadState.update { it.copy(isRefreshingCapabilities = false) }
+                }
+            }
+        }
+    }
+
+    private fun isUnsupportedRefreshFieldError(err: Throwable): Boolean {
+        val code = (err as? PeerBridgeException)?.code?.trim()?.lowercase().orEmpty()
+        if (code == "unknown_field" || code == "invalid_payload" || code == "invalid_input") {
+            return true
+        }
+        val msg = err.message?.lowercase().orEmpty()
+        return msg.contains("unknown_field") ||
+            msg.contains("unknown field") ||
+            msg.contains("invalid_payload")
     }
 
     /**
@@ -7759,8 +7886,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * P1-R2-12: Captures `(sentText, sentDraftVersion)` so a delayed send response NEVER clears
-     * a brand-new draft typed by the user after switching away and returning!
+     * Optimistic instant clear + safe failure restore (`WO-206`):
+     * Immediately snapshots & clears the composer draft and sent attachments before dispatching
+     * the network RPC; on RPC failure, restores them ONLY if the user has not already started
+     * typing a new draft (`draftVersionByThread[key] == clearedDraftVersion` and draft is blank).
      */
     fun sendMessage(text: String, expectedDraftText: String = text.trim()) {
         val current = _threadState.value
@@ -7779,13 +7908,26 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val readyAttachments = pendingList.filter { it.isUploaded }
         val imageAttachments = readyAttachments.mapNotNull { it.imageAttachment }
         val fileAttachments = readyAttachments.mapNotNull { it.fileAttachment }
-        val sentAttachmentIds = readyAttachments.map { it.localId }.toSet()
 
         val trimmed = text.trim()
         if ((trimmed.isEmpty() && imageAttachments.isEmpty() && fileAttachments.isEmpty()) || current.isSending) return
         val gen = openGenerationCounter.get()
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
-        val sentDraftVersion = draftVersionByThread[key] ?: 0L
+
+        // Optimistically clear composer draft & sent attachments immediately before RPC roundtrip
+        val optimisticClear = OptimisticDraftSendLogic.applyOptimisticClear(
+            key = key,
+            draftsByThread = _draftsByThread.value,
+            currentDraftVersion = draftVersionByThread[key] ?: 0L,
+            pendingAttachmentsByThread = _pendingAttachmentsByThread.value,
+            sentAttachments = readyAttachments,
+            fallbackDraftText = expectedDraftText.ifBlank { trimmed },
+        )
+        draftVersionByThread[key] = optimisticClear.nextDraftVersion
+        _draftsByThread.value = optimisticClear.draftsByThread
+        _pendingAttachmentsByThread.value = optimisticClear.pendingAttachmentsByThread
+        val snapshot = optimisticClear.snapshot
+
         _messageQueueState.update { it.clearAutoDequeuePause(threadQueueKey(hostId, threadId)) }
         _composerAttachmentErrorByThread.update { it - key }
         _threadState.update { it.copy(isSending = true, errorMessage = null) }
@@ -7800,19 +7942,6 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     fileAttachments = fileAttachments,
                 )
             }.onSuccess {
-                // Only clear draft if it STILL matches the exact version & text we submitted!
-                if ((draftVersionByThread[key] ?: 0L) == sentDraftVersion &&
-                    _draftsByThread.value[key]?.trim() == expectedDraftText
-                ) {
-                    _draftsByThread.update { it - key }
-                }
-                if (sentAttachmentIds.isNotEmpty()) {
-                    _pendingAttachmentsByThread.update { map ->
-                        val list = map[key] ?: return@update map
-                        val remaining = list.filterNot { it.localId in sentAttachmentIds }
-                        if (remaining.isEmpty()) map - key else map + (key to remaining)
-                    }
-                }
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
                     _threadState.value.hostId != hostId ||
@@ -7820,14 +7949,31 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) return@onSuccess
                 _threadState.update { it.copy(isSending = false) }
             }.onFailure { err ->
+                if (RemoteFileTransfer.currentHostAuthGeneration(hostId) == startAuthGen) {
+                    val restored = OptimisticDraftSendLogic.restoreOnSendFailure(
+                        key = key,
+                        snapshot = snapshot,
+                        draftsByThread = _draftsByThread.value,
+                        currentDraftVersion = draftVersionByThread[key] ?: 0L,
+                        pendingAttachmentsByThread = _pendingAttachmentsByThread.value,
+                    )
+                    draftVersionByThread[key] = restored.nextDraftVersion
+                    _draftsByThread.value = restored.draftsByThread
+                    _pendingAttachmentsByThread.value = restored.pendingAttachmentsByThread
+                }
+                val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "发送失败"
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
                     _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
-                ) return@onFailure
-                _threadState.update {
-                    it.copy(isSending = false, errorMessage = err.message ?: "发送失败")
+                ) {
+                    showToast(errMsg, P4dToastKind.Error)
+                    return@onFailure
                 }
+                _threadState.update {
+                    it.copy(isSending = false, errorMessage = errMsg)
+                }
+                showToast(errMsg, P4dToastKind.Error)
             }
         }
     }

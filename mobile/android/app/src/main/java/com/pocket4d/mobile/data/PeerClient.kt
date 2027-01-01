@@ -172,12 +172,16 @@ object PeerClient {
     suspend fun getCapabilities(
         hostId: String,
         sharedWorkspaceId: String? = null,
+        refresh: Boolean = false,
     ): RemoteCapabilities {
         val cmd = JSONObject()
             .put("cmd", "get_capabilities")
             .put("host_id", hostId)
         if (!sharedWorkspaceId.isNullOrBlank()) {
             cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        if (refresh) {
+            cmd.put("refresh", true)
         }
         return ModelParsers.parseCapabilities(invoke(cmd))
     }

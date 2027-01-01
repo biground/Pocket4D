@@ -940,6 +940,7 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
         let caps_resp = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-a".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities");
@@ -1972,6 +1973,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         let caps_ro = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities read_only");
@@ -2008,6 +2010,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         let caps_bytes_only = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities bytes_only");
@@ -2046,6 +2049,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         let caps_all_default = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities all default");
@@ -2136,6 +2140,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         let caps_enabled = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities with file_bytes enabled");
@@ -2363,6 +2368,7 @@ fn wo_142a_read_file_bytes_chunks_magic_sniffing_limits_and_sandbox_security() {
         let caps_no_bytes = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-files".into()),
+                refresh: false,
             })
             .await
             .expect("get_capabilities without allow_read_files");

@@ -3005,6 +3005,38 @@ impl CodexRpcHandle {
         }
     }
 
+    /// Paginates through `model/list` using a bounded per-request `timeout` so background
+    /// refresh callers never stall or deadlock the `CoreWorker` event loop (`WO-206`).
+    pub fn list_all_models_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<CodexModelInfo>, HarnessError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..16 {
+            let mut params = serde_json::Map::new();
+            if let Some(ref c) = cursor {
+                params.insert("cursor".to_string(), Value::String(c.clone()));
+            }
+            let value = self.request("model/list", Value::Object(params), timeout)?;
+            let data: Vec<CodexModelInfo> = value
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(parse_codex_model).collect())
+                .unwrap_or_default();
+            all.extend(data);
+            match value
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
     pub fn thread_start(
         &self,
         req: &ThreadStartRequest,

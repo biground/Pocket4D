@@ -103,6 +103,7 @@ pub const FEATURE_THREAD_INDEX_EVENTS_V1: &str = "thread_index_events_v1";
 pub const FEATURE_FILE_BYTES_V1: &str = "file_bytes_v1";
 pub const FEATURE_DELEGATION_ROUTES_V1: &str = "delegation_routes_v1";
 pub const FEATURE_ATTACHMENT_UPLOAD_V1: &str = "attachment_upload_v1";
+pub const FEATURE_LIVE_CATALOG_REFRESH_V1: &str = "live_catalog_refresh_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -494,6 +495,10 @@ impl RemoteThreadSummary {
 pub struct RemoteGetCapabilitiesParams {
     #[serde(default)]
     pub shared_workspace_id: Option<String>,
+    /// When `true`, asks the host to trigger a fast bounded refresh of live harness/model catalogs
+    /// before responding (100% backwards-compatible with older clients that omit this field, `WO-206`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh: bool,
 }
 
 /// Caller-scoped effective capabilities trimmed strictly by the active [`super::PeerPermissionGrant`] (`WO-119C-1`).

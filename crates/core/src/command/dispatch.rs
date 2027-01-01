@@ -1152,6 +1152,7 @@ impl CoreWorker {
                 return;
             }
             UiCommand::RefreshModels { harness } => {
+                self.peer_shared.bump_live_catalog_epoch();
                 if harness == HarnessKind::Codex {
                     // R-010: never bypass the serial lifecycle queue during an in-flight reclaim.
                     if self.codex_lifecycle.is_reclaiming() {
@@ -1176,6 +1177,10 @@ impl CoreWorker {
                                 .filter(|m| !m.hidden)
                                 .map(|m| m.to_model_option())
                                 .collect();
+                            self.peer_shared.set_live_catalog_models(
+                                harness,
+                                models.iter().map(|m| m.id.clone()).collect(),
+                            );
                             let mut union_levels: Vec<ThinkingLevel> = Vec::new();
                             for model in &models {
                                 for &lvl in &model.supported_thinking_levels {

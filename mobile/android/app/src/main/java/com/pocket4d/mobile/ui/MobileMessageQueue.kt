@@ -4,6 +4,7 @@ import com.pocket4d.mobile.data.PendingLocalAttachment
 import com.pocket4d.mobile.data.RemoteFilePathAttachment
 import com.pocket4d.mobile.data.RemoteImageAttachment
 import com.pocket4d.mobile.data.RemoteUploadPurpose
+import com.pocket4d.mobile.data.ThreadKey
 import com.pocket4d.mobile.data.ThreadRunState
 import java.util.UUID
 
@@ -191,3 +192,121 @@ data class QueuePopResult(
     val popped: QueuedMobileMessage?,
     val originalIndex: Int,
 )
+
+/**
+ * Snapshot captured right before an optimistic composer clear on send (`WO-206`).
+ */
+data class OptimisticSendSnapshot(
+    val draftText: String,
+    val clearedDraftVersion: Long,
+    val sentAttachments: List<PendingLocalAttachment>,
+)
+
+data class OptimisticClearResult(
+    val draftsByThread: Map<ThreadKey, String>,
+    val nextDraftVersion: Long,
+    val pendingAttachmentsByThread: Map<ThreadKey, List<PendingLocalAttachment>>,
+    val snapshot: OptimisticSendSnapshot,
+)
+
+data class OptimisticRestoreResult(
+    val draftsByThread: Map<ThreadKey, String>,
+    val nextDraftVersion: Long,
+    val pendingAttachmentsByThread: Map<ThreadKey, List<PendingLocalAttachment>>,
+    val restoredDraft: Boolean,
+    val restoredAttachments: Boolean,
+)
+
+/**
+ * Pure, unit-testable state transitions for optimistic instant composer clear on send
+ * and safe failure rollback (`WO-206`).
+ */
+internal object OptimisticDraftSendLogic {
+    fun applyOptimisticClear(
+        key: ThreadKey,
+        draftsByThread: Map<ThreadKey, String>,
+        currentDraftVersion: Long,
+        pendingAttachmentsByThread: Map<ThreadKey, List<PendingLocalAttachment>>,
+        sentAttachments: List<PendingLocalAttachment>,
+        fallbackDraftText: String = "",
+    ): OptimisticClearResult {
+        val snapshotDraft = draftsByThread[key]?.takeUnless { it.isBlank() } ?: fallbackDraftText
+        val clearedVersion = currentDraftVersion + 1L
+        val nextDrafts = draftsByThread - key
+        val sentIds = sentAttachments.map { it.localId }.toSet()
+        val nextAttachments = if (sentIds.isEmpty()) {
+            pendingAttachmentsByThread
+        } else {
+            val list = pendingAttachmentsByThread[key]
+            if (list == null) {
+                pendingAttachmentsByThread
+            } else {
+                val remaining = list.filterNot { it.localId in sentIds }
+                if (remaining.isEmpty()) {
+                    pendingAttachmentsByThread - key
+                } else {
+                    pendingAttachmentsByThread + (key to remaining)
+                }
+            }
+        }
+        return OptimisticClearResult(
+            draftsByThread = nextDrafts,
+            nextDraftVersion = clearedVersion,
+            pendingAttachmentsByThread = nextAttachments,
+            snapshot = OptimisticSendSnapshot(
+                draftText = snapshotDraft,
+                clearedDraftVersion = clearedVersion,
+                sentAttachments = sentAttachments,
+            ),
+        )
+    }
+
+    fun restoreOnSendFailure(
+        key: ThreadKey,
+        snapshot: OptimisticSendSnapshot,
+        draftsByThread: Map<ThreadKey, String>,
+        currentDraftVersion: Long,
+        pendingAttachmentsByThread: Map<ThreadKey, List<PendingLocalAttachment>>,
+    ): OptimisticRestoreResult {
+        val draftUntouched = currentDraftVersion == snapshot.clearedDraftVersion &&
+            draftsByThread[key].isNullOrBlank()
+        if (!draftUntouched) {
+            return OptimisticRestoreResult(
+                draftsByThread = draftsByThread,
+                nextDraftVersion = currentDraftVersion,
+                pendingAttachmentsByThread = pendingAttachmentsByThread,
+                restoredDraft = false,
+                restoredAttachments = false,
+            )
+        }
+        var nextVersion = currentDraftVersion
+        val restoredDraft = snapshot.draftText.isNotBlank()
+        val nextDrafts = if (restoredDraft) {
+            nextVersion += 1L
+            draftsByThread + (key to snapshot.draftText)
+        } else {
+            draftsByThread
+        }
+        var restoredAttachments = false
+        val nextAttachments = if (snapshot.sentAttachments.isEmpty()) {
+            pendingAttachmentsByThread
+        } else {
+            val existing = pendingAttachmentsByThread[key].orEmpty()
+            val existingIds = existing.map { it.localId }.toSet()
+            val missing = snapshot.sentAttachments.filterNot { it.localId in existingIds }
+            if (missing.isEmpty()) {
+                pendingAttachmentsByThread
+            } else {
+                restoredAttachments = true
+                pendingAttachmentsByThread + (key to (missing + existing))
+            }
+        }
+        return OptimisticRestoreResult(
+            draftsByThread = nextDrafts,
+            nextDraftVersion = nextVersion,
+            pendingAttachmentsByThread = nextAttachments,
+            restoredDraft = restoredDraft,
+            restoredAttachments = restoredAttachments,
+        )
+    }
+}

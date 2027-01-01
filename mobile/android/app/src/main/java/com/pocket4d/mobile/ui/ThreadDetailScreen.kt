@@ -575,6 +575,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             if (viewModel.sendOrEnqueueMessage(text = draft, skills = attachedSkills)) {
                 following = true
                 attachedSkills = emptyList()
+                writerOpen = false
             }
         }
 
@@ -683,7 +684,15 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             Box(
                                 modifier = Modifier
                                     .height(44.dp)
-                                    .clickable(role = Role.Button) { showModelSheet = true },
+                                    .clickable(role = Role.Button) {
+                        showModelSheet = true
+                        viewModel.refreshCapabilities(
+                            hostId = state.hostId,
+                            sharedWorkspaceId = state.sharedWorkspaceId,
+                            forceRefresh = true,
+                            showFeedbackToast = false,
+                        )
+                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(
@@ -1185,7 +1194,15 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 onRemoveAttachment = { localId ->
                     viewModel.removePendingAttachment(state.hostId, state.threadId, localId)
                 },
-                onOpenModelPicker = { showModelSheet = true },
+                onOpenModelPicker = {
+                    showModelSheet = true
+                    viewModel.refreshCapabilities(
+                        hostId = state.hostId,
+                        sharedWorkspaceId = state.sharedWorkspaceId,
+                        forceRefresh = true,
+                        showFeedbackToast = false,
+                    )
+                },
                 onSend = ::sendCurrentMessage,
                 onCollapse = { writerOpen = false },
             )
@@ -1220,6 +1237,15 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 currentModel = summary?.modelId,
                 currentThinking = summary?.thinkingLevel,
                 canChangeConfig = canChangeConfig,
+                isRefreshingCapabilities = state.isRefreshingCapabilities,
+                onRefreshCapabilities = {
+                    viewModel.refreshCapabilities(
+                        hostId = state.hostId,
+                        sharedWorkspaceId = state.sharedWorkspaceId,
+                        forceRefresh = true,
+                        showFeedbackToast = true,
+                    )
+                },
                 onApplySelection = { harnessId, modelId, thinking ->
                     val currentNorm = normalizeHarnessKey(summary?.harness)
                     if (harnessId == currentNorm || summary?.harness.isNullOrBlank()) {

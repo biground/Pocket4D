@@ -92,7 +92,8 @@ pub use remote_view::{
 };
 pub use rpc::{
     FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CREATION_INTENT_V1, FEATURE_DELEGATION_ROUTES_V1,
-    FEATURE_FILE_BYTES_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1,
+    FEATURE_FILE_BYTES_V1, FEATURE_LIVE_CATALOG_REFRESH_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+    FEATURE_THREAD_INDEX_V1,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, ListThreadIndexParams, ListThreadIndexResponse,
     MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_ARCHIVE_THREAD,
@@ -143,12 +144,12 @@ pub use upload::{
     validate_remote_send_file_attachments, validate_remote_send_image_attachments,
 };
 pub use runtime::{
-    ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget,
-    PeerNetworkRuntime, PeerRuntimeShared, RemoteIndexWatchSignal, RemoteViewStreamSignal,
-    classify_endpoint_transport, connect_peer_endpoints, connect_peer_with_fallback,
-    connect_peer_with_fallback_with_token, relay_token_for_target_url,
-    send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
-    spawn_remote_thread_stream_task,
+    AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
+    ConnectedPeerClient, PeerDialTarget, PeerNetworkRuntime, PeerRuntimeShared,
+    RemoteIndexWatchSignal, RemoteViewStreamSignal, classify_endpoint_transport,
+    connect_peer_endpoints, connect_peer_with_fallback, connect_peer_with_fallback_with_token,
+    relay_token_for_target_url, send_watch_terminal_callback,
+    spawn_remote_thread_index_watch_task, spawn_remote_thread_stream_task,
 };
 pub use service::{
     PeerInviteRedeemError, PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics,

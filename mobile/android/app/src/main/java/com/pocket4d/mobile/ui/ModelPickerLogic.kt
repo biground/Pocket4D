@@ -20,6 +20,7 @@ data class ModelOptionSpec(
     val shortName: String,
     val description: String,
     val supportedEfforts: List<String>,
+    val provider: String? = null,
 )
 
 data class HarnessCatalogEntry(
@@ -163,20 +164,127 @@ internal object ModelCatalogEngine {
         }
     }
 
-    fun shortModelLabel(modelId: String): String {
-        val known = DEFAULT_CATALOG.flatMap { it.models }.firstOrNull {
-            it.id.equals(modelId, ignoreCase = true) || it.name.equals(modelId, ignoreCase = true)
+    fun extractModelProvider(modelId: String): String? {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty()) return null
+        val lastSlash = trimmed.lastIndexOf('/')
+        if (lastSlash > 0) {
+            return trimmed.substring(0, lastSlash).trim().takeIf { it.isNotEmpty() }
         }
-        if (known != null) return known.shortName
-        val cleaned = modelId.substringAfterLast('/').trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
         return when {
-            cleaned.length <= 12 -> cleaned
-            cleaned.contains("neon", ignoreCase = true) -> "Neon"
-            cleaned.contains("opus", ignoreCase = true) -> "Opus"
-            cleaned.contains("sonnet", ignoreCase = true) -> "Sonnet"
-            cleaned.contains("flash", ignoreCase = true) -> "Flash"
-            cleaned.contains("codex", ignoreCase = true) -> "Codex"
-            else -> cleaned.take(12)
+            lower.startsWith("gemini") -> "Google"
+            lower.startsWith("claude") -> "Anthropic"
+            lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") -> "OpenAI"
+            lower.startsWith("deepseek") -> "DeepSeek"
+            lower.startsWith("qwen") -> "Qwen"
+            lower.startsWith("glm") -> "Zhipu"
+            lower.startsWith("kimi") -> "Moonshot"
+            lower.startsWith("minimax") -> "MiniMax"
+            else -> null
+        }
+    }
+
+    fun shortModelLabel(modelId: String): String {
+        val raw = modelId.trim()
+        if (raw.isEmpty()) return ""
+        val exactKnown = DEFAULT_CATALOG.flatMap { it.models }.firstOrNull {
+            it.id.equals(raw, ignoreCase = true)
+        }
+        if (exactKnown != null) return exactKnown.shortName
+
+        val leaf = raw.substringAfterLast('/').trim().ifEmpty { raw }
+        val tokens = leaf.split('-', '_').filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return leaf
+
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < tokens.size) {
+            val tok = tokens[idx]
+            val lower = tok.lowercase(Locale.ROOT)
+            if (lower == "gpt" && idx + 1 < tokens.size && tokens[idx + 1].firstOrNull()?.isDigit() == true) {
+                out.add("GPT-${tokens[idx + 1]}")
+                idx += 2
+                continue
+            }
+            if ((lower == "o1" || lower == "o3" || lower == "o4") && idx + 1 < tokens.size) {
+                out.add("$lower-${tokens[idx + 1].lowercase(Locale.ROOT)}")
+                idx += 2
+                continue
+            }
+            val formatted = when (lower) {
+                "gpt" -> "GPT"
+                "gemini" -> "Gemini"
+                "claude" -> "Claude"
+                "deepseek" -> "DeepSeek"
+                "qwen" -> "Qwen"
+                "glm" -> "GLM"
+                "kimi" -> "Kimi"
+                "llama" -> "Llama"
+                "minimax" -> "MiniMax"
+                "mistral" -> "Mistral"
+                "codex" -> "Codex"
+                "opus" -> "Opus"
+                "sonnet" -> "Sonnet"
+                "haiku" -> "Haiku"
+                "flash" -> "Flash"
+                "lite" -> "Lite"
+                "pro" -> "Pro"
+                "mini" -> "Mini"
+                "nano" -> "Nano"
+                "ultra" -> "Ultra"
+                "max" -> "Max"
+                "plus" -> "Plus"
+                "turbo" -> "Turbo"
+                "coder" -> "Coder"
+                "thinking" -> "Thinking"
+                "preview" -> "Preview"
+                "free" -> "FREE"
+                "neon" -> "Neon"
+                "carbon" -> "Carbon"
+                "hydrogen" -> "Hydrogen"
+                "helium" -> "Helium"
+                "astra" -> "Astra"
+                "sol" -> "Sol"
+                "terra" -> "Terra"
+                "luna" -> "Luna"
+                "xhigh" -> "XHigh"
+                "high" -> "High"
+                "medium" -> "Medium"
+                "low" -> "Low"
+                else -> when {
+                    lower.startsWith("qwen") && lower.length > 4 && lower[4].isDigit() ->
+                        "Qwen" + tok.substring(4)
+                    tok.any { it.isUpperCase() } || tok.first().isDigit() -> tok
+                    else -> tok.replaceFirstChar { it.titlecase(Locale.ROOT) }
+                }
+            }
+            out.add(formatted)
+            idx += 1
+        }
+        return out.joinToString(" ")
+    }
+
+    fun filterModels(models: List<ModelOptionSpec>, query: String): List<ModelOptionSpec> {
+        val terms = query.trim().lowercase(Locale.ROOT)
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+        if (terms.isEmpty()) return models
+        return models.filter { model ->
+            val haystack = buildString {
+                append(model.id)
+                append(' ')
+                append(model.name)
+                append(' ')
+                append(model.shortName)
+                if (!model.provider.isNullOrBlank()) {
+                    append(' ')
+                    append(model.provider)
+                }
+                append(' ')
+                append(model.description)
+            }.lowercase(Locale.ROOT)
+            terms.all { term -> haystack.contains(term) }
         }
     }
 
@@ -196,7 +304,10 @@ internal object ModelCatalogEngine {
         capabilities.modelsByHarness.forEach { (rawH, models) ->
             val norm = normalizeHarnessKey(rawH)
             val list = byNormHarness.getOrPut(norm) { mutableListOf() }
-            models.forEach { m -> if (m !in list) list.add(m) }
+            models.forEach { m ->
+                val cleaned = m.trim()
+                if (cleaned.isNotEmpty() && cleaned !in list) list.add(cleaned)
+            }
         }
 
         val canonicalOrder = listOf("agy", "codex", "pi", "opencode", "qwen", "kilo", "omp", "cline")
@@ -207,25 +318,79 @@ internal object ModelCatalogEngine {
         val finalKeys = if (orderedKeys.isNotEmpty()) orderedKeys else canonicalOrder
         return finalKeys.map { hId ->
             val defaultEntry = DEFAULT_CATALOG.firstOrNull { it.id == hId }
+            val harnessLabel = defaultEntry?.label ?: harnessDisplayName(hId)
             val remoteModels = byNormHarness[hId].orEmpty()
-            val specs = if (remoteModels.isNotEmpty()) {
+            val rawSpecs = if (remoteModels.isNotEmpty()) {
                 remoteModels.map { rawModel ->
+                    val provider = extractModelProvider(rawModel)
                     val matched = defaultEntry?.models?.firstOrNull {
-                        it.id.equals(rawModel, ignoreCase = true) || it.name.equals(rawModel, ignoreCase = true)
+                        it.id.equals(rawModel, ignoreCase = true)
                     }
-                    matched?.copy(id = rawModel) ?: ModelOptionSpec(
-                        id = rawModel,
-                        name = rawModel,
-                        shortName = shortModelLabel(rawModel),
-                        description = "${defaultEntry?.label ?: hId} 可用模型",
-                        supportedEfforts = inferSupportedEfforts(rawModel),
-                    )
+                    if (matched != null) {
+                        matched.copy(
+                            id = rawModel,
+                            provider = provider ?: matched.provider,
+                        )
+                    } else {
+                        ModelOptionSpec(
+                            id = rawModel,
+                            name = rawModel,
+                            shortName = shortModelLabel(rawModel),
+                            description = if (!provider.isNullOrBlank()) {
+                                "$provider · $harnessLabel"
+                            } else {
+                                "$harnessLabel 可用模型"
+                            },
+                            supportedEfforts = inferSupportedEfforts(rawModel),
+                            provider = provider,
+                        )
+                    }
                 }
             } else {
                 defaultEntry?.models ?: DEFAULT_CATALOG.first().models
             }
-            HarnessCatalogEntry(id = hId, label = defaultEntry?.label ?: hId, models = specs)
+            // Disambiguate shortName if two distinct models in the same harness map to the same label.
+            val shortCounts = rawSpecs.groupingBy { it.shortName.lowercase(Locale.ROOT) }.eachCount()
+            val specs = rawSpecs.map { spec ->
+                if ((shortCounts[spec.shortName.lowercase(Locale.ROOT)] ?: 0) > 1) {
+                    val disambiguated = if (!spec.provider.isNullOrBlank()) {
+                        "${spec.shortName} (${spec.provider})"
+                    } else {
+                        spec.id
+                    }
+                    spec.copy(shortName = disambiguated)
+                } else {
+                    spec
+                }
+            }
+            HarnessCatalogEntry(id = hId, label = harnessLabel, models = specs)
         }
+    }
+
+    /**
+     * Reconciles an open picker's state when live `RemoteCapabilities` refreshes asynchronously:
+     * preserves the user's selected harness, model, and thinking effort whenever still valid,
+     * falling back cleanly only if a previously selected item disappeared (`WO-206`).
+     */
+    fun reconcileCatalog(
+        previous: ModelPickerState,
+        capabilities: RemoteCapabilities?,
+    ): ModelPickerState {
+        val nextCatalog = buildCatalog(capabilities)
+        val preservedHarness = nextCatalog.firstOrNull {
+            it.id.equals(previous.selectedHarnessId, ignoreCase = true)
+        } ?: nextCatalog.first()
+        val preservedModel = preservedHarness.models.firstOrNull {
+            it.id.equals(previous.selectedModelId, ignoreCase = true)
+        } ?: preservedHarness.models.first()
+        val clamped = clampEffortForModel(preservedModel, previous.selectedEffortId)
+        return ModelPickerState(
+            catalog = nextCatalog,
+            selectedHarnessId = preservedHarness.id,
+            selectedModelId = preservedModel.id,
+            selectedEffortId = clamped.effortId,
+            clampNote = clamped.note,
+        )
     }
 
     /**

@@ -290,6 +290,7 @@ fn wo195_e2e_peer_rpc_chunked_upload_send_message_and_remote_path_jail() {
         let caps = client
             .get_capabilities(&RemoteGetCapabilitiesParams {
                 shared_workspace_id: Some("sws-mobile".into()),
+                refresh: false,
             })
             .await
             .expect("get capabilities");
