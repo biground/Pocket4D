@@ -4557,6 +4557,24 @@ fn supersede_pending_proposals_for_credential_in_tx(
 }
 
 impl WorkbenchDb {
+    /// Fetches a single context proposal row by `proposal_id` regardless of status (`WO-207`).
+    pub fn get_context_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ContextProposal>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT proposal_id, thread_id, project_id, proposal_seq,
+                        source_item_id, source_item_seq, payload_json, status, created_at_ms
+                 FROM context_proposals
+                 WHERE proposal_id = ?1",
+                params![proposal_id],
+                read_context_proposal_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Lists all `pending` context proposals for `thread_id`, newest (`proposal_seq DESC`) first (`WO-164`).
     pub fn list_pending_context_proposals_for_thread(
         &self,

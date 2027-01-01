@@ -54,10 +54,14 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.data.ApprovalDetail
+import com.pocket4d.mobile.data.ContextFactKind
+import com.pocket4d.mobile.data.ContextFactScope
 import com.pocket4d.mobile.data.InteractionCard
 import com.pocket4d.mobile.data.InteractionPayload
 import com.pocket4d.mobile.data.QuestionDetail
 import com.pocket4d.mobile.data.QuestionOption
+import com.pocket4d.mobile.data.RemoteContextProposal
+import com.pocket4d.mobile.data.RemoteContextProposalPayload
 import com.pocket4d.mobile.data.UnifiedDiffFile
 import com.pocket4d.mobile.ui.theme.P4dSpace
 import com.pocket4d.mobile.ui.theme.P4dTypeScale
@@ -72,6 +76,7 @@ data class PendingStripState(
     val totalPendingCount: Int,
     val pendingApprovalsCount: Int,
     val pendingQuestionsCount: Int,
+    val pendingProposalsCount: Int = 0,
     val summaryText: String,
 )
 
@@ -79,33 +84,45 @@ internal fun computePendingStripState(
     pendingApprovalsCount: Int,
     pendingQuestionsCount: Int,
     questionPromptCount: Int = pendingQuestionsCount,
+    pendingProposalsCount: Int = 0,
 ): PendingStripState {
     val approvals = pendingApprovalsCount.coerceAtLeast(0)
     val questions = pendingQuestionsCount.coerceAtLeast(0)
-    val total = approvals + questions
+    val proposals = pendingProposalsCount.coerceAtLeast(0)
+    val total = approvals + questions + proposals
     if (total == 0) {
         return PendingStripState(
             visible = false,
             totalPendingCount = 0,
             pendingApprovalsCount = 0,
             pendingQuestionsCount = 0,
+            pendingProposalsCount = 0,
             summaryText = "",
         )
     }
     val qPrompts = questionPromptCount.coerceAtLeast(questions)
-    val text = when {
-        approvals > 0 && questions > 0 ->
-            if (approvals == 1) "命令待批准 · $qPrompts 个问题待回答"
-            else "$approvals 条命令待批准 · $qPrompts 个问题待回答"
-        approvals > 0 -> "$approvals 条命令待批准"
-        else -> "$qPrompts 个问题待回答"
+    val parts = buildList {
+        if (approvals > 0) {
+            if (questions > 0 && approvals == 1) {
+                add("命令待批准")
+            } else {
+                add("$approvals 条命令待批准")
+            }
+        }
+        if (questions > 0) {
+            add("$qPrompts 个问题待回答")
+        }
+        if (proposals > 0) {
+            add("$proposals 条事实待审批")
+        }
     }
     return PendingStripState(
         visible = true,
         totalPendingCount = total,
         pendingApprovalsCount = approvals,
         pendingQuestionsCount = questions,
-        summaryText = text,
+        pendingProposalsCount = proposals,
+        summaryText = parts.joinToString(" · "),
     )
 }
 
@@ -244,81 +261,116 @@ internal fun PendingInteractionDockStrip(
 // Collapsible Slide-Up Approval & Multi-Question Bottom Sheet
 // ---------------------------------------------------------------------------
 
+private enum class PendingSheetTab(val label: String) {
+    APPROVAL("命令"),
+    QUESTION("提问"),
+    PROPOSAL("事实提案"),
+}
+
 /**
- * 1:1 with `#interactionSheetBackdrop` in `wo188-mobile-redesign-opus.html`:
- * - Auto slides up when entering a thread with pending approval/question cards
+ * Unified collapsible Pending Approval Center BottomSheet (`WO-188` / `WO-207`):
+ * - Auto slides up when entering a thread with pending approval, question, or context proposal cards
  * - Collapsible via drag handle, top-right chevron-down circle button, or light scrim tap
- * - Clean tab switcher (`命令` / `提问`) when both exist
- * - High-contrast approval form + top-stepper multi-question form
+ * - Dynamically renders segmented tabs (`命令` / `提问` / `事实提案`) for whichever categories have pending items
+ * - High-contrast approval form + top-stepper multi-question form + context retention proposal form
  */
 @Composable
 internal fun PendingInteractionBottomSheet(
     pendingApprovals: List<InteractionCard>,
     pendingQuestions: List<InteractionCard>,
+    pendingProposals: List<RemoteContextProposal> = emptyList(),
     resolvingInteractionId: String?,
+    resolvingProposalId: String? = null,
     canResolveApproval: Boolean,
     canAnswerQuestion: Boolean,
     onResolveApproval: (interactionId: String, approved: Boolean, forSession: Boolean) -> Unit,
     onResolveSingleQuestion: (interactionId: String, selectedOptions: List<String>, freeText: String?, cancel: Boolean) -> Unit,
     onResolveMultiQuestion: (interactionId: String, answers: List<Triple<String, List<String>, String?>>, cancel: Boolean) -> Unit,
+    onApproveFactProposal: (
+        proposalId: String,
+        scope: ContextFactScope,
+        topicKey: String,
+        factKind: ContextFactKind,
+        content: String,
+    ) -> Unit = { _, _, _, _, _ -> },
+    onApproveCredentialGuideProposal: (
+        proposalId: String,
+        alias: String,
+        purpose: String,
+        allowedActions: List<String>,
+        usageHint: String,
+        requireApproval: Boolean,
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onIgnoreProposal: (proposalId: String) -> Unit = {},
     onCollapse: () -> Unit,
 ) {
     val p4d = p4dColors()
-    val totalPending = pendingApprovals.size + pendingQuestions.size
+    val totalPending = pendingApprovals.size + pendingQuestions.size + pendingProposals.size
     if (totalPending == 0) return
 
-    val hasBoth = pendingApprovals.isNotEmpty() && pendingQuestions.isNotEmpty()
-    var activeTab by remember(pendingApprovals.isNotEmpty(), pendingQuestions.isNotEmpty()) {
-        mutableIntStateOf(if (pendingApprovals.isNotEmpty()) 0 else 1)
+    val visibleTabs = buildList {
+        if (pendingApprovals.isNotEmpty()) add(PendingSheetTab.APPROVAL)
+        if (pendingQuestions.isNotEmpty()) add(PendingSheetTab.QUESTION)
+        if (pendingProposals.isNotEmpty()) add(PendingSheetTab.PROPOSAL)
     }
+    var selectedTab by remember(visibleTabs) {
+        mutableStateOf(visibleTabs.first())
+    }
+    val effectiveTab = if (selectedTab in visibleTabs) selectedTab else visibleTabs.first()
+    val selectedTabIndex = visibleTabs.indexOf(effectiveTab).coerceAtLeast(0)
 
     val activeApproval = pendingApprovals.firstOrNull()
     val activeQuestion = pendingQuestions.firstOrNull()
     var diffSheetFiles by remember { mutableStateOf<List<UnifiedDiffFile>?>(null) }
+    val isBusy = resolvingInteractionId != null || resolvingProposalId != null
 
     P4dSheet(
         dismiss = onCollapse,
         containerColor = p4d.elev,
         scrimColor = p4d.scrimLight,
-        canDismiss = resolvingInteractionId == null,
+        canDismiss = !isBusy,
     ) {
         SheetHeader(
             title = "待处理",
             countBadge = totalPending.toString(),
             dismiss = onCollapse,
             dismissIcon = P4dIcons.ChevronDown,
-            enabled = resolvingInteractionId == null,
+            enabled = !isBusy,
         )
 
-        if (hasBoth) {
+        if (visibleTabs.size > 1) {
             P4dSegmentedControl(
-                count = 2,
-                selectedIndex = activeTab,
-                onSelect = { activeTab = it },
+                count = visibleTabs.size,
+                selectedIndex = selectedTabIndex,
+                onSelect = { idx ->
+                    visibleTabs.getOrNull(idx)?.let { selectedTab = it }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 10.dp),
                 itemHeight = 32.dp,
             ) { idx, selected ->
-                val isApprovalTab = idx == 0
-                val tabPending = if (isApprovalTab) pendingApprovals.isNotEmpty() else pendingQuestions.isNotEmpty()
+                val tab = visibleTabs[idx]
+                val count = when (tab) {
+                    PendingSheetTab.APPROVAL -> pendingApprovals.size
+                    PendingSheetTab.QUESTION -> pendingQuestions.size
+                    PendingSheetTab.PROPOSAL -> pendingProposals.size
+                }
                 Text(
-                    text = if (isApprovalTab) "命令" else "提问",
+                    text = if (count > 1) "${tab.label} ($count)" else tab.label,
                     fontSize = P4dTypeScale.secondary,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) p4d.t1 else p4d.t2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                if (tabPending) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(p4d.accent),
-                    )
-                } else {
-                    Icon(P4dIcons.Check, contentDescription = null, modifier = Modifier.size(14.dp), tint = p4d.green)
-                }
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(p4d.accent),
+                )
             }
         }
 
@@ -331,32 +383,51 @@ internal fun PendingInteractionBottomSheet(
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
-            if (activeTab == 0 && activeApproval != null) {
-                val detail = (activeApproval.payload as InteractionPayload.Approval).detail
-                OpusApprovalPanel(
-                    card = activeApproval,
-                    detail = detail,
-                    isResolving = resolvingInteractionId == activeApproval.id,
-                    canResolveApproval = canResolveApproval,
-                    onInspectDiff = { diffSheetFiles = detail.diffFiles },
-                    onResolve = { approved, forSession ->
-                        onResolveApproval(activeApproval.id, approved, forSession)
-                    },
-                )
-            } else if (activeQuestion != null) {
-                val detail = (activeQuestion.payload as InteractionPayload.Question).detail
-                OpusMultiQuestionPanel(
-                    card = activeQuestion,
-                    detail = detail,
-                    isResolving = resolvingInteractionId == activeQuestion.id,
-                    canAnswerQuestion = canAnswerQuestion,
-                    onResolveSingle = { opts, freeText, cancel ->
-                        onResolveSingleQuestion(activeQuestion.id, opts, freeText, cancel)
-                    },
-                    onResolveMulti = { answers, cancel ->
-                        onResolveMultiQuestion(activeQuestion.id, answers, cancel)
-                    },
-                )
+            when (effectiveTab) {
+                PendingSheetTab.APPROVAL -> {
+                    if (activeApproval != null) {
+                        val detail = (activeApproval.payload as InteractionPayload.Approval).detail
+                        OpusApprovalPanel(
+                            card = activeApproval,
+                            detail = detail,
+                            isResolving = resolvingInteractionId == activeApproval.id,
+                            canResolveApproval = canResolveApproval,
+                            onInspectDiff = { diffSheetFiles = detail.diffFiles },
+                            onResolve = { approved, forSession ->
+                                onResolveApproval(activeApproval.id, approved, forSession)
+                            },
+                        )
+                    }
+                }
+                PendingSheetTab.QUESTION -> {
+                    if (activeQuestion != null) {
+                        val detail = (activeQuestion.payload as InteractionPayload.Question).detail
+                        OpusMultiQuestionPanel(
+                            card = activeQuestion,
+                            detail = detail,
+                            isResolving = resolvingInteractionId == activeQuestion.id,
+                            canAnswerQuestion = canAnswerQuestion,
+                            onResolveSingle = { opts, freeText, cancel ->
+                                onResolveSingleQuestion(activeQuestion.id, opts, freeText, cancel)
+                            },
+                            onResolveMulti = { answers, cancel ->
+                                onResolveMultiQuestion(activeQuestion.id, answers, cancel)
+                            },
+                        )
+                    }
+                }
+                PendingSheetTab.PROPOSAL -> {
+                    if (pendingProposals.isNotEmpty()) {
+                        OpusContextProposalPanel(
+                            proposals = pendingProposals,
+                            resolvingProposalId = resolvingProposalId,
+                            canResolveApproval = canResolveApproval,
+                            onApproveFact = onApproveFactProposal,
+                            onApproveCredentialGuide = onApproveCredentialGuideProposal,
+                            onIgnore = onIgnoreProposal,
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -878,6 +949,603 @@ private fun OpusMultiQuestionPanel(
                 color = p4d.t2,
             )
         }
+    }
+}
+
+@Composable
+private fun OpusContextProposalPanel(
+    proposals: List<RemoteContextProposal>,
+    resolvingProposalId: String?,
+    canResolveApproval: Boolean,
+    onApproveFact: (
+        proposalId: String,
+        scope: ContextFactScope,
+        topicKey: String,
+        factKind: ContextFactKind,
+        content: String,
+    ) -> Unit,
+    onApproveCredentialGuide: (
+        proposalId: String,
+        alias: String,
+        purpose: String,
+        allowedActions: List<String>,
+        usageHint: String,
+        requireApproval: Boolean,
+    ) -> Unit,
+    onIgnore: (proposalId: String) -> Unit,
+) {
+    val p4d = p4dColors()
+    val focus = LocalFocusManager.current
+    if (proposals.isEmpty()) return
+
+    var selectedProposalId by remember(proposals) {
+        mutableStateOf(proposals.first().proposalId)
+    }
+    val currentIndex = proposals.indexOfFirst { it.proposalId == selectedProposalId }
+        .takeIf { it >= 0 } ?: 0
+    val current = proposals[currentIndex]
+    val isResolving = resolvingProposalId == current.proposalId
+    val anyResolving = resolvingProposalId != null
+
+    var isEditing by remember(current.proposalId) { mutableStateOf(false) }
+    var validationError by remember(current.proposalId) { mutableStateOf<String?>(null) }
+
+    // Editable fields for Fact proposal
+    val factPayload = current.payload as? RemoteContextProposalPayload.Fact
+    var editScope by remember(current.proposalId, factPayload) {
+        mutableStateOf(factPayload?.suggestedScope ?: ContextFactScope.THREAD)
+    }
+    var editContent by remember(current.proposalId, factPayload) {
+        mutableStateOf(factPayload?.content.orEmpty())
+    }
+
+    // Editable fields for CredentialGuide proposal
+    val credPayload = current.payload as? RemoteContextProposalPayload.CredentialGuide
+    var editPurpose by remember(current.proposalId, credPayload) {
+        mutableStateOf(credPayload?.purpose.orEmpty())
+    }
+    var editUsageHint by remember(current.proposalId, credPayload) {
+        mutableStateOf(credPayload?.usageHint.orEmpty())
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (isResolving) 0.72f else 1f),
+    ) {
+        // Multi-proposal header selector (1 / N with step buttons)
+        if (proposals.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    proposals.forEachIndexed { idx, prop ->
+                        val active = idx == currentIndex
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(20.dp)
+                                .clickable(enabled = !anyResolving, role = Role.Tab) {
+                                    focus.clearFocus()
+                                    selectedProposalId = prop.proposalId
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (active) p4d.accent else p4d.fill2),
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "${currentIndex + 1} / ${proposals.size}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t2,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(p4d.fill)
+                        .alpha(if (currentIndex > 0 && !anyResolving) 1f else 0.4f)
+                        .clickable(enabled = currentIndex > 0 && !anyResolving, role = Role.Button) {
+                            focus.clearFocus()
+                            selectedProposalId = proposals[currentIndex - 1].proposalId
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(P4dIcons.ChevronLeft, contentDescription = "上一条提案", modifier = Modifier.size(16.dp), tint = p4d.t1)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(p4d.fill)
+                        .alpha(if (currentIndex < proposals.lastIndex && !anyResolving) 1f else 0.4f)
+                        .clickable(enabled = currentIndex < proposals.lastIndex && !anyResolving, role = Role.Button) {
+                            focus.clearFocus()
+                            selectedProposalId = proposals[currentIndex + 1].proposalId
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(P4dIcons.ChevronRight, contentDescription = "下一条提案", modifier = Modifier.size(16.dp), tint = p4d.t1)
+                }
+            }
+        }
+
+        // Title + inline Edit toggle row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = if (factPayload != null) "上下文保留提案 · 固定事实" else "上下文保留提案 · 凭证指引",
+                modifier = Modifier.weight(1f),
+                fontSize = P4dTypeScale.nav,
+                lineHeight = 24.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p4d.t1,
+            )
+            if (canResolveApproval) {
+                Row(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isEditing) p4d.accentTint else p4d.fill)
+                        .clickable(enabled = !anyResolving, role = Role.Button) {
+                            focus.clearFocus()
+                            validationError = null
+                            isEditing = !isEditing
+                        }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isEditing) P4dIcons.Check else P4dIcons.Compose,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = if (isEditing) p4d.accent else p4d.t2,
+                    )
+                    Text(
+                        text = if (isEditing) "完成" else "编辑",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isEditing) p4d.accent else p4d.t2,
+                    )
+                }
+            }
+        }
+
+        if (factPayload != null) {
+            // Pill row: scope + fact_kind + topic_key
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProposalMetaPill(
+                    text = editScope.label,
+                    bg = p4d.accentTint,
+                    fg = p4d.accent,
+                )
+                ProposalMetaPill(
+                    text = factPayload.factKind.label,
+                    bg = p4d.fill,
+                    fg = p4d.t1,
+                )
+                if (factPayload.topicKey.isNotBlank()) {
+                    ProposalMetaPill(
+                        text = factPayload.topicKey,
+                        bg = p4d.codeBg,
+                        fg = p4d.codeT,
+                        monospace = true,
+                    )
+                }
+            }
+
+            if (isEditing) {
+                Text(
+                    text = "生效范围",
+                    modifier = Modifier.padding(bottom = 6.dp),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t3,
+                )
+                P4dSegmentedControl(
+                    count = 2,
+                    selectedIndex = if (editScope == ContextFactScope.THREAD) 0 else 1,
+                    onSelect = { idx ->
+                        editScope = if (idx == 0) ContextFactScope.THREAD else ContextFactScope.PROJECT
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    itemHeight = 32.dp,
+                ) { idx, selected ->
+                    Text(
+                        text = if (idx == 0) "仅当前会话" else "整个项目",
+                        fontSize = P4dTypeScale.secondary,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) p4d.t1 else p4d.t2,
+                    )
+                }
+
+                Text(
+                    text = "事实内容",
+                    modifier = Modifier.padding(bottom = 6.dp),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t3,
+                )
+                BasicTextField(
+                    value = editContent,
+                    onValueChange = {
+                        editContent = it
+                        validationError = null
+                    },
+                    enabled = !anyResolving && canResolveApproval,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
+                    textStyle = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, color = p4d.t1),
+                    minLines = 3,
+                    maxLines = 8,
+                    cursorBrush = SolidColor(p4d.accent),
+                    decorationBox = { inner ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 88.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p4d.group)
+                                .border(1.dp, p4d.sepStrong, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                        ) {
+                            if (editContent.isEmpty()) {
+                                Text("输入要保留的事实内容", fontSize = 15.sp, color = p4d.t3)
+                            }
+                            inner()
+                        }
+                    },
+                )
+            } else {
+                InsetCard(modifier = Modifier.padding(bottom = 14.dp)) {
+                    Text(
+                        text = editContent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                        color = p4d.t1,
+                    )
+                }
+            }
+        } else if (credPayload != null) {
+            // Pill row: Credential Guide badge + alias + require_approval indicator
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(p4d.accentTint)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(P4dIcons.Lock, contentDescription = null, modifier = Modifier.size(13.dp), tint = p4d.accent)
+                    Text(
+                        text = "凭证指引",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p4d.accent,
+                    )
+                }
+                if (credPayload.alias.isNotBlank()) {
+                    ProposalMetaPill(
+                        text = credPayload.alias,
+                        bg = p4d.codeBg,
+                        fg = p4d.codeT,
+                        monospace = true,
+                    )
+                }
+                ProposalMetaPill(
+                    text = if (credPayload.requireApproval) "使用前需审批" else "免审批使用",
+                    bg = p4d.fill,
+                    fg = if (credPayload.requireApproval) p4d.teal else p4d.t2,
+                )
+            }
+
+            if (isEditing) {
+                Text(
+                    text = "凭证用途",
+                    modifier = Modifier.padding(bottom = 6.dp),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t3,
+                )
+                BasicTextField(
+                    value = editPurpose,
+                    onValueChange = {
+                        editPurpose = it
+                        validationError = null
+                    },
+                    enabled = !anyResolving && canResolveApproval,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    textStyle = TextStyle(fontSize = 15.sp, lineHeight = 21.sp, color = p4d.t1),
+                    minLines = 2,
+                    maxLines = 5,
+                    cursorBrush = SolidColor(p4d.accent),
+                    decorationBox = { inner ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p4d.group)
+                                .border(1.dp, p4d.sepStrong, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            if (editPurpose.isEmpty()) {
+                                Text("输入凭证用途说明（不含明文密钥）", fontSize = 15.sp, color = p4d.t3)
+                            }
+                            inner()
+                        }
+                    },
+                )
+
+                Text(
+                    text = "使用方式指引",
+                    modifier = Modifier.padding(bottom = 6.dp),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p4d.t3,
+                )
+                BasicTextField(
+                    value = editUsageHint,
+                    onValueChange = {
+                        editUsageHint = it
+                        validationError = null
+                    },
+                    enabled = !anyResolving && canResolveApproval,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
+                    textStyle = TextStyle(fontSize = 15.sp, lineHeight = 21.sp, color = p4d.t1),
+                    minLines = 2,
+                    maxLines = 6,
+                    cursorBrush = SolidColor(p4d.accent),
+                    decorationBox = { inner ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 64.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p4d.group)
+                                .border(1.dp, p4d.sepStrong, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            if (editUsageHint.isEmpty()) {
+                                Text("输入环境变量或工具用法提示（可选）", fontSize = 15.sp, color = p4d.t3)
+                            }
+                            inner()
+                        }
+                    },
+                )
+            } else {
+                InsetCard(modifier = Modifier.padding(bottom = 14.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("用途", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p4d.t3)
+                            Text(
+                                text = editPurpose.ifBlank { "未填写用途" },
+                                fontSize = 15.sp,
+                                lineHeight = 21.sp,
+                                color = p4d.t1,
+                            )
+                        }
+                        if (credPayload.allowedActions.isNotEmpty()) {
+                            P4dHairline(color = p4d.sep)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("允许动作", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p4d.t3)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    credPayload.allowedActions.forEach { action ->
+                                        ProposalMetaPill(
+                                            text = action,
+                                            bg = p4d.codeBg,
+                                            fg = p4d.codeT,
+                                            monospace = true,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (editUsageHint.isNotBlank()) {
+                            P4dHairline(color = p4d.sep)
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("使用方式", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p4d.t3)
+                                Text(
+                                    text = editUsageHint,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp,
+                                    color = p4d.t2,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        validationError?.let { err ->
+            Text(
+                text = err,
+                modifier = Modifier.padding(bottom = 8.dp),
+                fontSize = 13.sp,
+                color = p4d.red,
+            )
+        }
+
+        if (!canResolveApproval) {
+            Text(
+                text = "当前设备授权未开启远程审批权限，仅可查看",
+                modifier = Modifier.padding(bottom = 12.dp),
+                fontSize = 13.sp,
+                color = p4d.t3,
+            )
+        }
+
+        // High-contrast 50dp touch buttons (`1fr : 1.5fr`, 14dp radius)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p4d.fill)
+                    .clickable(enabled = !anyResolving && canResolveApproval, role = Role.Button) {
+                        focus.clearFocus()
+                        validationError = null
+                        onIgnore(current.proposalId)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "忽略",
+                    fontSize = P4dTypeScale.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (canResolveApproval) p4d.t2 else p4d.t4,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1.5f)
+                    .height(50.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (canResolveApproval) p4d.accent else p4d.fill2)
+                    .clickable(enabled = !anyResolving && canResolveApproval, role = Role.Button) {
+                        focus.clearFocus()
+                        if (factPayload != null) {
+                            val trimmed = editContent.trim()
+                            if (trimmed.isEmpty()) {
+                                validationError = "固定事实内容不能为空"
+                                return@clickable
+                            }
+                            validationError = null
+                            onApproveFact(
+                                current.proposalId,
+                                editScope,
+                                factPayload.topicKey,
+                                factPayload.factKind,
+                                trimmed,
+                            )
+                        } else if (credPayload != null) {
+                            val trimmedPurpose = editPurpose.trim()
+                            if (trimmedPurpose.isEmpty()) {
+                                validationError = "凭证用途不能为空"
+                                return@clickable
+                            }
+                            validationError = null
+                            onApproveCredentialGuide(
+                                current.proposalId,
+                                credPayload.alias,
+                                trimmedPurpose,
+                                credPayload.allowedActions,
+                                editUsageHint.trim(),
+                                credPayload.requireApproval,
+                            )
+                        }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                if (isResolving) {
+                    DeliveryLoadingMark(18, p4d.onAccent)
+                } else {
+                    Icon(
+                        imageVector = P4dIcons.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (canResolveApproval) p4d.onAccent else p4d.t4,
+                    )
+                    Text(
+                        text = "批准保留",
+                        fontSize = P4dTypeScale.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (canResolveApproval) p4d.onAccent else p4d.t4,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProposalMetaPill(
+    text: String,
+    bg: Color,
+    fg: Color,
+    monospace: Boolean = false,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

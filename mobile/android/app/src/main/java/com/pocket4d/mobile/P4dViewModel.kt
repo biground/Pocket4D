@@ -9,6 +9,8 @@ import androidx.lifecycle.viewModelScope
 import com.pocket4d.mobile.data.AndroidReleaseInfo
 import com.pocket4d.mobile.data.AppUpdater
 import com.pocket4d.mobile.data.CachedRemoteFile
+import com.pocket4d.mobile.data.ContextFactKind
+import com.pocket4d.mobile.data.ContextFactScope
 import com.pocket4d.mobile.data.HostConnectionStatus
 import com.pocket4d.mobile.data.InvitePreview
 import com.pocket4d.mobile.data.MobileBridgeEvent
@@ -21,6 +23,7 @@ import com.pocket4d.mobile.data.PendingInteractionRef
 import com.pocket4d.mobile.data.PendingLocalAttachment
 import com.pocket4d.mobile.data.RemoteCapabilities
 import com.pocket4d.mobile.data.RemoteChangeSummary
+import com.pocket4d.mobile.data.RemoteContextProposal
 import com.pocket4d.mobile.data.RemoteDirEntry
 import com.pocket4d.mobile.data.RemoteFileErrorKind
 import com.pocket4d.mobile.data.RemoteFileException
@@ -302,6 +305,7 @@ data class ThreadDetailUiState(
     val rootRollupIncomplete: Boolean = false,
     val items: List<SequencedTranscriptItem> = emptyList(),
     val pendingInteractions: List<PendingInteractionRef> = emptyList(),
+    val pendingContextProposals: List<RemoteContextProposal> = emptyList(),
     val hasMoreHistory: Boolean = false,
     val isLoading: Boolean = false,
     val isLoadingOlder: Boolean = false,
@@ -314,6 +318,7 @@ data class ThreadDetailUiState(
     val anchorRestoreExhausted: Boolean = false,
     val isSending: Boolean = false,
     val isResolvingInteractionId: String? = null,
+    val isResolvingProposalId: String? = null,
     val isAccessRevokedOrInaccessible: Boolean = false,
     val errorMessage: String? = null,
     val capabilities: RemoteCapabilities? = null,
@@ -553,6 +558,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val openGenerationCounter = AtomicLong(0L)
     private val detailSessionRevisionCounter = AtomicLong(0L)
     private val detailCapabilitiesReqGen = AtomicLong(0L)
+    private val contextProposalsReqGen = AtomicLong(0L)
     private val homeUserScrollGen = AtomicLong(0L)
     private val threadSubscribeReqGen = AtomicLong(0L)
     private val homeRefreshCounter = AtomicLong(0L)
@@ -571,6 +577,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     // Structured job handles
     private var activeThreadSubscribeJob: Job? = null
     private var detailCapabilitiesJob: Job? = null
+    private var contextProposalsJob: Job? = null
     private var deepLinkJob: Job? = null
     private var olderHistoryJob: Job? = null
     private var locatePendingJob: Job? = null
@@ -1104,6 +1111,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val nextOpenGen = openGenerationCounter.incrementAndGet()
         val nextRevision = detailSessionRevisionCounter.incrementAndGet()
         detailCapabilitiesReqGen.incrementAndGet()
+        contextProposalsReqGen.incrementAndGet()
         if (calledFromSubscribeJob) activeThreadSubscribeJob = null
         if (calledFromPathJob) threadPathJob = null
         cancelAllDetailBackgroundJobs()
@@ -1148,6 +1156,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     rootRollupIncomplete = false,
                     items = emptyList(),
                     pendingInteractions = emptyList(),
+                    pendingContextProposals = emptyList(),
                     hasMoreHistory = false,
                     isLoading = keepReloading,
                     isLoadingOlder = false,
@@ -1160,6 +1169,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     anchorRestoreExhausted = false,
                     isSending = false,
                     isResolvingInteractionId = null,
+                    isResolvingProposalId = null,
                     isAccessRevokedOrInaccessible = !keepReloading,
                     capabilities = null,
                     capabilitiesError = null,
@@ -1199,6 +1209,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         activeThreadSubscribeJob = null
         detailCapabilitiesJob?.cancel()
         detailCapabilitiesJob = null
+        contextProposalsJob?.cancel()
+        contextProposalsJob = null
         transcriptRecoveryJob?.cancel()
         transcriptRecoveryJob = null
         olderHistoryJob?.cancel()
@@ -2031,6 +2043,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                                 } else st
                             }
                         }
+                        if (caps.supportsContextProposals) {
+                            refreshPendingContextProposals(
+                                hostId = currentRoute.hostId,
+                                threadId = currentRoute.threadId,
+                                sharedWorkspaceId = wsId,
+                                expectedOpenGen = openGen,
+                                capabilities = caps,
+                            )
+                        }
                     } else {
                         _threadState.update { st ->
                             if (openGenerationCounter.get() == openGen &&
@@ -2514,6 +2535,37 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }
             "thread_view_lagged" -> {
                 recoverLaggedTranscript(openGenerationCounter.get())
+            }
+            "context_proposals_updated" -> {
+                val pushedArr = payload.optJSONArray("pending_proposals")
+                val pendingCount = payload.optInt("pending_count", pushedArr?.length() ?: 0)
+                if (pushedArr != null) {
+                    val parsed = ModelParsers.parseContextProposalsList(pushedArr)
+                    _threadState.update { st ->
+                        if (st.hostId == active.hostId && st.threadId == active.threadId) {
+                            st.copy(pendingContextProposals = parsed)
+                        } else st
+                    }
+                } else if (pendingCount == 0) {
+                    _threadState.update { st ->
+                        if (st.hostId == active.hostId && st.threadId == active.threadId) {
+                            st.copy(pendingContextProposals = emptyList())
+                        } else st
+                    }
+                }
+                val cur = _threadState.value
+                if (cur.hostId == active.hostId &&
+                    cur.threadId == active.threadId &&
+                    cur.capabilities?.supportsContextProposals == true
+                ) {
+                    refreshPendingContextProposals(
+                        hostId = cur.hostId,
+                        threadId = cur.threadId,
+                        sharedWorkspaceId = cur.sharedWorkspaceId,
+                        expectedOpenGen = openGenerationCounter.get(),
+                        capabilities = cur.capabilities,
+                    )
+                }
             }
         }
     }
@@ -3041,6 +3093,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         launch { ensureThreadIndexSubscription(hostId, caps) }
                     } else {
                         _threadState.update { it.copy(isLoadingPath = false) }
+                    }
+                    if (caps?.supportsContextProposals == true) {
+                        refreshPendingContextProposals(
+                            hostId = hostId,
+                            threadId = threadId,
+                            sharedWorkspaceId = wsId,
+                            expectedOpenGen = openGen,
+                            capabilities = caps,
+                        )
                     }
                 }
             } catch (e: CancellationException) {
@@ -5869,6 +5930,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                             _threadState.update { it.copy(isLoadingPath = false) }
                         }
                     }
+                    if (effectiveCaps?.supportsContextProposals == true) {
+                        refreshPendingContextProposals(
+                            hostId = hostId,
+                            threadId = threadId,
+                            sharedWorkspaceId = resolvedWsId,
+                            expectedOpenGen = openGen,
+                            capabilities = effectiveCaps,
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -8308,6 +8378,224 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     threadId = active.threadId,
                     maxVersionToCancel = maxFallbackVersionToCancel,
                 )
+            }
+        }
+    }
+
+    private fun refreshPendingContextProposals(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        expectedOpenGen: Long,
+        capabilities: RemoteCapabilities?,
+    ) {
+        if (capabilities?.supportsContextProposals != true) return
+        if (hostId.isBlank() || threadId.isBlank()) return
+        val reqGen = contextProposalsReqGen.incrementAndGet()
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        contextProposalsJob?.cancel()
+        contextProposalsJob = viewModelScope.launch {
+            runCatching {
+                PeerClient.listContextProposals(
+                    hostId = hostId,
+                    threadId = threadId,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != expectedOpenGen ||
+                    contextProposalsReqGen.get() != reqGen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update { st ->
+                    if (st.hostId == hostId && st.threadId == threadId) {
+                        st.copy(pendingContextProposals = res.pendingProposals)
+                    } else st
+                }
+            }.onFailure {
+                // Best-effort refresh; gracefully no-op on old hosts or transient failure
+            }
+        }
+    }
+
+    fun resolveContextProposalApproveFact(
+        proposalId: String,
+        scope: ContextFactScope,
+        topicKey: String,
+        factKind: ContextFactKind,
+        content: String,
+    ) {
+        val current = _threadState.value
+        if (current.capabilities?.canApprove != true) {
+            showToast("当前授权不允许审批操作", P4dToastKind.Warning)
+            return
+        }
+        val cleanContent = content.trim()
+        if (cleanContent.isEmpty()) {
+            showToast("固定事实内容不能为空", P4dToastKind.Warning)
+            return
+        }
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isResolvingProposalId = proposalId, errorMessage = null) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.resolveContextProposalApproveFact(
+                    hostId = hostId,
+                    threadId = threadId,
+                    proposalId = proposalId,
+                    scope = scope,
+                    topicKey = topicKey,
+                    factKind = factKind,
+                    content = cleanContent,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update { st ->
+                    st.copy(
+                        pendingContextProposals = res.pendingProposals,
+                        isResolvingProposalId = null,
+                    )
+                }
+                if (res.alreadyResolved) {
+                    showToast("该提案已在其他端处理", P4dToastKind.Information)
+                } else {
+                    showToast("已批准保留为${scope.label}固定事实", P4dToastKind.Success)
+                }
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) return@onFailure
+                _threadState.update { it.copy(isResolvingProposalId = null) }
+                showToast(err.message ?: "批准提案失败", P4dToastKind.Warning)
+            }
+        }
+    }
+
+    fun resolveContextProposalApproveCredentialGuide(
+        proposalId: String,
+        alias: String,
+        purpose: String,
+        allowedActions: List<String>,
+        usageHint: String,
+        requireApproval: Boolean,
+    ) {
+        val current = _threadState.value
+        if (current.capabilities?.canApprove != true) {
+            showToast("当前授权不允许审批操作", P4dToastKind.Warning)
+            return
+        }
+        val cleanPurpose = purpose.trim()
+        if (cleanPurpose.isEmpty()) {
+            showToast("凭证用途不能为空", P4dToastKind.Warning)
+            return
+        }
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isResolvingProposalId = proposalId, errorMessage = null) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.resolveContextProposalApproveCredentialGuide(
+                    hostId = hostId,
+                    threadId = threadId,
+                    proposalId = proposalId,
+                    alias = alias.trim(),
+                    purpose = cleanPurpose,
+                    allowedActions = allowedActions,
+                    usageHint = usageHint.trim(),
+                    requireApproval = requireApproval,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update { st ->
+                    st.copy(
+                        pendingContextProposals = res.pendingProposals,
+                        isResolvingProposalId = null,
+                    )
+                }
+                if (res.alreadyResolved) {
+                    showToast("该提案已在其他端处理", P4dToastKind.Information)
+                } else {
+                    showToast("已批准保留凭证指引「$alias」", P4dToastKind.Success)
+                }
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) return@onFailure
+                _threadState.update { it.copy(isResolvingProposalId = null) }
+                showToast(err.message ?: "批准凭证指引失败", P4dToastKind.Warning)
+            }
+        }
+    }
+
+    fun resolveContextProposalIgnore(proposalId: String) {
+        val current = _threadState.value
+        if (current.capabilities?.canApprove != true) {
+            showToast("当前授权不允许审批操作", P4dToastKind.Warning)
+            return
+        }
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isResolvingProposalId = proposalId, errorMessage = null) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.resolveContextProposalIgnore(
+                    hostId = hostId,
+                    threadId = threadId,
+                    proposalId = proposalId,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update { st ->
+                    st.copy(
+                        pendingContextProposals = res.pendingProposals,
+                        isResolvingProposalId = null,
+                    )
+                }
+                if (res.alreadyResolved) {
+                    showToast("该提案已在其他端处理", P4dToastKind.Information)
+                } else {
+                    showToast("已忽略该提案", P4dToastKind.Information)
+                }
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) return@onFailure
+                _threadState.update { it.copy(isResolvingProposalId = null) }
+                showToast(err.message ?: "忽略提案失败", P4dToastKind.Warning)
             }
         }
     }

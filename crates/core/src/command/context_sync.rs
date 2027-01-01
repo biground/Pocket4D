@@ -2068,6 +2068,136 @@ impl CoreWorker {
         }
     }
 
+    /// Computes the live [`crate::context::ExpectedContextTarget`] from archived host facts/guides
+    /// for a remote Peer RPC `resolve_context_proposal` decision (`WO-207`).
+    pub(super) fn compute_expected_context_target_for_decision(
+        &self,
+        thread_id: &str,
+        project_id: &str,
+        decision: &crate::context::ContextProposalDecision,
+    ) -> Result<crate::context::ExpectedContextTarget, StoreError> {
+        match decision {
+            crate::context::ContextProposalDecision::Ignore => {
+                Ok(crate::context::ExpectedContextTarget::Missing)
+            }
+            crate::context::ContextProposalDecision::KeepFact {
+                scope, topic_key, ..
+            } => {
+                let Ok(norm_key) = crate::context::normalize_topic_key(topic_key) else {
+                    return Ok(crate::context::ExpectedContextTarget::Missing);
+                };
+                let active_facts = match scope {
+                    FactScopeKind::Thread => {
+                        self.db.list_pinned_facts_for_thread(thread_id, true)?
+                    }
+                    FactScopeKind::Project => {
+                        self.db.list_pinned_facts_for_project(project_id, true)?
+                    }
+                };
+                if let Some(existing) = active_facts
+                    .into_iter()
+                    .find(|f| f.topic_key.as_deref() == Some(norm_key.as_str()))
+                {
+                    Ok(crate::context::ExpectedContextTarget::Existing {
+                        record_id: existing.fact_id,
+                        revision: existing.revision,
+                    })
+                } else {
+                    Ok(crate::context::ExpectedContextTarget::Missing)
+                }
+            }
+            crate::context::ContextProposalDecision::RegisterCredentialGuide { alias, .. } => {
+                let trimmed = alias.trim();
+                let guides = self.db.list_project_credential_guides(project_id, false)?;
+                if let Some(existing) = guides.into_iter().find(|g| g.alias == trimmed) {
+                    Ok(crate::context::ExpectedContextTarget::Existing {
+                        record_id: existing.guide_id,
+                        revision: existing.revision,
+                    })
+                } else {
+                    Ok(crate::context::ExpectedContextTarget::Missing)
+                }
+            }
+        }
+    }
+
+    /// Shared execution path for desktop `UiCommand::ResolveContextProposal` and Peer RPC
+    /// `resolve_context_proposal`: runs Pi sidecar Step-0 invalidation, commits SQLite
+    /// `resolve_context_proposal`, refreshes live Pi sidecars, and emits
+    /// `CoreEvent::ThreadContextInspectorLoaded` + project context updates (`WO-164`, `WO-207`).
+    pub(super) fn execute_resolve_context_proposal(
+        &mut self,
+        thread_id: &str,
+        proposal_id: String,
+        expected_proposal_seq: i64,
+        expected_target: crate::context::ExpectedContextTarget,
+        decision: crate::context::ContextProposalDecision,
+        now: i64,
+    ) -> Result<crate::store::ContextMutationResult, crate::store::ContextMutationError> {
+        let meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
+        let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) = match &decision {
+            crate::context::ContextProposalDecision::Ignore => (Vec::new(), None),
+            crate::context::ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Thread,
+                ..
+            } => {
+                if let Some(ref m) = meta
+                    && m.harness == HarnessKind::Pi
+                {
+                    self.invalidate_active_pi_sidecar_step0(thread_id, &m.workspace_id, now);
+                    (vec![thread_id.to_string()], Some(m.workspace_id.clone()))
+                } else {
+                    (Vec::new(), None)
+                }
+            }
+            crate::context::ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Project,
+                ..
+            }
+            | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. } => {
+                if let Some(ref m) = meta {
+                    (
+                        self.invalidate_pi_sidecars_for_project_step0(&m.workspace_id, now),
+                        Some(m.workspace_id.clone()),
+                    )
+                } else {
+                    (Vec::new(), None)
+                }
+            }
+        };
+        let mut_res = self.db.resolve_context_proposal(
+            crate::store::ResolveContextProposalParams {
+                thread_id: thread_id.to_string(),
+                proposal_id,
+                expected_proposal_seq,
+                expected_target,
+                decision: decision.clone(),
+            },
+            now,
+        )?;
+        if let Some(ref pid) = step0_pid {
+            self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
+        }
+        for tid in &mut_res.affected_thread_ids {
+            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
+                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
+            }
+        }
+        let is_project_mutation = matches!(
+            decision,
+            crate::context::ContextProposalDecision::KeepFact {
+                scope: FactScopeKind::Project,
+                ..
+            } | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. }
+        );
+        if is_project_mutation
+            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
+        {
+            self.emit(ev);
+        }
+        Ok(mut_res)
+    }
+
     /// Marks the active in-flight receipt for `thread_id` as `failed` or `unknown` according to
     /// `kind` (`WO-160` P1-02, R2-P1-03, R3-P1-01).
     pub(super) fn settle_in_flight_receipt_with_kind(

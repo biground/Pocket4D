@@ -315,24 +315,34 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val refQuestionsCount = remember(state.pendingInteractions) {
             state.pendingInteractions.count { it.kind.equals("question", ignoreCase = true) }
         }
+        val pendingProposals = state.pendingContextProposals
         val pendingStripState = remember(
             pendingApprovals.size,
             pendingQuestions.size,
             pendingQuestionPromptCount,
             refApprovalsCount,
             refQuestionsCount,
+            pendingProposals.size,
         ) {
             computePendingStripState(
                 pendingApprovalsCount = maxOf(pendingApprovals.size, refApprovalsCount),
                 pendingQuestionsCount = maxOf(pendingQuestions.size, refQuestionsCount),
                 questionPromptCount = maxOf(pendingQuestionPromptCount, refQuestionsCount),
+                pendingProposalsCount = pendingProposals.size,
             )
         }
 
         // Auto slide-up pending interaction sheet when entering a thread with pending items
-        val pendingBatchKey = remember(state.hostId, state.threadId, pendingCards) {
-            if (pendingCards.isEmpty()) ""
-            else "${state.hostId}:${state.threadId}:${pendingCards.joinToString(",") { it.id }}"
+        val pendingBatchKey = remember(state.hostId, state.threadId, pendingCards, pendingProposals) {
+            if (pendingCards.isEmpty() && pendingProposals.isEmpty()) ""
+            else buildString {
+                append(state.hostId).append(':').append(state.threadId).append(':')
+                append(pendingCards.joinToString(",") { it.id })
+                if (pendingProposals.isNotEmpty()) {
+                    append("|p:")
+                    append(pendingProposals.joinToString(",") { "${it.proposalId}@${it.proposalSeq}" })
+                }
+            }
         }
         LaunchedEffect(pendingBatchKey) {
             if (pendingBatchKey.isNotEmpty() && PendingSheetAutoOpenTracker.claim(pendingBatchKey)) {
@@ -1159,7 +1169,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             viewModel.dismissComposerAttachmentError(state.hostId, state.threadId)
                         },
                         onOpenPendingSheet = {
-                            if (pendingCards.isNotEmpty()) pendingSheetOpen = true
+                            if (pendingCards.isNotEmpty() || pendingProposals.isNotEmpty()) pendingSheetOpen = true
                             else viewModel.continueLocatingPendingInteractions()
                         },
                         onOpenFiles = {
@@ -1210,11 +1220,13 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
 
         // ---- Secondary Sheets & Overlays ----
 
-        if (pendingSheetOpen && pendingCards.isNotEmpty()) {
+        if (pendingSheetOpen && (pendingCards.isNotEmpty() || pendingProposals.isNotEmpty())) {
             PendingInteractionBottomSheet(
                 pendingApprovals = pendingApprovals,
                 pendingQuestions = pendingQuestions,
+                pendingProposals = pendingProposals,
                 resolvingInteractionId = state.isResolvingInteractionId,
+                resolvingProposalId = state.isResolvingProposalId,
                 canResolveApproval = canResolveApproval,
                 canAnswerQuestion = canAnswerQuestion,
                 onResolveApproval = { id, approved, forSession ->
@@ -1225,6 +1237,28 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                 },
                 onResolveMultiQuestion = { id, answers, cancel ->
                     viewModel.resolveMultiQuestion(id, answers, cancel)
+                },
+                onApproveFactProposal = { proposalId, scope, topicKey, factKind, content ->
+                    viewModel.resolveContextProposalApproveFact(
+                        proposalId = proposalId,
+                        scope = scope,
+                        topicKey = topicKey,
+                        factKind = factKind,
+                        content = content,
+                    )
+                },
+                onApproveCredentialGuideProposal = { proposalId, alias, purpose, allowedActions, usageHint, requireApproval ->
+                    viewModel.resolveContextProposalApproveCredentialGuide(
+                        proposalId = proposalId,
+                        alias = alias,
+                        purpose = purpose,
+                        allowedActions = allowedActions,
+                        usageHint = usageHint,
+                        requireApproval = requireApproval,
+                    )
+                },
+                onIgnoreProposal = { proposalId ->
+                    viewModel.resolveContextProposalIgnore(proposalId)
                 },
                 onCollapse = { pendingSheetOpen = false },
             )

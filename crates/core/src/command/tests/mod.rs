@@ -21,6 +21,7 @@ mod wo195_remote_upload;
 mod wo197_watch_notify;
 mod wo202_remote_streaming;
 mod wo206_live_catalog_refresh;
+mod wo207_context_proposals_rpc;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

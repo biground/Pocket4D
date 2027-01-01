@@ -81,6 +81,10 @@ pub const METHOD_UPLOAD_ATTACHMENT_BEGIN: &str = "upload_attachment_begin";
 pub const METHOD_UPLOAD_ATTACHMENT_CHUNK: &str = "upload_attachment_chunk";
 /// Verifies SHA-256 and atomically commits an uploaded image or general file (`WO-195`).
 pub const METHOD_UPLOAD_ATTACHMENT_COMMIT: &str = "upload_attachment_commit";
+/// Lists pending context retention proposals for an authorized remote thread (`WO-207`).
+pub const METHOD_LIST_CONTEXT_PROPOSALS: &str = "list_context_proposals";
+/// Resolves (approve fact / approve credential guide / ignore) a pending context proposal (`WO-207`).
+pub const METHOD_RESOLVE_CONTEXT_PROPOSAL: &str = "resolve_context_proposal";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
@@ -104,6 +108,7 @@ pub const FEATURE_FILE_BYTES_V1: &str = "file_bytes_v1";
 pub const FEATURE_DELEGATION_ROUTES_V1: &str = "delegation_routes_v1";
 pub const FEATURE_ATTACHMENT_UPLOAD_V1: &str = "attachment_upload_v1";
 pub const FEATURE_LIVE_CATALOG_REFRESH_V1: &str = "live_catalog_refresh_v1";
+pub const FEATURE_CONTEXT_PROPOSALS_V1: &str = "context_proposals_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -340,6 +345,14 @@ pub enum RemoteThreadViewUpdate {
         state: ThreadRunState,
         #[serde(default)]
         pending_interactions: Vec<PendingInteractionRef>,
+    },
+    /// Pending context retention proposals changed on the subscribed remote thread (`WO-207`).
+    /// Emitted only to connections that opted into `context_proposals_v1` so older clients never fail decoding.
+    ContextProposalsUpdated {
+        thread_id: String,
+        pending_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_proposals: Vec<crate::context::ContextProposal>,
     },
 }
 
@@ -1011,6 +1024,70 @@ pub struct RemoteResolveInteractionResponse {
     pub pending_interactions: Vec<PendingInteractionRef>,
 }
 
+/// Strict request payload for Peer RPC `list_context_proposals` (`WO-207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteListContextProposalsParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+}
+
+/// Response returned by Peer RPC `list_context_proposals` (`WO-207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteListContextProposalsResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub pending_proposals: Vec<crate::context::ContextProposal>,
+}
+
+/// Strictly typed decision payload sent over Peer RPC `resolve_context_proposal` (`WO-207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteContextProposalDecision {
+    ApproveFact {
+        scope: crate::context::FactScopeKind,
+        topic_key: String,
+        fact_kind: crate::context::FactKind,
+        content: String,
+    },
+    ApproveCredentialGuide {
+        alias: String,
+        purpose: String,
+        #[serde(default)]
+        allowed_actions: Vec<String>,
+        #[serde(default)]
+        usage_hint: String,
+        #[serde(default = "default_true")]
+        require_approval: bool,
+    },
+    Ignore,
+}
+
+/// Strict request payload for Peer RPC `resolve_context_proposal` (`WO-207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteResolveContextProposalParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub proposal_id: String,
+    pub decision: RemoteContextProposalDecision,
+}
+
+/// Idempotent response returned by Peer RPC `resolve_context_proposal` (`WO-207`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteResolveContextProposalResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    pub proposal_id: String,
+    pub resolved: bool,
+    pub already_resolved: bool,
+    #[serde(default)]
+    pub pending_proposals: Vec<crate::context::ContextProposal>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRemoteThreadsResponse {
     pub host_id: String,
@@ -1575,6 +1652,8 @@ pub(crate) struct AuthorizedThreadViewSnapshot {
     pub snapshot: TranscriptPage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_interactions: Vec<PendingInteractionRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_proposal_sig: Vec<(String, i64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

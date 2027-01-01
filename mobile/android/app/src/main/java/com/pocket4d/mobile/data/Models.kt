@@ -135,6 +135,7 @@ data class RemoteCapabilities(
     val supportsFileBytes: Boolean get() = FEATURE_FILE_BYTES_V1 in features
     val supportsAttachmentUpload: Boolean get() = FEATURE_ATTACHMENT_UPLOAD_V1 in features
     val supportsLiveCatalogRefresh: Boolean get() = FEATURE_LIVE_CATALOG_REFRESH_V1 in features
+    val supportsContextProposals: Boolean get() = FEATURE_CONTEXT_PROPOSALS_V1 in features
 
     companion object {
         const val FEATURE_THREAD_INDEX_V1 = "thread_index_v1"
@@ -143,6 +144,7 @@ data class RemoteCapabilities(
         const val FEATURE_FILE_BYTES_V1 = "file_bytes_v1"
         const val FEATURE_ATTACHMENT_UPLOAD_V1 = "attachment_upload_v1"
         const val FEATURE_LIVE_CATALOG_REFRESH_V1 = "live_catalog_refresh_v1"
+        const val FEATURE_CONTEXT_PROPOSALS_V1 = "context_proposals_v1"
     }
 }
 
@@ -488,6 +490,80 @@ data class RemoteResolveInteractionResult(
     val pendingInteractions: List<PendingInteractionRef>,
 )
 
+enum class ContextFactScope(val wire: String, val label: String) {
+    THREAD("thread", "会话"),
+    PROJECT("project", "项目");
+
+    companion object {
+        fun fromWire(raw: String?): ContextFactScope =
+            if (raw.equals("project", ignoreCase = true)) PROJECT else THREAD
+    }
+}
+
+enum class ContextFactKind(val wire: String, val label: String) {
+    TASK_CONSTRAINT("task_constraint", "约束"),
+    USER_VERBATIM("user_verbatim", "原话"),
+    ACCEPTANCE_CRITERIA("acceptance_criteria", "验收标准"),
+    PROGRESS_CHECKPOINT("progress_checkpoint", "事实");
+
+    companion object {
+        fun fromWire(raw: String?): ContextFactKind = when (raw?.trim()?.lowercase()) {
+            "user_verbatim" -> USER_VERBATIM
+            "acceptance_criteria" -> ACCEPTANCE_CRITERIA
+            "progress_checkpoint", "fact" -> PROGRESS_CHECKPOINT
+            else -> TASK_CONSTRAINT
+        }
+    }
+}
+
+sealed class RemoteContextProposalPayload {
+    data class Fact(
+        val topicKey: String,
+        val factKind: ContextFactKind,
+        val content: String,
+        val suggestedScope: ContextFactScope,
+    ) : RemoteContextProposalPayload()
+
+    data class CredentialGuide(
+        val alias: String,
+        val purpose: String,
+        val allowedActions: List<String>,
+        val usageHint: String,
+        val requireApproval: Boolean,
+    ) : RemoteContextProposalPayload()
+}
+
+data class RemoteContextProposal(
+    val proposalId: String,
+    val threadId: String,
+    val projectId: String,
+    val proposalSeq: Long,
+    val sourceItemId: String? = null,
+    val sourceItemSeq: Long? = null,
+    val payload: RemoteContextProposalPayload,
+    val status: String = "pending",
+    val createdAtMs: Long = 0L,
+) {
+    val isFact: Boolean get() = payload is RemoteContextProposalPayload.Fact
+    val isCredentialGuide: Boolean get() = payload is RemoteContextProposalPayload.CredentialGuide
+    val isPending: Boolean get() = status.equals("pending", ignoreCase = true)
+}
+
+data class RemoteListContextProposalsResult(
+    val hostId: String,
+    val threadId: String,
+    val pendingProposals: List<RemoteContextProposal>,
+)
+
+data class RemoteResolveContextProposalResult(
+    val hostId: String,
+    val threadId: String,
+    val proposalId: String,
+    val resolved: Boolean,
+    val alreadyResolved: Boolean,
+    val pendingProposals: List<RemoteContextProposal>,
+)
+
 data class RemoteDirEntry(
     val name: String,
     val relativePath: String,
@@ -773,35 +849,44 @@ internal object ModelParsers {
         }
     }
 
-    fun parseCapabilities(obj: JSONObject): RemoteCapabilities {
-        val harnesses = obj.optJSONArray("harnesses").toStringList()
-        val modelsObj = obj.optJSONObject("models_by_harness")
+    fun parseCapabilities(obj: JSONObject): RemoteCapabilities =
+        parseCapabilitiesFromMap(obj.toPlainMap())
+
+    fun parseCapabilitiesJson(rawJson: String): RemoteCapabilities {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid capabilities JSON")
+        return parseCapabilitiesFromMap(map)
+    }
+
+    internal fun parseCapabilitiesFromMap(map: Map<String, Any?>): RemoteCapabilities {
+        val harnesses = (map["harnesses"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+        val modelsRaw = map["models_by_harness"] as? Map<*, *>
         val modelsByHarness = linkedMapOf<String, List<String>>()
-        if (modelsObj != null) {
-            val keys = modelsObj.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                modelsByHarness[key] = modelsObj.optJSONArray(key).toStringList()
+        if (modelsRaw != null) {
+            for ((k, v) in modelsRaw) {
+                val key = k?.toString() ?: continue
+                modelsByHarness[key] = (v as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
             }
         }
-        val caps = obj.optJSONObject("capabilities")
-        val features = obj.optJSONArray("features").toStringList().toSet()
+        val caps = map["capabilities"] as? Map<*, *>
+        val features = (map["features"] as? List<*>)?.mapNotNull { it?.toString() }?.toSet() ?: emptySet()
+        fun capBool(name: String): Boolean = (caps?.get(name) as? Boolean) ?: false
         return RemoteCapabilities(
-            hostId = obj.optString("host_id"),
-            sharedWorkspaceId = obj.optNullableString("shared_workspace_id"),
+            hostId = map["host_id"]?.toString().orEmpty(),
+            sharedWorkspaceId = map["shared_workspace_id"]?.toString()?.takeIf { it.isNotEmpty() },
             harnesses = harnesses,
             modelsByHarness = modelsByHarness,
-            canListThreads = caps?.optBoolean("allow_list_threads", false) ?: false,
-            canReadThread = caps?.optBoolean("allow_read_thread", false) ?: false,
-            canCreateThread = caps?.optBoolean("allow_create_thread", false) ?: false,
-            canSendMessage = caps?.optBoolean("allow_send", false) ?: false,
-            canSteer = caps?.optBoolean("allow_steer", false) ?: false,
-            canStop = caps?.optBoolean("allow_stop", false) ?: false,
-            canChangeConfig = caps?.optBoolean("allow_change_config", false) ?: false,
-            canApprove = caps?.optBoolean("allow_resolve_approval", false) ?: false,
-            canAnswerQuestion = caps?.optBoolean("allow_answer_question", false) ?: false,
-            canReadFiles = caps?.optBoolean("allow_read_files", false) ?: false,
-            canReadDiff = caps?.optBoolean("allow_read_diff", false) ?: false,
+            canListThreads = capBool("allow_list_threads"),
+            canReadThread = capBool("allow_read_thread"),
+            canCreateThread = capBool("allow_create_thread"),
+            canSendMessage = capBool("allow_send"),
+            canSteer = capBool("allow_steer"),
+            canStop = capBool("allow_stop"),
+            canChangeConfig = capBool("allow_change_config"),
+            canApprove = capBool("allow_resolve_approval"),
+            canAnswerQuestion = capBool("allow_answer_question"),
+            canReadFiles = capBool("allow_read_files"),
+            canReadDiff = capBool("allow_read_diff"),
             features = features,
         )
     }
@@ -1296,6 +1381,103 @@ internal object ModelParsers {
         )
     }
 
+    fun parseContextProposal(obj: JSONObject): RemoteContextProposal =
+        parseContextProposalFromMap(obj.toPlainMap())
+
+    fun parseContextProposalJson(rawJson: String): RemoteContextProposal {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid context proposal JSON")
+        return parseContextProposalFromMap(map)
+    }
+
+    internal fun parseContextProposalFromMap(map: Map<String, Any?>): RemoteContextProposal {
+        val payloadMap = (map["payload"] as? Map<*, *>).orEmpty()
+        val kindRaw = payloadMap["kind"]?.toString()?.trim()?.lowercase().orEmpty()
+        val payload: RemoteContextProposalPayload = if (kindRaw == "credential_guide") {
+            RemoteContextProposalPayload.CredentialGuide(
+                alias = payloadMap["alias"]?.toString().orEmpty(),
+                purpose = payloadMap["purpose"]?.toString().orEmpty(),
+                allowedActions = (payloadMap["allowed_actions"] as? List<*>)
+                    ?.mapNotNull { it?.toString() }
+                    ?: emptyList(),
+                usageHint = payloadMap["usage_hint"]?.toString().orEmpty(),
+                requireApproval = (payloadMap["require_approval"] as? Boolean) ?: true,
+            )
+        } else {
+            RemoteContextProposalPayload.Fact(
+                topicKey = payloadMap["topic_key"]?.toString().orEmpty(),
+                factKind = ContextFactKind.fromWire(payloadMap["fact_kind"]?.toString()),
+                content = payloadMap["content"]?.toString().orEmpty(),
+                suggestedScope = ContextFactScope.fromWire(payloadMap["suggested_scope"]?.toString()),
+            )
+        }
+        return RemoteContextProposal(
+            proposalId = map["proposal_id"]?.toString().orEmpty(),
+            threadId = map["thread_id"]?.toString().orEmpty(),
+            projectId = map["project_id"]?.toString().orEmpty(),
+            proposalSeq = (map["proposal_seq"] as? Number)?.toLong() ?: 0L,
+            sourceItemId = map["source_item_id"]?.toString()?.takeIf { it.isNotEmpty() },
+            sourceItemSeq = (map["source_item_seq"] as? Number)?.toLong(),
+            payload = payload,
+            status = map["status"]?.toString()?.takeIf { it.isNotEmpty() } ?: "pending",
+            createdAtMs = (map["created_at_ms"] as? Number)?.toLong() ?: 0L,
+        )
+    }
+
+    fun parseContextProposalsList(arr: JSONArray?): List<RemoteContextProposal> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { idx -> parseContextProposal(arr.getJSONObject(idx)) }
+    }
+
+    fun parseListContextProposals(obj: JSONObject): RemoteListContextProposalsResult =
+        parseListContextProposalsFromMap(obj.toPlainMap())
+
+    fun parseListContextProposalsJson(rawJson: String): RemoteListContextProposalsResult {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid list_context_proposals JSON")
+        return parseListContextProposalsFromMap(map)
+    }
+
+    internal fun parseListContextProposalsFromMap(map: Map<String, Any?>): RemoteListContextProposalsResult {
+        val items = (map["pending_proposals"] as? List<*>)
+            ?.mapNotNull { entry ->
+                @Suppress("UNCHECKED_CAST")
+                (entry as? Map<String, Any?>)?.let(::parseContextProposalFromMap)
+            }
+            ?: emptyList()
+        return RemoteListContextProposalsResult(
+            hostId = map["host_id"]?.toString().orEmpty(),
+            threadId = map["thread_id"]?.toString().orEmpty(),
+            pendingProposals = items,
+        )
+    }
+
+    fun parseResolveContextProposal(obj: JSONObject): RemoteResolveContextProposalResult =
+        parseResolveContextProposalFromMap(obj.toPlainMap())
+
+    fun parseResolveContextProposalJson(rawJson: String): RemoteResolveContextProposalResult {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid resolve_context_proposal JSON")
+        return parseResolveContextProposalFromMap(map)
+    }
+
+    internal fun parseResolveContextProposalFromMap(map: Map<String, Any?>): RemoteResolveContextProposalResult {
+        val items = (map["pending_proposals"] as? List<*>)
+            ?.mapNotNull { entry ->
+                @Suppress("UNCHECKED_CAST")
+                (entry as? Map<String, Any?>)?.let(::parseContextProposalFromMap)
+            }
+            ?: emptyList()
+        return RemoteResolveContextProposalResult(
+            hostId = map["host_id"]?.toString().orEmpty(),
+            threadId = map["thread_id"]?.toString().orEmpty(),
+            proposalId = map["proposal_id"]?.toString().orEmpty(),
+            resolved = (map["resolved"] as? Boolean) ?: false,
+            alreadyResolved = (map["already_resolved"] as? Boolean) ?: false,
+            pendingProposals = items,
+        )
+    }
+
     fun parseListDir(obj: JSONObject): RemoteListDirResult {
         val arr = obj.optJSONArray("entries")
         val entries = if (arr != null) {
@@ -1490,4 +1672,21 @@ internal fun JSONObject.optNullableInt(key: String): Int? {
 internal fun JSONObject.optNullableLong(key: String): Long? {
     if (!has(key) || isNull(key)) return null
     return optLong(key)
+}
+
+internal fun JSONObject.toPlainMap(): Map<String, Any?> {
+    val map = LinkedHashMap<String, Any?>()
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        map[key] = opt(key).toPlainJsonValue()
+    }
+    return map
+}
+
+private fun Any?.toPlainJsonValue(): Any? = when (this) {
+    null, JSONObject.NULL -> null
+    is JSONObject -> toPlainMap()
+    is JSONArray -> List(length()) { idx -> opt(idx).toPlainJsonValue() }
+    else -> this
 }

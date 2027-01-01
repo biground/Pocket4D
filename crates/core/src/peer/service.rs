@@ -43,10 +43,11 @@ use super::rpc::{
     METHOD_AUTHORIZE_FILE_BYTES, METHOD_AUTHORIZE_THREAD_INDEX, METHOD_AUTHORIZE_THREAD_VIEW,
     METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
     METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_FORK_THREAD, METHOD_GET_CAPABILITIES,
-    METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SCHEDULED_TASKS,
-    METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS,
-    METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD, METHOD_RENAME_THREAD,
-    METHOD_RESOLVE_INTERACTION, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
+    METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_CONTEXT_PROPOSALS, METHOD_LIST_DIR,
+    METHOD_LIST_SCHEDULED_TASKS, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX,
+    METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD,
+    METHOD_RENAME_THREAD, METHOD_RESOLVE_CONTEXT_PROPOSAL, METHOD_RESOLVE_INTERACTION,
+    METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
     METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
     METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_TOGGLE_SCHEDULED_TASK,
     METHOD_UNARCHIVE_THREAD, METHOD_UNSUBSCRIBE_THREAD_INDEX, METHOD_UNSUBSCRIBE_THREAD_VIEW,
@@ -54,14 +55,16 @@ use super::rpc::{
     METHOD_UPLOAD_ATTACHMENT_COMMIT, METHOD_VERIFY_FILE_BYTES_GRANT, METHOD_WATCH_REGISTER,
     METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
     ReadRemoteThreadParams, RemoteArchiveThreadParams, RemoteArchiveThreadResponse,
-    RemoteCapabilitiesResponse, RemoteCreateThreadParams, RemoteCreateThreadResponse,
-    RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse, RemoteDelegateStartParams,
-    RemoteDelegateStartResponse, RemoteDelegateStatusParams, RemoteForkThreadParams,
-    RemoteForkThreadResponse, RemoteGetCapabilitiesParams, RemoteListChangesParams,
-    RemoteListChangesResponse, RemoteListDirParams, RemoteListDirResponse,
+    RemoteCapabilitiesResponse, RemoteCreateThreadParams,
+    RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
+    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
+    RemoteForkThreadParams, RemoteForkThreadResponse, RemoteGetCapabilitiesParams,
+    RemoteListChangesParams, RemoteListChangesResponse, RemoteListContextProposalsParams,
+    RemoteListContextProposalsResponse, RemoteListDirParams, RemoteListDirResponse,
     RemoteListScheduledTasksParams, RemoteListScheduledTasksResponse, RemoteReadFileBytesParams,
     RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
-    RemoteRenameThreadParams, RemoteRenameThreadResponse, RemoteResolveInteractionParams,
+    RemoteRenameThreadParams, RemoteRenameThreadResponse, RemoteResolveContextProposalParams,
+    RemoteResolveContextProposalResponse, RemoteResolveInteractionParams,
     RemoteResolveInteractionResponse, RemoteRunScheduledTaskParams, RemoteRunScheduledTaskResponse,
     RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteThreadCancelParams,
     RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteToggleScheduledTaskParams,
@@ -803,6 +806,7 @@ where
     let active_index_sub: Arc<Mutex<Option<(u64, JoinHandle<()>)>>> =
         Arc::new(Mutex::new(None));
     let conn_file_bytes_inflight = Arc::new(AtomicBool::new(false));
+    let conn_supports_context_proposals = Arc::new(AtomicBool::new(false));
     let next_sub_id = Arc::new(AtomicU64::new(1));
 
     let loop_result: Result<(), PeerError> = loop {
@@ -879,6 +883,7 @@ where
                 let active_subs_c = Arc::clone(&active_subs);
                 let active_index_sub_c = Arc::clone(&active_index_sub);
                 let conn_file_bytes_inflight_c = Arc::clone(&conn_file_bytes_inflight);
+                let conn_supports_context_proposals_c = Arc::clone(&conn_supports_context_proposals);
                 let next_sub_id_c = Arc::clone(&next_sub_id);
 
                 tokio::spawn(async move {
@@ -893,6 +898,7 @@ where
                         &active_subs_c,
                         &active_index_sub_c,
                         &conn_file_bytes_inflight_c,
+                        &conn_supports_context_proposals_c,
                         &next_sub_id_c,
                     )
                     .await;
@@ -967,6 +973,7 @@ async fn dispatch_server_request(
     active_subs: &Arc<Mutex<HashMap<u64, ActiveRemoteViewSub>>>,
     active_index_sub: &Arc<Mutex<Option<(u64, JoinHandle<()>)>>>,
     conn_file_bytes_inflight: &Arc<AtomicBool>,
+    conn_supports_context_proposals: &Arc<AtomicBool>,
     next_sub_id: &Arc<AtomicU64>,
 ) -> PeerRpcControlReply {
     match method {
@@ -1371,6 +1378,7 @@ async fn dispatch_server_request(
             let target_thread_id = snapshot_bundle.thread.thread_id.clone();
             let target_shared_workspace_id = snapshot_bundle.thread.shared_workspace_id.clone();
             let initial_active_watch_count = snapshot_bundle.thread.active_watch_count;
+            let initial_proposal_sig = snapshot_bundle.initial_proposal_sig;
             let target_project_id = snapshot_bundle.project_id.clone();
             let grant_expires_at_ms = snapshot_bundle.grant_expires_at_ms;
             let host_id = snapshot_bundle.host_id.clone();
@@ -1411,6 +1419,8 @@ async fn dispatch_server_request(
                     target_shared_workspace_id,
                     target_project_id,
                     initial_active_watch_count,
+                    initial_proposal_sig,
+                    Arc::clone(conn_supports_context_proposals),
                     grant_expires_at_ms,
                     event_sub,
                     resync_rx,
@@ -1489,6 +1499,12 @@ async fn dispatch_server_request(
                 }
             }
             reply
+        }
+        METHOD_LIST_CONTEXT_PROPOSALS | METHOD_RESOLVE_CONTEXT_PROPOSAL => {
+            conn_supports_context_proposals.store(true, Ordering::Release);
+            backend
+                .call_core(caller_host_id, caller_fp, conn_id, method, params)
+                .await
         }
         other => {
             backend
@@ -1781,6 +1797,8 @@ fn spawn_thread_view_forwarder(
     target_shared_workspace_id: String,
     target_project_id: String,
     initial_active_watch_count: u32,
+    initial_proposal_sig: Vec<(String, i64)>,
+    conn_supports_context_proposals: Arc<AtomicBool>,
     grant_expires_at_ms: Option<i64>,
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
@@ -1795,6 +1813,7 @@ fn spawn_thread_view_forwarder(
         });
         let mut coalescer = RemoteDeltaCoalescer::default();
         let mut current_active_watch_count = initial_active_watch_count;
+        let mut last_proposal_sig = initial_proposal_sig;
 
         'forward: loop {
             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
@@ -1903,11 +1922,37 @@ fn spawn_thread_view_forwarder(
                                 }
                                 _ => {}
                             }
-                            for update in project_events_for_thread(
-                                &target_thread_id,
-                                seq_ev.event,
-                                current_active_watch_count,
-                            ) {
+                            let projected_updates = match seq_ev.event {
+                                CoreEvent::ThreadContextInspectorLoaded(snap)
+                                    if snap.thread_id == target_thread_id =>
+                                {
+                                    let next_sig: Vec<(String, i64)> = snap
+                                        .pending_proposals
+                                        .iter()
+                                        .map(|p| (p.proposal_id.clone(), p.proposal_seq))
+                                        .collect();
+                                    if next_sig != last_proposal_sig {
+                                        last_proposal_sig = next_sig;
+                                        if conn_supports_context_proposals.load(Ordering::Acquire) {
+                                            vec![RemoteThreadViewUpdate::ContextProposalsUpdated {
+                                                thread_id: snap.thread_id,
+                                                pending_count: snap.pending_proposals.len(),
+                                                pending_proposals: snap.pending_proposals,
+                                            }]
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                other => project_events_for_thread(
+                                    &target_thread_id,
+                                    other,
+                                    current_active_watch_count,
+                                ),
+                            };
+                            for update in projected_updates {
                                 let ready = coalescer.push_update(update, tokio::time::Instant::now());
                                 if !send_thread_view_updates(
                                     &out_tx,
@@ -2505,6 +2550,23 @@ impl PeerRpcClient {
         self.call_typed(METHOD_RESOLVE_INTERACTION, params).await
     }
 
+    /// Lists pending context retention proposals for an authorized remote thread (`WO-207`).
+    pub async fn list_context_proposals(
+        &self,
+        params: &RemoteListContextProposalsParams,
+    ) -> Result<RemoteListContextProposalsResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_CONTEXT_PROPOSALS, params).await
+    }
+
+    /// Resolves (approve fact / approve credential guide / ignore) a pending context proposal (`WO-207`).
+    pub async fn resolve_context_proposal(
+        &self,
+        params: &RemoteResolveContextProposalParams,
+    ) -> Result<RemoteResolveContextProposalResponse, PeerRpcError> {
+        self.call_typed(METHOD_RESOLVE_CONTEXT_PROPOSAL, params)
+            .await
+    }
+
     /// Read-only scoped workspace directory listing RPC (`WO-119C-2`).
     pub async fn list_dir(
         &self,
@@ -2750,6 +2812,7 @@ mod tests {
             let active_subs = Arc::new(Mutex::new(HashMap::new()));
             let active_index_sub = Arc::new(Mutex::new(None));
             let conn_inflight = Arc::new(AtomicBool::new(false));
+            let conn_ctx_proposals = Arc::new(AtomicBool::new(false));
             let next_sub_id = Arc::new(AtomicU64::new(1));
             let req_params = serde_json::to_value(RemoteReadFileBytesParams {
                 shared_workspace_id: "sws-1".into(),
@@ -2772,6 +2835,7 @@ mod tests {
                 &active_subs,
                 &active_index_sub,
                 &conn_inflight,
+                &conn_ctx_proposals,
                 &next_sub_id,
             )
             .await;
@@ -2805,6 +2869,7 @@ mod tests {
                 &active_subs,
                 &active_index_sub,
                 &conn_inflight,
+                &conn_ctx_proposals,
                 &next_sub_id,
             )
             .await;
@@ -2861,6 +2926,8 @@ mod tests {
                 "sws-1".into(),
                 "proj-1".into(),
                 2,
+                Vec::new(),
+                Arc::new(AtomicBool::new(false)),
                 None,
                 sub,
                 resync_rx,
