@@ -23,6 +23,7 @@ mod wo202_remote_streaming;
 mod wo206_live_catalog_refresh;
 mod wo207_context_proposals_rpc;
 mod wo208_thread_attachments_rpc;
+mod wo209_pinned_outputs_rpc;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

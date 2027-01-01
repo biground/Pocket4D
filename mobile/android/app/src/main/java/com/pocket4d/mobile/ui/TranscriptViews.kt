@@ -160,6 +160,10 @@ internal fun UserMessageBubble(
     onOpenAttachmentImage: ((attachment: RemoteImageAttachment, siblings: List<RemoteImageAttachment>) -> Unit)? = null,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
     onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
+    isPinned: Boolean = false,
+    canPin: Boolean = false,
+    isPinHighlighted: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     val clipboard = LocalClipboardManager.current
@@ -188,13 +192,39 @@ internal fun UserMessageBubble(
             .padding(start = 16.dp, end = 12.dp),
     ) {
         val bubbleMaxWidth = maxWidth * 0.84f
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            if (canPin && onTogglePin != null) {
+                Box(
+                    modifier = Modifier
+                        .padding(end = 4.dp, bottom = 2.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(if (isPinned) p4d.accentTint else Color.Transparent)
+                        .clickable(role = Role.Button, onClick = onTogglePin),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = P4dIcons.Pin,
+                        contentDescription = if (isPinned) "取消置顶" else "置顶消息",
+                        modifier = Modifier.size(14.dp),
+                        tint = if (isPinned) p4d.accent else p4d.t3.copy(alpha = 0.7f),
+                    )
+                }
+            }
             Box {
                 Column(
                     modifier = Modifier
                         .widthIn(max = bubbleMaxWidth)
                         .clip(shape)
-                        .background(p4d.bubble)
+                        .background(if (isPinHighlighted) p4d.accentTint else p4d.bubble)
+                        .then(
+                            if (isPinHighlighted) Modifier.border(1.dp, p4d.accent, shape)
+                            else Modifier
+                        )
                         .combinedClickable(
                             onClick = {},
                             onLongClick = { menuOpen = true },
@@ -392,6 +422,23 @@ internal fun UserMessageBubble(
                             selecting = true
                         },
                     )
+                    if (canPin && onTogglePin != null) {
+                        DropdownMenuItem(
+                            text = { Text(if (isPinned) "取消置顶" else "置顶消息", color = if (isPinned) p4d.accent else p4d.t1) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isPinned) P4dIcons.Unpin else P4dIcons.Pin,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isPinned) p4d.accent else p4d.t2,
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onTogglePin()
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -421,6 +468,11 @@ internal fun AssistantMessageRow(
     canOpenFiles: Boolean = true,
     onOpenFile: ((path: String, siblings: List<String>) -> Unit)? = null,
     onOpenRemoteFile: ((rawUrl: String, siblings: List<String>) -> Unit)? = null,
+    isPinned: Boolean = false,
+    canPin: Boolean = false,
+    isPinHighlighted: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
+    onCopyToast: (() -> Unit)? = null,
 ) {
     val p4d = p4dColors()
     val clipboard = LocalClipboardManager.current
@@ -446,10 +498,22 @@ internal fun AssistantMessageRow(
         referencedFiles.filterNot { it in inlineMarkdownRasterPaths }
     }
 
+    val highlightShape = RoundedCornerShape(14.dp)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = if (isPinHighlighted) 12.dp else 20.dp)
+            .then(
+                if (isPinHighlighted) {
+                    Modifier
+                        .clip(highlightShape)
+                        .background(p4d.accentTint.copy(alpha = 0.55f))
+                        .border(1.dp, p4d.accent, highlightShape)
+                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                } else {
+                    Modifier
+                }
+            ),
     ) {
         Column(
             modifier = Modifier
@@ -523,6 +587,65 @@ internal fun AssistantMessageRow(
                     }
                 }
             }
+
+            if (!isStreaming && content.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                copyBoundedToClipboard(clipboard, content)
+                                onCopyToast?.invoke()
+                            }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = P4dIcons.Copy,
+                            contentDescription = "复制",
+                            modifier = Modifier.size(14.dp),
+                            tint = p4d.t3,
+                        )
+                        Text(
+                            text = "复制",
+                            fontSize = 12.sp,
+                            color = p4d.t3,
+                        )
+                    }
+
+                    if (canPin && onTogglePin != null) {
+                        Row(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isPinned) p4d.accentTint else Color.Transparent)
+                                .clickable(role = Role.Button, onClick = onTogglePin)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = P4dIcons.Pin,
+                                contentDescription = if (isPinned) "取消置顶" else "置顶消息",
+                                modifier = Modifier.size(14.dp),
+                                tint = if (isPinned) p4d.accent else p4d.t3,
+                            )
+                            Text(
+                                text = if (isPinned) "已置顶" else "置顶",
+                                fontSize = 12.sp,
+                                fontWeight = if (isPinned) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isPinned) p4d.accent else p4d.t3,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         DropdownMenu(
@@ -536,6 +659,7 @@ internal fun AssistantMessageRow(
                 onClick = {
                     menuOpen = false
                     copyBoundedToClipboard(clipboard, content)
+                    onCopyToast?.invoke()
                 },
             )
             DropdownMenuItem(
@@ -546,6 +670,23 @@ internal fun AssistantMessageRow(
                     selecting = true
                 },
             )
+            if (canPin && onTogglePin != null) {
+                DropdownMenuItem(
+                    text = { Text(if (isPinned) "取消置顶" else "置顶消息", color = if (isPinned) p4d.accent else p4d.t1) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (isPinned) P4dIcons.Unpin else P4dIcons.Pin,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = if (isPinned) p4d.accent else p4d.t2,
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        onTogglePin()
+                    },
+                )
+            }
         }
     }
 

@@ -44,10 +44,11 @@ use super::rpc::{
     METHOD_CHECK_THREAD_INDEX_VISIBILITY, METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE,
     METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_FORK_THREAD, METHOD_GET_CAPABILITIES,
     METHOD_GET_THREAD_PATH, METHOD_LIST_CHANGES, METHOD_LIST_CONTEXT_PROPOSALS, METHOD_LIST_DIR,
-    METHOD_LIST_SCHEDULED_TASKS, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREAD_INDEX,
-    METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES, METHOD_READ_THREAD,
-    METHOD_RENAME_THREAD, METHOD_RESOLVE_CONTEXT_PROPOSAL, METHOD_RESOLVE_INTERACTION,
-    METHOD_RUN_SCHEDULED_TASK, METHOD_SET_THREAD_PINNED,
+    METHOD_LIST_PINNED_OUTPUTS, METHOD_LIST_SCHEDULED_TASKS, METHOD_LIST_SHARED_WORKSPACES,
+    METHOD_LIST_THREAD_INDEX, METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_FILE_BYTES,
+    METHOD_READ_THREAD, METHOD_RENAME_THREAD, METHOD_RESOLVE_CONTEXT_PROPOSAL,
+    METHOD_RESOLVE_INTERACTION, METHOD_RUN_SCHEDULED_TASK, METHOD_SET_PINNED_OUTPUT,
+    METHOD_SET_THREAD_PINNED,
     METHOD_SUBSCRIBE_THREAD_INDEX, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
     METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_TOGGLE_SCHEDULED_TASK,
     METHOD_UNARCHIVE_THREAD, METHOD_UNSUBSCRIBE_THREAD_INDEX, METHOD_UNSUBSCRIBE_THREAD_VIEW,
@@ -61,12 +62,13 @@ use super::rpc::{
     RemoteForkThreadParams, RemoteForkThreadResponse, RemoteGetCapabilitiesParams,
     RemoteListChangesParams, RemoteListChangesResponse, RemoteListContextProposalsParams,
     RemoteListContextProposalsResponse, RemoteListDirParams, RemoteListDirResponse,
-    RemoteListScheduledTasksParams, RemoteListScheduledTasksResponse, RemoteReadFileBytesParams,
+    RemoteListPinnedOutputsParams, RemoteListScheduledTasksParams,
+    RemoteListScheduledTasksResponse, RemotePinnedOutputsResponse, RemoteReadFileBytesParams,
     RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
     RemoteRenameThreadParams, RemoteRenameThreadResponse, RemoteResolveContextProposalParams,
     RemoteResolveContextProposalResponse, RemoteResolveInteractionParams,
     RemoteResolveInteractionResponse, RemoteRunScheduledTaskParams, RemoteRunScheduledTaskResponse,
-    RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteThreadCancelParams,
+    RemoteSetPinnedOutputParams, RemoteSetThreadPinnedParams, RemoteSetThreadPinnedResponse, RemoteThreadCancelParams,
     RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteToggleScheduledTaskParams,
     RemoteToggleScheduledTaskResponse, RemoteUnarchiveThreadParams, RemoteUnarchiveThreadResponse,
     RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
@@ -807,6 +809,7 @@ where
         Arc::new(Mutex::new(None));
     let conn_file_bytes_inflight = Arc::new(AtomicBool::new(false));
     let conn_supports_context_proposals = Arc::new(AtomicBool::new(false));
+    let conn_supports_pinned_outputs = Arc::new(AtomicBool::new(false));
     let next_sub_id = Arc::new(AtomicU64::new(1));
 
     let loop_result: Result<(), PeerError> = loop {
@@ -884,6 +887,7 @@ where
                 let active_index_sub_c = Arc::clone(&active_index_sub);
                 let conn_file_bytes_inflight_c = Arc::clone(&conn_file_bytes_inflight);
                 let conn_supports_context_proposals_c = Arc::clone(&conn_supports_context_proposals);
+                let conn_supports_pinned_outputs_c = Arc::clone(&conn_supports_pinned_outputs);
                 let next_sub_id_c = Arc::clone(&next_sub_id);
 
                 tokio::spawn(async move {
@@ -899,6 +903,7 @@ where
                         &active_index_sub_c,
                         &conn_file_bytes_inflight_c,
                         &conn_supports_context_proposals_c,
+                        &conn_supports_pinned_outputs_c,
                         &next_sub_id_c,
                     )
                     .await;
@@ -974,6 +979,7 @@ async fn dispatch_server_request(
     active_index_sub: &Arc<Mutex<Option<(u64, JoinHandle<()>)>>>,
     conn_file_bytes_inflight: &Arc<AtomicBool>,
     conn_supports_context_proposals: &Arc<AtomicBool>,
+    conn_supports_pinned_outputs: &Arc<AtomicBool>,
     next_sub_id: &Arc<AtomicU64>,
 ) -> PeerRpcControlReply {
     match method {
@@ -1429,6 +1435,7 @@ async fn dispatch_server_request(
                     initial_active_watch_count,
                     initial_proposal_sig,
                     Arc::clone(conn_supports_context_proposals),
+                    Arc::clone(conn_supports_pinned_outputs),
                     grant_expires_at_ms,
                     event_sub,
                     resync_rx,
@@ -1510,6 +1517,12 @@ async fn dispatch_server_request(
         }
         METHOD_LIST_CONTEXT_PROPOSALS | METHOD_RESOLVE_CONTEXT_PROPOSAL => {
             conn_supports_context_proposals.store(true, Ordering::Release);
+            backend
+                .call_core(caller_host_id, caller_fp, conn_id, method, params)
+                .await
+        }
+        METHOD_LIST_PINNED_OUTPUTS | METHOD_SET_PINNED_OUTPUT => {
+            conn_supports_pinned_outputs.store(true, Ordering::Release);
             backend
                 .call_core(caller_host_id, caller_fp, conn_id, method, params)
                 .await
@@ -1807,6 +1820,7 @@ fn spawn_thread_view_forwarder(
     initial_active_watch_count: u32,
     initial_proposal_sig: Vec<(String, i64)>,
     conn_supports_context_proposals: Arc<AtomicBool>,
+    conn_supports_pinned_outputs: Arc<AtomicBool>,
     grant_expires_at_ms: Option<i64>,
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
@@ -1950,6 +1964,19 @@ fn spawn_thread_view_forwarder(
                                         } else {
                                             Vec::new()
                                         }
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                CoreEvent::ThreadPinnedOutputsUpdated {
+                                    thread_id,
+                                    pinned_outputs,
+                                } if thread_id == target_thread_id => {
+                                    if conn_supports_pinned_outputs.load(Ordering::Acquire) {
+                                        vec![RemoteThreadViewUpdate::PinnedOutputsUpdated {
+                                            thread_id,
+                                            pinned_outputs,
+                                        }]
                                     } else {
                                         Vec::new()
                                     }
@@ -2575,6 +2602,22 @@ impl PeerRpcClient {
             .await
     }
 
+    /// Lists pinned reading-bookmark messages for an authorized remote thread (`WO-209`).
+    pub async fn list_pinned_outputs(
+        &self,
+        params: &RemoteListPinnedOutputsParams,
+    ) -> Result<RemotePinnedOutputsResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_PINNED_OUTPUTS, params).await
+    }
+
+    /// Pins, unpins, or clears pinned messages for an authorized remote thread (`WO-209`).
+    pub async fn set_pinned_output(
+        &self,
+        params: &RemoteSetPinnedOutputParams,
+    ) -> Result<RemotePinnedOutputsResponse, PeerRpcError> {
+        self.call_typed(METHOD_SET_PINNED_OUTPUT, params).await
+    }
+
     /// Read-only scoped workspace directory listing RPC (`WO-119C-2`).
     pub async fn list_dir(
         &self,
@@ -2824,6 +2867,7 @@ mod tests {
             let active_index_sub = Arc::new(Mutex::new(None));
             let conn_inflight = Arc::new(AtomicBool::new(false));
             let conn_ctx_proposals = Arc::new(AtomicBool::new(false));
+            let conn_pinned_outputs = Arc::new(AtomicBool::new(false));
             let next_sub_id = Arc::new(AtomicU64::new(1));
             let req_params = serde_json::to_value(RemoteReadFileBytesParams {
                 shared_workspace_id: "sws-1".into(),
@@ -2847,6 +2891,7 @@ mod tests {
                 &active_index_sub,
                 &conn_inflight,
                 &conn_ctx_proposals,
+                &conn_pinned_outputs,
                 &next_sub_id,
             )
             .await;
@@ -2881,6 +2926,7 @@ mod tests {
                 &active_index_sub,
                 &conn_inflight,
                 &conn_ctx_proposals,
+                &conn_pinned_outputs,
                 &next_sub_id,
             )
             .await;
@@ -2938,6 +2984,7 @@ mod tests {
                 "proj-1".into(),
                 2,
                 Vec::new(),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
                 None,
                 sub,

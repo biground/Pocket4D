@@ -34,10 +34,12 @@ use workbench_core::peer::{
     RemoteGetCapabilitiesParams, RemoteInteractionAction, RemoteListChangesParams,
     RemoteListChangesResponse, RemoteListContextProposalsParams,
     RemoteListContextProposalsResponse, RemoteListDirParams, RemoteListDirResponse,
+    RemoteListPinnedOutputsParams, RemotePinnedOutputAction, RemotePinnedOutputsResponse,
     RemoteReadFileBytesParams, RemoteReadFileBytesResponse, RemoteReadFileParams,
     RemoteReadFileResponse, RemoteResolveContextProposalParams,
     RemoteResolveContextProposalResponse, RemoteResolveInteractionParams,
-    RemoteResolveInteractionResponse, RemoteThreadCancelParams, RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteResolveInteractionResponse, RemoteSetPinnedOutputParams, RemoteThreadCancelParams,
+    RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
     RemoteUploadAttachmentBeginParams, RemoteUploadAttachmentBeginResponse,
     RemoteUploadAttachmentChunkParams, RemoteUploadAttachmentChunkResponse,
     RemoteUploadAttachmentCommitParams, RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
@@ -254,6 +256,27 @@ impl ProposalDecisionPayloadInput {
             Self::JsonObject(val) => {
                 serde_json::from_value::<RemoteContextProposalDecision>(val.clone())
                     .map_err(|err| BridgeError::new("invalid_decision_json", err.to_string()))
+            }
+        }
+    }
+}
+
+/// Action payload wrapper supporting either a JSON string or an inline JSON object (`WO-209`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PinnedOutputActionPayloadInput {
+    JsonString(String),
+    JsonObject(Value),
+}
+
+impl PinnedOutputActionPayloadInput {
+    pub fn parse_action(&self) -> Result<RemotePinnedOutputAction, BridgeError> {
+        match self {
+            Self::JsonString(raw) => serde_json::from_str::<RemotePinnedOutputAction>(raw)
+                .map_err(|err| BridgeError::new("invalid_action_json", err.to_string())),
+            Self::JsonObject(val) => {
+                serde_json::from_value::<RemotePinnedOutputAction>(val.clone())
+                    .map_err(|err| BridgeError::new("invalid_action_json", err.to_string()))
             }
         }
     }
@@ -530,6 +553,19 @@ pub enum BridgeCommand {
         thread_id: String,
         proposal_id: String,
         decision: ProposalDecisionPayloadInput,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+    },
+    ListPinnedOutputs {
+        host_id: String,
+        thread_id: String,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+    },
+    SetPinnedOutput {
+        host_id: String,
+        thread_id: String,
+        action: PinnedOutputActionPayloadInput,
         #[serde(default)]
         shared_workspace_id: Option<String>,
     },
@@ -1669,6 +1705,42 @@ impl MobilePeerBridge {
         Ok(resp)
     }
 
+    pub fn list_pinned_outputs(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+    ) -> Result<RemotePinnedOutputsResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteListPinnedOutputsParams {
+            shared_workspace_id,
+            thread_id: thread_id.to_string(),
+        };
+        let resp = self
+            .runtime
+            .block_on(client.list_pinned_outputs(&params))?;
+        Ok(resp)
+    }
+
+    pub fn set_pinned_output(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        action: RemotePinnedOutputAction,
+        shared_workspace_id: Option<String>,
+    ) -> Result<RemotePinnedOutputsResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteSetPinnedOutputParams {
+            shared_workspace_id,
+            thread_id: thread_id.to_string(),
+            action,
+        };
+        let resp = self
+            .runtime
+            .block_on(client.set_pinned_output(&params))?;
+        Ok(resp)
+    }
+
     pub fn list_dir(
         &self,
         host_id: &str,
@@ -2048,6 +2120,25 @@ impl MobilePeerBridge {
                     &host_id,
                     &thread_id,
                     &proposal_id,
+                    parsed,
+                    shared_workspace_id,
+                )),
+                Err(err) => BridgeResponse::err(err.code, err.message),
+            },
+            BridgeCommand::ListPinnedOutputs {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => wrap_res(self.list_pinned_outputs(&host_id, &thread_id, shared_workspace_id)),
+            BridgeCommand::SetPinnedOutput {
+                host_id,
+                thread_id,
+                action,
+                shared_workspace_id,
+            } => match action.parse_action() {
+                Ok(parsed) => wrap_res(self.set_pinned_output(
+                    &host_id,
+                    &thread_id,
                     parsed,
                     shared_workspace_id,
                 )),
@@ -2860,5 +2951,78 @@ mod tests {
             "permission_denied",
             "caller peer grant lacks required capability 'allow_steer'",
         )));
+    }
+
+    #[test]
+    fn wo_209_bridge_command_and_pinned_outputs_stream_event_serialization() {
+        let list_cmd: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"list_pinned_outputs","host_id":"h1","thread_id":"t1","shared_workspace_id":"sws-1"}"#,
+        )
+        .expect("list_pinned_outputs command");
+        assert!(matches!(list_cmd, BridgeCommand::ListPinnedOutputs { .. }));
+
+        let pin_cmd: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"set_pinned_output","host_id":"h1","thread_id":"t1","action":{"kind":"pin","item_id":"m-1","item_seq":7,"preview_text":"结论"}}"#,
+        )
+        .expect("set_pinned_output pin command");
+        match pin_cmd {
+            BridgeCommand::SetPinnedOutput { action, .. } => {
+                assert_eq!(
+                    action.parse_action().expect("parse pin action"),
+                    RemotePinnedOutputAction::Pin {
+                        item_id: "m-1".into(),
+                        item_seq: 7,
+                        preview_text: "结论".into(),
+                    }
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let unpin_cmd: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"set_pinned_output","host_id":"h1","thread_id":"t1","action":{"kind":"unpin","item_id":"m-1"}}"#,
+        )
+        .expect("set_pinned_output unpin command");
+        match unpin_cmd {
+            BridgeCommand::SetPinnedOutput { action, .. } => {
+                assert_eq!(
+                    action.parse_action().expect("parse unpin action"),
+                    RemotePinnedOutputAction::Unpin {
+                        item_id: "m-1".into(),
+                    }
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let clear_cmd: BridgeCommand = serde_json::from_str(
+            r#"{"cmd":"set_pinned_output","host_id":"h1","thread_id":"t1","action":{"kind":"clear"}}"#,
+        )
+        .expect("set_pinned_output clear command");
+        match clear_cmd {
+            BridgeCommand::SetPinnedOutput { action, .. } => {
+                assert_eq!(
+                    action.parse_action().expect("parse clear action"),
+                    RemotePinnedOutputAction::Clear
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let stream_update = workbench_core::peer::RemoteThreadViewUpdate::PinnedOutputsUpdated {
+            thread_id: "t1".into(),
+            pinned_outputs: vec![workbench_core::model::ThreadPinnedOutput {
+                thread_id: "t1".into(),
+                item_id: "m-1".into(),
+                item_seq: 7,
+                preview_text: "结论".into(),
+                pinned_at_ms: 1_750_000_000_000,
+            }],
+        };
+        let encoded = serde_json::to_value(&stream_update).expect("serialize pinned stream update");
+        assert_eq!(encoded["update_type"], "pinned_outputs_updated");
+        assert_eq!(encoded["thread_id"], "t1");
+        assert_eq!(encoded["pinned_outputs"][0]["item_id"], "m-1");
+        assert_eq!(encoded["pinned_outputs"][0]["item_seq"], 7);
     }
 }

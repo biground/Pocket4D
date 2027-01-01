@@ -92,6 +92,7 @@ pub fn matches_remote_thread_view_filter(
         | CoreEvent::ThreadStateUpdated { thread_id, .. }
         | CoreEvent::ThreadWatchCountUpdated { thread_id, .. }
         | CoreEvent::ThreadTitleUpdated { thread_id, .. }
+        | CoreEvent::ThreadPinnedOutputsUpdated { thread_id, .. }
         | CoreEvent::TurnMetricsUpdated { thread_id, .. } => thread_id == target_thread_id,
         CoreEvent::PromptSubmitted { thread, .. } => thread.id == target_thread_id,
         CoreEvent::TurnStopped { updated_thread, .. }

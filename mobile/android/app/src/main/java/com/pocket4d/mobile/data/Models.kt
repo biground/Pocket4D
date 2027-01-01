@@ -136,6 +136,7 @@ data class RemoteCapabilities(
     val supportsAttachmentUpload: Boolean get() = FEATURE_ATTACHMENT_UPLOAD_V1 in features
     val supportsLiveCatalogRefresh: Boolean get() = FEATURE_LIVE_CATALOG_REFRESH_V1 in features
     val supportsContextProposals: Boolean get() = FEATURE_CONTEXT_PROPOSALS_V1 in features
+    val supportsPinnedOutputs: Boolean get() = FEATURE_PINNED_OUTPUTS_V1 in features
 
     companion object {
         const val FEATURE_THREAD_INDEX_V1 = "thread_index_v1"
@@ -145,6 +146,7 @@ data class RemoteCapabilities(
         const val FEATURE_ATTACHMENT_UPLOAD_V1 = "attachment_upload_v1"
         const val FEATURE_LIVE_CATALOG_REFRESH_V1 = "live_catalog_refresh_v1"
         const val FEATURE_CONTEXT_PROPOSALS_V1 = "context_proposals_v1"
+        const val FEATURE_PINNED_OUTPUTS_V1 = "pinned_outputs_v1"
     }
 }
 
@@ -562,6 +564,19 @@ data class RemoteResolveContextProposalResult(
     val resolved: Boolean,
     val alreadyResolved: Boolean,
     val pendingProposals: List<RemoteContextProposal>,
+)
+
+data class RemotePinnedOutput(
+    val itemId: String,
+    val itemSeq: Long,
+    val previewText: String,
+    val pinnedAtMs: Long = 0L,
+)
+
+data class RemotePinnedOutputsResult(
+    val hostId: String,
+    val threadId: String,
+    val pinnedOutputs: List<RemotePinnedOutput>,
 )
 
 data class RemoteDirEntry(
@@ -1475,6 +1490,53 @@ internal object ModelParsers {
             resolved = (map["resolved"] as? Boolean) ?: false,
             alreadyResolved = (map["already_resolved"] as? Boolean) ?: false,
             pendingProposals = items,
+        )
+    }
+
+    fun parsePinnedOutput(obj: JSONObject): RemotePinnedOutput =
+        parsePinnedOutputFromMap(obj.toPlainMap())
+
+    fun parsePinnedOutputJson(rawJson: String): RemotePinnedOutput {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid pinned output JSON")
+        return parsePinnedOutputFromMap(map)
+    }
+
+    internal fun parsePinnedOutputFromMap(map: Map<String, Any?>): RemotePinnedOutput =
+        RemotePinnedOutput(
+            itemId = map["item_id"]?.toString().orEmpty(),
+            itemSeq = (map["item_seq"] as? Number)?.toLong() ?: 0L,
+            previewText = map["preview_text"]?.toString().orEmpty(),
+            pinnedAtMs = (map["pinned_at_ms"] as? Number)?.toLong() ?: 0L,
+        )
+
+    fun parsePinnedOutputsList(arr: JSONArray?): List<RemotePinnedOutput> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { idx -> parsePinnedOutput(arr.getJSONObject(idx)) }
+            .filter { it.itemId.isNotBlank() }
+    }
+
+    fun parsePinnedOutputsResult(obj: JSONObject): RemotePinnedOutputsResult =
+        parsePinnedOutputsResultFromMap(obj.toPlainMap())
+
+    fun parsePinnedOutputsResultJson(rawJson: String): RemotePinnedOutputsResult {
+        val map = SimpleJsonParser.parseObject(rawJson)
+            ?: throw IllegalArgumentException("Invalid pinned outputs response JSON")
+        return parsePinnedOutputsResultFromMap(map)
+    }
+
+    internal fun parsePinnedOutputsResultFromMap(map: Map<String, Any?>): RemotePinnedOutputsResult {
+        val items = (map["pinned_outputs"] as? List<*>)
+            ?.mapNotNull { entry ->
+                @Suppress("UNCHECKED_CAST")
+                (entry as? Map<String, Any?>)?.let(::parsePinnedOutputFromMap)
+            }
+            ?.filter { it.itemId.isNotBlank() }
+            ?: emptyList()
+        return RemotePinnedOutputsResult(
+            hostId = map["host_id"]?.toString().orEmpty(),
+            threadId = map["thread_id"]?.toString().orEmpty(),
+            pinnedOutputs = items,
         )
     }
 

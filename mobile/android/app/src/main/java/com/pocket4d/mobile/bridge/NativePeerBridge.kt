@@ -70,4 +70,36 @@ object NativePeerBridge {
         }
         return nativeInvoke(cmd.toString())
     }
+
+    fun listPinnedOutputs(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): String? {
+        val cmd = JSONObject()
+            .put("cmd", "list_pinned_outputs")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+        if (!sharedWorkspaceId.isNullOrBlank()) {
+            cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        return nativeInvoke(cmd.toString())
+    }
+
+    fun setPinnedOutput(
+        hostId: String,
+        threadId: String,
+        action: JSONObject,
+        sharedWorkspaceId: String? = null,
+    ): String? {
+        val cmd = JSONObject()
+            .put("cmd", "set_pinned_output")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+            .put("action", action)
+        if (!sharedWorkspaceId.isNullOrBlank()) {
+            cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        return nativeInvoke(cmd.toString())
+    }
 }

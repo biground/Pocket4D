@@ -31,6 +31,7 @@ import com.pocket4d.mobile.data.RemoteFileFormat
 import com.pocket4d.mobile.data.RemoteFilePathAttachment
 import com.pocket4d.mobile.data.RemoteFileTransfer
 import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemotePinnedOutput
 import com.pocket4d.mobile.data.RemoteReadFileResult
 import com.pocket4d.mobile.data.RemoteSharedWorkspaceInfo
 import com.pocket4d.mobile.data.RemoteThreadIndexRow
@@ -60,7 +61,9 @@ import com.pocket4d.mobile.ui.OptimisticDraftSendLogic
 import com.pocket4d.mobile.ui.P4dHomeTab
 import com.pocket4d.mobile.ui.P4dToast
 import com.pocket4d.mobile.ui.P4dToastKind
+import com.pocket4d.mobile.ui.PinToggleAction
 import com.pocket4d.mobile.ui.QueuedMobileMessage
+import com.pocket4d.mobile.ui.nextPinToggleAction
 import com.pocket4d.mobile.ui.threadQueueKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -307,6 +310,12 @@ data class ThreadDetailUiState(
     val items: List<SequencedTranscriptItem> = emptyList(),
     val pendingInteractions: List<PendingInteractionRef> = emptyList(),
     val pendingContextProposals: List<RemoteContextProposal> = emptyList(),
+    val pinnedOutputs: List<RemotePinnedOutput> = emptyList(),
+    val isUpdatingPin: Boolean = false,
+    val isLocatingPinnedOutput: Boolean = false,
+    val pinnedJumpTargetSeq: Long? = null,
+    val pinnedJumpHighlightItemId: String? = null,
+    val pinnedJumpRequestId: Long = 0L,
     val hasMoreHistory: Boolean = false,
     val isLoading: Boolean = false,
     val isLoadingOlder: Boolean = false,
@@ -560,6 +569,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val detailSessionRevisionCounter = AtomicLong(0L)
     private val detailCapabilitiesReqGen = AtomicLong(0L)
     private val contextProposalsReqGen = AtomicLong(0L)
+    private val pinnedOutputsReqGen = AtomicLong(0L)
+    private val pinnedJumpRequestCounter = AtomicLong(0L)
     private val homeUserScrollGen = AtomicLong(0L)
     private val threadSubscribeReqGen = AtomicLong(0L)
     private val homeRefreshCounter = AtomicLong(0L)
@@ -579,6 +590,8 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private var activeThreadSubscribeJob: Job? = null
     private var detailCapabilitiesJob: Job? = null
     private var contextProposalsJob: Job? = null
+    private var pinnedOutputsJob: Job? = null
+    private var locatePinnedOutputJob: Job? = null
     private var deepLinkJob: Job? = null
     private var olderHistoryJob: Job? = null
     private var locatePendingJob: Job? = null
@@ -1113,6 +1126,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val nextRevision = detailSessionRevisionCounter.incrementAndGet()
         detailCapabilitiesReqGen.incrementAndGet()
         contextProposalsReqGen.incrementAndGet()
+        pinnedOutputsReqGen.incrementAndGet()
         if (calledFromSubscribeJob) activeThreadSubscribeJob = null
         if (calledFromPathJob) threadPathJob = null
         cancelAllDetailBackgroundJobs()
@@ -1158,6 +1172,11 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     items = emptyList(),
                     pendingInteractions = emptyList(),
                     pendingContextProposals = emptyList(),
+                    pinnedOutputs = emptyList(),
+                    isUpdatingPin = false,
+                    isLocatingPinnedOutput = false,
+                    pinnedJumpTargetSeq = null,
+                    pinnedJumpHighlightItemId = null,
                     hasMoreHistory = false,
                     isLoading = keepReloading,
                     isLoadingOlder = false,
@@ -1212,6 +1231,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         detailCapabilitiesJob = null
         contextProposalsJob?.cancel()
         contextProposalsJob = null
+        pinnedOutputsJob?.cancel()
+        pinnedOutputsJob = null
+        locatePinnedOutputJob?.cancel()
+        locatePinnedOutputJob = null
         transcriptRecoveryJob?.cancel()
         transcriptRecoveryJob = null
         olderHistoryJob?.cancel()
@@ -2053,6 +2076,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                                 capabilities = caps,
                             )
                         }
+                        if (caps.supportsPinnedOutputs) {
+                            refreshPinnedOutputs(
+                                hostId = currentRoute.hostId,
+                                threadId = currentRoute.threadId,
+                                sharedWorkspaceId = wsId,
+                                expectedOpenGen = openGen,
+                                capabilities = caps,
+                            )
+                        }
                     } else {
                         _threadState.update { st ->
                             if (openGenerationCounter.get() == openGen &&
@@ -2567,6 +2599,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                         expectedOpenGen = openGenerationCounter.get(),
                         capabilities = cur.capabilities,
                     )
+                }
+            }
+            "pinned_outputs_updated" -> {
+                val pushedArr = payload.optJSONArray("pinned_outputs")
+                val parsed = ModelParsers.parsePinnedOutputsList(pushedArr)
+                _threadState.update { st ->
+                    if (st.hostId == active.hostId && st.threadId == active.threadId) {
+                        st.copy(pinnedOutputs = parsed)
+                    } else st
                 }
             }
         }
@@ -3098,6 +3139,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (caps?.supportsContextProposals == true) {
                         refreshPendingContextProposals(
+                            hostId = hostId,
+                            threadId = threadId,
+                            sharedWorkspaceId = wsId,
+                            expectedOpenGen = openGen,
+                            capabilities = caps,
+                        )
+                    }
+                    if (caps?.supportsPinnedOutputs == true) {
+                        refreshPinnedOutputs(
                             hostId = hostId,
                             threadId = threadId,
                             sharedWorkspaceId = wsId,
@@ -8602,6 +8652,339 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 showToast(err.message ?: "忽略提案失败", P4dToastKind.Warning)
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // WO-209: Full-Stack Mobile Message Pinning & Top Pinned Capsule Sync
+    // -----------------------------------------------------------------------
+
+    private fun refreshPinnedOutputs(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String?,
+        expectedOpenGen: Long,
+        capabilities: RemoteCapabilities?,
+    ) {
+        if (capabilities?.supportsPinnedOutputs != true) return
+        if (hostId.isBlank() || threadId.isBlank()) return
+        val reqGen = pinnedOutputsReqGen.incrementAndGet()
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        pinnedOutputsJob?.cancel()
+        pinnedOutputsJob = viewModelScope.launch {
+            runCatching {
+                PeerClient.listPinnedOutputs(
+                    hostId = hostId,
+                    threadId = threadId,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != expectedOpenGen ||
+                    pinnedOutputsReqGen.get() != reqGen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update { st ->
+                    if (st.hostId == hostId && st.threadId == threadId) {
+                        st.copy(pinnedOutputs = res.pinnedOutputs)
+                    } else st
+                }
+            }.onFailure {
+                // Best-effort refresh; gracefully no-op on old hosts or transient failure
+            }
+        }
+    }
+
+    fun pinMessage(itemId: String, itemSeq: Long, previewText: String) {
+        val current = _threadState.value
+        val caps = current.capabilities
+        if (caps?.supportsPinnedOutputs != true) {
+            showToast("当前主机版本暂不支持消息置顶", P4dToastKind.Warning)
+            return
+        }
+        if (!caps.canSendMessage) {
+            showToast("当前授权不允许置顶操作", P4dToastKind.Warning)
+            return
+        }
+        val trimmedId = itemId.trim()
+        if (trimmedId.isEmpty() || itemSeq <= 0L || itemSeq >= PROVISIONAL_REMOTE_ITEM_SEQ_BASE) {
+            showToast("消息尚未完成持久化，请稍后再试", P4dToastKind.Warning)
+            return
+        }
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isUpdatingPin = true) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.pinOutput(
+                    hostId = hostId,
+                    threadId = threadId,
+                    itemId = trimmedId,
+                    itemSeq = itemSeq,
+                    previewText = previewText,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update {
+                    it.copy(
+                        pinnedOutputs = res.pinnedOutputs,
+                        isUpdatingPin = false,
+                    )
+                }
+                showToast("已置顶消息", P4dToastKind.Success)
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onFailure
+                }
+                _threadState.update { it.copy(isUpdatingPin = false) }
+                showToast(err.message ?: "置顶消息失败", P4dToastKind.Warning)
+            }
+        }
+    }
+
+    fun unpinMessage(itemId: String) {
+        val current = _threadState.value
+        val caps = current.capabilities
+        if (caps?.supportsPinnedOutputs != true) return
+        if (!caps.canSendMessage) {
+            showToast("当前授权不允许置顶操作", P4dToastKind.Warning)
+            return
+        }
+        val trimmedId = itemId.trim()
+        if (trimmedId.isEmpty()) return
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isUpdatingPin = true) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.unpinOutput(
+                    hostId = hostId,
+                    threadId = threadId,
+                    itemId = trimmedId,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update {
+                    it.copy(
+                        pinnedOutputs = res.pinnedOutputs,
+                        isUpdatingPin = false,
+                    )
+                }
+                showToast("已取消置顶", P4dToastKind.Information)
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onFailure
+                }
+                _threadState.update { it.copy(isUpdatingPin = false) }
+                showToast(err.message ?: "取消置顶失败", P4dToastKind.Warning)
+            }
+        }
+    }
+
+    fun togglePinMessage(
+        itemId: String,
+        itemSeq: Long,
+        rawContent: String,
+        fallbackPreview: String = "AI 回复",
+    ) {
+        val current = _threadState.value
+        when (val action = nextPinToggleAction(current.pinnedOutputs, itemId, itemSeq, rawContent, fallbackPreview)) {
+            is PinToggleAction.Pin -> pinMessage(action.itemId, action.itemSeq, action.previewText)
+            is PinToggleAction.Unpin -> unpinMessage(action.itemId)
+        }
+    }
+
+    fun clearPinnedOutputs() {
+        val current = _threadState.value
+        val caps = current.capabilities
+        if (caps?.supportsPinnedOutputs != true) return
+        if (!caps.canSendMessage) {
+            showToast("当前授权不允许置顶操作", P4dToastKind.Warning)
+            return
+        }
+        val gen = openGenerationCounter.get()
+        val hostId = current.hostId
+        val threadId = current.threadId
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        _threadState.update { it.copy(isUpdatingPin = true) }
+        viewModelScope.launch {
+            runCatching {
+                PeerClient.clearPinnedOutputs(
+                    hostId = hostId,
+                    threadId = threadId,
+                    sharedWorkspaceId = current.sharedWorkspaceId,
+                )
+            }.onSuccess { res ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onSuccess
+                }
+                _threadState.update {
+                    it.copy(
+                        pinnedOutputs = res.pinnedOutputs,
+                        isUpdatingPin = false,
+                    )
+                }
+                showToast("已清空置顶", P4dToastKind.Information)
+            }.onFailure { err ->
+                if (openGenerationCounter.get() != gen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.threadId != threadId
+                ) {
+                    return@onFailure
+                }
+                _threadState.update { it.copy(isUpdatingPin = false) }
+                showToast(err.message ?: "清空置顶失败", P4dToastKind.Warning)
+            }
+        }
+    }
+
+    fun jumpToPinnedOutput(output: RemotePinnedOutput) {
+        val detail = _threadState.value
+        if (detail.hostId.isBlank() || detail.threadId.isBlank()) return
+        val expectedGen = openGenerationCounter.get()
+        val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(detail.hostId)
+
+        fun findLoadedSeq(): Long? {
+            if (output.itemId.isNotBlank()) {
+                transcriptBySeq.entries.firstOrNull { it.value.item.id == output.itemId }?.let { return it.key }
+            }
+            if (output.itemSeq > 0L && transcriptBySeq.containsKey(output.itemSeq)) {
+                return output.itemSeq
+            }
+            return null
+        }
+
+        findLoadedSeq()?.let { loadedSeq ->
+            val reqId = pinnedJumpRequestCounter.incrementAndGet()
+            _threadState.update {
+                it.copy(
+                    pinnedJumpTargetSeq = loadedSeq,
+                    pinnedJumpHighlightItemId = output.itemId.ifBlank { null },
+                    pinnedJumpRequestId = reqId,
+                )
+            }
+            return
+        }
+
+        if (!detail.hasMoreHistory) {
+            showToast("该置顶消息不在当前历史记录中", P4dToastKind.Information)
+            return
+        }
+
+        locatePinnedOutputJob?.cancel()
+        locatePinnedOutputJob = viewModelScope.launch {
+            var hasMore = _threadState.value.hasMoreHistory
+            var pages = 0
+            _threadState.update { it.copy(isLocatingPinnedOutput = true) }
+            try {
+                while (hasMore && pages < MAX_ANCHOR_RESTORE_PAGES) {
+                    if (openGenerationCounter.get() != expectedGen ||
+                        RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
+                    ) return@launch
+                    val earliest = transcriptBySeq.firstRealSeqOrNull() ?: break
+                    if (output.itemSeq in 1L..Long.MAX_VALUE && earliest <= output.itemSeq && findLoadedSeq() == null) {
+                        break
+                    }
+                    val page = try {
+                        PeerClient.loadTranscriptSnapshot(
+                            hostId = detail.hostId,
+                            threadId = detail.threadId,
+                            sharedWorkspaceId = detail.sharedWorkspaceId,
+                            beforeSeq = earliest,
+                            limit = 50,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    if (openGenerationCounter.get() != expectedGen ||
+                        RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
+                    ) return@launch
+                    if (page.items.isEmpty()) break
+                    page.items.forEach { transcriptBySeq.putRealTranscriptItem(it) }
+                    hasMore = page.hasMore
+                    _threadState.update {
+                        it.copy(
+                            items = transcriptBySeq.values.toList(),
+                            hasMoreHistory = hasMore,
+                        )
+                    }
+                    findLoadedSeq()?.let { foundSeq ->
+                        val reqId = pinnedJumpRequestCounter.incrementAndGet()
+                        _threadState.update {
+                            it.copy(
+                                pinnedJumpTargetSeq = foundSeq,
+                                pinnedJumpHighlightItemId = output.itemId.ifBlank { null },
+                                pinnedJumpRequestId = reqId,
+                            )
+                        }
+                        return@launch
+                    }
+                    pages++
+                }
+                if (openGenerationCounter.get() != expectedGen ||
+                    RemoteFileTransfer.currentHostAuthGeneration(detail.hostId) != startAuthGen
+                ) return@launch
+                val found = findLoadedSeq()
+                if (found != null) {
+                    val reqId = pinnedJumpRequestCounter.incrementAndGet()
+                    _threadState.update {
+                        it.copy(
+                            pinnedJumpTargetSeq = found,
+                            pinnedJumpHighlightItemId = output.itemId.ifBlank { null },
+                            pinnedJumpRequestId = reqId,
+                        )
+                    }
+                } else if (hasMore) {
+                    showToast("该置顶消息位于更早历史中，请再次点击继续加载", P4dToastKind.Information)
+                } else {
+                    showToast("该置顶消息不在当前历史记录中", P4dToastKind.Information)
+                }
+            } finally {
+                if (openGenerationCounter.get() == expectedGen) {
+                    _threadState.update { it.copy(isLocatingPinnedOutput = false) }
+                }
+            }
+        }
+    }
+
+    fun clearPinnedJumpTarget() {
+        _threadState.update { it.copy(pinnedJumpTargetSeq = null) }
+    }
+
+    fun clearPinnedJumpHighlight() {
+        _threadState.update { it.copy(pinnedJumpHighlightItemId = null) }
     }
 
     // -----------------------------------------------------------------------

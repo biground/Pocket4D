@@ -3127,7 +3127,8 @@ impl ActiveRemoteThreadState {
                 self.summary.pending_interaction_count = pending_interactions.len();
                 found_idx.map(|index| StreamApplyResult::UpdatedExisting { index })
             }
-            RemoteThreadViewUpdate::ContextProposalsUpdated { .. } => None,
+            RemoteThreadViewUpdate::ContextProposalsUpdated { .. }
+            | RemoteThreadViewUpdate::PinnedOutputsUpdated { .. } => None,
         }
     }
 

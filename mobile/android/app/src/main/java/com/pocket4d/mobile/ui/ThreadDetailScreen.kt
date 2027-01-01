@@ -99,6 +99,7 @@ private sealed interface DisplayTranscriptEntry {
 
     data class User(
         val seq: Long,
+        val itemId: String,
         val content: String,
         val images: List<RemoteImageAttachment> = emptyList(),
     ) : DisplayTranscriptEntry {
@@ -106,7 +107,13 @@ private sealed interface DisplayTranscriptEntry {
         override val anchorSeq: Long get() = seq
     }
 
-    data class Assistant(val seq: Long, val content: String, val timestamp: String, val isStreaming: Boolean) : DisplayTranscriptEntry {
+    data class Assistant(
+        val seq: Long,
+        val itemId: String,
+        val content: String,
+        val timestamp: String,
+        val isStreaming: Boolean,
+    ) : DisplayTranscriptEntry {
         override val key: String get() = "a-$seq"
         override val anchorSeq: Long get() = seq
     }
@@ -148,11 +155,11 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
             }
             is TranscriptItem.UserMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.content, item.images))
+                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.id, item.content, item.images))
             }
             is TranscriptItem.AssistantMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.Assistant(entry.itemSeq, item.content, item.timestamp, item.isStreaming))
+                out.add(DisplayTranscriptEntry.Assistant(entry.itemSeq, item.id, item.content, item.timestamp, item.isStreaming))
             }
             is TranscriptItem.Interaction -> {
                 // Pending approval/question forms are moved out of the chat stream into the collapsible BottomSheet!
@@ -241,6 +248,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         }
         var writerOpen by remember { mutableStateOf(false) }
         var pendingSheetOpen by remember { mutableStateOf(false) }
+        var pinnedSheetOpen by remember { mutableStateOf(false) }
 
         // Telegram-style in-thread search state
         var searchOpen by remember { mutableStateOf(false) }
@@ -367,6 +375,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val canResolveApproval = state.capabilities?.canApprove == true
         val canAnswerQuestion = state.capabilities?.canAnswerQuestion == true
         val canSendMessage = state.capabilities?.canSendMessage == true
+        val canMutatePins = state.capabilities?.supportsPinnedOutputs == true && canSendMessage
         val canSteer = state.capabilities?.canSteer == true
         val canStop = state.capabilities?.canStop == true
         val canChangeConfig = state.capabilities?.canChangeConfig == true
@@ -545,6 +554,37 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             }
         }
 
+        // Smooth scroll to jumped pinned message & briefly flash highlight (`WO-209`)
+        LaunchedEffect(state.pinnedJumpRequestId, state.pinnedJumpTargetSeq, entries.size) {
+            val targetSeq = state.pinnedJumpTargetSeq ?: return@LaunchedEffect
+            if (entries.isEmpty()) return@LaunchedEffect
+            val targetItemId = state.pinnedJumpHighlightItemId
+            val entryIdx = entries.indexOfFirst { entry ->
+                when (entry) {
+                    is DisplayTranscriptEntry.Assistant ->
+                        (!targetItemId.isNullOrBlank() && entry.itemId == targetItemId) || entry.seq == targetSeq
+                    is DisplayTranscriptEntry.User ->
+                        (!targetItemId.isNullOrBlank() && entry.itemId == targetItemId) || entry.seq == targetSeq
+                    else -> entry.anchorSeq == targetSeq
+                }
+            }.takeIf { it >= 0 }
+                ?: entries.indexOfFirst { it.anchorSeq >= targetSeq }.takeIf { it >= 0 }
+                ?: entries.lastIndex
+            following = false
+            landed = true
+            val viewportH = listState.layoutInfo.viewportSize.height
+            val centerOffset = if (viewportH > 0) -(viewportH * 0.25f).toInt() else 0
+            listState.animateScrollToItem(headerItemCount + entryIdx, centerOffset)
+            viewModel.clearPinnedJumpTarget()
+        }
+
+        LaunchedEffect(state.pinnedJumpRequestId, state.pinnedJumpHighlightItemId) {
+            if (state.pinnedJumpHighlightItemId != null) {
+                delay(1800)
+                viewModel.clearPinnedJumpHighlight()
+            }
+        }
+
         LaunchedEffect(
             state.hostId,
             state.threadId,
@@ -616,7 +656,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         val backMoving by remember { derivedStateOf { backProgress.value > 0f } }
         val backEnabled = !searchOpen && !writerOpen && !showModelSheet && !showControlsSheet &&
             !showFilesSheet && inspectedTool == null && !subSessionsState.isOpen &&
-            !fileViewerState.isOpen && !pendingSheetOpen
+            !fileViewerState.isOpen && !pendingSheetOpen && !pinnedSheetOpen
 
         PredictiveBackHandler(enabled = backEnabled) { events ->
             var seen = false
@@ -854,6 +894,16 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                     )
                 }
 
+                // Top Pinned Capsule Bar (strictly 0dp footprint when pinnedOutputs is empty, `WO-209`)
+                if (!searchOpen && state.pinnedOutputs.isNotEmpty()) {
+                    PinnedOutputsCapsuleBar(
+                        pinnedOutputs = state.pinnedOutputs,
+                        isLocating = state.isLocatingPinnedOutput,
+                        onTapJumpLatest = { target -> viewModel.jumpToPinnedOutput(target) },
+                        onOpenSheet = { pinnedSheetOpen = true },
+                    )
+                }
+
                 // ---- Transcript Reader Stream ----
                 Box(
                     modifier = Modifier
@@ -1000,6 +1050,11 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                                     },
                                                 )
                                             } else {
+                                                val userPinned = isMessagePinned(state.pinnedOutputs, entry.itemId, entry.seq)
+                                                val userPinHighlighted = state.pinnedJumpHighlightItemId != null &&
+                                                    state.pinnedJumpHighlightItemId == entry.itemId
+                                                val userCanPin = canMutatePins && !state.isUpdatingPin &&
+                                                    entry.itemId.isNotBlank() && entry.seq > 0L
                                                 UserMessageBubble(
                                                     content = entry.content,
                                                     images = entry.images,
@@ -1020,27 +1075,63 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                                     onOpenRemoteFile = if (canReadFiles || canFetchOriginal) {
                                                         { rawUrl, siblings -> openRemoteFileLink(rawUrl, siblings = siblings) }
                                                     } else null,
+                                                    isPinned = userPinned,
+                                                    canPin = userCanPin,
+                                                    isPinHighlighted = userPinHighlighted,
+                                                    onTogglePin = if (userCanPin) {
+                                                        {
+                                                            viewModel.togglePinMessage(
+                                                                itemId = entry.itemId,
+                                                                itemSeq = entry.seq,
+                                                                rawContent = entry.content,
+                                                                fallbackPreview = if (entry.images.isNotEmpty()) "图片消息" else "我的提问",
+                                                            )
+                                                        }
+                                                    } else null,
                                                 )
                                             }
                                         }
-                                        is DisplayTranscriptEntry.Assistant -> AssistantMessageRow(
-                                            content = entry.content,
-                                            isStreaming = entry.isStreaming,
-                                            harness = summary?.harness,
-                                            modelLabel = summary?.modelId?.takeIf { it.isNotBlank() },
-                                            timestamp = entry.timestamp,
-                                            searchHighlight = entryHighlight,
-                                            workspaceRootPath = workspaceRootPath,
-                                            workspaceName = workspaceName,
-                                            imageContext = markdownImageContext,
-                                            canOpenFiles = canReadFiles || canFetchOriginal,
-                                            onOpenFile = { path, siblings ->
-                                                viewModel.openNativeFileViewer(path, siblingPaths = siblings)
-                                            },
-                                            onOpenRemoteFile = { rawUrl, siblings ->
-                                                openRemoteFileLink(rawUrl, siblings = siblings)
-                                            },
-                                        )
+                                        is DisplayTranscriptEntry.Assistant -> {
+                                            val asstPinned = isMessagePinned(state.pinnedOutputs, entry.itemId, entry.seq)
+                                            val asstPinHighlighted = state.pinnedJumpHighlightItemId != null &&
+                                                state.pinnedJumpHighlightItemId == entry.itemId
+                                            val asstCanPin = canMutatePins && !state.isUpdatingPin &&
+                                                !entry.isStreaming && entry.itemId.isNotBlank() && entry.seq > 0L
+                                            AssistantMessageRow(
+                                                content = entry.content,
+                                                isStreaming = entry.isStreaming,
+                                                harness = summary?.harness,
+                                                modelLabel = summary?.modelId?.takeIf { it.isNotBlank() },
+                                                timestamp = entry.timestamp,
+                                                searchHighlight = entryHighlight,
+                                                workspaceRootPath = workspaceRootPath,
+                                                workspaceName = workspaceName,
+                                                imageContext = markdownImageContext,
+                                                canOpenFiles = canReadFiles || canFetchOriginal,
+                                                onOpenFile = { path, siblings ->
+                                                    viewModel.openNativeFileViewer(path, siblingPaths = siblings)
+                                                },
+                                                onOpenRemoteFile = { rawUrl, siblings ->
+                                                    openRemoteFileLink(rawUrl, siblings = siblings)
+                                                },
+                                                isPinned = asstPinned,
+                                                canPin = asstCanPin,
+                                                isPinHighlighted = asstPinHighlighted,
+                                                onTogglePin = if (asstCanPin) {
+                                                    {
+                                                        viewModel.togglePinMessage(
+                                                            itemId = entry.itemId,
+                                                            itemSeq = entry.seq,
+                                                            rawContent = entry.content,
+                                                            fallbackPreview = "AI 回复",
+                                                        )
+                                                    }
+                                                } else null,
+                                                onCopyToast = {
+                                                    viewModel.showToast("已复制消息", P4dToastKind.Success)
+                                                },
+                                            )
+                                        }
                                         is DisplayTranscriptEntry.ProcessGroup -> ProcessGroupView(
                                             groupKey = entry.key,
                                             records = entry.records,
@@ -1248,6 +1339,18 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
         }
 
         // ---- Secondary Sheets & Overlays ----
+
+        if (pinnedSheetOpen) {
+            PinnedOutputsBottomSheet(
+                pinnedOutputs = state.pinnedOutputs,
+                canMutatePins = canMutatePins,
+                isUpdating = state.isUpdatingPin,
+                onJump = { target -> viewModel.jumpToPinnedOutput(target) },
+                onUnpin = { itemId -> viewModel.unpinMessage(itemId) },
+                onClearAll = { viewModel.clearPinnedOutputs() },
+                dismiss = { pinnedSheetOpen = false },
+            )
+        }
 
         if (pendingSheetOpen && (pendingCards.isNotEmpty() || pendingProposals.isNotEmpty())) {
             PendingInteractionBottomSheet(

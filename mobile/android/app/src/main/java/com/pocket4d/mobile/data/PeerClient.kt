@@ -830,6 +830,71 @@ object PeerClient {
         return resolveContextProposal(hostId, threadId, proposalId, decision, sharedWorkspaceId)
     }
 
+    suspend fun listPinnedOutputs(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): RemotePinnedOutputsResult {
+        val cmd = JSONObject()
+            .put("cmd", "list_pinned_outputs")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        return ModelParsers.parsePinnedOutputsResult(invoke(cmd))
+    }
+
+    suspend fun setPinnedOutput(
+        hostId: String,
+        threadId: String,
+        actionJson: JSONObject,
+        sharedWorkspaceId: String? = null,
+    ): RemotePinnedOutputsResult {
+        val cmd = JSONObject()
+            .put("cmd", "set_pinned_output")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+            .put("action", actionJson)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        return ModelParsers.parsePinnedOutputsResult(invoke(cmd))
+    }
+
+    suspend fun pinOutput(
+        hostId: String,
+        threadId: String,
+        itemId: String,
+        itemSeq: Long,
+        previewText: String,
+        sharedWorkspaceId: String? = null,
+    ): RemotePinnedOutputsResult {
+        val action = JSONObject()
+            .put("kind", "pin")
+            .put("item_id", itemId)
+            .put("item_seq", itemSeq)
+            .put("preview_text", previewText)
+        return setPinnedOutput(hostId, threadId, action, sharedWorkspaceId)
+    }
+
+    suspend fun unpinOutput(
+        hostId: String,
+        threadId: String,
+        itemId: String,
+        sharedWorkspaceId: String? = null,
+    ): RemotePinnedOutputsResult {
+        val action = JSONObject()
+            .put("kind", "unpin")
+            .put("item_id", itemId)
+        return setPinnedOutput(hostId, threadId, action, sharedWorkspaceId)
+    }
+
+    suspend fun clearPinnedOutputs(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): RemotePinnedOutputsResult {
+        val action = JSONObject().put("kind", "clear")
+        return setPinnedOutput(hostId, threadId, action, sharedWorkspaceId)
+    }
+
     suspend fun listDir(
         hostId: String,
         sharedWorkspaceId: String,
