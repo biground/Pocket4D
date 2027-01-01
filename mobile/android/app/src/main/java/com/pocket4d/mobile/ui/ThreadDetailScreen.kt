@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.P4dViewModel
+import com.pocket4d.mobile.PROVISIONAL_REMOTE_ITEM_SEQ_BASE
 import com.pocket4d.mobile.ThreadDetailUiState
 import com.pocket4d.mobile.data.InteractionPayload
 import com.pocket4d.mobile.data.RemoteImageAttachment
@@ -574,8 +575,11 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
             landed = true
             val viewportH = listState.layoutInfo.viewportSize.height
             val centerOffset = if (viewportH > 0) -(viewportH * 0.25f).toInt() else 0
-            listState.animateScrollToItem(headerItemCount + entryIdx, centerOffset)
+            val scrollIndex = headerItemCount + entryIdx
             viewModel.clearPinnedJumpTarget()
+            coroutine.launch {
+                listState.animateScrollToItem(scrollIndex, centerOffset)
+            }
         }
 
         LaunchedEffect(state.pinnedJumpRequestId, state.pinnedJumpHighlightItemId) {
@@ -1054,7 +1058,9 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                                 val userPinHighlighted = state.pinnedJumpHighlightItemId != null &&
                                                     state.pinnedJumpHighlightItemId == entry.itemId
                                                 val userCanPin = canMutatePins && !state.isUpdatingPin &&
-                                                    entry.itemId.isNotBlank() && entry.seq > 0L
+                                                    entry.itemId.isNotBlank() &&
+                                                    entry.seq > 0L &&
+                                                    entry.seq < PROVISIONAL_REMOTE_ITEM_SEQ_BASE
                                                 UserMessageBubble(
                                                     content = entry.content,
                                                     images = entry.images,
@@ -1096,7 +1102,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             val asstPinHighlighted = state.pinnedJumpHighlightItemId != null &&
                                                 state.pinnedJumpHighlightItemId == entry.itemId
                                             val asstCanPin = canMutatePins && !state.isUpdatingPin &&
-                                                !entry.isStreaming && entry.itemId.isNotBlank() && entry.seq > 0L
+                                                !entry.isStreaming &&
+                                                entry.itemId.isNotBlank() &&
+                                                entry.seq > 0L &&
+                                                entry.seq < PROVISIONAL_REMOTE_ITEM_SEQ_BASE
                                             AssistantMessageRow(
                                                 content = entry.content,
                                                 isStreaming = entry.isStreaming,

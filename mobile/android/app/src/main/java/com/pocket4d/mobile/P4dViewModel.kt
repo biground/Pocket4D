@@ -570,6 +570,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val detailCapabilitiesReqGen = AtomicLong(0L)
     private val contextProposalsReqGen = AtomicLong(0L)
     private val pinnedOutputsReqGen = AtomicLong(0L)
+    private val pinnedOutputsEventSeq = AtomicLong(0L)
     private val pinnedJumpRequestCounter = AtomicLong(0L)
     private val homeUserScrollGen = AtomicLong(0L)
     private val threadSubscribeReqGen = AtomicLong(0L)
@@ -2084,6 +2085,16 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                                 expectedOpenGen = openGen,
                                 capabilities = caps,
                             )
+                        } else {
+                            _threadState.update { st ->
+                                if (openGenerationCounter.get() == openGen &&
+                                    st.hostId == event.hostId &&
+                                    st.threadId == currentRoute.threadId &&
+                                    st.pinnedOutputs.isNotEmpty()
+                                ) {
+                                    st.copy(pinnedOutputs = emptyList())
+                                } else st
+                            }
                         }
                     } else {
                         _threadState.update { st ->
@@ -2091,7 +2102,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                                 st.hostId == event.hostId &&
                                 st.threadId == currentRoute.threadId
                             ) {
-                                st.copy(isLoadingPath = false)
+                                st.copy(isLoadingPath = false, pinnedOutputs = emptyList())
                             } else st
                         }
                     }
@@ -2604,10 +2615,15 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             "pinned_outputs_updated" -> {
                 val pushedArr = payload.optJSONArray("pinned_outputs")
                 val parsed = ModelParsers.parsePinnedOutputsList(pushedArr)
+                var applied = false
                 _threadState.update { st ->
                     if (st.hostId == active.hostId && st.threadId == active.threadId) {
+                        applied = true
                         st.copy(pinnedOutputs = parsed)
                     } else st
+                }
+                if (applied) {
+                    pinnedOutputsEventSeq.incrementAndGet()
                 }
             }
         }
@@ -3154,6 +3170,12 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                             expectedOpenGen = openGen,
                             capabilities = caps,
                         )
+                    } else {
+                        _threadState.update { st ->
+                            if (st.hostId == hostId && st.threadId == threadId && st.pinnedOutputs.isNotEmpty()) {
+                                st.copy(pinnedOutputs = emptyList())
+                            } else st
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -5992,6 +6014,21 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                             capabilities = effectiveCaps,
                         )
                     }
+                    if (effectiveCaps?.supportsPinnedOutputs == true) {
+                        refreshPinnedOutputs(
+                            hostId = hostId,
+                            threadId = threadId,
+                            sharedWorkspaceId = resolvedWsId,
+                            expectedOpenGen = openGen,
+                            capabilities = effectiveCaps,
+                        )
+                    } else {
+                        _threadState.update { st ->
+                            if (st.hostId == hostId && st.threadId == threadId && st.pinnedOutputs.isNotEmpty()) {
+                                st.copy(pinnedOutputs = emptyList())
+                            } else st
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -6171,6 +6208,21 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             if (caps != null && caps.supportsThreadIndex) {
                 scheduleThreadPathReload(detail.hostId, detail.threadId, gen)
                 launch { ensureThreadIndexSubscription(detail.hostId, caps) }
+            }
+            if (caps?.supportsPinnedOutputs == true) {
+                refreshPinnedOutputs(
+                    hostId = detail.hostId,
+                    threadId = detail.threadId,
+                    sharedWorkspaceId = wsId,
+                    expectedOpenGen = gen,
+                    capabilities = caps,
+                )
+            } else {
+                _threadState.update { st ->
+                    if (st.hostId == detail.hostId && st.threadId == detail.threadId && st.pinnedOutputs.isNotEmpty()) {
+                        st.copy(pinnedOutputs = emptyList())
+                    } else st
+                }
             }
         }
     }
@@ -8669,6 +8721,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         if (hostId.isBlank() || threadId.isBlank()) return
         val reqGen = pinnedOutputsReqGen.incrementAndGet()
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        val startEventSeq = pinnedOutputsEventSeq.get()
         pinnedOutputsJob?.cancel()
         pinnedOutputsJob = viewModelScope.launch {
             runCatching {
@@ -8680,6 +8733,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess { res ->
                 if (openGenerationCounter.get() != expectedOpenGen ||
                     pinnedOutputsReqGen.get() != reqGen ||
+                    pinnedOutputsEventSeq.get() != startEventSeq ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
                     _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
@@ -8717,6 +8771,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = current.hostId
         val threadId = current.threadId
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        val startEventSeq = pinnedOutputsEventSeq.get()
         _threadState.update { it.copy(isUpdatingPin = true) }
         viewModelScope.launch {
             runCatching {
@@ -8736,9 +8791,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     return@onSuccess
                 }
+                val applyPinnedOutputs = pinnedOutputsEventSeq.get() == startEventSeq
                 _threadState.update {
                     it.copy(
-                        pinnedOutputs = res.pinnedOutputs,
+                        pinnedOutputs = if (applyPinnedOutputs) res.pinnedOutputs else it.pinnedOutputs,
                         isUpdatingPin = false,
                     )
                 }
@@ -8746,6 +8802,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
                 ) {
                     return@onFailure
@@ -8770,6 +8827,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = current.hostId
         val threadId = current.threadId
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        val startEventSeq = pinnedOutputsEventSeq.get()
         _threadState.update { it.copy(isUpdatingPin = true) }
         viewModelScope.launch {
             runCatching {
@@ -8787,9 +8845,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     return@onSuccess
                 }
+                val applyPinnedOutputs = pinnedOutputsEventSeq.get() == startEventSeq
                 _threadState.update {
                     it.copy(
-                        pinnedOutputs = res.pinnedOutputs,
+                        pinnedOutputs = if (applyPinnedOutputs) res.pinnedOutputs else it.pinnedOutputs,
                         isUpdatingPin = false,
                     )
                 }
@@ -8797,6 +8856,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
                 ) {
                     return@onFailure
@@ -8832,6 +8892,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = current.hostId
         val threadId = current.threadId
         val startAuthGen = RemoteFileTransfer.currentHostAuthGeneration(hostId)
+        val startEventSeq = pinnedOutputsEventSeq.get()
         _threadState.update { it.copy(isUpdatingPin = true) }
         viewModelScope.launch {
             runCatching {
@@ -8848,9 +8909,10 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     return@onSuccess
                 }
+                val applyPinnedOutputs = pinnedOutputsEventSeq.get() == startEventSeq
                 _threadState.update {
                     it.copy(
-                        pinnedOutputs = res.pinnedOutputs,
+                        pinnedOutputs = if (applyPinnedOutputs) res.pinnedOutputs else it.pinnedOutputs,
                         isUpdatingPin = false,
                     )
                 }
@@ -8858,6 +8920,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 if (openGenerationCounter.get() != gen ||
                     RemoteFileTransfer.currentHostAuthGeneration(hostId) != startAuthGen ||
+                    _threadState.value.hostId != hostId ||
                     _threadState.value.threadId != threadId
                 ) {
                     return@onFailure
