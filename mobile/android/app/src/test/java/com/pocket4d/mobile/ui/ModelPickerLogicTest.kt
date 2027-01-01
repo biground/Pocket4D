@@ -345,4 +345,21 @@ class ModelPickerLogicTest {
         assertEquals("gemini-4-hydrogen", fallback.selectedModelId)
         assertEquals("high", fallback.selectedEffortId)
     }
+
+    @Test
+    fun `wo206 RemoteCapabilities advertises supportsLiveCatalogRefresh feature flag cleanly`() {
+        val legacyHost = RemoteCapabilities(
+            hostId = "old-host",
+            sharedWorkspaceId = "ws-1",
+            harnesses = listOf("Codex"),
+            modelsByHarness = mapOf("Codex" to listOf("gpt-5.4")),
+            features = setOf(RemoteCapabilities.FEATURE_THREAD_INDEX_V1),
+        )
+        assertFalse(legacyHost.supportsLiveCatalogRefresh)
+
+        val modernHost = legacyHost.copy(
+            features = legacyHost.features + RemoteCapabilities.FEATURE_LIVE_CATALOG_REFRESH_V1,
+        )
+        assertTrue(modernHost.supportsLiveCatalogRefresh)
+    }
 }

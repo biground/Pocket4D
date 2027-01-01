@@ -480,9 +480,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     private val _toast = MutableStateFlow<P4dToast?>(null)
     val toast: StateFlow<P4dToast?> = _toast.asStateFlow()
 
-    // WO-206: Live capabilities refresh indicator shared by NewSessionSheet and in-thread model switcher
-    private val _isRefreshingCapabilities = MutableStateFlow(false)
-    val isRefreshingCapabilities: StateFlow<Boolean> = _isRefreshingCapabilities.asStateFlow()
+    // WO-206: Monotonic job/generation tracking for live capabilities refresh
     private val refreshCapabilitiesOpGen = AtomicLong(0L)
     private var refreshCapabilitiesJob: Job? = null
 
@@ -750,7 +748,18 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            Result.failure(t)
+            if (forceRefresh && isUnsupportedRefreshFieldError(t)) {
+                // WO-206 P1-2: Legacy host rejected unknown `refresh` field -> retry once with refresh = false
+                try {
+                    Result.success(PeerClient.getCapabilities(hostId, sharedWorkspaceId, refresh = false))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (retryErr: Throwable) {
+                    Result.failure(retryErr)
+                }
+            } else {
+                Result.failure(t)
+            }
         }
         val caps = res.getOrElse { err ->
             // P1-R11-01: If an owned Detail calibration genuinely fails, advance this scope's
@@ -908,9 +917,11 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * WO-206: Bypasses in-memory capability cache, calls `PeerClient.getCapabilities(..., refresh = forceRefresh)`,
-     * updates both `capabilityCache` and `_homeState` / `_threadState`, and exposes
-     * [isRefreshingCapabilities]. Never wipes existing usable capabilities on transient network error!
+     * WO-206: Bypasses in-memory capability cache, calls `PeerClient.getCapabilities(..., refresh = ...)`
+     * (sending `refresh = true` only when `forceRefresh` is requested and the host has not advertised
+     * lack of `live_catalog_refresh_v1`, with automatic one-shot `refresh = false` fallback for
+     * legacy hosts), updates `capabilityCache` and `_homeState` / `_threadState`, and never wipes
+     * existing usable capabilities on transient network error.
      */
     fun refreshCapabilities(
         hostId: String? = selectedHostId.value,
@@ -932,8 +943,12 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             ?: if (targetsActiveDetail) activeDetail.sharedWorkspaceId else _homeState.value.selectedWorkspaceId
         val detailMatchesScope = targetsActiveDetail && activeDetail.sharedWorkspaceId == effectiveWsId
         val detailCapReqGen = if (detailMatchesScope) detailCapabilitiesReqGen.incrementAndGet() else null
+        val existingCaps = getCachedCapabilities(targetHostId, effectiveWsId)
+            ?: getHostProtocolCapabilities(targetHostId)
+            ?: (if (targetsActiveDetail) activeDetail.capabilities else null)
+            ?: (if (selectedHostId.value == targetHostId) _homeState.value.capabilities else null)
+        val shouldSendRefresh = forceRefresh && existingCaps?.supportsLiveCatalogRefresh != false
 
-        _isRefreshingCapabilities.value = true
         if (selectedHostId.value == targetHostId) {
             _homeState.update { it.copy(isRefreshingCapabilities = true) }
         }
@@ -949,7 +964,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     hostId = targetHostId,
                     sharedWorkspaceId = effectiveWsId,
                     expectedDetailCapReqGen = detailCapReqGen,
-                    forceRefresh = forceRefresh,
+                    forceRefresh = shouldSendRefresh,
                     preserveExistingOnFailure = true,
                     updateHomeWhenUnfiltered = true,
                 )
@@ -981,12 +996,22 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 if (refreshCapabilitiesOpGen.get() == opGen) {
-                    _isRefreshingCapabilities.value = false
                     _homeState.update { it.copy(isRefreshingCapabilities = false) }
                     _threadState.update { it.copy(isRefreshingCapabilities = false) }
                 }
             }
         }
+    }
+
+    private fun isUnsupportedRefreshFieldError(err: Throwable): Boolean {
+        val code = (err as? PeerBridgeException)?.code?.trim()?.lowercase().orEmpty()
+        if (code == "unknown_field" || code == "invalid_payload" || code == "invalid_input") {
+            return true
+        }
+        val msg = err.message?.lowercase().orEmpty()
+        return msg.contains("unknown_field") ||
+            msg.contains("unknown field") ||
+            msg.contains("invalid_payload")
     }
 
     /**

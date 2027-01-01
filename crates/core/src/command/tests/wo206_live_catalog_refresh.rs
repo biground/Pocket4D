@@ -411,17 +411,19 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
 
     let sws_id = open_shared_workspace(&server, &dir.join("ws-personal"), "sws-wo206-personal");
 
-    // Stale pairing-day personal grant: ONLY Codex with one stale model `stale-pairing-model`,
-    // and ZERO OpenCode / QwenCode harnesses in the static grant snapshot!
+    // Stale pairing-day full personal-device grant: all 3 legacy core harnesses (Codex/Pi/Agy)
+    // with stale models, and ZERO OpenCode / QwenCode harnesses in the static grant snapshot!
     let mut static_models = BTreeMap::new();
     static_models.insert(HarnessKind::Codex, vec!["stale-pairing-model".to_string()]);
+    static_models.insert(HarnessKind::Pi, vec!["claude-sonnet-4".to_string()]);
+    static_models.insert(HarnessKind::Agy, vec!["gemini-2.5-pro".to_string()]);
     set_peer_grant(
         &server,
         &mobile.host_id,
         0,
         true,
         &[],
-        vec![HarnessKind::Codex],
+        vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
         static_models,
         PeerCapabilities::all(),
     );
@@ -469,6 +471,14 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
             })
             .await
             .expect("get_capabilities without refresh");
+        assert!(
+            caps1
+                .features
+                .iter()
+                .any(|f| f == FEATURE_LIVE_CATALOG_REFRESH_V1),
+            "host must advertise live_catalog_refresh_v1 feature: {:?}",
+            caps1.features
+        );
         assert!(caps1.harnesses.contains(&HarnessKind::Codex));
         assert!(caps1.harnesses.contains(&HarnessKind::OpenCode));
         assert!(caps1.harnesses.contains(&HarnessKind::QwenCode));
@@ -699,6 +709,209 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
     });
 
     guest.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_harnesses() {
+    let dir = wo206_temp_dir("subset-harness-strict");
+    let server = spawn_peer_node(&dir, "server", None);
+    let peer = spawn_peer_node(&dir, "peer", None);
+    mutually_pair(&server, &peer);
+
+    let ws_dir = dir.join("ws-subset");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    server
+        .handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let project_id = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+    server
+        .handle
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: project_id.clone(),
+            shared_workspace_id: Some("sws-wo206-subset".to_string()),
+            enabled: true,
+        })
+        .unwrap();
+    let sws_id = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+            if workspace.project_id == project_id && workspace.enabled =>
+        {
+            Some(workspace.shared_workspace_id)
+        }
+        _ => None,
+    });
+
+    // Seed live host catalogs for Codex, Pi, Agy, and OpenCode
+    server.handle.peer_shared.set_live_catalog_models(
+        HarnessKind::Codex,
+        vec!["gpt-6.4-live".to_string(), "stale-codex-model".to_string()],
+    );
+    server.handle.peer_shared.set_live_catalog_models(
+        HarnessKind::Pi,
+        vec!["cpa/gpt-6.1-sol".to_string()],
+    );
+    server.handle.peer_shared.set_live_catalog_models(
+        HarnessKind::OpenCode,
+        vec!["magpie/group/deepseek-flash".to_string()],
+    );
+    server.handle.peer_shared.set_live_catalog_models(
+        HarnessKind::Agy,
+        vec!["gemini-4-neon".to_string()],
+    );
+
+    // Create existing local Pi and OpenCode threads inside the shared workspace
+    server
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: project_id.clone(),
+            title: "Local Pi Thread".to_string(),
+            harness: HarnessKind::Pi,
+            native_session_id: None,
+            model_id: Some("cpa/gpt-6.1-sol".to_string()),
+            thinking_level: None,
+        })
+        .unwrap();
+    let pi_thread_id = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread, .. } if thread.title == "Local Pi Thread" => {
+            Some(thread.id)
+        }
+        _ => None,
+    });
+
+    server
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: project_id.clone(),
+            title: "Local OpenCode Thread".to_string(),
+            harness: HarnessKind::OpenCode,
+            native_session_id: None,
+            model_id: Some("magpie/group/deepseek-flash".to_string()),
+            thinking_level: None,
+        })
+        .unwrap();
+    let opencode_thread_id = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread, .. } if thread.title == "Local OpenCode Thread" => {
+            Some(thread.id)
+        }
+        _ => None,
+    });
+
+    // Grant has allow_all_workspaces=true BUT explicitly restricts allowed_harnesses to ONLY Codex!
+    let mut subset_models = BTreeMap::new();
+    subset_models.insert(HarnessKind::Codex, vec!["stale-codex-model".to_string()]);
+    set_peer_grant(
+        &server,
+        &peer.host_id,
+        0,
+        true,
+        &[],
+        vec![HarnessKind::Codex],
+        subset_models,
+        PeerCapabilities::all(),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = connect_rpc_client(&peer, &server).await;
+
+        // 1. get_capabilities (both refresh=false & refresh=true) MUST expose ONLY Codex (never Pi/Agy/OpenCode)
+        for refresh in [false, true] {
+            let caps = client
+                .get_capabilities(&RemoteGetCapabilitiesParams {
+                    shared_workspace_id: Some(sws_id.clone()),
+                    refresh,
+                })
+                .await
+                .expect("subset get_capabilities");
+            assert_eq!(caps.harnesses, vec![HarnessKind::Codex]);
+            assert!(!caps.models_by_harness.contains_key(&HarnessKind::Pi));
+            assert!(!caps.models_by_harness.contains_key(&HarnessKind::OpenCode));
+            assert!(!caps.models_by_harness.contains_key(&HarnessKind::Agy));
+            let codex_models = caps
+                .models_by_harness
+                .get(&HarnessKind::Codex)
+                .expect("codex models present");
+            assert_eq!(codex_models[0], "gpt-6.4-live");
+        }
+
+        // 2. create_thread for Pi and OpenCode MUST be strictly denied (403 permission_denied)
+        for (ungranted_harness, model) in [
+            (HarnessKind::Pi, "cpa/gpt-6.1-sol"),
+            (HarnessKind::OpenCode, "magpie/group/deepseek-flash"),
+        ] {
+            let err = client
+                .create_thread(&RemoteCreateThreadParams {
+                    shared_workspace_id: sws_id.clone(),
+                    harness: ungranted_harness,
+                    model_id: Some(model.to_string()),
+                    thinking_level: None,
+                    first_prompt: "must be blocked".to_string(),
+                    client_op_id: None,
+                    annotations: Vec::new(),
+                    creation_intent: None,
+                })
+                .await
+                .expect_err("ungranted harness must be blocked in create_thread");
+            assert_eq!(err.status_code, 403);
+            assert_eq!(err.code, "permission_denied");
+        }
+
+        // 3. update_thread_config on existing Pi / OpenCode threads MUST be strictly blocked (404 not_found)
+        for (ungranted_tid, model) in [
+            (&pi_thread_id, "cpa/gpt-6.1-sol"),
+            (&opencode_thread_id, "magpie/group/deepseek-flash"),
+        ] {
+            let err = client
+                .update_thread_config(&RemoteUpdateThreadConfigParams {
+                    shared_workspace_id: Some(sws_id.clone()),
+                    thread_id: ungranted_tid.clone(),
+                    model_id: Some(model.to_string()),
+                    thinking_level: None,
+                })
+                .await
+                .expect_err("ungranted harness thread must be blocked in update_thread_config");
+            assert_eq!(err.status_code, 404);
+            assert_eq!(err.code, "not_found");
+        }
+
+        // 4. Allowed Codex harness still works for create_thread & update_thread_config
+        let created_codex = client
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6.4-live".to_string()),
+                thinking_level: None,
+                first_prompt: "allowed codex prompt".to_string(),
+                client_op_id: None,
+                annotations: Vec::new(),
+                creation_intent: None,
+            })
+            .await
+            .expect("allowed Codex harness succeeds");
+        let updated_codex = client
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: created_codex.thread_id,
+                model_id: Some("stale-codex-model".to_string()),
+                thinking_level: Some(ThinkingLevel::Low),
+            })
+            .await
+            .expect("allowed Codex update_thread_config succeeds");
+        assert_eq!(updated_codex.model_id.as_deref(), Some("stale-codex-model"));
+    });
+
+    peer.handle.shutdown_sync();
     server.handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }

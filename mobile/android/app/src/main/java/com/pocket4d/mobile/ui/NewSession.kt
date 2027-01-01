@@ -665,6 +665,17 @@ private fun HarnessSecondaryPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val p4d = p4dColors()
+    var query by remember { mutableStateOf("") }
+    val showSearch = catalog.size > 5
+    val filtered = remember(catalog, query) {
+        val q = query.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) catalog
+        else catalog.filter { h ->
+            h.label.lowercase(Locale.ROOT).contains(q) ||
+                h.id.lowercase(Locale.ROOT).contains(q)
+        }
+    }
+
     P4dSheet(dismiss = onDismiss, containerColor = p4d.elev) {
         SheetHeader(
             title = "选择 Harness",
@@ -683,79 +694,108 @@ private fun HarnessSecondaryPickerSheet(
                 }
             },
         )
+        if (showSearch) {
+            OpusSearchField(
+                value = query,
+                placeholder = "搜索 Harness 名称",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                onValueChange = { query = it },
+                onClear = { query = "" },
+            )
+        }
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            itemsIndexed(
-                items = catalog,
-                key = { _, h -> h.id },
-            ) { idx, harness ->
-                val active = harness.id == selectedHarnessId
-                val isFirst = idx == 0
-                val isLast = idx == catalog.lastIndex
-                val shape = RoundedCornerShape(
-                    topStart = if (isFirst) 14.dp else 0.dp,
-                    topEnd = if (isFirst) 14.dp else 0.dp,
-                    bottomStart = if (isLast) 14.dp else 0.dp,
-                    bottomEnd = if (isLast) 14.dp else 0.dp,
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(shape)
-                        .background(p4d.group),
-                ) {
-                    if (!isFirst) {
-                        P4dHairline(modifier = Modifier.padding(start = 58.dp), color = p4d.sep)
-                    }
-                    Row(
+            if (filtered.isEmpty()) {
+                item("empty-harness") {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 58.dp)
-                            .clickable(role = Role.Button) { onSelect(harness.id) }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
+                        Text(
+                            text = if (query.isNotBlank()) "没有匹配的 Harness" else "暂无可用 Harness",
+                            fontSize = P4dTypeScale.secondary,
+                            color = p4d.t3,
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = filtered,
+                    key = { _, h -> h.id },
+                ) { idx, harness ->
+                    val active = harness.id == selectedHarnessId
+                    val isFirst = idx == 0
+                    val isLast = idx == filtered.lastIndex
+                    val shape = RoundedCornerShape(
+                        topStart = if (isFirst) 14.dp else 0.dp,
+                        topEnd = if (isFirst) 14.dp else 0.dp,
+                        bottomStart = if (isLast) 14.dp else 0.dp,
+                        bottomEnd = if (isLast) 14.dp else 0.dp,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(p4d.group),
+                    ) {
+                        if (!isFirst) {
+                            P4dHairline(modifier = Modifier.padding(start = 58.dp), color = p4d.sep)
+                        }
+                        Row(
                             modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(p4d.avatar),
-                            contentAlignment = Alignment.Center,
+                                .fillMaxWidth()
+                                .heightIn(min = 58.dp)
+                                .clickable(role = Role.Button) { onSelect(harness.id) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            AgentLogo(harness = harness.id, size = 20)
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = harness.label,
-                                fontSize = P4dTypeScale.primary,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) p4d.accent else p4d.t1,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${harness.models.size} 个可用模型",
-                                fontSize = P4dTypeScale.secondary,
-                                color = p4d.t3,
-                                maxLines = 1,
-                            )
-                        }
-                        if (active) {
-                            Icon(
-                                imageVector = P4dIcons.Check,
-                                contentDescription = "已选引擎",
-                                modifier = Modifier.size(20.dp),
-                                tint = p4d.accent,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(p4d.avatar),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                AgentLogo(harness = harness.id, size = 20)
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = harness.label,
+                                    fontSize = P4dTypeScale.primary,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) p4d.accent else p4d.t1,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${harness.models.size} 个可用模型",
+                                    fontSize = P4dTypeScale.secondary,
+                                    color = p4d.t3,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (active) {
+                                Icon(
+                                    imageVector = P4dIcons.Check,
+                                    contentDescription = "已选引擎",
+                                    modifier = Modifier.size(20.dp),
+                                    tint = p4d.accent,
+                                )
+                            }
                         }
                     }
                 }

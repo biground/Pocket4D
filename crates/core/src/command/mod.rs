@@ -125,7 +125,7 @@ use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
     DEFAULT_REMOTE_FILE_CHUNK_BYTES,
     FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CREATION_INTENT_V1, FEATURE_FILE_BYTES_V1,
-    FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, GetThreadPathParams,
+    FEATURE_LIVE_CATALOG_REFRESH_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, GetThreadPathParams,
     GetThreadPathResponse, HostIdentity, HostIdentitySummary, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, ListThreadIndexParams,
     LivePeerTrustStore, MAX_REMOTE_FILE_BYTES_TOTAL, MAX_REMOTE_FILE_CHUNK_BYTES,

@@ -134,6 +134,7 @@ data class RemoteCapabilities(
     val supportsCreationIntent: Boolean get() = FEATURE_CREATION_INTENT_V1 in features
     val supportsFileBytes: Boolean get() = FEATURE_FILE_BYTES_V1 in features
     val supportsAttachmentUpload: Boolean get() = FEATURE_ATTACHMENT_UPLOAD_V1 in features
+    val supportsLiveCatalogRefresh: Boolean get() = FEATURE_LIVE_CATALOG_REFRESH_V1 in features
 
     companion object {
         const val FEATURE_THREAD_INDEX_V1 = "thread_index_v1"
@@ -141,6 +142,7 @@ data class RemoteCapabilities(
         const val FEATURE_CREATION_INTENT_V1 = "creation_intent_v1"
         const val FEATURE_FILE_BYTES_V1 = "file_bytes_v1"
         const val FEATURE_ATTACHMENT_UPLOAD_V1 = "attachment_upload_v1"
+        const val FEATURE_LIVE_CATALOG_REFRESH_V1 = "live_catalog_refresh_v1"
     }
 }
 

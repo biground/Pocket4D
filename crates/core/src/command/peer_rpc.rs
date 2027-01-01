@@ -421,7 +421,18 @@ impl CoreWorker {
                 )));
             }
         }
-        Ok(self.effective_peer_grant(grant, now))
+        Ok(grant)
+    }
+
+    /// Returns `true` when `grant` represents an unrestricted personal-device grant
+    /// (`allow_all_workspaces == true` AND includes all 3 legacy core harnesses Codex/Pi/Agy),
+    /// distinguishing full personal device pairings from subset-restricted grants where the
+    /// operator explicitly checked only specific harnesses (`WO-206`, `P1-1`).
+    fn is_unrestricted_personal_harness_grant(grant: &PeerPermissionGrant) -> bool {
+        grant.allow_all_workspaces
+            && [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                .iter()
+                .all(|h| grant.allowed_harnesses.contains(h))
     }
 
     fn acp_probe_key_for_harness(harness: HarnessKind) -> String {
@@ -604,22 +615,33 @@ impl CoreWorker {
         models
     }
 
-    /// Computes the effective [`PeerPermissionGrant`] enforcing the WO-206 grant security boundary:
+    /// Computes the effective [`PeerPermissionGrant`] enforcing the WO-206 grant security boundary
+    /// (invoked strictly in harness/model scope RPCs — `get_capabilities`, `create_thread`,
+    /// `update_thread_config` — never in hot-path `authorize_peer_request`):
     /// - When `grant.allow_all_workspaces == false` (restricted scoped guest grant): returns `grant`
     ///   strictly unchanged with ZERO relaxation of `allowed_harnesses` or `allowed_models`.
-    /// - When `grant.allow_all_workspaces == true` (full personal device grant): dynamically merges
-    ///   live discovered harnesses and freshest available models ahead of static grant snapshots.
+    /// - When `grant.allow_all_workspaces == true` with a restricted harness subset (e.g., only
+    ///   `Codex`): NEVER adds ungranted harnesses; only merges live models for explicitly allowed
+    ///   harnesses.
+    /// - When `grant.allow_all_workspaces == true` and covers all 3 legacy core harnesses
+    ///   (`Codex`, `Pi`, `Agy` — unrestricted personal device pairing): dynamically merges live
+    ///   discovered harnesses and freshest available models ahead of static grant snapshots.
     fn effective_peer_grant(&self, grant: PeerPermissionGrant, now: i64) -> PeerPermissionGrant {
         if !grant.allow_all_workspaces {
             return grant;
         }
+        let allow_live_harness_discovery = Self::is_unrestricted_personal_harness_grant(&grant);
         let mut merged_harnesses = Vec::new();
         let mut merged_models = BTreeMap::new();
 
         for harness in HarnessKind::ALL {
             let in_static = grant.allowed_harnesses.contains(&harness);
+            if !in_static && !allow_live_harness_discovery {
+                continue;
+            }
             let live_models = self.collect_live_catalog_models_for_harness(harness, now);
-            let installed = self.is_harness_installed_or_configured(harness, now);
+            let installed =
+                allow_live_harness_discovery && self.is_harness_installed_or_configured(harness, now);
             if !in_static && !installed && live_models.is_empty() {
                 continue;
             }
@@ -676,7 +698,7 @@ impl CoreWorker {
                 }
             }
         }
-        let mut features = Vec::new();
+        let mut features = vec![FEATURE_LIVE_CATALOG_REFRESH_V1.to_string()];
         if grant.has_capability(PeerCapabilityKind::ListThreads) {
             features.push(FEATURE_THREAD_INDEX_V1.to_string());
             features.push(FEATURE_THREAD_INDEX_EVENTS_V1.to_string());
@@ -746,7 +768,7 @@ impl CoreWorker {
             )));
             return;
         }
-        let mut grant = match self.authorize_peer_request(ctx, &[], now) {
+        let raw_grant = match self.authorize_peer_request(ctx, &[], now) {
             Ok(g) => g,
             Err(reply) => {
                 let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
@@ -761,7 +783,7 @@ impl CoreWorker {
             }
         };
         let resolved_sw_id = if let Some(ref sw_id) = req.shared_workspace_id {
-            match self.authorize_peer_workspace(&grant, sw_id) {
+            match self.authorize_peer_workspace(&raw_grant, sw_id) {
                 Ok(ws) => Some(ws.shared_workspace_id),
                 Err(reply) => {
                     let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(*reply)));
@@ -772,6 +794,8 @@ impl CoreWorker {
             None
         };
 
+        let allow_live_harness_discovery = Self::is_unrestricted_personal_harness_grant(&raw_grant);
+        let mut grant = self.effective_peer_grant(raw_grant.clone(), now);
         let local_host_id = self.host_identity.host_id().to_string();
         if !req.refresh || !grant.allow_all_workspaces {
             let resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
@@ -783,24 +807,34 @@ impl CoreWorker {
             return;
         }
 
-        // Fast local file refresh for Pi models.json (<1ms, non-blocking).
-        if !matches!(self.pi_mode, CorePiMode::Disabled) || self.pi_factory.is_some() {
+        // Fast local file refresh for Pi models.json (<1ms, non-blocking) only when Pi is allowed.
+        if (allow_live_harness_discovery || grant.allowed_harnesses.contains(&HarnessKind::Pi))
+            && (!matches!(self.pi_mode, CorePiMode::Disabled) || self.pi_factory.is_some())
+        {
             let pi_json_models = read_pi_models_json_catalog();
             if !pi_json_models.is_empty() {
                 self.peer_shared
                     .set_live_catalog_models(HarnessKind::Pi, pi_json_models);
-                grant = self.effective_peer_grant(grant, now);
+                grant = self.effective_peer_grant(raw_grant.clone(), now);
             }
         }
 
-        let codex_rpc = if !self.codex_lifecycle.is_reclaiming() {
+        let codex_allowed =
+            allow_live_harness_discovery || grant.allowed_harnesses.contains(&HarnessKind::Codex);
+        let opencode_allowed =
+            allow_live_harness_discovery || grant.allowed_harnesses.contains(&HarnessKind::OpenCode);
+        let codex_rpc = if codex_allowed && !self.codex_lifecycle.is_reclaiming() {
             self.codex_client
                 .as_ref()
                 .and_then(|client| client.rpc_handle().ok())
         } else {
             None
         };
-        let opencode_target = self.resolve_opencode_cli_refresh_target(now);
+        let opencode_target = if opencode_allowed {
+            self.resolve_opencode_cli_refresh_target(now)
+        } else {
+            None
+        };
         let base_resp = self.build_capabilities_response(local_host_id, resolved_sw_id, &grant);
 
         if codex_rpc.is_none() && opencode_target.is_none() {
@@ -1270,7 +1304,7 @@ impl CoreWorker {
             }
             METHOD_GET_CAPABILITIES => {
                 let grant = match self.authorize_peer_request(ctx, &[], now) {
-                    Ok(g) => g,
+                    Ok(g) => self.effective_peer_grant(g, now),
                     Err(reply) => return *reply,
                 };
                 let req: RemoteGetCapabilitiesParams = match parse_strict_rpc_params(params) {
@@ -1296,7 +1330,7 @@ impl CoreWorker {
                     &[PeerCapabilityKind::CreateThread, PeerCapabilityKind::Send],
                     now,
                 ) {
-                    Ok(g) => g,
+                    Ok(g) => self.effective_peer_grant(g, now),
                     Err(reply) => return *reply,
                 };
                 let req: RemoteCreateThreadParams = match parse_strict_rpc_params(params) {
@@ -1449,7 +1483,7 @@ impl CoreWorker {
                     &[PeerCapabilityKind::ChangeConfig],
                     now,
                 ) {
-                    Ok(g) => g,
+                    Ok(g) => self.effective_peer_grant(g, now),
                     Err(reply) => return *reply,
                 };
                 let req: RemoteUpdateThreadConfigParams = match parse_strict_rpc_params(params) {
