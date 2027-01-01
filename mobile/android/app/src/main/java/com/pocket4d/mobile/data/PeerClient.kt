@@ -750,6 +750,86 @@ object PeerClient {
         return ModelParsers.parseResolveInteraction(invoke(cmd))
     }
 
+    suspend fun listContextProposals(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): RemoteListContextProposalsResult {
+        val cmd = JSONObject()
+            .put("cmd", "list_context_proposals")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        return ModelParsers.parseListContextProposals(invoke(cmd))
+    }
+
+    suspend fun resolveContextProposal(
+        hostId: String,
+        threadId: String,
+        proposalId: String,
+        decisionJson: JSONObject,
+        sharedWorkspaceId: String? = null,
+    ): RemoteResolveContextProposalResult {
+        val cmd = JSONObject()
+            .put("cmd", "resolve_context_proposal")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+            .put("proposal_id", proposalId)
+            .put("decision", decisionJson)
+        if (!sharedWorkspaceId.isNullOrBlank()) cmd.put("shared_workspace_id", sharedWorkspaceId)
+        return ModelParsers.parseResolveContextProposal(invoke(cmd))
+    }
+
+    suspend fun resolveContextProposalApproveFact(
+        hostId: String,
+        threadId: String,
+        proposalId: String,
+        scope: ContextFactScope,
+        topicKey: String,
+        factKind: ContextFactKind,
+        content: String,
+        sharedWorkspaceId: String? = null,
+    ): RemoteResolveContextProposalResult {
+        val decision = JSONObject()
+            .put("kind", "approve_fact")
+            .put("scope", scope.wire)
+            .put("topic_key", topicKey)
+            .put("fact_kind", factKind.wire)
+            .put("content", content)
+        return resolveContextProposal(hostId, threadId, proposalId, decision, sharedWorkspaceId)
+    }
+
+    suspend fun resolveContextProposalApproveCredentialGuide(
+        hostId: String,
+        threadId: String,
+        proposalId: String,
+        alias: String,
+        purpose: String,
+        allowedActions: List<String>,
+        usageHint: String,
+        requireApproval: Boolean,
+        sharedWorkspaceId: String? = null,
+    ): RemoteResolveContextProposalResult {
+        val decision = JSONObject()
+            .put("kind", "approve_credential_guide")
+            .put("alias", alias)
+            .put("purpose", purpose)
+            .put("allowed_actions", JSONArray(allowedActions))
+            .put("usage_hint", usageHint)
+            .put("require_approval", requireApproval)
+        return resolveContextProposal(hostId, threadId, proposalId, decision, sharedWorkspaceId)
+    }
+
+    suspend fun resolveContextProposalIgnore(
+        hostId: String,
+        threadId: String,
+        proposalId: String,
+        sharedWorkspaceId: String? = null,
+    ): RemoteResolveContextProposalResult {
+        val decision = JSONObject().put("kind", "ignore")
+        return resolveContextProposal(hostId, threadId, proposalId, decision, sharedWorkspaceId)
+    }
+
     suspend fun listDir(
         hostId: String,
         sharedWorkspaceId: String,

@@ -401,6 +401,7 @@ impl ActiveRemoteThreadView {
                 self.pending_interactions = pending_interactions.clone();
                 self.summary.pending_interaction_count = self.pending_interactions.len();
             }
+            RemoteThreadViewUpdate::ContextProposalsUpdated { .. } => {}
         }
     }
 }

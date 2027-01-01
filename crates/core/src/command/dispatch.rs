@@ -3554,80 +3554,27 @@ impl CoreWorker {
                 expected_target,
                 decision,
             } => (|| -> Result<Option<CoreEvent>, String> {
-                let meta = self.db.get_thread_metadata(&thread_id, now).ok().flatten();
-                let (step0_pi_tids, step0_pid): (Vec<String>, Option<String>) = match &decision {
-                    crate::context::ContextProposalDecision::Ignore => (Vec::new(), None),
-                    crate::context::ContextProposalDecision::KeepFact {
-                        scope: crate::context::FactScopeKind::Thread,
-                        ..
-                    } => {
-                        if let Some(ref m) = meta
-                            && m.harness == HarnessKind::Pi
-                        {
-                            self.invalidate_active_pi_sidecar_step0(&thread_id, &m.workspace_id, now);
-                            (vec![thread_id.clone()], Some(m.workspace_id.clone()))
-                        } else {
-                            (Vec::new(), None)
-                        }
-                    }
-                    crate::context::ContextProposalDecision::KeepFact {
-                        scope: crate::context::FactScopeKind::Project,
-                        ..
-                    }
-                    | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. } => {
-                        if let Some(ref m) = meta {
-                            (
-                                self.invalidate_pi_sidecars_for_project_step0(&m.workspace_id, now),
-                                Some(m.workspace_id.clone()),
-                            )
-                        } else {
-                            (Vec::new(), None)
-                        }
-                    }
-                };
-                match self.db.resolve_context_proposal(
-                    crate::store::ResolveContextProposalParams {
-                        thread_id: thread_id.clone(),
-                        proposal_id,
-                        expected_proposal_seq,
-                        expected_target,
-                        decision: decision.clone(),
-                    },
+                match self.execute_resolve_context_proposal(
+                    &thread_id,
+                    proposal_id,
+                    expected_proposal_seq,
+                    expected_target,
+                    decision,
                     now,
                 ) {
-                    Ok(mut_res) => {
-                        if let Some(ref pid) = step0_pid {
-                            self.refresh_live_pi_sidecars_after_tx(&step0_pi_tids, pid, now);
-                        }
-                        for tid in &mut_res.affected_thread_ids {
-                            if let Ok(snap) = self.build_thread_context_inspector_snapshot(tid, now) {
-                                self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
-                            }
-                        }
-                        let is_project_mutation = matches!(
-                            decision,
-                            crate::context::ContextProposalDecision::KeepFact {
-                                scope: crate::context::FactScopeKind::Project,
-                                ..
-                            } | crate::context::ContextProposalDecision::RegisterCredentialGuide { .. }
-                        );
-                        if is_project_mutation
-                            && let Ok(ev) = self.build_project_context_event(&mut_res.project_id, now)
-                        {
-                            self.emit(ev);
-                        }
-                        Ok(Some(CoreEvent::ContextMutationResult {
-                            operation_id,
-                            thread_id: Some(thread_id),
-                            project_id: Some(mut_res.project_id),
-                            ok: true,
-                            error_code: None,
-                            message: None,
-                        }))
-                    }
+                    Ok(mut_res) => Ok(Some(CoreEvent::ContextMutationResult {
+                        operation_id,
+                        thread_id: Some(thread_id),
+                        project_id: Some(mut_res.project_id),
+                        ok: true,
+                        error_code: None,
+                        message: None,
+                    })),
                     Err(err) => {
+                        let meta = self.db.get_thread_metadata(&thread_id, now).ok().flatten();
                         let msg = err.to_string();
-                        if let Ok(snap) = self.build_thread_context_inspector_snapshot(&thread_id, now)
+                        if let Ok(snap) =
+                            self.build_thread_context_inspector_snapshot(&thread_id, now)
                         {
                             self.emit(CoreEvent::ThreadContextInspectorLoaded(snap));
                         }

@@ -30,12 +30,14 @@ use workbench_core::peer::{
     MAX_REMOTE_FILE_CHUNK_BYTES, MAX_REMOTE_UPLOAD_CHUNK_BASE64_LEN,
     MAX_REMOTE_UPLOAD_CHUNK_BYTES, PeerDialTarget, PeerError, PeerMtlsConnector, PeerPushEvent,
     PeerRpcClient, PeerRpcError, RelayTlsConfig, RemoteCapabilitiesResponse,
-    RemoteCreateThreadParams, RemoteCreateThreadResponse, RemoteGetCapabilitiesParams,
-    RemoteInteractionAction, RemoteListChangesParams, RemoteListChangesResponse,
-    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileBytesParams,
-    RemoteReadFileBytesResponse, RemoteReadFileParams, RemoteReadFileResponse,
-    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
-    RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteContextProposalDecision, RemoteCreateThreadParams, RemoteCreateThreadResponse,
+    RemoteGetCapabilitiesParams, RemoteInteractionAction, RemoteListChangesParams,
+    RemoteListChangesResponse, RemoteListContextProposalsParams,
+    RemoteListContextProposalsResponse, RemoteListDirParams, RemoteListDirResponse,
+    RemoteReadFileBytesParams, RemoteReadFileBytesResponse, RemoteReadFileParams,
+    RemoteReadFileResponse, RemoteResolveContextProposalParams,
+    RemoteResolveContextProposalResponse, RemoteResolveInteractionParams,
+    RemoteResolveInteractionResponse, RemoteThreadCancelParams, RemoteThreadSendParams, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
     RemoteUploadAttachmentBeginParams, RemoteUploadAttachmentBeginResponse,
     RemoteUploadAttachmentChunkParams, RemoteUploadAttachmentChunkResponse,
     RemoteUploadAttachmentCommitParams, RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
@@ -232,6 +234,27 @@ impl ResolutionPayloadInput {
                 .map_err(|err| BridgeError::new("invalid_resolution_json", err.to_string())),
             Self::JsonObject(val) => serde_json::from_value::<RemoteInteractionAction>(val.clone())
                 .map_err(|err| BridgeError::new("invalid_resolution_json", err.to_string())),
+        }
+    }
+}
+
+/// Decision payload wrapper supporting either a JSON string or an inline JSON object (`WO-207`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ProposalDecisionPayloadInput {
+    JsonString(String),
+    JsonObject(Value),
+}
+
+impl ProposalDecisionPayloadInput {
+    pub fn parse_decision(&self) -> Result<RemoteContextProposalDecision, BridgeError> {
+        match self {
+            Self::JsonString(raw) => serde_json::from_str::<RemoteContextProposalDecision>(raw)
+                .map_err(|err| BridgeError::new("invalid_decision_json", err.to_string())),
+            Self::JsonObject(val) => {
+                serde_json::from_value::<RemoteContextProposalDecision>(val.clone())
+                    .map_err(|err| BridgeError::new("invalid_decision_json", err.to_string()))
+            }
         }
     }
 }
@@ -493,6 +516,20 @@ pub enum BridgeCommand {
         thread_id: String,
         interaction_id: String,
         resolution_json: ResolutionPayloadInput,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+    },
+    ListContextProposals {
+        host_id: String,
+        thread_id: String,
+        #[serde(default)]
+        shared_workspace_id: Option<String>,
+    },
+    ResolveContextProposal {
+        host_id: String,
+        thread_id: String,
+        proposal_id: String,
+        decision: ProposalDecisionPayloadInput,
         #[serde(default)]
         shared_workspace_id: Option<String>,
     },
@@ -1594,6 +1631,44 @@ impl MobilePeerBridge {
         Ok(resp)
     }
 
+    pub fn list_context_proposals(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+    ) -> Result<RemoteListContextProposalsResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteListContextProposalsParams {
+            shared_workspace_id,
+            thread_id: thread_id.to_string(),
+        };
+        let resp = self
+            .runtime
+            .block_on(client.list_context_proposals(&params))?;
+        Ok(resp)
+    }
+
+    pub fn resolve_context_proposal(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        proposal_id: &str,
+        decision: RemoteContextProposalDecision,
+        shared_workspace_id: Option<String>,
+    ) -> Result<RemoteResolveContextProposalResponse, BridgeError> {
+        let client = self.ensure_client(host_id)?;
+        let params = RemoteResolveContextProposalParams {
+            shared_workspace_id,
+            thread_id: thread_id.to_string(),
+            proposal_id: proposal_id.to_string(),
+            decision,
+        };
+        let resp = self
+            .runtime
+            .block_on(client.resolve_context_proposal(&params))?;
+        Ok(resp)
+    }
+
     pub fn list_dir(
         &self,
         host_id: &str,
@@ -1953,6 +2028,27 @@ impl MobilePeerBridge {
                     &thread_id,
                     &interaction_id,
                     action,
+                    shared_workspace_id,
+                )),
+                Err(err) => BridgeResponse::err(err.code, err.message),
+            },
+            BridgeCommand::ListContextProposals {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => wrap_res(self.list_context_proposals(&host_id, &thread_id, shared_workspace_id)),
+            BridgeCommand::ResolveContextProposal {
+                host_id,
+                thread_id,
+                proposal_id,
+                decision,
+                shared_workspace_id,
+            } => match decision.parse_decision() {
+                Ok(parsed) => wrap_res(self.resolve_context_proposal(
+                    &host_id,
+                    &thread_id,
+                    &proposal_id,
+                    parsed,
                     shared_workspace_id,
                 )),
                 Err(err) => BridgeResponse::err(err.code, err.message),

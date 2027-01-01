@@ -99,6 +99,7 @@ pub fn matches_remote_thread_view_filter(
         | CoreEvent::InteractionResolved { updated_thread, .. } => {
             updated_thread.id == target_thread_id
         }
+        CoreEvent::ThreadContextInspectorLoaded(snap) => snap.thread_id == target_thread_id,
         // Authorization / revocation / workspace teardown control events (WO-119A)
         CoreEvent::PeerGrantRevoked { peer_id } => peer_id == caller_host_id,
         CoreEvent::PeerGrantUpdated { grant } => grant.peer_id == caller_host_id,

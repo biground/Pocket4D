@@ -36,4 +36,38 @@ object NativePeerBridge {
         }
         return nativeInvoke(cmd.toString())
     }
+
+    fun listContextProposals(
+        hostId: String,
+        threadId: String,
+        sharedWorkspaceId: String? = null,
+    ): String? {
+        val cmd = JSONObject()
+            .put("cmd", "list_context_proposals")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+        if (!sharedWorkspaceId.isNullOrBlank()) {
+            cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        return nativeInvoke(cmd.toString())
+    }
+
+    fun resolveContextProposal(
+        hostId: String,
+        threadId: String,
+        proposalId: String,
+        decision: JSONObject,
+        sharedWorkspaceId: String? = null,
+    ): String? {
+        val cmd = JSONObject()
+            .put("cmd", "resolve_context_proposal")
+            .put("host_id", hostId)
+            .put("thread_id", threadId)
+            .put("proposal_id", proposalId)
+            .put("decision", decision)
+        if (!sharedWorkspaceId.isNullOrBlank()) {
+            cmd.put("shared_workspace_id", sharedWorkspaceId)
+        }
+        return nativeInvoke(cmd.toString())
+    }
 }

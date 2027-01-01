@@ -732,6 +732,9 @@ impl CoreWorker {
         if grant.has_capability(PeerCapabilityKind::Send) {
             features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
         }
+        if grant.has_capability(PeerCapabilityKind::ReadThread) {
+            features.push(FEATURE_CONTEXT_PROPOSALS_V1.to_string());
+        }
         RemoteCapabilitiesResponse {
             host_id: local_host_id,
             shared_workspace_id: resolved_sw_id,
@@ -3426,6 +3429,13 @@ impl CoreWorker {
                         ) {
                             return PeerRpcControlReply::err(413, "response_too_large", msg);
                         }
+                        let initial_proposal_sig: Vec<(String, i64)> = self
+                            .db
+                            .list_pending_context_proposals_for_thread(&meta.id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| (p.proposal_id, p.proposal_seq))
+                            .collect();
                         PeerRpcControlReply::ok(
                             serde_json::to_value(AuthorizedThreadViewSnapshot {
                                 host_id: local_host_id,
@@ -3434,6 +3444,7 @@ impl CoreWorker {
                                 thread: summary,
                                 snapshot,
                                 pending_interactions,
+                                initial_proposal_sig,
                             })
                             .unwrap_or_else(|_| serde_json::json!({})),
                         )
@@ -3627,6 +3638,178 @@ impl CoreWorker {
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),
                 )
+            }
+            METHOD_LIST_CONTEXT_PROPOSALS => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteListContextProposalsParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                match self.db.list_pending_context_proposals_for_thread(&meta.id) {
+                    Ok(pending_proposals) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteListContextProposalsResponse {
+                            host_id: local_host_id,
+                            thread_id: meta.id,
+                            pending_proposals,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_RESOLVE_CONTEXT_PROPOSAL => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ResolveApproval],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteResolveContextProposalParams = match parse_strict_rpc_params(params)
+                {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let proposal_id =
+                    match validate_opaque_remote_id("proposal_id", &req.proposal_id) {
+                        Ok(v) => v,
+                        Err(rej) => {
+                            return PeerRpcControlReply::err(
+                                rej.status_code,
+                                rej.code,
+                                rej.reason,
+                            );
+                        }
+                    };
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let proposal = match self.db.get_context_proposal(&proposal_id) {
+                    Ok(Some(p)) if p.thread_id == meta.id => p,
+                    Ok(_) => {
+                        return PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            "resource not found",
+                        );
+                    }
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+                if proposal.status.is_terminal() {
+                    let pending_proposals = self
+                        .db
+                        .list_pending_context_proposals_for_thread(&meta.id)
+                        .unwrap_or_default();
+                    return PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteResolveContextProposalResponse {
+                            host_id: local_host_id,
+                            thread_id: meta.id,
+                            proposal_id,
+                            resolved: false,
+                            already_resolved: true,
+                            pending_proposals,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    );
+                }
+
+                let decision = match req.decision {
+                    RemoteContextProposalDecision::ApproveFact {
+                        scope,
+                        topic_key,
+                        fact_kind,
+                        content,
+                    } => crate::context::ContextProposalDecision::KeepFact {
+                        scope,
+                        topic_key,
+                        fact_kind,
+                        content,
+                    },
+                    RemoteContextProposalDecision::ApproveCredentialGuide {
+                        alias,
+                        purpose,
+                        allowed_actions,
+                        usage_hint,
+                        require_approval,
+                    } => crate::context::ContextProposalDecision::RegisterCredentialGuide {
+                        alias,
+                        purpose,
+                        allowed_actions,
+                        usage_hint,
+                        require_approval,
+                    },
+                    RemoteContextProposalDecision::Ignore => {
+                        crate::context::ContextProposalDecision::Ignore
+                    }
+                };
+
+                let expected_target = match self.compute_expected_context_target_for_decision(
+                    &meta.id,
+                    &meta.workspace_id,
+                    &decision,
+                ) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+
+                match self.execute_resolve_context_proposal(
+                    &meta.id,
+                    proposal_id.clone(),
+                    proposal.proposal_seq,
+                    expected_target,
+                    decision,
+                    now,
+                ) {
+                    Ok(_) => {
+                        let pending_proposals = self
+                            .db
+                            .list_pending_context_proposals_for_thread(&meta.id)
+                            .unwrap_or_default();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteResolveContextProposalResponse {
+                                host_id: local_host_id,
+                                thread_id: meta.id,
+                                proposal_id,
+                                resolved: true,
+                                already_resolved: false,
+                                pending_proposals,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(
+                        err.status_code(),
+                        err.error_code(),
+                        err.to_string(),
+                    ),
+                }
             }
             METHOD_LIST_DIR => {
                 let grant = match self.authorize_peer_request(

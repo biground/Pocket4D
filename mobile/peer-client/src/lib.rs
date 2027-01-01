@@ -15,12 +15,13 @@ use std::sync::OnceLock;
 pub use client::{
     BridgeCommand, BridgeError, BridgeResponse, HostConnectionStatus, InvitePreview,
     MobileIdentityInfo, MobilePeerBridge, MobileSubscribeThreadIndexResponse,
-    MobileSubscribeThreadViewResponse, PairedHostRecord, ResolutionPayloadInput,
-    validate_read_file_bytes_response,
+    MobileSubscribeThreadViewResponse, PairedHostRecord, ProposalDecisionPayloadInput,
+    ResolutionPayloadInput, validate_read_file_bytes_response,
 };
 pub use workbench_core::peer::{
-    RemoteUploadAttachmentBeginResponse, RemoteUploadAttachmentChunkResponse,
-    RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
+    RemoteContextProposalDecision, RemoteListContextProposalsResponse,
+    RemoteResolveContextProposalResponse, RemoteUploadAttachmentBeginResponse,
+    RemoteUploadAttachmentChunkResponse, RemoteUploadAttachmentCommitResponse, RemoteUploadPurpose,
 };
 pub use events::{
     DEFAULT_EVENT_QUEUE_CAPACITY, EventQueue, MobileBridgeEvent, MobileNotificationEvent,

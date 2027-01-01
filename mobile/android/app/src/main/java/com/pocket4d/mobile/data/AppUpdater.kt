@@ -812,7 +812,7 @@ object AppUpdater {
  * Minimal RFC 8259 pure-Kotlin JSON parser so [AppUpdater.parseLatestReleaseJson] runs identically
  * on both Android ART and plain JVM unit tests (where Android's `org.json` stub throws).
  */
-private class SimpleJsonParser private constructor(private val src: String) {
+internal class SimpleJsonParser private constructor(private val src: String) {
     private var pos = 0
 
     companion object {
