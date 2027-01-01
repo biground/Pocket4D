@@ -13,10 +13,10 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.2.3"><img alt="Latest Release · v0.2.3" src="https://img.shields.io/badge/Release-v0.2.3-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/tree/v0.2.3/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.2.3/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.3.0"><img alt="Latest Release · v0.3.0" src="https://img.shields.io/badge/Release-v0.3.0-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.3.0/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/tree/v0.3.0/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.3.0/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
