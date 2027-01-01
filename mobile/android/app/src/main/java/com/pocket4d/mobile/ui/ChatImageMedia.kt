@@ -45,14 +45,18 @@ import com.pocket4d.mobile.ui.theme.P4dSpace
 import com.pocket4d.mobile.ui.theme.p4dColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -212,30 +216,140 @@ internal fun extractInlineMarkdownImages(
 }
 
 /**
+ * Per-host generation-guarded, in-flight deduplicated async value cache (`WO-208`).
+ * Bumping a host's generation in [clearHost] atomically evicts cached entries, cancels & removes
+ * matching in-flight jobs, and guarantees a stale/revoked host load can NEVER repopulate the cache.
+ */
+internal class HostScopedAsyncValueCache<V : Any>(
+    private val scope: CoroutineScope,
+    private val getCachedValue: (key: String) -> V?,
+    private val putCachedValue: (key: String, value: V) -> Unit,
+    private val removeKeysWithPrefix: (prefix: String) -> Unit,
+    private val onDiscardStaleValue: (V) -> Unit = {},
+) {
+    private data class InFlightEntry<V>(
+        val generation: Long,
+        val deferred: Deferred<V?>,
+    )
+
+    private val lock = Any()
+    private val hostGeneration = ConcurrentHashMap<String, AtomicLong>()
+    private val inFlight = ConcurrentHashMap<String, InFlightEntry<V>>()
+
+    fun generationOf(hostId: String): Long =
+        hostGeneration.computeIfAbsent(hostId) { AtomicLong(0L) }.get()
+
+    fun inFlightCount(): Int = inFlight.size
+
+    fun getCached(key: String): V? = synchronized(lock) { getCachedValue(key) }
+
+    fun clearHost(hostId: String) {
+        val prefix = "$hostId|"
+        val toCancel: List<Deferred<V?>>
+        synchronized(lock) {
+            hostGeneration.computeIfAbsent(hostId) { AtomicLong(0L) }.incrementAndGet()
+            removeKeysWithPrefix(prefix)
+            toCancel = inFlight.entries
+                .filter { it.key.startsWith(prefix) }
+                .mapNotNull { entry ->
+                    if (inFlight.remove(entry.key, entry.value)) entry.value.deferred else null
+                }
+        }
+        toCancel.forEach { it.cancel() }
+    }
+
+    suspend fun getOrLoad(
+        hostId: String,
+        key: String,
+        loader: suspend () -> V?,
+    ): V? {
+        val entry: InFlightEntry<V> = synchronized(lock) {
+            getCachedValue(key)?.let { return it }
+            val startGen = generationOf(hostId)
+            val existing = inFlight[key]
+            if (existing != null && existing.generation == startGen && existing.deferred.isActive) {
+                existing
+            } else {
+                lateinit var created: InFlightEntry<V>
+                val deferred = scope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        val loaded = loader()
+                        if (loaded != null) {
+                            val committed = synchronized(lock) {
+                                if (generationOf(hostId) == startGen) {
+                                    putCachedValue(key, loaded)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (!committed) {
+                                onDiscardStaleValue(loaded)
+                                return@async null
+                            }
+                        }
+                        loaded
+                    } finally {
+                        inFlight.remove(key, created)
+                    }
+                }
+                created = InFlightEntry(generation = startGen, deferred = deferred)
+                inFlight[key] = created
+                created
+            }
+        }
+        entry.deferred.start()
+        val result = try {
+            entry.deferred.await()
+        } catch (ce: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw ce
+            return null
+        } catch (_: Throwable) {
+            return null
+        }
+        return if (result != null && generationOf(hostId) == entry.generation) {
+            result
+        } else {
+            null
+        }
+    }
+}
+
+/**
  * Bounded in-memory LruCache + in-flight deduplicated remote image thumbnail loader (`WO-208`).
- * Ensures smooth LazyColumn scrolling with zero redundant Peer RPC fetches on recomposition.
+ * Ensures smooth LazyColumn scrolling with zero redundant Peer RPC fetches on recomposition,
+ * while strictly isolating per-host generations across host revocation/removal.
  */
 internal object ChatImageThumbnailCache {
     private const val MAX_MEMORY_BYTES = 24 * 1024 * 1024 // 24 MiB decoded thumbnail cache
     private const val THUMB_MAX_EDGE_PX = 512
 
     private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val bitmapCache = object : LruCache<String, Bitmap>(MAX_MEMORY_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             value.allocationByteCount.coerceAtLeast(1024)
     }
+    private val cache = HostScopedAsyncValueCache<Bitmap>(
+        scope = loaderScope,
+        getCachedValue = { key -> bitmapCache.get(key) },
+        putCachedValue = { key, bmp -> bitmapCache.put(key, bmp) },
+        removeKeysWithPrefix = { prefix ->
+            val snap = bitmapCache.snapshot()
+            snap.keys.filter { it.startsWith(prefix) }.forEach { bitmapCache.remove(it) }
+        },
+        onDiscardStaleValue = { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        },
+    )
 
     fun cacheKey(hostId: String, sharedWorkspaceId: String, path: String): String =
         "$hostId|$sharedWorkspaceId|$path"
 
     fun getCached(hostId: String, sharedWorkspaceId: String, path: String): Bitmap? =
-        bitmapCache.get(cacheKey(hostId, sharedWorkspaceId, path))
+        cache.getCached(cacheKey(hostId, sharedWorkspaceId, path))
 
     fun clearHost(hostId: String) {
-        val prefix = "$hostId|"
-        val snap = bitmapCache.snapshot()
-        snap.keys.filter { it.startsWith(prefix) }.forEach { bitmapCache.remove(it) }
+        cache.clearHost(hostId)
     }
 
     suspend fun loadThumbnail(
@@ -247,51 +361,34 @@ internal object ChatImageThumbnailCache {
     ): Bitmap? {
         if (hostId.isBlank() || sharedWorkspaceId.isBlank() || primaryPath.isBlank()) return null
         val key = cacheKey(hostId, sharedWorkspaceId, primaryPath)
-        bitmapCache.get(key)?.let { return it }
-
         val appCtx = context.applicationContext
-        val deferred = inFlight.computeIfAbsent(key) {
-            loaderScope.async {
-                try {
-                    val cached = try {
-                        RemoteFileTransfer.fetchOriginalToCache(
-                            context = appCtx,
-                            hostId = hostId,
-                            sharedWorkspaceId = sharedWorkspaceId,
-                            relativePath = primaryPath,
-                        )
-                    } catch (e: RemoteFileException) {
-                        if (fallbackPath != null && fallbackPath != primaryPath &&
-                            e.kind == RemoteFileErrorKind.NOT_FOUND
-                        ) {
-                            RemoteFileTransfer.fetchOriginalToCache(
-                                context = appCtx,
-                                hostId = hostId,
-                                sharedWorkspaceId = sharedWorkspaceId,
-                                relativePath = fallbackPath,
-                            )
-                        } else {
-                            return@async null
-                        }
-                    } catch (_: Throwable) {
-                        return@async null
-                    }
-                    val bmp = decodeBoundedThumbnailBitmap(cached.file, cached.mimeType, THUMB_MAX_EDGE_PX)
-                    if (bmp != null) {
-                        bitmapCache.put(key, bmp)
-                    }
-                    bmp
-                } finally {
-                    inFlight.remove(key)
+        return cache.getOrLoad(hostId = hostId, key = key) {
+            val cached = try {
+                RemoteFileTransfer.fetchOriginalToCache(
+                    context = appCtx,
+                    hostId = hostId,
+                    sharedWorkspaceId = sharedWorkspaceId,
+                    relativePath = primaryPath,
+                )
+            } catch (e: RemoteFileException) {
+                if (fallbackPath != null && fallbackPath != primaryPath &&
+                    e.kind == RemoteFileErrorKind.NOT_FOUND
+                ) {
+                    RemoteFileTransfer.fetchOriginalToCache(
+                        context = appCtx,
+                        hostId = hostId,
+                        sharedWorkspaceId = sharedWorkspaceId,
+                        relativePath = fallbackPath,
+                    )
+                } else {
+                    return@getOrLoad null
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return@getOrLoad null
             }
-        }
-        return try {
-            deferred.await()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
+            decodeBoundedThumbnailBitmap(cached.file, cached.mimeType, THUMB_MAX_EDGE_PX)
         }
     }
 

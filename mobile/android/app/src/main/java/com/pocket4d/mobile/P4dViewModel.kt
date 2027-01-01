@@ -3372,7 +3372,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
             val hostPrefix = "$hostId:"
             lastObservedRunStateByThread.keys.removeAll { it.startsWith(hostPrefix) }
             RemoteFileTransfer.clearHostCache(app, hostId)
-        com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
+            com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
             runCatching { PeerClient.disconnectHost(hostId) }
             hostStore.removeHost(hostId)
             resetHomeAndSearchStateForHostSwitch()
@@ -5955,7 +5955,7 @@ class P4dViewModel(application: Application) : AndroidViewModel(application) {
                     lastConnectedHostEpoch.remove(hostId)
                     clearHostCapabilities(hostId)
                     RemoteFileTransfer.clearHostCache(app, hostId)
-        com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
+                    com.pocket4d.mobile.ui.ChatImageThumbnailCache.clearHost(hostId)
                     purgeActiveThreadDetailForInaccessibleOrRevoked(
                         hostId = hostId,
                         threadId = threadId,

@@ -227,26 +227,82 @@ struct LocalThumbCacheEntry {
 }
 
 struct LocalThumbCache {
+    capacity: usize,
     clock: u64,
     entries: HashMap<LocalThumbCacheKey, LocalThumbCacheEntry>,
+    pending_removals: Vec<Arc<Image>>,
 }
 
 impl LocalThumbCache {
     fn new() -> Self {
+        Self::new_with_capacity(LOCAL_THUMB_CACHE_CAPACITY)
+    }
+
+    fn new_with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
+            capacity: cap,
             clock: 0,
-            entries: HashMap::with_capacity(LOCAL_THUMB_CACHE_CAPACITY),
+            entries: HashMap::with_capacity(cap),
+            pending_removals: Vec::new(),
         }
     }
 
-    fn get_or_load(&mut self, path: &Path) -> Option<CachedLocalThumb> {
-        let meta = std::fs::metadata(path).ok()?;
+    fn contains_image_id(&self, id: u64) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.value.as_ref().is_some_and(|t| t.image.id() == id))
+    }
+
+    fn collect_evicted(&self, candidates: Vec<Arc<Image>>) -> Vec<Arc<Image>> {
+        let mut seen = std::collections::HashSet::new();
+        candidates
+            .into_iter()
+            .filter(|img| {
+                let id = img.id();
+                !self.contains_image_id(id) && seen.insert(id)
+            })
+            .collect()
+    }
+
+    fn evict_stale_entries_for_path(
+        &mut self,
+        path: &Path,
+        keep_key: Option<&LocalThumbCacheKey>,
+        candidates: &mut Vec<Arc<Image>>,
+    ) {
+        let stale_keys: Vec<LocalThumbCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.path == path && keep_key != Some(*k))
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            if let Some(removed) = self.entries.remove(&stale)
+                && let Some(thumb) = removed.value
+            {
+                candidates.push(thumb.image);
+            }
+        }
+    }
+
+    fn get_or_load(&mut self, path: &Path) -> (Option<CachedLocalThumb>, Vec<Arc<Image>>) {
+        let mut candidates = Vec::new();
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.evict_stale_entries_for_path(path, None, &mut candidates);
+            let evicted = self.collect_evicted(candidates);
+            return (None, evicted);
+        };
         if !meta.is_file() {
-            return None;
+            self.evict_stale_entries_for_path(path, None, &mut candidates);
+            let evicted = self.collect_evicted(candidates);
+            return (None, evicted);
         }
         let byte_len = meta.len();
         if byte_len == 0 || byte_len > MAX_LOCAL_MARKDOWN_IMAGE_BYTES {
-            return None;
+            self.evict_stale_entries_for_path(path, None, &mut candidates);
+            let evicted = self.collect_evicted(candidates);
+            return (None, evicted);
         }
         let mtime_nanos = meta
             .modified()
@@ -263,18 +319,26 @@ impl LocalThumbCache {
         let now = self.clock;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = now;
-            return entry.value.clone();
+            return (entry.value.clone(), Vec::new());
         }
 
+        // Evict any previous revision of the same file path before inserting the new revision.
+        self.evict_stale_entries_for_path(path, Some(&key), &mut candidates);
+
         let loaded = decode_local_image_thumbnail(path, byte_len);
-        if self.entries.len() >= LOCAL_THUMB_CACHE_CAPACITY {
-            if let Some(victim) = self
+        while self.entries.len() >= self.capacity {
+            let Some(victim) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim)
+                && let Some(thumb) = removed.value
             {
-                self.entries.remove(&victim);
+                candidates.push(thumb.image);
             }
         }
         self.entries.insert(
@@ -284,7 +348,45 @@ impl LocalThumbCache {
                 value: loaded.clone(),
             },
         );
-        loaded
+        let evicted = self.collect_evicted(candidates);
+        (loaded, evicted)
+    }
+
+    fn clear(&mut self) -> Vec<Arc<Image>> {
+        let mut candidates: Vec<Arc<Image>> = self
+            .entries
+            .drain()
+            .filter_map(|(_, entry)| entry.value.map(|thumb| thumb.image))
+            .collect();
+        candidates.append(&mut self.pending_removals);
+        self.collect_evicted(candidates)
+    }
+
+    fn defer_removal(&mut self, image: Arc<Image>) {
+        let id = image.id();
+        if !self.contains_image_id(id) && !self.pending_removals.iter().any(|p| p.id() == id) {
+            self.pending_removals.push(image);
+        }
+    }
+
+    fn take_deferred_removals(&mut self, protected_image_id: Option<u64>) -> Vec<Arc<Image>> {
+        let mut ready = Vec::new();
+        let mut still_pending = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let pending = std::mem::take(&mut self.pending_removals);
+        for img in pending {
+            let id = img.id();
+            if self.contains_image_id(id) || !seen.insert(id) {
+                continue;
+            }
+            if Some(id) == protected_image_id {
+                still_pending.push(img);
+            } else {
+                ready.push(img);
+            }
+        }
+        self.pending_removals = still_pending;
+        ready
     }
 }
 
@@ -352,11 +454,85 @@ fn decode_local_image_thumbnail(path: &Path, byte_len: u64) -> Option<CachedLoca
     })
 }
 
-fn load_local_image_thumb_cached(path: &Path) -> Option<CachedLocalThumb> {
-    let mut cache = global_local_thumb_cache()
+fn remove_evicted_local_thumb_assets(
+    evicted: Vec<Arc<Image>>,
+    protected_image_id: Option<u64>,
+    cx: &mut App,
+) {
+    if evicted.is_empty() {
+        return;
+    }
+    let mut to_remove = Vec::with_capacity(evicted.len());
+    let mut to_defer = Vec::new();
+    for img in evicted {
+        if Some(img.id()) == protected_image_id {
+            to_defer.push(img);
+        } else {
+            to_remove.push(img);
+        }
+    }
+    if !to_defer.is_empty() {
+        let mut cache = global_local_thumb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for img in to_defer {
+            cache.defer_removal(img);
+        }
+    }
+    for img in to_remove {
+        img.remove_asset(cx);
+    }
+}
+
+fn load_local_image_thumb_cached(
+    path: &Path,
+    active_lightbox_image_id: Option<u64>,
+    cx: &mut App,
+) -> Option<CachedLocalThumb> {
+    let (loaded, evicted) = {
+        let mut cache = global_local_thumb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (loaded, mut evicted) = cache.get_or_load(path);
+        evicted.extend(cache.take_deferred_removals(active_lightbox_image_id));
+        (loaded, evicted)
+    };
+    remove_evicted_local_thumb_assets(evicted, active_lightbox_image_id, cx);
+    loaded
+}
+
+/// Clears the process-wide local Markdown thumbnail cache and releases decoded GPUI assets
+/// (matching `evict_inactive_thumbnail_caches`), deferring any image still displayed in an active
+/// [`ChatImageLightbox`].
+pub fn clear_local_image_thumb_cache(active_lightbox_image_id: Option<u64>, cx: &mut App) {
+    let evicted = {
+        let mut cache = global_local_thumb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.clear()
+    };
+    remove_evicted_local_thumb_assets(evicted, active_lightbox_image_id, cx);
+}
+
+/// Releases previously evicted local thumbnail GPUI assets that were deferred while an active
+/// [`ChatImageLightbox`] held them as fallback.
+pub fn flush_deferred_local_thumb_removals(active_lightbox_image_id: Option<u64>, cx: &mut App) {
+    let ready = {
+        let mut cache = global_local_thumb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.take_deferred_removals(active_lightbox_image_id)
+    };
+    for img in ready {
+        img.remove_asset(cx);
+    }
+}
+
+fn local_thumb_cache_contains_image_id(id: u64) -> bool {
+    let cache = global_local_thumb_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get_or_load(path)
+    cache.contains_image_id(id)
 }
 
 // ============================================================================
@@ -576,8 +752,9 @@ fn write_windows_clipboard_image(
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
             let _ = GlobalUnlock(*global);
         }
+        let raw_handle = HANDLE((*global).0);
         unsafe {
-            SetClipboardData(format, Some(HANDLE(global.0)))
+            SetClipboardData(format, Some(raw_handle))
                 .map_err(|err| format!("写入剪贴板数据失败：{err}"))?;
         }
         // System now owns the HGLOBAL memory handle after SetClipboardData succeeds.
@@ -766,6 +943,8 @@ pub struct ChatImageLightbox {
     state: LightboxViewState,
     title: String,
     disk_path: Option<PathBuf>,
+    expected_sha256: Option<String>,
+    expected_byte_len: Option<u64>,
     image: Option<Arc<Image>>,
     owns_image_asset: bool,
     raw_bytes: Option<Arc<Vec<u8>>>,
@@ -790,6 +969,8 @@ impl ChatImageLightbox {
             state: LightboxViewState::default(),
             title: String::new(),
             disk_path: None,
+            expected_sha256: None,
+            expected_byte_len: None,
             image: None,
             owns_image_asset: false,
             raw_bytes: None,
@@ -812,20 +993,40 @@ impl ChatImageLightbox {
         self.state.open
     }
 
+    pub fn active_image_id(&self) -> Option<u64> {
+        self.state
+            .open
+            .then(|| self.image.as_ref().map(|img| img.id()))
+            .flatten()
+    }
+
+    fn can_copy(&self) -> bool {
+        can_copy_lightbox_image(
+            self.load_error.is_some(),
+            self.raw_bytes.is_some(),
+            self.disk_path.is_some(),
+        )
+    }
+
     pub fn open_image(
         &mut self,
         payload: ChatImageLightboxPayload,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let next_fallback_id = payload.fallback_image.as_ref().map(|img| img.id());
         if self.owns_image_asset
             && let Some(old) = self.image.take()
+            && Some(old.id()) != next_fallback_id
+            && !local_thumb_cache_contains_image_id(old.id())
         {
             old.remove_asset(cx);
         }
         self.state.open_fresh();
         self.title = payload.title;
         self.disk_path = payload.disk_path.clone();
+        self.expected_sha256 = payload.expected_sha256.clone();
+        self.expected_byte_len = payload.expected_byte_len;
         self.image = payload.fallback_image;
         self.owns_image_asset = false;
         self.raw_bytes = None;
@@ -837,6 +1038,7 @@ impl ChatImageLightbox {
         self.drag = None;
         self.copy_task = None;
         self.copied_reset_task = None;
+        flush_deferred_local_thumb_removals(self.active_image_id(), cx);
 
         if self.restore_focus.is_none() {
             self.restore_focus = window.focused(cx).map(|h| h.downgrade());
@@ -865,9 +1067,12 @@ impl ChatImageLightbox {
                 view.load_task = None;
                 match outcome {
                     Ok(loaded) => {
+                        let loaded_id = loaded.image.id();
                         let prev_owned = view.owns_image_asset;
                         if let Some(old) = view.image.replace(loaded.image)
                             && prev_owned
+                            && old.id() != loaded_id
+                            && !local_thumb_cache_contains_image_id(old.id())
                         {
                             old.remove_asset(cx);
                         }
@@ -876,9 +1081,11 @@ impl ChatImageLightbox {
                         view.dimensions = Some((loaded.width, loaded.height));
                         view.byte_len = Some(loaded.byte_len);
                         view.load_error = None;
+                        flush_deferred_local_thumb_removals(view.active_image_id(), cx);
                     }
                     Err(err) => {
                         view.load_error = Some(err);
+                        view.state.dismiss_context_menu();
                     }
                 }
                 cx.notify();
@@ -898,14 +1105,18 @@ impl ChatImageLightbox {
         self.copied_recently = false;
         self.raw_bytes = None;
         self.disk_path = None;
+        self.expected_sha256 = None;
+        self.expected_byte_len = None;
         self.drag = None;
         self.pan = Default::default();
         if let Some(img) = self.image.take()
             && self.owns_image_asset
+            && !local_thumb_cache_contains_image_id(img.id())
         {
             img.remove_asset(cx);
         }
         self.owns_image_asset = false;
+        flush_deferred_local_thumb_removals(None, cx);
         cx.notify();
     }
 
@@ -929,31 +1140,38 @@ impl ChatImageLightbox {
 
     fn trigger_copy_image(&mut self, cx: &mut Context<Self>) {
         self.state.dismiss_context_menu();
-        let raw_bytes = self.raw_bytes.clone();
-        let disk_path = self.disk_path.clone();
         let shell = self.shell.clone();
 
-        if raw_bytes.is_none() && disk_path.is_none() {
+        if !self.can_copy() {
+            let reason = self
+                .load_error
+                .as_deref()
+                .map(|err| format!("原图校验或加载失败，无法复制：{err}"))
+                .unwrap_or_else(|| "原图尚未加载或文件不可读，无法复制".to_string());
             if let Some(sh) = shell.upgrade() {
                 sh.update(cx, |this, cx| {
-                    this.show_toast(ToastTone::Error, "原图尚未加载或文件不可读，无法复制", cx);
+                    this.show_toast(ToastTone::Error, reason, cx);
                 });
             }
             cx.notify();
             return;
         }
 
+        let raw_bytes = self.raw_bytes.clone();
+        let disk_path = self.disk_path.clone();
+        let expected_sha256 = self.expected_sha256.clone();
+        let expected_byte_len = self.expected_byte_len;
+
         let prep = cx.background_spawn(async move {
             let bytes = if let Some(b) = raw_bytes {
                 (*b).clone()
             } else if let Some(path) = disk_path {
-                let meta = std::fs::metadata(&path)
-                    .map_err(|err| format!("读取原图失败：{err}"))?;
-                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_MARKDOWN_IMAGE_BYTES
-                {
-                    return Err("原图文件无效或超过 16 MiB 上限".to_string());
-                }
-                std::fs::read(&path).map_err(|err| format!("读取原图失败：{err}"))?
+                read_validated_image_file_blocking(
+                    &path,
+                    expected_sha256.as_deref(),
+                    expected_byte_len,
+                )?
+                .0
             } else {
                 return Err("原图不可用".to_string());
             };
@@ -1023,11 +1241,21 @@ impl ChatImageLightbox {
     }
 }
 
-fn load_full_image_blocking(
+fn can_copy_lightbox_image(
+    has_load_error: bool,
+    has_raw_bytes: bool,
+    has_disk_path: bool,
+) -> bool {
+    !has_load_error && (has_raw_bytes || has_disk_path)
+}
+
+/// Reads and validates an image file from disk using identical size-cap, optional `expected_byte_len`,
+/// and optional `expected_sha256` checks for both full-size lightbox display and clipboard copy fallback.
+fn read_validated_image_file_blocking(
     path: &Path,
     expected_sha256: Option<&str>,
     expected_byte_len: Option<u64>,
-) -> Result<LoadedFullImage, String> {
+) -> Result<(Vec<u8>, u64), String> {
     let meta = std::fs::metadata(path).map_err(|_| "图片文件缺失或不可读".to_string())?;
     if !meta.is_file() {
         return Err("路径不是有效的图片文件".to_string());
@@ -1050,11 +1278,24 @@ fn load_full_image_blocking(
         return Err("原图文件已变更或校验失败".to_string());
     }
     let bytes = std::fs::read(path).map_err(|_| "读取图片文件失败".to_string())?;
+    if bytes.len() as u64 != size {
+        return Err("原图文件在读取期间发生变更".to_string());
+    }
     if let Some(exp_sha) = expected_sha256
         && sha256_hex(&bytes) != exp_sha
     {
         return Err("原图 SHA-256 校验未通过".to_string());
     }
+    Ok((bytes, size))
+}
+
+fn load_full_image_blocking(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    expected_byte_len: Option<u64>,
+) -> Result<LoadedFullImage, String> {
+    let (bytes, size) =
+        read_validated_image_file_blocking(path, expected_sha256, expected_byte_len)?;
     let detected = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|_| "无法识别图片格式".to_string())?
@@ -1137,8 +1378,8 @@ impl gpui::Render for ChatImageLightbox {
 
         let zoom_index = self.state.zoom_index;
         let copied = self.copied_recently;
-        let menu_pos = self.state.context_menu_pos;
-        let can_copy = self.raw_bytes.is_some() || self.disk_path.is_some();
+        let can_copy = self.can_copy();
+        let menu_pos = can_copy.then_some(self.state.context_menu_pos).flatten();
 
         let overlay = div()
             .id("chat-image-lightbox")
@@ -1266,12 +1507,16 @@ impl gpui::Render for ChatImageLightbox {
                             cx.listener(move |view, e: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 view.drag = None;
-                                view.state.open_context_menu(
-                                    f32::from(e.position.x),
-                                    f32::from(e.position.y),
-                                    vw,
-                                    vh,
-                                );
+                                if view.can_copy() {
+                                    view.state.open_context_menu(
+                                        f32::from(e.position.x),
+                                        f32::from(e.position.y),
+                                        vw,
+                                        vh,
+                                    );
+                                } else {
+                                    view.state.dismiss_context_menu();
+                                }
                                 cx.notify();
                             }),
                         )
@@ -1579,27 +1824,30 @@ fn render_single_local_markdown_image(
     max_w: f32,
     max_h: f32,
     shell: &Option<WeakEntity<WorkbenchShell>>,
-    cx: &App,
+    cx: &mut App,
 ) -> gpui::AnyElement {
     let theme = cx.global::<GpuiTheme>().clone();
     let ui_px = px(theme.typo.ui_size.max(MIN_FONT_SIZE_DIP));
-    let workspace_root: Option<PathBuf> = shell
+    let (workspace_root, active_lightbox_image_id): (Option<PathBuf>, Option<u64>) = shell
         .as_ref()
         .and_then(WeakEntity::upgrade)
-        .and_then(|sh| {
+        .map(|sh| {
             let s = sh.read(cx);
-            if s.store().is_remote_composer_target() {
+            let root = if s.store().is_remote_composer_target() {
                 None
             } else {
                 s.eligible_local_files_root().map(PathBuf::from)
-            }
-        });
+            };
+            let lb_img_id = s.active_chat_image_lightbox_image_id(cx);
+            (root, lb_img_id)
+        })
+        .unwrap_or((None, None));
 
     let resolved_path = resolve_local_markdown_image_path(&image_ref.url, workspace_root.as_deref());
     let title = friendly_image_title(&image_ref.alt, &image_ref.url, resolved_path.as_deref());
     let cached = resolved_path
         .as_deref()
-        .and_then(load_local_image_thumb_cached);
+        .and_then(|p| load_local_image_thumb_cached(p, active_lightbox_image_id, cx));
 
     if let (Some(disk_path), Some(thumb)) = (resolved_path, cached) {
         let (disp_w, disp_h) =
@@ -1986,5 +2234,120 @@ mod tests {
         assert_eq!((w_wide, h_wide), (220.0, 124.0));
         let (w_tall, h_tall) = compute_aspect_thumbnail_size(600, 1200, 220.0, 180.0);
         assert_eq!((w_tall, h_tall), (90.0, 180.0));
+    }
+
+    #[test]
+    fn wo208_copy_guard_and_disk_fallback_sha256_validation() {
+        assert!(!can_copy_lightbox_image(true, false, true));
+        assert!(!can_copy_lightbox_image(true, true, true));
+        assert!(!can_copy_lightbox_image(false, false, false));
+        assert!(can_copy_lightbox_image(false, true, false));
+        assert!(can_copy_lightbox_image(false, false, true));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wo208_validate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let img_path = temp_dir.join("sample.png");
+        let mut rgba = RgbaImage::new(2, 2);
+        rgba.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
+        let png = encode_png_bytes(&DynamicImage::ImageRgba8(rgba)).expect("encode png");
+        std::fs::write(&img_path, &png).expect("write png");
+
+        let expected_sha = sha256_hex(&png);
+        let expected_len = png.len() as u64;
+
+        let (read_bytes, read_len) = read_validated_image_file_blocking(
+            &img_path,
+            Some(expected_sha.as_str()),
+            Some(expected_len),
+        )
+        .expect("matching sha256 + byte_len must pass");
+        assert_eq!(read_bytes, png);
+        assert_eq!(read_len, expected_len);
+
+        // Mismatched byte_len must be rejected.
+        let len_err = read_validated_image_file_blocking(
+            &img_path,
+            Some(expected_sha.as_str()),
+            Some(expected_len + 1),
+        )
+        .expect_err("wrong byte_len must fail");
+        assert!(len_err.contains("校验") || len_err.contains("变更"));
+
+        // Mismatched sha256 (tampered content of identical length) must be rejected.
+        let sha_err = read_validated_image_file_blocking(
+            &img_path,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            Some(expected_len),
+        )
+        .expect_err("wrong sha256 must fail");
+        assert!(sha_err.contains("SHA-256"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo208_local_thumb_cache_eviction_and_deferred_lightbox_protection() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wo208_thumb_evict_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let write_unique_png = |name: &str, r: u8| -> PathBuf {
+            let p = temp_dir.join(name);
+            let mut rgba = RgbaImage::new(4, 4);
+            rgba.put_pixel(0, 0, Rgba([r, 128, 64, 255]));
+            let bytes = encode_png_bytes(&DynamicImage::ImageRgba8(rgba)).expect("encode png");
+            std::fs::write(&p, bytes).expect("write png");
+            p
+        };
+
+        let p1 = write_unique_png("a.png", 10);
+        let p2 = write_unique_png("b.png", 90);
+        let p3 = write_unique_png("c.png", 200);
+
+        let mut cache = LocalThumbCache::new_with_capacity(2);
+        let (t1, ev1) = cache.get_or_load(&p1);
+        let id1 = t1.expect("load p1").image.id();
+        assert!(ev1.is_empty());
+
+        let (t2, ev2) = cache.get_or_load(&p2);
+        let id2 = t2.expect("load p2").image.id();
+        assert!(ev2.is_empty());
+        assert_ne!(id1, id2);
+
+        // Loading p3 must evict LRU p1 and return its Arc<Image> for GPUI remove_asset.
+        let (t3, ev3) = cache.get_or_load(&p3);
+        let id3 = t3.expect("load p3").image.id();
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].id(), id1);
+
+        // Deferring p1 while active lightbox displays id1 keeps it protected until lightbox clears.
+        cache.defer_removal(ev3[0].clone());
+        assert!(cache.take_deferred_removals(Some(id1)).is_empty());
+        let released = cache.take_deferred_removals(None);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id(), id1);
+
+        // Clearing cache returns remaining cached images (p2, p3) for GPUI remove_asset.
+        let cleared = cache.clear();
+        let cleared_ids: std::collections::HashSet<u64> =
+            cleared.into_iter().map(|img| img.id()).collect();
+        assert_eq!(cleared_ids.len(), 2);
+        assert!(cleared_ids.contains(&id2));
+        assert!(cleared_ids.contains(&id3));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

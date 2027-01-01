@@ -791,6 +791,10 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub fn active_chat_image_lightbox_image_id(&self, cx: &gpui::App) -> Option<u64> {
+        self.chat_image_lightbox.read(cx).active_image_id()
+    }
+
     pub fn open_chat_image_lightbox(
         &mut self,
         payload: super::ChatImageLightboxPayload,
