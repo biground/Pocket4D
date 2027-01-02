@@ -1803,6 +1803,7 @@ impl CoreWorker {
 
                 let rollback_acp_on_failure = |this: &mut Self,
                                                spawned_new_client: bool,
+                                               cold_resumed_client: bool,
                                                mutated_live_client: bool,
                                                mutated_live_mode: bool| {
                     let keep_reused_client_for_bg = !spawned_new_client
@@ -1811,6 +1812,14 @@ impl CoreWorker {
                             || this.has_queued_agy_events(&meta.id));
                     if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
                         this.shutdown_agy_client_for_permission_restart(&meta.id);
+                        // P1-R15-03: Whenever `session/set_mode` mutated the preserved native
+                        // session (reused client OR cold-resumed persisted SID) and this update
+                        // failed without committing, record the committed SQLite mode in
+                        // `agy_pending_mode_restore` even on immediate teardown so the next cold
+                        // resume explicitly switches the native session back before side effects.
+                        if mutated_live_mode && (!spawned_new_client || cold_resumed_client) {
+                            this.record_agy_pending_mode_restore_from_db(&meta.id, now);
+                        }
                     } else if mutated_live_client && keep_reused_client_for_bg {
                         this.mark_agy_pending_recycle(&meta.id, mutated_live_mode);
                     }
@@ -1868,7 +1877,7 @@ impl CoreWorker {
                     ) {
                         Ok(ensure) => ensure,
                         Err(err) => {
-                            rollback_acp_on_failure(self, false, false, false);
+                            rollback_acp_on_failure(self, false, false, false, false);
                             return PeerRpcControlReply::err(
                                 400,
                                 "config_update_failed",
@@ -1910,7 +1919,13 @@ impl CoreWorker {
                                     ensure.cold_resumed,
                                 ));
                         if has_cold_resume_bidir && requests_multi_step_config {
-                            rollback_acp_on_failure(self, ensure.spawned_new_client, false, false);
+                            rollback_acp_on_failure(
+                                self,
+                                ensure.spawned_new_client,
+                                ensure.cold_resumed,
+                                false,
+                                false,
+                            );
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -1963,6 +1978,7 @@ impl CoreWorker {
                                 rollback_acp_on_failure(
                                     self,
                                     ensure.spawned_new_client,
+                                    ensure.cold_resumed,
                                     sent_live_acp_mutation,
                                     sent_live_acp_mode_mutation,
                                 );
@@ -1994,6 +2010,7 @@ impl CoreWorker {
                             rollback_acp_on_failure(
                                 self,
                                 ensure.spawned_new_client,
+                                ensure.cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
                             );
@@ -2082,11 +2099,15 @@ impl CoreWorker {
                             }
                         }
                         Err(err) => {
-                            let spawned_new =
-                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
                             rollback_acp_on_failure(
                                 self,
                                 spawned_new,
+                                cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
                             );
@@ -2103,11 +2124,15 @@ impl CoreWorker {
                         && guard.spawned_new_client
                     {
                         let Some(commit) = guard.deferred_commit.as_ref() else {
-                            let spawned_new =
-                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
                             rollback_acp_on_failure(
                                 self,
                                 spawned_new,
+                                cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
                             );
@@ -2121,11 +2146,15 @@ impl CoreWorker {
                             );
                         };
                         if !self.deferred_agy_ensure_is_live(&meta.id, commit) {
-                            let spawned_new =
-                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
                             rollback_acp_on_failure(
                                 self,
                                 spawned_new,
+                                cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
                             );
@@ -2173,8 +2202,9 @@ impl CoreWorker {
                     let has_active_background =
                         self.has_active_agy_background_activity(&meta.id, now);
                     if has_pending_bidir || has_active_background {
-                        let spawned_new =
-                            acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                        let (spawned_new, cold_resumed) = acp_mode_guard
+                            .take()
+                            .map_or((false, false), |g| (g.spawned_new_client, g.cold_resumed));
                         let has_queued_events = self.has_queued_agy_events(&meta.id);
                         // P1-R11-02 / P1-R12-01 / P1-R13-03 / P1-R13-04: When active background
                         // work or unconsumed queued ACP events exist on an existing REUSED client
@@ -2192,12 +2222,15 @@ impl CoreWorker {
                                     &meta.id,
                                     sent_live_acp_mode_mutation,
                                 );
+                            } else if sent_live_acp_mode_mutation {
+                                self.record_agy_pending_mode_restore_from_db(&meta.id, now);
                             }
-                            rollback_acp_on_failure(self, false, false, false);
+                            rollback_acp_on_failure(self, false, false, false, false);
                         } else {
                             rollback_acp_on_failure(
                                 self,
                                 spawned_new,
+                                cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
                             );
@@ -2236,11 +2269,13 @@ impl CoreWorker {
                     },
                     now,
                 ) {
-                    let spawned_new =
-                        acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                    let (spawned_new, cold_resumed) = acp_mode_guard
+                        .take()
+                        .map_or((false, false), |g| (g.spawned_new_client, g.cold_resumed));
                     rollback_acp_on_failure(
                         self,
                         spawned_new,
+                        cold_resumed,
                         sent_live_acp_mutation,
                         sent_live_acp_mode_mutation,
                     );
