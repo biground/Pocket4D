@@ -825,6 +825,7 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         agy_clients: HashMap::new(),
         agy_session_ids: HashMap::new(),
         agy_config_options: HashMap::new(),
+        agy_pending_intermediate_configs: HashMap::new(),
         agy_available_models: HashMap::new(),
         agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),

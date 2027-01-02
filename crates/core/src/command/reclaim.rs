@@ -1011,6 +1011,7 @@ impl CoreWorker {
                 let job = client.job();
                 self.agy_session_ids.remove(local_tid);
                 self.agy_config_options.remove(local_tid);
+                self.agy_pending_intermediate_configs.remove(local_tid);
                 self.agy_available_models.remove(local_tid);
                 self.agy_prompt_image_support.remove(local_tid);
                 self.agy_current_modes.remove(local_tid);

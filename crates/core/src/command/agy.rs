@@ -1125,6 +1125,7 @@ impl CoreWorker {
         self.agy_last_activity_at.remove(local_tid);
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
         self.agy_config_options.remove(local_tid);
+        self.agy_pending_intermediate_configs.remove(local_tid);
         self.agy_available_models.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_current_modes.remove(local_tid);
@@ -1215,6 +1216,20 @@ impl CoreWorker {
             .map(|(client, sid)| (client.launched_with_skip_permissions(), sid.clone()));
 
         if let Some((launched_with_skip, sid)) = existing_live {
+            // Never kill or mutate an active turn or pending user interaction mid-flight:
+            // under remote deferred mode probing (`P1-R8-01`), reject immediately before any
+            // fast-path reuse or restart; for local foreground flows, keep reusing the live
+            // client cleanly until idle.
+            let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
+                || self
+                    .pending_agy_interactions
+                    .values()
+                    .any(|p| p.local_thread_id == local_tid);
+            if mode_probe_defer_side_effects && has_active_foreground {
+                return Err(HarnessError::new(format!(
+                    "{harness_label} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式"
+                )));
+            }
             let live_family = self
                 .live_agy_session_family(local_tid, saved_model_id.as_deref())
                 .unwrap_or(AgyModelFamily::Other);
@@ -1230,19 +1245,7 @@ impl CoreWorker {
                     deferred_commit: None,
                 });
             }
-            // Never kill an active turn or pending user interaction mid-flight; once the thread
-            // is idle, the next prompt or mode ensure will restart/reset the client cleanly.
-            let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
-                || self
-                    .pending_agy_interactions
-                    .values()
-                    .any(|p| p.local_thread_id == local_tid);
             if has_active_foreground {
-                if mode_probe_defer_side_effects {
-                    return Err(HarnessError::new(format!(
-                        "{harness_label} 当前会话正在运行回合或存在待处理用户交互，无法立即重启或切换模型族"
-                    )));
-                }
                 self.touch_agy_activity(local_tid);
                 return Ok(AgyEnsureOutcome {
                     session_id: sid,
@@ -1635,7 +1638,7 @@ impl CoreWorker {
                         .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id)
                 {
                     let _suppress = mode_probe_defer_side_effects
-                        .then(|| client.suppress_config_option_updates());
+                        .then(|| client.suppress_mode_updates());
                     let _ = client.session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT);
                 }
             } else if !mode_probe_defer_side_effects
@@ -2082,10 +2085,13 @@ impl CoreWorker {
         let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
         let is_agy_native = harness.is_agy_native();
         let harness_label = harness.label();
-        let _suppress_guard = self
-            .agy_clients
-            .get(local_tid)
-            .map(AgyClient::suppress_config_option_updates);
+        let _suppress_guard = (desired_model.is_some() || desired_thinking.is_some())
+            .then(|| {
+                self.agy_clients
+                    .get(local_tid)
+                    .map(AgyClient::suppress_config_option_updates)
+            })
+            .flatten();
         let prev_mode = self.agy_current_modes.get(local_tid).cloned();
         let prev_opts = self.agy_config_options.get(local_tid).cloned();
         let prev_avail = self.agy_available_models.get(local_tid).cloned();
@@ -2103,6 +2109,7 @@ impl CoreWorker {
             .and_then(AgyClient::opened_model_family);
         let mut outcome = AgyConfigOverrideOutcome::default();
         let mut sent_live_mutation_rpc = false;
+        let mut step1_intermediate: Option<(String, String, Vec<AgyConfigOption>)> = None;
 
         let apply_res: Result<(), HarnessError> = (|| {
             if let Some(mid) = desired_model {
@@ -2185,6 +2192,11 @@ impl CoreWorker {
                                 }
                             }
                             if !updated.is_empty() {
+                                step1_intermediate = Some((
+                                    cfg_id.clone(),
+                                    confirmed_model.clone(),
+                                    updated.clone(),
+                                ));
                                 self.agy_config_options
                                     .insert(local_tid.to_string(), updated.clone());
                                 outcome.updated_config_options = Some(updated);
@@ -2250,6 +2262,11 @@ impl CoreWorker {
                                 }
                             }
                             if !updated.is_empty() {
+                                step1_intermediate = Some((
+                                    cfg_id.clone(),
+                                    confirmed_model.clone(),
+                                    updated.clone(),
+                                ));
                                 self.agy_config_options
                                     .insert(local_tid.to_string(), updated.clone());
                                 outcome.updated_config_options = Some(updated);
@@ -2340,6 +2357,20 @@ impl CoreWorker {
                             }
                         }
                         if !updated.is_empty() {
+                            if let Some((probe_config_id, probe_value, intermediate_options)) =
+                                step1_intermediate.take()
+                                && intermediate_options != updated
+                            {
+                                outcome.pending_intermediate_config =
+                                    Some(AgyPendingIntermediateConfig {
+                                        session_id: sid.to_string(),
+                                        intermediate_options,
+                                        final_options: updated.clone(),
+                                        probe_config_id,
+                                        probe_value,
+                                        deferred_reconcile: false,
+                                    });
+                            }
                             self.agy_config_options
                                 .insert(local_tid.to_string(), updated.clone());
                             outcome.updated_config_options = Some(updated);
@@ -2435,6 +2466,256 @@ impl CoreWorker {
             client.set_acp_reported_mode(prev_reported_mode);
             client.restore_opened_model_family(prev_opened_family);
         }
+    }
+
+    fn agy_config_model_and_thinking_values(
+        options: &[AgyConfigOption],
+    ) -> (Option<String>, Option<String>) {
+        let model = options
+            .iter()
+            .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+            .map(|o| o.current_value.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let thinking = options
+            .iter()
+            .find(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
+            .map(|o| o.current_value.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (model, thinking)
+    }
+
+    fn matches_pending_agy_intermediate_config(
+        pending: &AgyPendingIntermediateConfig,
+        incoming: &[AgyConfigOption],
+    ) -> bool {
+        if incoming == pending.intermediate_options.as_slice() {
+            return true;
+        }
+        let (inc_model, inc_thinking) = Self::agy_config_model_and_thinking_values(incoming);
+        let (inter_model, inter_thinking) =
+            Self::agy_config_model_and_thinking_values(&pending.intermediate_options);
+        let (final_model, final_thinking) =
+            Self::agy_config_model_and_thinking_values(&pending.final_options);
+        inc_model.as_deref() == Some(pending.probe_value.as_str())
+            && inc_model == inter_model
+            && inc_model == final_model
+            && inc_thinking.is_some()
+            && inc_thinking == inter_thinking
+            && inc_thinking != final_thinking
+    }
+
+    fn sync_agy_client_reported_fields_from_config(
+        &self,
+        local_tid: &str,
+        is_agy_native: bool,
+        config_options: &[AgyConfigOption],
+    ) {
+        if let Some(mode_opt) = config_options
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+            && !mode_opt.current_value.trim().is_empty()
+            && let Some(client) = self.agy_clients.get(local_tid)
+        {
+            client.set_acp_reported_mode(Some(&mode_opt.current_value));
+        }
+        if let Some(model_opt) = config_options
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("model") || opt.id == "model")
+            && !model_opt.current_value.trim().is_empty()
+            && let Some(client) = self.agy_clients.get(local_tid)
+        {
+            client.set_acp_reported_model(Some(&model_opt.current_value));
+            if is_agy_native {
+                client.set_opened_model_family(agy_model_family_for_model(Some(
+                    &model_opt.current_value,
+                )));
+            }
+        }
+    }
+
+    fn apply_confirmed_agy_config_update(
+        &mut self,
+        local_tid: &str,
+        harness: HarnessKind,
+        is_agy_native: bool,
+        config_options: Vec<AgyConfigOption>,
+        now: i64,
+    ) {
+        self.sync_agy_client_reported_fields_from_config(
+            local_tid,
+            is_agy_native,
+            &config_options,
+        );
+        if self.agy_config_options.get(local_tid) == Some(&config_options) {
+            return;
+        }
+        let avail = self
+            .agy_available_models
+            .get(local_tid)
+            .cloned()
+            .unwrap_or_default();
+        self.agy_config_options
+            .insert(local_tid.to_string(), config_options.clone());
+        let (current_model, current_thinking) =
+            self.emit_acp_catalog(harness, &config_options, &avail, None);
+        self.sync_agy_thread_config_from_options(
+            local_tid,
+            current_model,
+            current_thinking,
+            now,
+        );
+    }
+
+    /// Handles asynchronous ACP `session/update(config_option_update)` notifications (`P1-R7-01`,
+    /// `P1-R7-02`, `P1-R8-02`):
+    /// - Trailing identical payloads are idempotent no-ops.
+    /// - When a payload matches the recorded step-1 intermediate snapshot of a committed multi-step
+    ///   (`model` -> `thought_level`) update, authoritatively verifies live server state via an
+    ///   idempotent `session/set_config_option` probe on the unchanged option (`probe_config_id`)
+    ///   so late intermediate notifications are discarded while genuine external reverts apply
+    ///   immediately with zero time-window heuristics.
+    pub(super) fn handle_agy_config_update(
+        &mut self,
+        local_tid: &str,
+        harness: HarnessKind,
+        is_agy_native: bool,
+        config_options: Vec<AgyConfigOption>,
+        now: i64,
+    ) {
+        if self.agy_config_options.get(local_tid) == Some(&config_options) {
+            self.sync_agy_client_reported_fields_from_config(
+                local_tid,
+                is_agy_native,
+                &config_options,
+            );
+            return;
+        }
+        let matches_pending_intermediate = self
+            .agy_pending_intermediate_configs
+            .get(local_tid)
+            .and_then(|pending| {
+                let live_sid = self.agy_session_ids.get(local_tid)?;
+                (live_sid == &pending.session_id)
+                    .then(|| Self::matches_pending_agy_intermediate_config(pending, &config_options))
+            });
+        match matches_pending_intermediate {
+            Some(true) => {
+                let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
+                    || self
+                        .pending_agy_interactions
+                        .values()
+                        .any(|p| p.local_thread_id == local_tid);
+                if has_active_foreground {
+                    if let Some(entry) = self.agy_pending_intermediate_configs.get_mut(local_tid) {
+                        entry.deferred_reconcile = true;
+                    }
+                    return;
+                }
+                self.verify_and_apply_agy_intermediate_config(
+                    local_tid,
+                    harness,
+                    is_agy_native,
+                    now,
+                );
+                return;
+            }
+            Some(false) | None => {
+                self.agy_pending_intermediate_configs.remove(local_tid);
+            }
+        }
+        self.apply_confirmed_agy_config_update(
+            local_tid,
+            harness,
+            is_agy_native,
+            config_options,
+            now,
+        );
+    }
+
+    /// Reconciles a deferred intermediate-config ambiguity check once an active foreground turn or
+    /// pending user interaction completes (`P1-R8-02`).
+    pub(super) fn reconcile_deferred_agy_intermediate_config(
+        &mut self,
+        local_tid: &str,
+        harness: HarnessKind,
+        is_agy_native: bool,
+        now: i64,
+    ) {
+        if self
+            .agy_pending_intermediate_configs
+            .get(local_tid)
+            .is_some_and(|p| p.deferred_reconcile)
+            && !self.active_agy_turns.contains_key(local_tid)
+            && !self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == local_tid)
+        {
+            self.verify_and_apply_agy_intermediate_config(local_tid, harness, is_agy_native, now);
+        }
+    }
+
+    fn verify_and_apply_agy_intermediate_config(
+        &mut self,
+        local_tid: &str,
+        harness: HarnessKind,
+        is_agy_native: bool,
+        now: i64,
+    ) {
+        let Some(pending) = self.agy_pending_intermediate_configs.get(local_tid).cloned() else {
+            return;
+        };
+        let Some(live_sid) = self.agy_session_ids.get(local_tid).cloned() else {
+            self.agy_pending_intermediate_configs.remove(local_tid);
+            return;
+        };
+        if live_sid != pending.session_id {
+            self.agy_pending_intermediate_configs.remove(local_tid);
+            return;
+        }
+        let probe_res = {
+            let Some(client) = self.agy_clients.get(local_tid) else {
+                self.agy_pending_intermediate_configs.remove(local_tid);
+                return;
+            };
+            let _suppress = client.suppress_config_option_updates();
+            client.probe_config_option_state(
+                &live_sid,
+                &pending.probe_config_id,
+                &pending.probe_value,
+            )
+        };
+        if let Some(entry) = self.agy_pending_intermediate_configs.get_mut(local_tid) {
+            entry.deferred_reconcile = false;
+        }
+        let Ok(authoritative_opts) = probe_res else {
+            return;
+        };
+        if authoritative_opts.is_empty() {
+            return;
+        }
+        let matches_committed = authoritative_opts == pending.final_options
+            || self.agy_config_options.get(local_tid) == Some(&authoritative_opts);
+        if matches_committed {
+            if let Some(current_opts) = self.agy_config_options.get(local_tid).cloned() {
+                self.sync_agy_client_reported_fields_from_config(
+                    local_tid,
+                    is_agy_native,
+                    &current_opts,
+                );
+            }
+            return;
+        }
+        self.agy_pending_intermediate_configs.remove(local_tid);
+        self.apply_confirmed_agy_config_update(
+            local_tid,
+            harness,
+            is_agy_native,
+            authoritative_opts,
+            now,
+        );
     }
 
     pub(super) fn is_compact_slash_prompt(content: &str) -> bool {
@@ -3167,6 +3448,7 @@ impl CoreWorker {
         self.agy_session_ids.remove(&local_tid);
         self.on_long_session_compaction_finished(&local_tid, false, now);
         self.agy_config_options.remove(&local_tid);
+        self.agy_pending_intermediate_configs.remove(&local_tid);
         self.agy_available_models.remove(&local_tid);
         self.agy_prompt_image_support.remove(&local_tid);
         self.agy_current_modes.remove(&local_tid);
@@ -4461,50 +4743,11 @@ impl CoreWorker {
                 }
                 AgySessionUpdate::ConfigUpdate { config_options } => {
                     if !config_options.is_empty() {
-                        if let Some(mode_opt) = config_options
-                            .iter()
-                            .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
-                            && !mode_opt.current_value.trim().is_empty()
-                            && let Some(client) = self.agy_clients.get(&local_tid)
-                        {
-                            client.set_acp_reported_mode(Some(&mode_opt.current_value));
-                        }
-                        if let Some(model_opt) = config_options
-                            .iter()
-                            .find(|opt| {
-                                opt.category.as_deref() == Some("model") || opt.id == "model"
-                            })
-                            && !model_opt.current_value.trim().is_empty()
-                            && let Some(client) = self.agy_clients.get(&local_tid)
-                        {
-                            client.set_acp_reported_model(Some(&model_opt.current_value));
-                            if is_agy_native {
-                                client.set_opened_model_family(agy_model_family_for_model(Some(
-                                    &model_opt.current_value,
-                                )));
-                            }
-                        }
-                        // P1-R7-01 / P1-R7-02: Treat trailing identical `ConfigUpdate` payloads
-                        // (e.g. arriving after a synchronous RPC response and guard release) as an
-                        // idempotent no-op, while any genuine external change — even switching back
-                        // to a historical value — differs from current committed memory and applies
-                        // immediately.
-                        if self.agy_config_options.get(&local_tid) == Some(&config_options) {
-                            return;
-                        }
-                        let avail = self
-                            .agy_available_models
-                            .get(&local_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        self.agy_config_options
-                            .insert(local_tid.clone(), config_options.clone());
-                        let (current_model, current_thinking) =
-                            self.emit_acp_catalog(harness, &config_options, &avail, None);
-                        self.sync_agy_thread_config_from_options(
+                        self.handle_agy_config_update(
                             &local_tid,
-                            current_model,
-                            current_thinking,
+                            harness,
+                            is_agy_native,
+                            config_options,
                             now,
                         );
                     }
@@ -5091,6 +5334,12 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let mut finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.reconcile_deferred_agy_intermediate_config(
+                    &local_tid,
+                    harness,
+                    is_agy_native,
+                    now,
+                );
                 self.advance_agy_wake_baseline(&local_tid);
                 self.clear_child_turn_activity(&local_tid);
                 if let (Some(msg_id), Some(item_id)) = (
@@ -5962,6 +6211,7 @@ impl CoreWorker {
         self.agy_last_activity_at.remove(local_tid);
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
         self.agy_config_options.remove(local_tid);
+        self.agy_pending_intermediate_configs.remove(local_tid);
         self.agy_available_models.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_current_modes.remove(local_tid);
@@ -6024,6 +6274,7 @@ impl CoreWorker {
         self.agy_last_activity_at.remove(local_tid);
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
         self.agy_config_options.remove(local_tid);
+        self.agy_pending_intermediate_configs.remove(local_tid);
         self.agy_available_models.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_current_modes.remove(local_tid);

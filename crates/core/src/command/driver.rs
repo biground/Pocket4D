@@ -1917,6 +1917,7 @@ pub(super) fn run_worker_loop(
         agy_clients: HashMap::new(),
         agy_session_ids: HashMap::new(),
         agy_config_options: HashMap::new(),
+        agy_pending_intermediate_configs: HashMap::new(),
         agy_available_models: HashMap::new(),
         agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),

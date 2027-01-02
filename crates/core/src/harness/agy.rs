@@ -1776,9 +1776,9 @@ impl Drop for ActiveSessionLoadGuard<'_> {
     }
 }
 
-/// RAII guard that suppresses asynchronous ACP `session/update(config_option_update)` and
-/// `session/update(current_mode_update)` notifications while a synchronous config/mode update
-/// is in flight (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`).
+/// RAII guard that suppresses either asynchronous ACP `session/update(config_option_update)`
+/// OR `session/update(current_mode_update)` notifications while a matching synchronous config
+/// or mode update is in flight (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`, `P1-R8-03`).
 pub struct AgyConfigUpdateSuppressionGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -1834,10 +1834,13 @@ pub struct AgyClient {
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
     active_session_load_rpc_id: Arc<AtomicI64>,
-    /// Scoped suppression counter for asynchronous `session/update(config_option_update)` and
-    /// `session/update(current_mode_update)` notifications during synchronous config/mode updates
-    /// (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`).
+    /// Scoped suppression counter for asynchronous `session/update(config_option_update)`
+    /// notifications during synchronous `session/set_config_option` updates (`P1-R6-02`,
+    /// `P1-R7-01`, `P1-R8-03`).
     suppress_config_updates: Arc<AtomicUsize>,
+    /// Scoped suppression counter for asynchronous `session/update(current_mode_update)`
+    /// notifications during synchronous `session/set_mode` updates (`P1-R7-02`, `P1-R8-03`).
+    suppress_mode_updates: Arc<AtomicUsize>,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -1932,6 +1935,7 @@ impl AgyClient {
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
         let active_session_load_rpc_id = Arc::new(AtomicI64::new(0));
         let suppress_config_updates = Arc::new(AtomicUsize::new(0));
+        let suppress_mode_updates = Arc::new(AtomicUsize::new(0));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1987,6 +1991,7 @@ impl AgyClient {
         let reader_pending_srv = Arc::clone(&pending_server_requests);
         let reader_active_load_id = Arc::clone(&active_session_load_rpc_id);
         let reader_suppress_config_updates = Arc::clone(&suppress_config_updates);
+        let reader_suppress_mode_updates = Arc::clone(&suppress_mode_updates);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -1999,6 +2004,7 @@ impl AgyClient {
                     reader_pending_srv,
                     reader_active_load_id,
                     reader_suppress_config_updates,
+                    reader_suppress_mode_updates,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -2030,6 +2036,7 @@ impl AgyClient {
             opened_model_family: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
             suppress_config_updates,
+            suppress_mode_updates,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -2118,13 +2125,23 @@ impl AgyClient {
         }
     }
 
-    /// Suppresses asynchronous `session/update(config_option_update)` and
-    /// `session/update(current_mode_update)` notifications on this client until the returned
-    /// [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`).
+    /// Suppresses ONLY asynchronous `session/update(config_option_update)` notifications on this
+    /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R6-02`,
+    /// `P1-R7-01`, `P1-R8-03`). Independent `current_mode_update` notifications are NOT dropped.
     pub fn suppress_config_option_updates(&self) -> AgyConfigUpdateSuppressionGuard {
         self.suppress_config_updates.fetch_add(1, Ordering::AcqRel);
         AgyConfigUpdateSuppressionGuard {
             counter: Arc::clone(&self.suppress_config_updates),
+        }
+    }
+
+    /// Suppresses ONLY asynchronous `session/update(current_mode_update)` notifications on this
+    /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R7-02`,
+    /// `P1-R8-03`). Independent `config_option_update` notifications are NOT dropped.
+    pub fn suppress_mode_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        self.suppress_mode_updates.fetch_add(1, Ordering::AcqRel);
+        AgyConfigUpdateSuppressionGuard {
+            counter: Arc::clone(&self.suppress_mode_updates),
         }
     }
 
@@ -2780,6 +2797,38 @@ impl AgyClient {
         config_id: &str,
         value: &str,
     ) -> Result<Vec<AgyConfigOption>, HarnessError> {
+        self.session_set_config_option_with_timeout(
+            session_id,
+            config_id,
+            value,
+            DEFAULT_RPC_TIMEOUT,
+        )
+    }
+
+    /// Authoritatively queries the live ACP session's current `configOptions` by re-applying an
+    /// unchanged `(config_id, current_value)` pair agreed upon by both the committed state and a
+    /// candidate stale intermediate notification (`P1-R8-02`).
+    pub fn probe_config_option_state(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        current_value: &str,
+    ) -> Result<Vec<AgyConfigOption>, HarnessError> {
+        self.session_set_config_option_with_timeout(
+            session_id,
+            config_id,
+            current_value,
+            Duration::from_secs(5),
+        )
+    }
+
+    fn session_set_config_option_with_timeout(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+        timeout: Duration,
+    ) -> Result<Vec<AgyConfigOption>, HarnessError> {
         let res = self.request(
             "session/set_config_option",
             json!({
@@ -2787,7 +2836,7 @@ impl AgyClient {
                 "configId": config_id,
                 "value": value,
             }),
-            DEFAULT_RPC_TIMEOUT,
+            timeout,
         )?;
         let updated = parse_config_options(res.get("configOptions"));
         if let Some(mode_opt) = updated
@@ -3100,6 +3149,7 @@ fn run_reader_loop<R: Read>(
     pending_server_requests: PendingServerRequestMap,
     active_session_load_rpc_id: Arc<AtomicI64>,
     suppress_config_updates: Arc<AtomicUsize>,
+    suppress_mode_updates: Arc<AtomicUsize>,
     writer_tx: Sender<WriterCommand>,
     event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -3129,6 +3179,7 @@ fn run_reader_loop<R: Read>(
                     &pending_server_requests,
                     &active_session_load_rpc_id,
                     &suppress_config_updates,
+                    &suppress_mode_updates,
                     &writer_tx,
                     &event_tx,
                     normalize_opencode_raw_output,
@@ -3166,6 +3217,7 @@ fn handle_inbound_frame(
     pending_server_requests: &PendingServerRequestMap,
     active_session_load_rpc_id: &AtomicI64,
     suppress_config_updates: &AtomicUsize,
+    suppress_mode_updates: &AtomicUsize,
     writer_tx: &Sender<WriterCommand>,
     event_tx: &super::ReaderEvents<AgyEvent>,
     normalize_opencode_raw_output: bool,
@@ -3307,12 +3359,18 @@ fn handle_inbound_frame(
             {
                 return;
             }
-            if matches!(
-                update,
-                AgySessionUpdate::ConfigUpdate { .. } | AgySessionUpdate::ModeUpdate { .. }
-            ) && suppress_config_updates.load(Ordering::Acquire) > 0
-            {
-                return;
+            match update {
+                AgySessionUpdate::ConfigUpdate { .. }
+                    if suppress_config_updates.load(Ordering::Acquire) > 0 =>
+                {
+                    return;
+                }
+                AgySessionUpdate::ModeUpdate { .. }
+                    if suppress_mode_updates.load(Ordering::Acquire) > 0 =>
+                {
+                    return;
+                }
+                _ => {}
             }
             event_tx.send(AgyEvent::SessionUpdate { session_id, update });
         }

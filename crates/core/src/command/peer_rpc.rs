@@ -1729,7 +1729,13 @@ impl CoreWorker {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if meta.harness.is_acp() && explicit_target_model.is_some() {
+                let will_update_config = req.model_id.is_some() || req.thinking_level.is_some();
+                let will_mutate_acp_live = will_update_config || requested_permission_mode.is_some();
+                // P1-R8-01 (WO-211A): Reject ANY remote ACP update that would trigger live
+                // mutations (mode-only, thinking-only, model, or combined) with 409 whenever a
+                // foreground turn or pending user interaction is active — never touch, write DB,
+                // or tear down an active ACP session.
+                if meta.harness.is_acp() && will_mutate_acp_live {
                     let has_active_foreground = self.active_agy_turns.contains_key(&meta.id)
                         || self
                             .pending_agy_interactions
@@ -1740,7 +1746,7 @@ impl CoreWorker {
                             409,
                             "config_update_failed",
                             format!(
-                                "{} 当前会话正在运行回合或存在待处理用户交互，无法立即确认切换模型",
+                                "{} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式",
                                 meta.harness.label()
                             ),
                         );
@@ -1778,15 +1784,23 @@ impl CoreWorker {
                         );
                     };
 
+                // P1-R8-03 (WO-211A): Suppress ONLY the notification class corresponding to the
+                // live ACP mutation(s) this request will actually dispatch so unrelated genuine
+                // external notifications (e.g. `current_mode_update` during a thinking-only edit
+                // or `config_option_update` during a mode-only edit) are never dropped.
                 let mut _acp_config_update_suppress_guards: Vec<AgyConfigUpdateSuppressionGuard> =
                     Vec::new();
                 if meta.harness.is_acp()
                     && let Some(client) = self.agy_clients.get(&meta.id)
                 {
-                    _acp_config_update_suppress_guards
-                        .push(client.suppress_config_option_updates());
+                    if requested_permission_mode.is_some() {
+                        _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
+                    }
+                    if will_update_config {
+                        _acp_config_update_suppress_guards
+                            .push(client.suppress_config_option_updates());
+                    }
                 }
-                let will_update_config = req.model_id.is_some() || req.thinking_level.is_some();
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 let mut sent_live_acp_mutation = false;
                 if let Some(ref next_mode) = requested_permission_mode
@@ -1822,8 +1836,11 @@ impl CoreWorker {
                     if ensure.spawned_new_client
                         && let Some(client) = self.agy_clients.get(&meta.id)
                     {
-                        _acp_config_update_suppress_guards
-                            .push(client.suppress_config_option_updates());
+                        _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
+                        if will_update_config {
+                            _acp_config_update_suppress_guards
+                                .push(client.suppress_config_option_updates());
+                        }
                     }
                     if self.agy_clients.contains_key(&meta.id) {
                         sent_live_acp_mutation = true;
@@ -1860,6 +1877,8 @@ impl CoreWorker {
                 let mut pending_config_event: Option<CoreEvent> = None;
                 let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
                 let mut pending_agy_catalog_model: Option<String> = None;
+                let mut pending_agy_intermediate_config: Option<AgyPendingIntermediateConfig> =
+                    None;
                 let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
                 if will_update_config {
                     let spawned_temp_acp = acp_mode_guard
@@ -1894,6 +1913,8 @@ impl CoreWorker {
                         Ok(mut outcome) => {
                             pending_config_event = outcome.event;
                             sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
+                            pending_agy_intermediate_config =
+                                outcome.agy_override.pending_intermediate_config.take();
                             deferred_config_family_reset =
                                 outcome.deferred_model_family_reset.take();
                             // P1-R5-02: Merge updated catalog into deferred ensure commit so we
@@ -1991,6 +2012,16 @@ impl CoreWorker {
                         acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
                     rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                     return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                }
+
+                // P1-R8-02 (WO-211A): Record the multi-step intermediate snapshot ONLY after the
+                // atomic SQLite transaction commits (and clear any stale tracker on single-step
+                // config updates).
+                if let Some(pending) = pending_agy_intermediate_config.take() {
+                    self.agy_pending_intermediate_configs
+                        .insert(meta.id.clone(), pending);
+                } else if will_update_config {
+                    self.agy_pending_intermediate_configs.remove(&meta.id);
                 }
 
                 let mut effective_permission_mode = meta.permission_mode.clone();
