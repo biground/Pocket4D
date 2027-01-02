@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import com.pocket4d.mobile.data.InteractionCard
 import com.pocket4d.mobile.data.RemoteFileTransfer
 import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteThreadReference
 import com.pocket4d.mobile.data.ToolCallRecord
 import com.pocket4d.mobile.data.ToolPayload
 import com.pocket4d.mobile.data.formatUploadByteSize
@@ -148,6 +149,7 @@ private fun extractCitations(content: String): List<String> {
 @Composable
 internal fun UserMessageBubble(
     content: String,
+    references: List<RemoteThreadReference> = emptyList(),
     images: List<RemoteImageAttachment> = emptyList(),
     searchHighlight: EntrySearchHighlight? = null,
     hostId: String = "",
@@ -232,6 +234,63 @@ internal fun UserMessageBubble(
                         .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 11.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (references.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            references.forEach { ref ->
+                                val title = ref.title.trim().ifBlank { ref.threadId.ifBlank { "引用会话" } }
+                                val remoteHost = ref.hostId?.trim()?.takeIf {
+                                    it.isNotEmpty() && !it.equals("local", ignoreCase = true)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(p4d.fill)
+                                        .border(0.5.dp, p4d.sep, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    HarnessAvatar(
+                                        harness = ref.harness,
+                                        size = 15.dp,
+                                        ringColor = p4d.bubble,
+                                    )
+                                    Text(
+                                        text = title,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = p4d.t1,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp),
+                                    )
+                                    if (ref.pinnedItemSeq != null) {
+                                        Text(
+                                            text = "#${ref.pinnedItemSeq}",
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = p4d.accent,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (remoteHost != null) {
+                                        Text(
+                                            text = "@${remoteHost.take(10)}",
+                                            fontSize = 11.sp,
+                                            color = p4d.t3,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (content.isNotBlank()) {
                         Text(
                             text = buildInlineMarkdownString(

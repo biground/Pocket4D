@@ -1462,6 +1462,7 @@ impl MobilePeerBridge {
             shared_workspace_id: shared_workspace_id.clone(),
             thread_id: thread_id.to_string(),
             message: message.to_string(),
+            references: Vec::new(),
             annotations: Vec::new(),
             steer,
             image_attachments: image_attachments.clone(),
@@ -1477,6 +1478,7 @@ impl MobilePeerBridge {
                     shared_workspace_id,
                     thread_id: thread_id.to_string(),
                     message: message.to_string(),
+                    references: Vec::new(),
                     annotations: Vec::new(),
                     steer: false,
                     image_attachments,
@@ -1620,6 +1622,7 @@ impl MobilePeerBridge {
             thinking_level,
             first_prompt: first_prompt.to_string(),
             client_op_id: None,
+            references: Vec::new(),
             annotations: Vec::new(),
             creation_intent,
         };

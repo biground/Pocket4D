@@ -174,26 +174,13 @@ impl CoreWorker {
             }
         };
         let local_host_id = self.host_identity.host_id().to_string();
-        let normalized_refs: Vec<ThreadReference> = references
-            .into_iter()
-            .map(|r| {
-                if r.is_remote() {
-                    r
-                } else {
-                    ThreadReference::remote(
-                        local_host_id.clone(),
-                        r.thread_id,
-                        r.title,
-                        r.harness,
-                    )
-                }
-            })
-            .collect();
-        let message = format_prompt_with_thread_references(&content, &normalized_refs);
+        let normalized_refs =
+            normalize_references_for_remote_host(references, &local_host_id, &host);
         let rpc_params = RemoteThreadSendParams {
             shared_workspace_id,
             thread_id: tid.clone(),
-            message,
+            message: content,
+            references: normalized_refs,
             annotations,
             steer: false,
             image_attachments: Vec::new(),
@@ -212,7 +199,7 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
-                client.thread_send(&rpc_params).await
+                send_remote_thread_prompt_with_fallback(&client, &rpc_params).await
             }
             .await;
             let _ = tx.send(WorkerAsyncResult::RemotePromptSent {
@@ -234,6 +221,7 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         first_prompt: String,
+        references: Vec<ThreadReference>,
         annotations: Vec<crate::model::DraftAnnotation>,
     ) {
         let host = host_id.trim().to_string();
@@ -248,6 +236,9 @@ impl CoreWorker {
                 return;
             }
         };
+        let local_host_id = self.host_identity.host_id().to_string();
+        let normalized_refs =
+            normalize_references_for_remote_host(references, &local_host_id, &host);
         let op_id = self.next_notice_id("rcreate");
         let base_params = RemoteCreateThreadParams {
             shared_workspace_id: sw_id.clone(),
@@ -256,6 +247,7 @@ impl CoreWorker {
             thinking_level,
             first_prompt,
             client_op_id: Some(op_id),
+            references: normalized_refs,
             annotations,
             creation_intent: None,
         };
@@ -273,23 +265,29 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
-                let supports_creation_intent = client
+                let caps = client
                     .get_capabilities(&RemoteGetCapabilitiesParams {
                         shared_workspace_id: Some(sw_for_rpc),
                         refresh: false,
                     })
                     .await
-                    .ok()
-                    .is_some_and(|caps| {
-                        caps.features
-                            .iter()
-                            .any(|f| f == crate::peer::FEATURE_CREATION_INTENT_V1)
-                    });
+                    .ok();
+                let supports_creation_intent = caps.as_ref().is_some_and(|c| {
+                    c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_CREATION_INTENT_V1)
+                });
+                let supports_thread_references = caps.as_ref().map(|c| {
+                    c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_THREAD_REFERENCES_V1)
+                });
                 let mut params = base_params;
                 if supports_creation_intent {
                     params.creation_intent = Some("interactive".to_string());
                 }
-                client.create_thread(&params).await
+                create_remote_thread_with_fallback(&client, &params, supports_thread_references)
+                    .await
             }
             .await;
             let _ = tx.send(WorkerAsyncResult::RemoteThreadCreated {
@@ -1646,5 +1644,140 @@ impl CoreWorker {
                 result,
             });
         });
+    }
+}
+
+/// Normalizes `ThreadReference` entries from `local_host_id`'s perspective into `target_host_id`'s
+/// perspective (`WO-210`):
+/// - Local references (`!is_remote()`) become remote references pointing back to `local_host_id`
+///   (preserving `pinned_item_seq`).
+/// - Remote references whose `host_id` matches `target_host_id` become local references on the
+///   target host (preserving `pinned_item_seq`) so the target host's harness reads them locally.
+/// - Third-party remote references are preserved verbatim.
+pub(crate) fn normalize_references_for_remote_host(
+    references: Vec<ThreadReference>,
+    local_host_id: &str,
+    target_host_id: &str,
+) -> Vec<ThreadReference> {
+    let local = local_host_id.trim();
+    let target = target_host_id.trim();
+    references
+        .into_iter()
+        .map(|r| {
+            if !r.is_remote() {
+                if !local.is_empty() && local != target {
+                    match r.pinned_item_seq {
+                        Some(seq) => ThreadReference::remote_pinned(
+                            local.to_string(),
+                            r.thread_id,
+                            r.title,
+                            r.harness,
+                            seq,
+                        ),
+                        None => ThreadReference::remote(
+                            local.to_string(),
+                            r.thread_id,
+                            r.title,
+                            r.harness,
+                        ),
+                    }
+                } else {
+                    r
+                }
+            } else if r.host_id.as_deref().map(str::trim) == Some(target) && !target.is_empty() {
+                match r.pinned_item_seq {
+                    Some(seq) => {
+                        ThreadReference::local_pinned(r.thread_id, r.title, r.harness, seq)
+                    }
+                    None => ThreadReference::local(r.thread_id, r.title, r.harness),
+                }
+            } else {
+                r
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` when an older host with `#[serde(deny_unknown_fields)]` rejected the
+/// `references` field on `create_thread` / `thread_send` (`WO-210`).
+pub(crate) fn is_legacy_unknown_references_field_error(err: &PeerRpcError) -> bool {
+    if err.status_code != 400 {
+        return false;
+    }
+    let code = err.code.trim().to_ascii_lowercase();
+    let msg = err.message.to_ascii_lowercase();
+    (code == "unknown_field" || code == "invalid_payload")
+        && msg.contains("references")
+        && (code == "unknown_field" || msg.contains("unknown field"))
+}
+
+pub(crate) fn build_legacy_create_thread_params_with_inlined_references(
+    params: &RemoteCreateThreadParams,
+) -> RemoteCreateThreadParams {
+    let mut fallback = params.clone();
+    if !fallback.references.is_empty() {
+        fallback.first_prompt =
+            crate::delegation::tools::format_prompt_with_references_and_annotations(
+                &params.first_prompt,
+                &params.references,
+                &[],
+            );
+        fallback.references.clear();
+    }
+    fallback
+}
+
+pub(crate) fn build_legacy_thread_send_params_with_inlined_references(
+    params: &RemoteThreadSendParams,
+) -> RemoteThreadSendParams {
+    let mut fallback = params.clone();
+    if !fallback.references.is_empty() {
+        fallback.message =
+            crate::delegation::tools::format_prompt_with_references_and_annotations(
+                &params.message,
+                &params.references,
+                &[],
+            );
+        fallback.references.clear();
+    }
+    fallback
+}
+
+pub(crate) async fn send_remote_thread_prompt_with_fallback(
+    client: &PeerRpcClient,
+    params: &RemoteThreadSendParams,
+) -> Result<serde_json::Value, PeerRpcError> {
+    match client.thread_send(params).await {
+        Ok(resp) => Ok(resp),
+        Err(err)
+            if !params.references.is_empty()
+                && is_legacy_unknown_references_field_error(&err) =>
+        {
+            let fallback = build_legacy_thread_send_params_with_inlined_references(params);
+            client.thread_send(&fallback).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn create_remote_thread_with_fallback(
+    client: &PeerRpcClient,
+    params: &RemoteCreateThreadParams,
+    supports_thread_references: Option<bool>,
+) -> Result<RemoteCreateThreadResponse, PeerRpcError> {
+    if !params.references.is_empty() && supports_thread_references == Some(false) {
+        let fallback = build_legacy_create_thread_params_with_inlined_references(params);
+        return client.create_thread(&fallback).await;
+    }
+    match client.create_thread(params).await {
+        Ok(resp) => Ok(resp),
+        Err(err)
+            if !params.references.is_empty()
+                && is_legacy_unknown_references_field_error(&err) =>
+        {
+            let fallback = build_legacy_create_thread_params_with_inlined_references(params);
+            client.create_thread(&fallback).await
+        }
+        Err(err) => Err(err),
     }
 }

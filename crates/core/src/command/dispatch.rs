@@ -2727,6 +2727,7 @@ impl CoreWorker {
                 model_id,
                 thinking_level,
                 first_prompt,
+                references,
                 annotations,
             } => {
                 self.dispatch_create_remote_thread(
@@ -2736,6 +2737,7 @@ impl CoreWorker {
                     model_id,
                     thinking_level,
                     first_prompt,
+                    references,
                     annotations,
                 );
                 Ok(None)

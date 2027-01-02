@@ -1370,7 +1370,7 @@ internal fun OpusSearchField(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .heightIn(min = 36.dp)
                     .clip(shape)
                     .background(p4d.field)
                     .padding(start = 10.dp, end = 6.dp),
@@ -1383,7 +1383,12 @@ internal fun OpusSearchField(
                     modifier = Modifier.size(18.dp),
                     tint = p4d.t3,
                 )
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
                     if (value.isEmpty()) {
                         Text(
                             text = placeholder,

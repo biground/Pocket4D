@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -79,6 +80,7 @@ import com.pocket4d.mobile.PROVISIONAL_REMOTE_ITEM_SEQ_BASE
 import com.pocket4d.mobile.ThreadDetailUiState
 import com.pocket4d.mobile.data.InteractionPayload
 import com.pocket4d.mobile.data.RemoteImageAttachment
+import com.pocket4d.mobile.data.RemoteThreadReference
 import com.pocket4d.mobile.data.RemoteUploadPurpose
 import com.pocket4d.mobile.data.SequencedTranscriptItem
 import com.pocket4d.mobile.data.ThreadKey
@@ -102,6 +104,7 @@ private sealed interface DisplayTranscriptEntry {
         val seq: Long,
         val itemId: String,
         val content: String,
+        val references: List<RemoteThreadReference> = emptyList(),
         val images: List<RemoteImageAttachment> = emptyList(),
     ) : DisplayTranscriptEntry {
         override val key: String get() = "u-$seq"
@@ -156,7 +159,7 @@ private fun groupTranscriptItems(items: List<SequencedTranscriptItem>): List<Dis
             }
             is TranscriptItem.UserMessage -> {
                 flushTools()
-                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.id, item.content, item.images))
+                out.add(DisplayTranscriptEntry.User(entry.itemSeq, item.id, item.content, item.references, item.images))
             }
             is TranscriptItem.AssistantMessage -> {
                 flushTools()
@@ -708,8 +711,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(52.dp)
-                                .padding(start = 2.dp, end = 6.dp),
+                                .heightIn(min = 56.dp)
+                                .padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
@@ -724,18 +727,19 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(44.dp)
+                                    .heightIn(min = 44.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable(role = Role.Button) {
                                         viewModel.openFilesDrawer()
                                         viewModel.openSubSessionsSheet()
                                     }
-                                    .padding(horizontal = 6.dp),
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Text(
                                     text = summary?.title ?: state.detailStack.lastOrNull()?.title ?: "会话",
                                     fontSize = P4dTypeScale.primary,
+                                    lineHeight = 22.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     letterSpacing = (-0.2).sp,
                                     color = p4d.t1,
@@ -747,6 +751,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                     Text(
                                         text = subLine,
                                         fontSize = 13.sp,
+                                        lineHeight = 17.sp,
                                         color = p4d.t3,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -757,7 +762,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             // Top Bar Model Capsule (`.model-chip`) -> opens 3-Tier Model Picker
                             Box(
                                 modifier = Modifier
-                                    .height(44.dp)
+                                    .heightIn(min = 44.dp)
                                     .clickable(role = Role.Button) {
                         showModelSheet = true
                         viewModel.refreshCapabilities(
@@ -771,11 +776,11 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .height(32.dp)
+                                        .heightIn(min = 32.dp)
                                         .widthIn(max = 132.dp)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(p4d.fill)
-                                        .padding(start = 4.dp, end = 8.dp),
+                                        .padding(start = 4.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -787,6 +792,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                     Text(
                                         text = currentModelShort,
                                         fontSize = 13.sp,
+                                        lineHeight = 17.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = p4d.t1,
                                         maxLines = 1,
@@ -814,8 +820,8 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(52.dp)
-                                .padding(start = 12.dp, end = 6.dp),
+                                .heightIn(min = 56.dp)
+                                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -834,10 +840,10 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                             )
                             Box(
                                 modifier = Modifier
-                                    .height(44.dp)
+                                    .heightIn(min = 44.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable(role = Role.Button, onClick = ::exitSearch)
-                                    .padding(horizontal = 8.dp),
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -1042,7 +1048,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                             val systemNotice = remember(entry.content) {
                                                 parseWorkbenchSystemNotice(entry.content)
                                             }
-                                            if (systemNotice != null && entry.images.isEmpty()) {
+                                            if (systemNotice != null && entry.images.isEmpty() && entry.references.isEmpty()) {
                                                 WorkbenchSystemNoticeCard(
                                                     notice = systemNotice,
                                                     onOpenChild = { targetHostId, childThreadId, childTitle ->
@@ -1063,6 +1069,7 @@ fun ThreadDetailScreen(viewModel: P4dViewModel) {
                                                     entry.seq < PROVISIONAL_REMOTE_ITEM_SEQ_BASE
                                                 UserMessageBubble(
                                                     content = entry.content,
+                                                    references = entry.references,
                                                     images = entry.images,
                                                     searchHighlight = entryHighlight,
                                                     hostId = state.hostId,
