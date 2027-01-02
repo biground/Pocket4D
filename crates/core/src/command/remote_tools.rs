@@ -552,6 +552,7 @@ impl CoreWorker {
                         .map(str::to_string),
                     thread_id: parsed.thread_id.clone(),
                     message,
+                    references: Vec::new(),
                     annotations: Vec::new(),
                     steer: false,
                     image_attachments: Vec::new(),

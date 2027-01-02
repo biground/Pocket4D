@@ -405,6 +405,15 @@ data class InteractionCard(
     val isPending: Boolean get() = resolutionLabel == null
 }
 
+data class RemoteThreadReference(
+    val uri: String,
+    val threadId: String,
+    val hostId: String? = null,
+    val title: String,
+    val harness: String,
+    val pinnedItemSeq: Long? = null,
+)
+
 sealed class TranscriptItem {
     abstract val id: String
 
@@ -412,6 +421,7 @@ sealed class TranscriptItem {
         override val id: String,
         val content: String,
         val timestamp: String,
+        val references: List<RemoteThreadReference> = emptyList(),
         val images: List<RemoteImageAttachment> = emptyList(),
     ) : TranscriptItem()
 
@@ -1261,6 +1271,22 @@ internal object ModelParsers {
         val item: TranscriptItem = when {
             rawItem.optJSONObject("UserMessage") != null -> {
                 val u = rawItem.getJSONObject("UserMessage")
+                val refsArr = u.optJSONArray("references")
+                val references = if (refsArr != null) {
+                    List(refsArr.length()) { idx ->
+                        val r = refsArr.getJSONObject(idx)
+                        RemoteThreadReference(
+                            uri = r.optString("uri"),
+                            threadId = r.optString("thread_id"),
+                            hostId = r.optNullableString("host_id"),
+                            title = r.optString("title"),
+                            harness = r.optString("harness"),
+                            pinnedItemSeq = r.optNullableLong("pinned_item_seq"),
+                        )
+                    }.filter { it.threadId.isNotBlank() || it.title.isNotBlank() }
+                } else {
+                    emptyList()
+                }
                 val imagesArr = u.optJSONArray("images")
                 val images = if (imagesArr != null) {
                     List(imagesArr.length()) { parseImageAttachment(imagesArr.getJSONObject(it)) }
@@ -1271,6 +1297,7 @@ internal object ModelParsers {
                     id = u.optString("id").ifBlank { "user-$seq" },
                     content = u.optString("content"),
                     timestamp = u.optString("timestamp"),
+                    references = references,
                     images = images,
                 )
             }

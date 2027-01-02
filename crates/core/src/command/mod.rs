@@ -121,7 +121,9 @@ use crate::model::{
     validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
-pub use crate::peer::{FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1};
+pub use crate::peer::{
+    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_THREAD_REFERENCES_V1,
+};
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
     DEFAULT_REMOTE_FILE_CHUNK_BYTES,

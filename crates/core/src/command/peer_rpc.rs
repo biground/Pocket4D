@@ -731,6 +731,7 @@ impl CoreWorker {
         }
         if grant.has_capability(PeerCapabilityKind::Send) {
             features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
+            features.push(FEATURE_THREAD_REFERENCES_V1.to_string());
         }
         if grant.has_capability(PeerCapabilityKind::ReadThread) {
             features.push(FEATURE_CONTEXT_PROPOSALS_V1.to_string());
@@ -1437,10 +1438,12 @@ impl CoreWorker {
                     request_id: String::new(),
                     parent_thread_id: String::new(),
                 };
+                let normalized_refs =
+                    normalize_incoming_peer_references(req.references, &local_host_id);
                 let harness_prompt =
                     crate::delegation::tools::format_prompt_with_references_and_annotations(
                         &req.first_prompt,
-                        &[],
+                        &normalized_refs,
                         &req.annotations,
                     );
                 let (created_thread, user_item, created_new_thread) = match self
@@ -1454,7 +1457,7 @@ impl CoreWorker {
                         req.thinking_level,
                         &origin,
                         Some(&creation_meta),
-                        &[],
+                        &normalized_refs,
                         &req.annotations,
                         &[],
                         now,
@@ -2972,6 +2975,8 @@ impl CoreWorker {
                 };
                 let composed_content =
                     crate::model::compose_prompt_with_file_paths(&req.message, &validated_files);
+                let normalized_refs =
+                    normalize_incoming_peer_references(req.references, &local_host_id);
                 let origin = SubmitOrigin::Delegation {
                     request_id: meta
                         .delegation_request_id
@@ -2989,7 +2994,7 @@ impl CoreWorker {
                         meta.model_id.clone(),
                         meta.thinking_level,
                         origin,
-                        Vec::new(),
+                        normalized_refs,
                         req.annotations,
                         validated_images,
                         false,
@@ -3005,7 +3010,7 @@ impl CoreWorker {
                         meta.model_id.clone(),
                         meta.thinking_level,
                         origin,
-                        Vec::new(),
+                        normalized_refs,
                         Vec::new(),
                         Vec::new(),
                         false,
@@ -3021,7 +3026,7 @@ impl CoreWorker {
                         meta.model_id.clone(),
                         meta.thinking_level,
                         origin,
-                        Vec::new(),
+                        normalized_refs,
                         req.annotations,
                         Vec::new(),
                         false,
@@ -5286,6 +5291,34 @@ fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(
             Box::new(PeerRpcControlReply::err(400, "invalid_payload", msg))
         }
     })
+}
+
+/// Normalizes incoming Peer RPC `ThreadReference` entries from the receiving host's perspective
+/// (`WO-210`): references pointing to `local_host_id` become local references (preserving
+/// `pinned_item_seq`) so the host harness reads them locally instead of dialing itself.
+fn normalize_incoming_peer_references(
+    references: Vec<ThreadReference>,
+    local_host_id: &str,
+) -> Vec<ThreadReference> {
+    let local = local_host_id.trim();
+    if local.is_empty() {
+        return references;
+    }
+    references
+        .into_iter()
+        .map(|r| {
+            if r.host_id.as_deref().map(str::trim) == Some(local) {
+                match r.pinned_item_seq {
+                    Some(seq) => {
+                        ThreadReference::local_pinned(r.thread_id, r.title, r.harness, seq)
+                    }
+                    None => ThreadReference::local(r.thread_id, r.title, r.harness),
+                }
+            } else {
+                r
+            }
+        })
+        .collect()
 }
 
 pub(super) async fn connect_peer_and_report_transport(

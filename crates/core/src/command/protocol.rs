@@ -986,6 +986,7 @@ pub enum UiCommand {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         first_prompt: String,
+        references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
     },
     /// Stops an actively running turn on a remote paired host without affecting local threads (`WO-119C-1`).

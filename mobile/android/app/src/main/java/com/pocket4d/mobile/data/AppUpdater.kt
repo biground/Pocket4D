@@ -11,13 +11,18 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -94,9 +99,128 @@ object AppUpdater {
     private const val DOWNLOAD_BUFFER_BYTES = 64 * 1024
     private const val MAX_REDIRECTS = 5
     private const val MAX_METADATA_BYTES = 2 * 1024 * 1024
+    private const val MAX_DOWNLOAD_ATTEMPTS = 3
+    private val DOWNLOAD_RETRY_BACKOFF_MS = longArrayOf(600L, 1_500L)
     private const val APK_UPDATES_DIR = "apk-updates"
     private const val SHA256SUMS_ASSET_NAME = "SHA256SUMS.txt"
     private const val FALLBACK_VERSION_NAME = "0.2.1"
+
+    internal class ApkSha256MismatchException(message: String) : IOException(message)
+
+    internal class HttpStatusException(
+        val statusCode: Int,
+        message: String,
+    ) : IOException(message)
+
+    private val NON_RETRYABLE_MESSAGE_MARKERS = listOf(
+        "sha-256",
+        "sha256",
+        "校验失败",
+        "校验值",
+        "校验文件",
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 410",
+    )
+
+    private val RETRYABLE_MESSAGE_MARKERS = listOf(
+        "unexpected end of stream",
+        "premature eof",
+        "connection reset",
+        "broken pipe",
+        "stream was reset",
+        "connection closed",
+        "timed out",
+        "timeout",
+        "end of input",
+        "truncated",
+    )
+
+    /**
+     * Classifies whether [error] represents a transient stream/socket failure (such as
+     * `EOFException` / `unexpected end of stream` on 4G+VPN) that is safe to retry.
+     *
+     * Strictly returns `false` for `CancellationException`, SHA-256 integrity mismatches,
+     * and client-side HTTP 4xx errors (e.g. HTTP 404).
+     */
+    internal fun isRetryableDownloadException(error: Throwable): Boolean {
+        val chain = collectCauseChain(error)
+        for (item in chain) {
+            if (item is CancellationException) return false
+            if (item is ApkSha256MismatchException) return false
+            if (item is HttpStatusException) {
+                return item.statusCode == HttpURLConnection.HTTP_BAD_GATEWAY ||
+                    item.statusCode == HttpURLConnection.HTTP_UNAVAILABLE ||
+                    item.statusCode == HttpURLConnection.HTTP_GATEWAY_TIMEOUT ||
+                    item.statusCode == HttpURLConnection.HTTP_CLIENT_TIMEOUT
+            }
+            val msg = item.message?.lowercase(Locale.ROOT).orEmpty()
+            if (NON_RETRYABLE_MESSAGE_MARKERS.any { msg.contains(it) }) {
+                return false
+            }
+        }
+        for (item in chain) {
+            if (item is EOFException ||
+                item is SocketTimeoutException ||
+                item is ProtocolException ||
+                item is SocketException
+            ) {
+                return true
+            }
+            if (item is IOException) {
+                val msg = item.message?.lowercase(Locale.ROOT).orEmpty()
+                if (RETRYABLE_MESSAGE_MARKERS.any { msg.contains(it) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun collectCauseChain(root: Throwable, maxDepth: Int = 8): List<Throwable> {
+        val out = ArrayList<Throwable>(4)
+        var current: Throwable? = root
+        var depth = 0
+        while (current != null && depth < maxDepth && out.none { it === current }) {
+            out.add(current)
+            current = current.cause
+            depth++
+        }
+        return out
+    }
+
+    internal suspend fun <T> executeWithDownloadRetry(
+        maxAttempts: Int = MAX_DOWNLOAD_ATTEMPTS,
+        backoffMs: LongArray = DOWNLOAD_RETRY_BACKOFF_MS,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        block: suspend (attempt: Int) -> T,
+    ): T {
+        val attempts = maxAttempts.coerceAtLeast(1)
+        var lastError: Throwable? = null
+        for (attempt in 1..attempts) {
+            coroutineContext.ensureActive()
+            try {
+                return block(attempt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("下载已取消", t)
+                }
+                lastError = t
+                if (attempt >= attempts || !isRetryableDownloadException(t)) {
+                    throw t
+                }
+                val waitMs = backoffMs.getOrElse(attempt - 1) { backoffMs.lastOrNull() ?: 0L }
+                if (waitMs > 0L) {
+                    delayFn(waitMs)
+                }
+            }
+        }
+        throw lastError ?: IOException("下载失败")
+    }
 
     private val SEMVER_TRIPLE_REGEX = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)$")
     private val SHA256_LINE_REGEX = Regex("^([0-9a-fA-F]{64})(?:  | \\*)(.+)$")
@@ -440,7 +564,9 @@ object AppUpdater {
             ?: throw IOException("未在 SHA256SUMS.txt 中找到安装包校验值，已中止下载")
         val expectedDigestBytes = hexToBytes(expectedHex)
 
-        // 2. Stream-download APK into a unique per-download temp .part file while hashing incrementally
+        // 2. Stream-download APK into a unique per-download temp .part file while hashing incrementally.
+        //    Retries transient 4G+VPN stream errors cleanly (resetting .part and SHA-256 digest),
+        //    while propagating CancellationException, HTTP 4xx, and SHA-256 mismatches immediately.
         val updatesDir = File(context.applicationContext.cacheDir, APK_UPDATES_DIR).apply { mkdirs() }
         val downloadGen = downloadPartSeq.incrementAndGet()
         val startedAtMs = System.currentTimeMillis()
@@ -450,96 +576,104 @@ object AppUpdater {
         )
         val finalFile = File(updatesDir, release.apkName)
 
-        val digest = MessageDigest.getInstance("SHA-256")
-        var connection: HttpURLConnection? = null
-        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+        return executeWithDownloadRetry {
+            runCatching { partFile.delete() }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var connection: HttpURLConnection? = null
+            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
 
-        try {
-            coroutineContext.ensureActive()
-            val conn = openHttpsGetFollowingRedirects(
-                initialUrl = release.apkDownloadUrl,
-                accept = "application/octet-stream",
-            )
-            connection = conn
-            cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    runCatching { conn.disconnect() }
-                }
-            }
-
-            val statusCode = conn.responseCode
-            if (statusCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("下载安装包失败（HTTP $statusCode）")
-            }
-
-            val contentLength = conn.contentLengthLong
-            val totalBytes = when {
-                contentLength > 0L -> contentLength
-                release.apkSize > 0L -> release.apkSize
-                else -> -1L
-            }
-            onProgress(0L, totalBytes)
-
-            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-            var downloaded = 0L
-            var lastReportBytes = 0L
-            var lastReportTimeMs = System.currentTimeMillis()
-
-            conn.inputStream.use { input ->
-                FileOutputStream(partFile).use { fos ->
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-
-                        fos.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        downloaded += read
-
-                        val now = System.currentTimeMillis()
-                        if (downloaded - lastReportBytes >= DOWNLOAD_BUFFER_BYTES || now - lastReportTimeMs >= 100L) {
-                            lastReportBytes = downloaded
-                            lastReportTimeMs = now
-                            onProgress(downloaded, totalBytes)
-                        }
+            try {
+                coroutineContext.ensureActive()
+                val conn = openHttpsGetFollowingRedirects(
+                    initialUrl = release.apkDownloadUrl,
+                    accept = "application/octet-stream",
+                )
+                connection = conn
+                cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { conn.disconnect() }
                     }
-                    fos.flush()
                 }
-            }
 
-            coroutineContext.ensureActive()
-            onProgress(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
+                val statusCode = conn.responseCode
+                if (statusCode != HttpURLConnection.HTTP_OK) {
+                    throw HttpStatusException(statusCode, "下载安装包失败（HTTP $statusCode）")
+                }
 
-            // 3. Constant-time SHA-256 verification
-            onVerifying()
-            val actualDigestBytes = digest.digest()
-            if (!MessageDigest.isEqual(actualDigestBytes, expectedDigestBytes)) {
+                val contentLength = conn.contentLengthLong
+                val totalBytes = when {
+                    contentLength > 0L -> contentLength
+                    release.apkSize > 0L -> release.apkSize
+                    else -> -1L
+                }
+                onProgress(0L, totalBytes)
+
+                val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                var downloaded = 0L
+                var lastReportBytes = 0L
+                var lastReportTimeMs = System.currentTimeMillis()
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(partFile).use { fos ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+
+                            fos.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            downloaded += read
+
+                            val now = System.currentTimeMillis()
+                            if (downloaded - lastReportBytes >= DOWNLOAD_BUFFER_BYTES || now - lastReportTimeMs >= 100L) {
+                                lastReportBytes = downloaded
+                                lastReportTimeMs = now
+                                onProgress(downloaded, totalBytes)
+                            }
+                        }
+                        fos.flush()
+                    }
+                }
+
+                coroutineContext.ensureActive()
+                if (contentLength > 0L && downloaded < contentLength) {
+                    throw EOFException(
+                        "unexpected end of stream: downloaded $downloaded of $contentLength bytes",
+                    )
+                }
+                onProgress(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
+
+                // 3. Constant-time SHA-256 verification (non-retryable integrity error on mismatch)
+                onVerifying()
+                val actualDigestBytes = digest.digest()
+                if (!MessageDigest.isEqual(actualDigestBytes, expectedDigestBytes)) {
+                    runCatching { partFile.delete() }
+                    throw ApkSha256MismatchException("APK SHA-256 校验失败，已中止安装")
+                }
+
+                // 4. Atomically move .part -> final APK and clean up older files
+                moveAtomicallyOrReplace(partFile, finalFile)
+                cleanupOlderUpdateFiles(
+                    updatesDir = updatesDir,
+                    keepFileName = finalFile.name,
+                    deletePartsOlderThanMs = startedAtMs,
+                )
+
+                finalFile
+            } catch (e: CancellationException) {
                 runCatching { partFile.delete() }
-                throw IOException("APK SHA-256 校验失败，已中止安装")
+                throw e
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("下载已取消", t)
+                }
+                throw t
+            } finally {
+                cancelHandle?.dispose()
+                runCatching { connection?.disconnect() }
             }
-
-            // 4. Atomically move .part -> final APK and clean up older files
-            moveAtomicallyOrReplace(partFile, finalFile)
-            cleanupOlderUpdateFiles(
-                updatesDir = updatesDir,
-                keepFileName = finalFile.name,
-                deletePartsOlderThanMs = startedAtMs,
-            )
-
-            return finalFile
-        } catch (e: CancellationException) {
-            runCatching { partFile.delete() }
-            throw e
-        } catch (t: Throwable) {
-            runCatching { partFile.delete() }
-            if (coroutineContext[Job]?.isCancelled == true) {
-                throw CancellationException("下载已取消", t)
-            }
-            throw t
-        } finally {
-            cancelHandle?.dispose()
-            runCatching { connection?.disconnect() }
         }
     }
 
@@ -594,7 +728,7 @@ object AppUpdater {
         accept: String,
         notFoundMessage: String,
         rateLimitMessage: String,
-    ): String {
+    ): String = executeWithDownloadRetry {
         var connection: HttpURLConnection? = null
         var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         try {
@@ -625,16 +759,16 @@ object AppUpdater {
                             out.write(buf, 0, n)
                         }
                     }
-                    return out.toString(Charsets.UTF_8.name())
+                    out.toString(Charsets.UTF_8.name())
                 }
                 code == HttpURLConnection.HTTP_FORBIDDEN || code == 429 -> {
-                    throw IOException(rateLimitMessage)
+                    throw HttpStatusException(code, rateLimitMessage)
                 }
                 code == HttpURLConnection.HTTP_NOT_FOUND -> {
-                    throw IOException(notFoundMessage)
+                    throw HttpStatusException(code, notFoundMessage)
                 }
                 else -> {
-                    throw IOException("请求失败（HTTP $code）")
+                    throw HttpStatusException(code, "请求失败（HTTP $code）")
                 }
             }
         } catch (e: CancellationException) {
@@ -665,6 +799,8 @@ object AppUpdater {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 setRequestProperty("Accept", accept)
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "close")
                 setRequestProperty("User-Agent", USER_AGENT)
             }
 

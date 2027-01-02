@@ -531,6 +531,7 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
                 thinking_level: Some(ThinkingLevel::High),
                 first_prompt: "test live model creation".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
             })
@@ -563,6 +564,7 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
                 thinking_level: Some(ThinkingLevel::Medium),
                 first_prompt: "test post-pairing opencode harness".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
             })
@@ -655,6 +657,7 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 thinking_level: None,
                 first_prompt: "unauthorized live model".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
             })
@@ -672,6 +675,7 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 thinking_level: None,
                 first_prompt: "unauthorized live harness".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
             })
@@ -690,6 +694,7 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 thinking_level: None,
                 first_prompt: "allowed guest prompt".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
             })
@@ -859,6 +864,7 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                     thinking_level: None,
                     first_prompt: "must be blocked".to_string(),
                     client_op_id: None,
+                    references: Vec::new(),
                     annotations: Vec::new(),
                     creation_intent: None,
                 })
@@ -933,6 +939,7 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                 thinking_level: None,
                 first_prompt: "allowed codex prompt".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
             })
@@ -1156,6 +1163,7 @@ fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_
                 thinking_level: Some(ThinkingLevel::High),
                 first_prompt: "r2 regression live codex model".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
             })
@@ -1170,6 +1178,7 @@ fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_
                 thinking_level: Some(ThinkingLevel::Medium),
                 first_prompt: "r2 regression live opencode harness".to_string(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
             })
@@ -1248,6 +1257,7 @@ fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_
                 shared_workspace_id: Some(sws_id.clone()),
                 thread_id: created_codex.thread_id.clone(),
                 message: "follow-up on live-refreshed model thread".to_string(),
+                references: Vec::new(),
                 annotations: Vec::new(),
                 steer: false,
                 image_attachments: Vec::new(),

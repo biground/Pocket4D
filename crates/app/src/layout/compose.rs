@@ -4074,6 +4074,7 @@ impl WorkbenchShell {
                     model_id: remote_draft.model_id,
                     thinking_level: Some(remote_draft.thinking_level),
                     first_prompt: raw,
+                    references: draft_payload.references,
                     annotations: draft_payload.annotations,
                 };
                 match self.try_dispatch_core_command(cmd) {

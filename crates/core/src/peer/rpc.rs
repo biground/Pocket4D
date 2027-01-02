@@ -114,6 +114,7 @@ pub const FEATURE_ATTACHMENT_UPLOAD_V1: &str = "attachment_upload_v1";
 pub const FEATURE_LIVE_CATALOG_REFRESH_V1: &str = "live_catalog_refresh_v1";
 pub const FEATURE_CONTEXT_PROPOSALS_V1: &str = "context_proposals_v1";
 pub const FEATURE_PINNED_OUTPUTS_V1: &str = "pinned_outputs_v1";
+pub const FEATURE_THREAD_REFERENCES_V1: &str = "thread_references_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -553,6 +554,11 @@ pub struct RemoteCreateThreadParams {
     pub first_prompt: String,
     #[serde(default)]
     pub client_op_id: Option<String>,
+    /// Structured thread references carried separately from `first_prompt` so the callee persists
+    /// clean `UserMessage.content` + structured `references` chips (`WO-210`).
+    /// Omitted on the wire when empty for strict compatibility with older hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ThreadReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<DraftAnnotation>,
     /// Optional caller-declared creation intent (`"interactive"` -> `user_peer`, `WO-142A`).
@@ -1570,6 +1576,11 @@ pub struct RemoteThreadSendParams {
     pub shared_workspace_id: Option<String>,
     pub thread_id: String,
     pub message: String,
+    /// Structured thread references carried separately from `message` so the callee persists
+    /// clean `UserMessage.content` + structured `references` chips (`WO-210`).
+    /// Omitted on the wire when empty for strict compatibility with older hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ThreadReference>,
     /// Structured inline annotations / quote references carried separately from `message`
     /// so the callee persists clean `UserMessage.content` + structured `annotations` (`WO-120A`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1862,6 +1873,7 @@ mod tests {
             shared_workspace_id: Some("sws-alpha".into()),
             thread_id: "thr-remote-1".into(),
             message: "请结合引用与批注修改".into(),
+            references: Vec::new(),
             annotations: vec![quote_ref.clone(), ann.clone()],
             steer: false,
             image_attachments: Vec::new(),
@@ -1870,6 +1882,7 @@ mod tests {
 
         let encoded = serde_json::to_string(&params).expect("serialize params with annotations");
         assert!(encoded.contains("\"annotations\""));
+        assert!(!encoded.contains("\"references\""));
         assert!(!encoded.contains("\"steer\""));
         let decoded: RemoteThreadSendParams =
             serde_json::from_str(&encoded).expect("deserialize params with annotations");
@@ -1884,12 +1897,14 @@ mod tests {
             shared_workspace_id: None,
             thread_id: "thr-remote-2".into(),
             message: "普通消息".into(),
+            references: Vec::new(),
             annotations: Vec::new(),
             steer: false,
             image_attachments: Vec::new(),
             file_attachments: Vec::new(),
         };
         let plain_json = serde_json::to_string(&plain).expect("serialize plain params");
+        assert!(!plain_json.contains("\"references\""));
         assert!(!plain_json.contains("\"annotations\""));
         assert!(!plain_json.contains("\"steer\""));
         assert!(!plain_json.contains("\"image_attachments\""));
@@ -1900,6 +1915,7 @@ mod tests {
             shared_workspace_id: Some("sws-alpha".into()),
             thread_id: "thr-remote-3".into(),
             message: "请先修复测试".into(),
+            references: Vec::new(),
             annotations: Vec::new(),
             steer: true,
             image_attachments: Vec::new(),

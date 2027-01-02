@@ -1277,6 +1277,7 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
                 thinking_level: None,
                 first_prompt: "Interactive mobile thread".into(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".into()),
             })
@@ -1291,6 +1292,7 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
                 thinking_level: None,
                 first_prompt: "Legacy remote thread without intent".into(),
                 client_op_id: None,
+                references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
             })

@@ -1,6 +1,7 @@
 package com.pocket4d.mobile.data
 
 import com.pocket4d.mobile.ui.P4dIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,8 +9,13 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.EOFException
 import java.io.IOException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 
 class AppUpdaterTest {
 
@@ -424,4 +430,138 @@ class AppUpdaterTest {
         assertTrue(p1.endsWith(".part"))
         assertTrue(p2.endsWith(".part"))
     }
+
+    // -----------------------------------------------------------------------
+    // WO-210: 4G+VPN transient stream error classification & bounded retry
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun `isRetryableDownloadException classifies transient stream errors vs non-retryable failures`() {
+        // Retryable transient network / stream exceptions
+        assertTrue(AppUpdater.isRetryableDownloadException(EOFException("unexpected end of stream")))
+        assertTrue(AppUpdater.isRetryableDownloadException(IOException("unexpected end of stream on Connection")))
+        assertTrue(AppUpdater.isRetryableDownloadException(SocketTimeoutException("Read timed out")))
+        assertTrue(AppUpdater.isRetryableDownloadException(ProtocolException("unexpected end of stream")))
+        assertTrue(AppUpdater.isRetryableDownloadException(SocketException("Connection reset")))
+        assertTrue(
+            AppUpdater.isRetryableDownloadException(
+                IOException("wrapper", EOFException("premature eof")),
+            ),
+        )
+        assertTrue(
+            AppUpdater.isRetryableDownloadException(
+                AppUpdater.HttpStatusException(503, "下载安装包失败（HTTP 503）"),
+            ),
+        )
+
+        // Strictly non-retryable integrity, HTTP 4xx, and cancellation failures
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                AppUpdater.ApkSha256MismatchException("APK SHA-256 校验失败，已中止安装"),
+            ),
+        )
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                IOException("APK SHA-256 校验失败，已中止安装"),
+            ),
+        )
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                AppUpdater.HttpStatusException(404, "下载安装包失败（HTTP 404）"),
+            ),
+        )
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                IOException("下载安装包失败（HTTP 404）"),
+            ),
+        )
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                CancellationException("下载已取消"),
+            ),
+        )
+        assertFalse(
+            AppUpdater.isRetryableDownloadException(
+                IllegalArgumentException("bad argument"),
+            ),
+        )
+    }
+
+    @Test
+    fun `executeWithDownloadRetry retries transient EOF up to 3 attempts and aborts immediately on non-retryable errors`() =
+        runBlocking {
+            // 1. Transient EOFException / unexpected end of stream retries cleanly with configured backoff
+            var transientAttempts = 0
+            val recordedDelays = mutableListOf<Long>()
+            val recovered = AppUpdater.executeWithDownloadRetry(
+                maxAttempts = 3,
+                backoffMs = longArrayOf(600L, 1_500L),
+                delayFn = { recordedDelays += it },
+            ) { attempt ->
+                transientAttempts = attempt
+                when (attempt) {
+                    1 -> throw EOFException("unexpected end of stream")
+                    2 -> throw IOException("unexpected end of stream on com.android.okhttp")
+                    else -> "verified-apk"
+                }
+            }
+            assertEquals("verified-apk", recovered)
+            assertEquals(3, transientAttempts)
+            assertEquals(listOf(600L, 1_500L), recordedDelays)
+
+            // 2. SHA-256 mismatch is never retried
+            var shaAttempts = 0
+            val shaDelays = mutableListOf<Long>()
+            try {
+                AppUpdater.executeWithDownloadRetry(
+                    maxAttempts = 3,
+                    backoffMs = longArrayOf(600L, 1_500L),
+                    delayFn = { shaDelays += it },
+                ) { attempt ->
+                    shaAttempts = attempt
+                    throw AppUpdater.ApkSha256MismatchException("APK SHA-256 校验失败，已中止安装")
+                }
+                fail("expected ApkSha256MismatchException")
+            } catch (_: AppUpdater.ApkSha256MismatchException) {
+                // expected
+            }
+            assertEquals(1, shaAttempts)
+            assertTrue(shaDelays.isEmpty())
+
+            // 3. HTTP 404 is never retried
+            var notFoundAttempts = 0
+            val notFoundDelays = mutableListOf<Long>()
+            try {
+                AppUpdater.executeWithDownloadRetry(
+                    maxAttempts = 3,
+                    backoffMs = longArrayOf(600L, 1_500L),
+                    delayFn = { notFoundDelays += it },
+                ) { attempt ->
+                    notFoundAttempts = attempt
+                    throw AppUpdater.HttpStatusException(404, "下载安装包失败（HTTP 404）")
+                }
+                fail("expected HttpStatusException")
+            } catch (e: AppUpdater.HttpStatusException) {
+                assertEquals(404, e.statusCode)
+            }
+            assertEquals(1, notFoundAttempts)
+            assertTrue(notFoundDelays.isEmpty())
+
+            // 4. CancellationException propagates immediately without retry
+            var cancelAttempts = 0
+            try {
+                AppUpdater.executeWithDownloadRetry(
+                    maxAttempts = 3,
+                    backoffMs = longArrayOf(600L, 1_500L),
+                    delayFn = { fail("must not delay on cancellation") },
+                ) { attempt ->
+                    cancelAttempts = attempt
+                    throw CancellationException("user cancelled")
+                }
+                fail("expected CancellationException")
+            } catch (_: CancellationException) {
+                // expected
+            }
+            assertEquals(1, cancelAttempts)
+        }
 }
