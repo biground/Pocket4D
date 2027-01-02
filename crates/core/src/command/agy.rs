@@ -2751,13 +2751,28 @@ impl CoreWorker {
         desired_model: Option<&str>,
         desired_thinking: Option<ThinkingLevel>,
     ) -> Result<AgyConfigOverrideOutcome, HarnessError> {
-        self.apply_agy_config_overrides_with_options(
+        let mut drained_events = Vec::new();
+        match self.apply_agy_config_overrides_with_options(
             local_tid,
             sid,
             desired_model,
             desired_thinking,
             AgyConfigOverrideOptions::default(),
-        )
+            &mut drained_events,
+        ) {
+            Ok(mut outcome) => {
+                outcome.drained_events = drained_events;
+                Ok(outcome)
+            }
+            Err(err) => {
+                if self.agy_clients.contains_key(local_tid) {
+                    for ev in drained_events {
+                        self.handle_agy_event(local_tid.to_string(), ev);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn apply_agy_config_overrides_with_options(
@@ -2767,6 +2782,7 @@ impl CoreWorker {
         desired_model: Option<&str>,
         desired_thinking: Option<ThinkingLevel>,
         options: AgyConfigOverrideOptions,
+        drained_events_out: &mut Vec<AgyEvent>,
     ) -> Result<AgyConfigOverrideOutcome, HarnessError> {
         let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
         let is_agy_native = harness.is_agy_native();
@@ -2790,6 +2806,12 @@ impl CoreWorker {
         let mut outcome = AgyConfigOverrideOutcome::default();
         let mut live_config_rpc_count = 0usize;
         let client_pending_recycle = self.agy_pending_recycle_threads.contains_key(local_tid);
+        let mut activate_config_suppression = |client: &AgyClient| {
+            if suppress_guard.is_none() {
+                suppress_guard = Some(client.suppress_config_option_updates());
+                drained_events_out.extend(client.drain_queued_events_excluding_config_updates());
+            }
+        };
 
         let apply_res: Result<(), HarnessError> = (|| {
             if let Some(mid) = desired_model {
@@ -2838,8 +2860,7 @@ impl CoreWorker {
                                     "agy ACP 会话进程未就绪，无法切换模型",
                                 ));
                             };
-                            suppress_guard
-                                .get_or_insert_with(|| client.suppress_config_option_updates());
+                            activate_config_suppression(client);
                             live_config_rpc_count += 1;
                             let updated =
                                 client.session_set_config_option(sid, &cfg_id, &target_val)?;
@@ -2916,8 +2937,7 @@ impl CoreWorker {
                                         "agy ACP 会话进程未就绪，无法切换模型",
                                     ));
                                 };
-                                suppress_guard
-                                    .get_or_insert_with(|| client.suppress_config_option_updates());
+                                activate_config_suppression(client);
                                 live_config_rpc_count += 1;
                                 let updated =
                                     client.session_set_config_option(sid, &cfg_id, trimmed_mid)?;
@@ -2997,8 +3017,7 @@ impl CoreWorker {
                                 "agy ACP 会话进程未就绪，无法切换思考档位",
                             ));
                         };
-                        suppress_guard
-                            .get_or_insert_with(|| client.suppress_config_option_updates());
+                        activate_config_suppression(client);
                         live_config_rpc_count += 1;
                         let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
                         // P1-R6-01 (Path B): Re-verify after thinking_level `session/set_config_option`
@@ -3068,7 +3087,8 @@ impl CoreWorker {
                 if !options.is_fresh_spawned_client
                     && self.agy_clients.contains_key(local_tid)
                     && (self.has_active_agy_background_activity(local_tid, unix_epoch_ms())
-                        || self.has_queued_agy_events(local_tid))
+                        || self.has_queued_agy_events(local_tid)
+                        || !drained_events_out.is_empty())
                 {
                     self.mark_agy_pending_recycle(local_tid, false);
                 } else {
@@ -3485,6 +3505,9 @@ impl CoreWorker {
                     effective_thinking,
                 )
                 .map_err(|err| (err, false))?;
+            for ev in std::mem::take(&mut override_outcome.drained_events) {
+                self.handle_agy_event(thread.id.clone(), ev);
+            }
 
             // P1-R12-01(b) / P1-R12-03(Path A) / P1-R13-01 / P1-R13-02(Path A): When aligning a
             // cold-resumed / pending-recycle session with SQLite dispatched multi-step `model` +

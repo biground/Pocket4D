@@ -837,10 +837,12 @@ impl CoreWorker {
         if will_update_config && self.agy_pending_recycle_threads.contains_key(thread_id) {
             self.try_recycle_pending_agy_client_if_idle(thread_id, now);
         }
-        // P1-R17-01: Keep the lazily created `config_update_suppress_guard` returned inside
-        // `outcome.agy_override` alive through SQLite commit and post-commit recycle; zero
-        // modifying config RPCs activate zero suppression guards.
-        let outcome = self.apply_thread_config_update_with_options(
+        // P1-R17-01 / P1-R18-02: Keep the lazily created `config_update_suppress_guard` returned
+        // inside `outcome.agy_override` alive through SQLite commit and post-commit recycle; zero
+        // modifying config RPCs activate zero suppression guards. Replay any independent
+        // non-`ConfigUpdate` events drained when lazily creating the guard in FIFO order.
+        let mut drained_agy_events: Vec<AgyEvent> = Vec::new();
+        let outcome = match self.apply_thread_config_update_with_options(
             thread_id,
             model_id.clone(),
             thinking_level,
@@ -848,9 +850,23 @@ impl CoreWorker {
                 skip_live_acp_when_unrecyclable: true,
                 ..ApplyThreadConfigOptions::default()
             },
+            &mut drained_agy_events,
             now,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if self.agy_clients.contains_key(thread_id) {
+                    for ev in drained_agy_events {
+                        self.handle_agy_event(thread_id.to_string(), ev);
+                    }
+                }
+                return Err(err);
+            }
+        };
         let _suppress_config_guard = outcome.agy_override.config_update_suppress_guard;
+        for ev in drained_agy_events {
+            self.handle_agy_event(thread_id.to_string(), ev);
+        }
         // P1-R10-05: Keep local multi-step ACP config updates in parity with remote
         // `METHOD_UPDATE_THREAD_CONFIG`: after SQLite write succeeds, drain queued independent
         // events (preserving `current_mode_update`) and gracefully recycle an idle ACP client
@@ -884,6 +900,7 @@ impl CoreWorker {
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         options: ApplyThreadConfigOptions,
+        drained_agy_events: &mut Vec<AgyEvent>,
         now: i64,
     ) -> Result<ApplyThreadConfigOutcome, String> {
         let existing_meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
@@ -1071,6 +1088,7 @@ impl CoreWorker {
                                     model_id.as_deref(),
                                     thinking_level,
                                     options.agy_overrides,
+                                    drained_agy_events,
                                 )
                                 .map_err(|err| err.to_string())?;
                             self.touch_agy_activity(thread_id);
@@ -1162,7 +1180,8 @@ impl CoreWorker {
                             if !options.agy_overrides.is_fresh_spawned_client
                                 && self.agy_clients.contains_key(thread_id)
                                 && (self.has_active_agy_background_activity(thread_id, now)
-                                    || self.has_queued_agy_events(thread_id))
+                                    || self.has_queued_agy_events(thread_id)
+                                    || !drained_agy_events.is_empty())
                             {
                                 self.mark_agy_pending_recycle(thread_id, false);
                             } else {

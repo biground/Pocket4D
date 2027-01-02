@@ -2208,6 +2208,24 @@ impl AgyClient {
         kept
     }
 
+    /// Non-blockingly drains events already queued in `event_rx`, discarding stale `ConfigUpdate`
+    /// notifications while preserving every non-`ConfigUpdate` event in FIFO order (`P1-R18-02`).
+    pub fn drain_queued_events_excluding_config_updates(&self) -> Vec<AgyEvent> {
+        let mut kept = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            if !matches!(
+                ev,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ConfigUpdate { .. },
+                    ..
+                }
+            ) {
+                kept.push(ev);
+            }
+        }
+        kept
+    }
+
     #[cfg(test)]
     pub fn test_suppression_activation_handles(&self) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
         (
@@ -9864,6 +9882,123 @@ mod tests {
                 update: AgySessionUpdate::SessionInfo { title: Some(t) },
                 ..
             } if t == "Preserved Non-Mode Event"
+        ));
+        assert!(client.event_receiver().is_empty());
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn drain_queued_events_excluding_config_updates_drops_only_config_updates() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let server_thread = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                    let id = msg["id"].clone();
+                    let sid = msg["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("sess-r18-02")
+                        .to_string();
+                    let burst = [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": { "currentModeId": "default" }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": [{
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "type": "select",
+                                        "currentValue": "gemini-3-pro",
+                                        "options": [
+                                            { "value": "gemini-3-pro", "name": "Gemini 3 Pro" }
+                                        ]
+                                    }]
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": "plan"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "title": "Preserved FIFO Title"
+                                }
+                            }
+                        }),
+                    ];
+                    for frame in burst {
+                        writeln!(s2c_write, "{frame}").unwrap();
+                    }
+                    s2c_write.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let _ = client
+            .session_load("sess-r18-02", "D:\\ws", &[])
+            .expect("session/load must succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.event_receiver().len() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.event_receiver().len(), 3);
+
+        let kept = client.drain_queued_events_excluding_config_updates();
+        assert_eq!(
+            kept.len(),
+            2,
+            "stale ConfigUpdate must be dropped while ModeUpdate + SessionInfo stay in FIFO order: {kept:?}"
+        );
+        assert!(matches!(
+            &kept[0],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ModeUpdate { current_mode_id },
+                ..
+            } if current_mode_id == "plan"
+        ));
+        assert!(matches!(
+            &kept[1],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::SessionInfo { title: Some(t) },
+                ..
+            } if t == "Preserved FIFO Title"
         ));
         assert!(client.event_receiver().is_empty());
 

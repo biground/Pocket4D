@@ -1882,6 +1882,10 @@ pub(super) struct AgyConfigOverrideOutcome {
     /// through SQLite commit and post-commit cleanup while remaining `None` on 0-RPC passes
     /// (`P1-R17-01`).
     pub config_update_suppress_guard: Option<AgyConfigUpdateSuppressionGuard>,
+    /// Independent non-`ConfigUpdate` events drained from `event_rx` when lazily creating
+    /// `config_update_suppress_guard` before the first real `session/set_config_option` RPC,
+    /// preserved in FIFO order for post-commit replay (`P1-R18-02`).
+    pub drained_events: Vec<AgyEvent>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

@@ -1841,11 +1841,13 @@ impl CoreWorker {
                                                spawned_new_client: bool,
                                                cold_resumed_client: bool,
                                                mutated_live_client: bool,
-                                               mutated_live_mode: bool| {
+                                               mutated_live_mode: bool,
+                                               has_drained_events: bool| {
                     let keep_reused_client_for_bg = !spawned_new_client
                         && this.agy_clients.contains_key(&meta.id)
                         && (this.has_active_agy_background_activity(&meta.id, now)
-                            || this.has_queued_agy_events(&meta.id));
+                            || this.has_queued_agy_events(&meta.id)
+                            || has_drained_events);
                     if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
                         this.shutdown_agy_client_for_permission_restart(&meta.id);
                         // P1-R15-03 / P1-R16-03 / P1-R17-03: Whenever `session/set_mode` mutated
@@ -1908,7 +1910,7 @@ impl CoreWorker {
                     ) {
                         Ok(ensure) => ensure,
                         Err(err) => {
-                            rollback_acp_on_failure(self, false, false, false, false);
+                            rollback_acp_on_failure(self, false, false, false, false, false);
                             return PeerRpcControlReply::err(
                                 400,
                                 "config_update_failed",
@@ -1956,6 +1958,7 @@ impl CoreWorker {
                                 ensure.cold_resumed,
                                 false,
                                 false,
+                                false,
                             );
                             return PeerRpcControlReply::err(
                                 409,
@@ -1980,9 +1983,9 @@ impl CoreWorker {
                                 _acp_config_update_suppress_guards
                                     .push(client.suppress_mode_updates());
                                 mode_suppress_guard_active = true;
+                                sent_live_acp_mutation = true;
+                                sent_live_acp_mode_mutation = true;
                             }
-                            sent_live_acp_mutation = true;
-                            sent_live_acp_mode_mutation = true;
                         }
                         let reset_res = self
                             .agy_clients
@@ -2012,6 +2015,7 @@ impl CoreWorker {
                                     ensure.cold_resumed,
                                     sent_live_acp_mutation,
                                     sent_live_acp_mode_mutation,
+                                    false,
                                 );
                                 return PeerRpcControlReply::err(
                                     400,
@@ -2021,14 +2025,20 @@ impl CoreWorker {
                             }
                         }
                     }
+                    // P1-R18-01: Activate mode suppression and mark live mode mutation ONLY when
+                    // `session_set_mode(next_mode)` will actually dispatch an ACP RPC (preserving
+                    // flags already set if `needs_reset_to_default_for_skip` sent an RPC above).
                     if let Some(client) = self.agy_clients.get(&meta.id) {
-                        if !mode_suppress_guard_active
-                            && client.will_send_rpc_for_session_set_mode(next_mode)
-                        {
-                            _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
+                        let will_send_mode_rpc =
+                            client.will_send_rpc_for_session_set_mode(next_mode);
+                        if will_send_mode_rpc {
+                            if !mode_suppress_guard_active {
+                                _acp_config_update_suppress_guards
+                                    .push(client.suppress_mode_updates());
+                            }
+                            sent_live_acp_mutation = true;
+                            sent_live_acp_mode_mutation = true;
                         }
-                        sent_live_acp_mutation = true;
-                        sent_live_acp_mode_mutation = true;
                     }
                     let set_mode_res = self
                         .agy_clients
@@ -2049,6 +2059,7 @@ impl CoreWorker {
                                 ensure.cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
+                                false,
                             );
                             return PeerRpcControlReply::err(
                                 400,
@@ -2073,6 +2084,7 @@ impl CoreWorker {
                 let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
                 let mut pending_agy_catalog_model: Option<String> = None;
                 let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
+                let mut drained_config_override_events: Vec<AgyEvent> = Vec::new();
                 if will_update_config {
                     let spawned_temp_acp = acp_mode_guard
                         .as_ref()
@@ -2103,6 +2115,7 @@ impl CoreWorker {
                         target_model.clone(),
                         target_thinking,
                         apply_options,
+                        &mut drained_config_override_events,
                         now,
                     ) {
                         Ok(mut outcome) => {
@@ -2151,7 +2164,13 @@ impl CoreWorker {
                                 cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
+                                !drained_config_override_events.is_empty(),
                             );
+                            if !spawned_new && self.agy_clients.contains_key(&meta.id) {
+                                for ev in drained_config_override_events {
+                                    self.handle_agy_event(meta.id.clone(), ev);
+                                }
+                            }
                             return PeerRpcControlReply::err(400, "config_update_failed", err);
                         }
                     }
@@ -2176,6 +2195,7 @@ impl CoreWorker {
                                 cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
+                                false,
                             );
                             return PeerRpcControlReply::err(
                                 409,
@@ -2198,6 +2218,7 @@ impl CoreWorker {
                                 cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
+                                false,
                             );
                             return PeerRpcControlReply::err(
                                 409,
@@ -2232,6 +2253,13 @@ impl CoreWorker {
                         .is_some_and(
                             DeferredAgyEnsureCommit::has_pending_bidirectional_interactions,
                         )
+                        || drained_config_override_events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                AgyEvent::PermissionRequested(_)
+                                    | AgyEvent::ElicitationRequested(_)
+                            )
+                        })
                         || self
                             .agy_clients
                             .get(&meta.id)
@@ -2246,7 +2274,8 @@ impl CoreWorker {
                         let (spawned_new, cold_resumed) = acp_mode_guard
                             .take()
                             .map_or((false, false), |g| (g.spawned_new_client, g.cold_resumed));
-                        let has_queued_events = self.has_queued_agy_events(&meta.id);
+                        let has_queued_events = self.has_queued_agy_events(&meta.id)
+                            || !drained_config_override_events.is_empty();
                         // P1-R11-02 / P1-R12-01 / P1-R13-03 / P1-R13-04: When active background
                         // work or unconsumed queued ACP events exist on an existing REUSED client
                         // (`!spawned_new`), NEVER tear down the client or clear its background
@@ -2270,7 +2299,12 @@ impl CoreWorker {
                                     &prev_committed_mode,
                                 );
                             }
-                            rollback_acp_on_failure(self, false, false, false, false);
+                            rollback_acp_on_failure(self, false, false, false, false, false);
+                            if self.agy_clients.contains_key(&meta.id) {
+                                for ev in drained_config_override_events {
+                                    self.handle_agy_event(meta.id.clone(), ev);
+                                }
+                            }
                         } else {
                             rollback_acp_on_failure(
                                 self,
@@ -2278,6 +2312,7 @@ impl CoreWorker {
                                 cold_resumed,
                                 sent_live_acp_mutation,
                                 sent_live_acp_mode_mutation,
+                                !drained_config_override_events.is_empty(),
                             );
                         }
                         return PeerRpcControlReply::err(
@@ -2323,7 +2358,13 @@ impl CoreWorker {
                         cold_resumed,
                         sent_live_acp_mutation,
                         sent_live_acp_mode_mutation,
+                        !drained_config_override_events.is_empty(),
                     );
+                    if !spawned_new && self.agy_clients.contains_key(&meta.id) {
+                        for ev in drained_config_override_events {
+                            self.handle_agy_event(meta.id.clone(), ev);
+                        }
+                    }
                     return PeerRpcControlReply::err(500, "store_error", err.to_string());
                 }
 
@@ -2427,7 +2468,27 @@ impl CoreWorker {
                 if let Some(ev) = pending_mode_event {
                     self.emit(ev);
                 }
-                if !deferred_agy_events_to_replay.is_empty() {
+                // P1-R18-02: Append independent events drained right before the first real
+                // `session/set_config_option` RPC after any cold-resume `deferred_events` so
+                // every non-`ConfigUpdate` event (titles, interactions, and independent
+                // `ModeUpdate` when no live `session/set_mode` RPC ran) replays in exact FIFO
+                // order after commit.
+                for ev in drained_config_override_events {
+                    if sent_live_acp_mode_mutation
+                        && matches!(
+                            ev,
+                            AgyEvent::SessionUpdate {
+                                update: AgySessionUpdate::ModeUpdate { .. },
+                                ..
+                            }
+                        )
+                    {
+                        continue;
+                    }
+                    deferred_agy_events_to_replay.push(ev);
+                }
+                let replayed_deferred_agy_events = !deferred_agy_events_to_replay.is_empty();
+                if replayed_deferred_agy_events {
                     for ev in deferred_agy_events_to_replay {
                         self.handle_agy_event(meta.id.clone(), ev);
                     }
@@ -2442,27 +2503,27 @@ impl CoreWorker {
                         target_thinking,
                     );
                 }
-                // P1-R8-02 / P1-R9 / P1-R10-02 / P1-R10-03 / P1-R10-04: After a committed
-                // multi-step ACP config update (`>= 2` live `session/set_config_option` calls),
-                // non-blockingly drain & dispatch queued independent events (preserving
-                // `current_mode_update` when this request did not change mode), then gracefully
-                // recycle the idle ACP subprocess while preserving SQLite persistence
-                // (`native_session_id`, config, mode) and the committed in-memory config/catalog
-                // snapshots. Closing its stdout reader & event channel physically prevents any
-                // late step-1 intermediate notification from arriving post-commit, while
-                // single-step updates keep hot clients alive.
+                // P1-R8-02 / P1-R9 / P1-R10-02 / P1-R10-03 / P1-R10-04 / P1-R18-01: After a
+                // committed multi-step ACP config update (`>= 2` live `session/set_config_option`
+                // calls), non-blockingly drain & dispatch queued independent events (preserving
+                // `current_mode_update` whenever no live `session/set_mode` RPC ran — including
+                // RPC-free launch-arg skip mode), then gracefully recycle the idle ACP subprocess
+                // while preserving SQLite persistence (`native_session_id`, config, mode) and the
+                // committed in-memory config/catalog snapshots. Closing its stdout reader & event
+                // channel physically prevents any late step-1 intermediate notification from
+                // arriving post-commit, while single-step updates keep hot clients alive.
                 let mut recycled_idle_client = false;
                 if sent_multi_step_config_rpcs {
                     recycled_idle_client = self.recycle_idle_agy_client_preserving_committed_config(
                         &meta.id,
-                        requested_permission_mode.is_some(),
+                        sent_live_acp_mode_mutation,
                         now,
                     );
                     if !recycled_idle_client && self.agy_clients.contains_key(&meta.id) {
-                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03 / P1-R17-03: Always mark
-                        // pending recycle if post-commit recycle returned `false` on a still-live
-                        // client, storing the newly committed concrete mode snapshot so late
-                        // notifications never overwrite committed SQLite state.
+                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03 / P1-R17-03 / P1-R18-01:
+                        // Always mark pending recycle if post-commit recycle returned `false` on a
+                        // still-live client, storing the newly committed concrete mode snapshot
+                        // only when a live mode RPC was actually dispatched.
                         let committed_mode_after = Self::resolve_committed_acp_mode(
                             meta.harness,
                             effective_permission_mode.as_deref(),
@@ -2473,11 +2534,12 @@ impl CoreWorker {
                             committed_mode_after,
                         );
                     }
-                    if requested_permission_mode.is_none()
-                        && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
-                    {
-                        effective_permission_mode = refreshed.permission_mode;
-                    }
+                }
+                if (sent_multi_step_config_rpcs || replayed_deferred_agy_events)
+                    && !sent_live_acp_mode_mutation
+                    && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
+                {
+                    effective_permission_mode = refreshed.permission_mode;
                 }
                 if committed_deferred_agy_ensure || recycled_idle_client {
                     self.sample_and_emit_memory();
