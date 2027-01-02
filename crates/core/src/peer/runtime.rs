@@ -1119,7 +1119,7 @@ where
             record_seq(latest);
         }
         let mut current_sub_id = sub_resp.subscription_id;
-        let opened_sw_id = Some(sub_resp.thread.shared_workspace_id.clone());
+        let mut opened_sw_id = Some(sub_resp.thread.shared_workspace_id.clone());
         emit_signal(RemoteViewStreamSignal::Opened {
             generation,
             transport: initial_transport,
@@ -1243,6 +1243,17 @@ where
                                     reason: RemoteResyncReason::Lagged { missed_from_seq },
                                 });
                             }
+                            if caught_up && !needs_reconnect {
+                                sync_remote_view_stream_extensions(
+                                    &client,
+                                    generation,
+                                    &host_id,
+                                    shared_workspace_id.as_deref().or(opened_sw_id.as_deref()),
+                                    &thread_id,
+                                    &emit_signal,
+                                )
+                                .await;
+                            }
                             if !caught_up && !needs_reconnect {
                                 // Exceeded multi-page catch-up budget: reconnect cleanly so no gap
                                 // or stale lagged flag can remain.
@@ -1293,8 +1304,7 @@ where
                                         record_seq(latest);
                                     }
                                     current_sub_id = resp.subscription_id;
-                                    let reconn_sw_id =
-                                        Some(resp.thread.shared_workspace_id.clone());
+                                    opened_sw_id = Some(resp.thread.shared_workspace_id.clone());
                                     client = reconn.client;
                                     emit_signal(RemoteViewStreamSignal::Resynced {
                                         generation,
@@ -1313,7 +1323,7 @@ where
                                         &host_id,
                                         shared_workspace_id
                                             .as_deref()
-                                            .or(reconn_sw_id.as_deref()),
+                                            .or(opened_sw_id.as_deref()),
                                         &thread_id,
                                         &emit_signal,
                                     )

@@ -1333,6 +1333,24 @@ pub(super) fn active_view_resync_command(store: &WorkbenchStore) -> Option<UiCom
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemotePinnedOpKind {
+    Pin,
+    Unpin,
+    Clear,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingRemotePinnedOp {
+    pub remote_key: String,
+    pub view_generation: u64,
+    pub base_pins_version: u64,
+    pub kind: RemotePinnedOpKind,
+    pub prev_pinned_outputs: Vec<workbench_core::model::ThreadPinnedOutput>,
+    pub prev_capsule_active_index: usize,
+    pub prev_capsule_list_open: bool,
+}
+
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     backdrop_mode: ThemeMode,
@@ -1418,6 +1436,18 @@ pub struct WorkbenchShell {
     remote_context_proposals: BTreeMap<String, Vec<workbench_core::context::ContextProposal>>,
     /// Tracks whether the active remote thread's host confirmed WO-209 `pinned_outputs_v1` support (`WO-211B`).
     remote_pinned_outputs_supported: BTreeMap<String, bool>,
+    /// Monotonic request sequence for remote view extension RPCs & live push ordering (`WO-211B` P1-03).
+    next_remote_ext_request_seq: u64,
+    /// Highest applied version for remote context proposals in the active remote view (`WO-211B` P1-03).
+    remote_proposals_applied_version: u64,
+    /// Highest applied version for remote pinned outputs in the active remote view (`WO-211B` P1-03).
+    remote_pins_applied_version: u64,
+    /// In-flight remote pin/unpin/clear optimistic snapshots keyed by `operation_id` for rollback on failure (`WO-211B` P1-04).
+    pending_remote_pinned_ops: BTreeMap<String, PendingRemotePinnedOp>,
+    /// Local thread currently awaiting `UiCommand::SelectThread` transcript load (`WO-211B` P2-05).
+    local_transcript_loading_thread_id: Option<String>,
+    /// Most recent local `SelectThread` failure `(thread_id, error_message)` for retry UX (`WO-211B` P2-05).
+    local_transcript_load_error: Option<(String, String)>,
     /// In-flight remote `@file` `list_dir` queries keyed by `(host_id, shared_workspace_id, dir_rel)` (`WO-211B`).
     remote_mention_loading_dirs: BTreeSet<(String, String, String)>,
     context_facts_tab: crate::composer::ContextFactsPopoverTab,
@@ -3041,6 +3071,12 @@ impl WorkbenchShell {
             thread_context_inspectors: BTreeMap::new(),
             remote_context_proposals: BTreeMap::new(),
             remote_pinned_outputs_supported: BTreeMap::new(),
+            next_remote_ext_request_seq: 0,
+            remote_proposals_applied_version: 0,
+            remote_pins_applied_version: 0,
+            pending_remote_pinned_ops: BTreeMap::new(),
+            local_transcript_loading_thread_id: None,
+            local_transcript_load_error: None,
             remote_mention_loading_dirs: BTreeSet::new(),
             context_facts_tab: crate::composer::ContextFactsPopoverTab::default(),
             pending_paste_guard: None,
@@ -4672,6 +4708,77 @@ impl WorkbenchShell {
             .retain(|k, _| k != interaction_id && !k.starts_with(&prefix));
         self.question_textareas
             .retain(|k, _| k != interaction_id && !k.starts_with(&prefix));
+    }
+
+    pub(super) fn next_remote_ext_request_seq(&mut self) -> u64 {
+        self.next_remote_ext_request_seq = self.next_remote_ext_request_seq.saturating_add(1);
+        self.next_remote_ext_request_seq
+    }
+
+    pub(super) fn active_remote_matches(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        view_generation: Option<u64>,
+    ) -> bool {
+        let Some(remote) = self.store.active_remote_thread.as_ref() else {
+            return false;
+        };
+        if remote.host_id != host_id || remote.summary.thread_id != thread_id {
+            return false;
+        }
+        view_generation.is_none_or(|g| g == remote.view_generation)
+    }
+
+    pub(super) fn rollback_pending_remote_pinned_op(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        op: PendingRemotePinnedOp,
+    ) {
+        if !self.active_remote_matches(host_id, thread_id, Some(op.view_generation)) {
+            return;
+        }
+        if self.remote_pins_applied_version > op.base_pins_version {
+            return;
+        }
+        let restored = op.prev_pinned_outputs;
+        let restored_empty = restored.is_empty();
+        self.store
+            .apply_remote_pinned_outputs_updated(host_id, thread_id, restored.clone());
+        self.pinned_capsule.active_index = if restored_empty {
+            0
+        } else {
+            op.prev_capsule_active_index.min(restored.len() - 1)
+        };
+        self.pinned_capsule.list_open = !restored_empty && op.prev_capsule_list_open;
+        self.sync_pinned_capsule_with_viewport();
+        self.sync_prompt_nav_preview_top_clearance();
+    }
+
+    pub(super) fn dispatch_select_thread_command(
+        &mut self,
+        thread_id: String,
+        target_seq: Option<i64>,
+        tail_limit: usize,
+    ) {
+        self.local_transcript_load_error = None;
+        self.local_transcript_loading_thread_id = Some(thread_id.clone());
+        let cmd = match target_seq {
+            Some(seq) => UiCommand::SelectThreadAtSeq {
+                thread_id: thread_id.clone(),
+                target_seq: seq,
+                tail_limit,
+            },
+            None => UiCommand::SelectThread {
+                thread_id: thread_id.clone(),
+                tail_limit,
+            },
+        };
+        if let Err(err) = self.try_dispatch_core_command(cmd) {
+            self.local_transcript_loading_thread_id = None;
+            self.local_transcript_load_error = Some((thread_id, err));
+        }
     }
 
     fn dispatch_core_command(&mut self, cmd: UiCommand) {

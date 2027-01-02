@@ -4944,6 +4944,23 @@ impl RemoteFileBrowserState {
         relative_path: String,
         entries: Vec<workbench_core::peer::RemoteDirEntry>,
     ) -> bool {
+        self.apply_dir_loaded_with_source(
+            host_id,
+            shared_workspace_id,
+            relative_path,
+            entries,
+            workbench_core::command::RemoteWorkspaceDirSource::RightPanel,
+        )
+    }
+
+    pub fn apply_dir_loaded_with_source(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        relative_path: String,
+        entries: Vec<workbench_core::peer::RemoteDirEntry>,
+        source: workbench_core::command::RemoteWorkspaceDirSource,
+    ) -> bool {
         if !self.matches_scope(host_id, shared_workspace_id) {
             return false;
         }
@@ -4951,10 +4968,17 @@ impl RemoteFileBrowserState {
         if was_panel_loading {
             self.loading_dir = None;
         }
-        self.dir_error = None;
-        self.permission_denied = false;
-        if was_panel_loading || (relative_path.is_empty() && self.loaded_dirs.is_empty()) {
-            self.current_dir = relative_path.clone();
+        if source == workbench_core::command::RemoteWorkspaceDirSource::RightPanel {
+            if self.current_dir == relative_path || was_panel_loading {
+                self.dir_error = None;
+            }
+            self.permission_denied = false;
+            if was_panel_loading || (relative_path.is_empty() && self.loaded_dirs.is_empty()) {
+                self.current_dir = relative_path.clone();
+            }
+        } else if self.current_dir == relative_path {
+            self.dir_error = None;
+            self.permission_denied = false;
         }
         self.loaded_dirs.insert(relative_path, entries);
         true
@@ -5029,21 +5053,30 @@ impl RemoteFileBrowserState {
         &mut self,
         host_id: &str,
         shared_workspace_id: &str,
+        relative_path: &str,
         message: &str,
     ) -> bool {
         if !self.matches_scope(host_id, shared_workspace_id) {
             return false;
         }
-        self.loading_dir = None;
+        let matches_loading = self.loading_dir.as_deref() == Some(relative_path);
+        let matches_current = self.current_dir == relative_path;
+        if matches_loading {
+            self.loading_dir = None;
+        }
         if is_permission_denied_message(message) {
+            self.loading_dir = None;
             self.permission_denied = true;
             self.dir_error = Some(REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
             self.loaded_dirs.clear();
             self.clear_preview();
-        } else {
+            true
+        } else if matches_loading || matches_current {
             self.dir_error = Some(message.to_string());
+            true
+        } else {
+            false
         }
-        true
     }
 
     pub fn apply_file_error(

@@ -3256,6 +3256,7 @@ impl CoreWorker {
             .is_some_and(|first| first.eq_ignore_ascii_case("/compact"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_agy_prompt(
         &mut self,
         thread: &ThreadSummary,
@@ -3266,10 +3267,34 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
     ) {
+        let _ = self.dispatch_agy_prompt_with_policy(
+            thread,
+            content,
+            images,
+            model_id,
+            thinking_level,
+            submitted_at,
+            prediction,
+            PromptSteerPolicy::Auto,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_agy_prompt_with_policy(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        images: Vec<ImageAttachment>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
+        steer_policy: PromptSteerPolicy,
+    ) -> bool {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.acp_factory_for(thread.harness).is_none() {
-            return;
+            return false;
         }
         let is_agy_native = thread.harness.is_agy_native();
         let harness_label = thread.harness.label();
@@ -3279,7 +3304,12 @@ impl CoreWorker {
                 operation: "AgySubmitPrompt".into(),
                 message: format!("{harness_label} prompt 不能为空（既无正文也无图片附件）"),
             });
-            return;
+            return false;
+        }
+        if steer_policy == PromptSteerPolicy::ForbidSteer
+            && self.active_agy_turns.contains_key(&thread.id)
+        {
+            return false;
         }
         self.touch_agy_activity(&thread.id);
         if self.active_agy_turns.contains_key(&thread.id) {
@@ -3307,7 +3337,7 @@ impl CoreWorker {
                     submitted_at,
                     prediction: None,
                 });
-                return;
+                return true;
             }
         }
 
@@ -3370,10 +3400,14 @@ impl CoreWorker {
                         operation: "AgySteer".into(),
                         message: clean_diagnostic(&err.message),
                     });
-                    return;
+                    return false;
                 }
             };
-            match client.session_prompt_with_images_async(&sid, &effective_content, &agy_images) {
+            let steered = match client.session_prompt_with_images_async(
+                &sid,
+                &effective_content,
+                &agy_images,
+            ) {
                 Ok(req_id) => {
                     self.touch_agy_activity(&thread.id);
                     self.record_child_turn_activity(&thread.id);
@@ -3402,15 +3436,20 @@ impl CoreWorker {
                         "已向 agy 运行中回合注入并发引导…".to_string(),
                         now,
                     );
+                    true
                 }
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "AgySteer".into(),
                         message: clean_diagnostic(&err.message),
                     });
+                    false
                 }
-            }
-            return;
+            };
+            return steered;
+        }
+        if steer_policy == PromptSteerPolicy::RequireSteer {
+            return false;
         }
 
         let setup_res: Result<(String, i64, String, Option<String>), (HarnessError, bool)> = (|| {
@@ -3855,7 +3894,7 @@ impl CoreWorker {
                         format!("agy 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
                         now,
                     );
-                    return;
+                    return false;
                 }
                 if !attempted
                     && (message.contains("超出")
@@ -3893,6 +3932,7 @@ impl CoreWorker {
                 });
             }
         }
+        false
     }
 
     pub(super) fn update_agy_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {

@@ -1606,6 +1606,25 @@ struct ActiveCodexTurn {
     confirmed_file_changes: Vec<UnifiedDiffFile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PromptSteerPolicy {
+    /// Default local/delegation behavior: steer in place when a running turn is active,
+    /// otherwise start a new turn.
+    #[default]
+    Auto,
+    /// Explicit remote steer (`req.steer == true`): only steer an active running turn;
+    /// never fall back to starting a fresh turn when no running turn exists.
+    RequireSteer,
+    /// Remote normal send without `allow_steer` permission: never auto-steer a running turn.
+    ForbidSteer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct SubmitPromptOutcome {
+    pub submitted: bool,
+    pub steered: bool,
+}
+
 struct QueuedCodexPrompt {
     thread: ThreadSummary,
     prediction: Option<PredictionRequest>,
@@ -2051,10 +2070,12 @@ enum WorkerAsyncResult {
         is_newer: bool,
         result: Result<crate::model::TranscriptPage, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `list_dir` RPC (`WO-119C-2`).
+    /// Completed UI-initiated remote `list_dir` RPC (`WO-119C-2`, `WO-211B` P1-05).
     RemoteWorkspaceDirLoaded {
         host_id: String,
         shared_workspace_id: String,
+        relative_path: String,
+        source: RemoteWorkspaceDirSource,
         result: Result<RemoteListDirResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `read_file` RPC (`WO-119C-2`).
@@ -2124,6 +2145,8 @@ enum WorkerAsyncResult {
     RemoteContextProposalsLoaded {
         host_id: String,
         thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
         result: Result<(Vec<crate::context::ContextProposal>, bool), PeerRpcError>,
     },
     /// Completed UI-initiated remote `resolve_context_proposal` RPC (`WO-207`, `WO-211B`).
@@ -2132,18 +2155,25 @@ enum WorkerAsyncResult {
         host_id: String,
         thread_id: String,
         proposal_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
         result: Result<RemoteResolveContextProposalResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `list_pinned_outputs` RPC (`WO-209`, `WO-211B`).
     RemotePinnedOutputsLoaded {
         host_id: String,
         thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
         result: Result<(Vec<crate::model::ThreadPinnedOutput>, bool), PeerRpcError>,
     },
     /// Completed UI-initiated remote `set_pinned_output` RPC (`WO-209`, `WO-211B`).
     RemotePinnedOutputUpdated {
+        operation_id: String,
         host_id: String,
         thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
         result: Result<RemotePinnedOutputsResponse, PeerRpcError>,
     },
     /// Completed remote delegation `delegate_start` RPC initiated by a local tool call (`M6-04`).
@@ -2497,6 +2527,12 @@ struct CoreWorker {
     active_remote_stream: Option<ActiveRemoteStreamHandle>,
     /// Monotonic generation token guarding against stale signals from closed remote streams.
     remote_stream_gen: u64,
+    /// Monotonic sequence counter ordering independent remote view extension RPCs & live pushes (`WO-211B` P1-03).
+    remote_ext_op_seq: u64,
+    /// Highest applied sequence for remote context proposals in the active remote stream (`WO-211B` P1-03).
+    remote_proposals_latest_seq: u64,
+    /// Highest applied sequence for remote pinned outputs in the active remote stream (`WO-211B` P1-03).
+    remote_pins_latest_seq: u64,
     /// Per-host background `subscribe_thread_index` watchers for real-time workspace/thread push sync (`WO-181`).
     remote_index_subscriptions: HashMap<String, ActiveRemoteIndexSubHandle>,
     /// Monotonic generation token for per-host `remote_index_subscriptions` (`WO-181`).

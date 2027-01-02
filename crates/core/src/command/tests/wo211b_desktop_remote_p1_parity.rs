@@ -19,13 +19,15 @@ use crate::model::{
     TranscriptPage, WorkbenchStore,
 };
 use crate::peer::{
-    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_REMOTE_STEER_V1, HostIdentity, LivePeerTrustStore,
-    METHOD_GET_CAPABILITIES, METHOD_LIST_CONTEXT_PROPOSALS, METHOD_LIST_PINNED_OUTPUTS,
-    METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_SEND, PairedPeerRecord, PeerCapabilities,
-    PeerGrantDraft, PeerMtlsAcceptor, PeerRpcFrame, RemoteCapabilitiesResponse,
-    RemoteContextProposalDecision, RemotePinnedOutputAction, RemoteThreadSendParams,
-    RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewResponse, TrustedPeer,
-    read_rpc_frame, write_rpc_frame,
+    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_STEER_V1,
+    HostIdentity, LivePeerTrustStore, METHOD_GET_CAPABILITIES, METHOD_LIST_CONTEXT_PROPOSALS,
+    METHOD_LIST_PINNED_OUTPUTS, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, PairedPeerRecord, PeerCapabilities, PeerGrantDraft,
+    PeerMtlsAcceptor, PeerPushEvent, PeerRpcFrame, RemoteCapabilitiesResponse,
+    RemoteContextProposalDecision, RemoteListContextProposalsResponse, RemotePinnedOutputAction,
+    RemotePinnedOutputsResponse, RemoteResyncReason, RemoteThreadSendParams, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SubscribeThreadViewResponse, TrustedPeer, read_rpc_frame,
+    write_rpc_frame,
 };
 use crate::store::schema::CURRENT_SCHEMA_VERSION;
 use crate::store::{WorkbenchDb, unix_epoch_ms};
@@ -492,6 +494,7 @@ fn wo211b_p1_1_remote_context_proposals_open_live_stream_resolve_and_legacy_comp
                     thread_id: tid,
                     supported,
                     pending_proposals,
+                    ..
                 } if host_id == host.host_id && tid == thread_id => {
                     assert!(supported, "modern host must report supported=true");
                     initial_proposals = Some(pending_proposals);
@@ -551,6 +554,8 @@ fn wo211b_p1_1_remote_context_proposals_open_live_stream_resolve_and_legacy_comp
                 fact_kind: FactKind::TaskConstraint,
                 content: "WO-211B 必须在独立 worktree 上串行构建。".into(),
             },
+            view_generation: None,
+            request_seq: 0,
         })
         .unwrap();
 
@@ -669,6 +674,7 @@ fn wo211b_p1_1_remote_context_proposals_open_live_stream_resolve_and_legacy_comp
                 thread_id,
                 supported,
                 pending_proposals,
+                ..
             } if host_id == legacy_mock.host_id && thread_id == "thr-legacy" => {
                 assert!(pending_proposals.is_empty());
                 Some(supported)
@@ -749,6 +755,7 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
             thread_id: tid,
             supported,
             pinned_outputs,
+            ..
         } if host_id == host.host_id && tid == thread_id => {
             assert!(supported);
             Some(pinned_outputs)
@@ -763,6 +770,7 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
     client
         .handle
         .try_send(UiCommand::SetRemotePinnedOutput {
+            operation_id: "op-pin-a3".into(),
             host_id: host.host_id.clone(),
             thread_id: thread_id.clone(),
             shared_workspace_id: Some(sws_id.clone()),
@@ -771,6 +779,8 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
                 item_seq: seq3,
                 preview_text: "第二条置顶结论".into(),
             },
+            view_generation: None,
+            request_seq: 0,
         })
         .unwrap();
 
@@ -779,6 +789,7 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
             host_id,
             thread_id: tid,
             pinned_outputs,
+            ..
         } if host_id == host.host_id && tid == thread_id => Some(pinned_outputs),
         _ => None,
     });
@@ -811,10 +822,13 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
     client
         .handle
         .try_send(UiCommand::SetRemotePinnedOutput {
+            operation_id: "op-clear-all".into(),
             host_id: host.host_id.clone(),
             thread_id: thread_id.clone(),
             shared_workspace_id: Some(sws_id.clone()),
             action: RemotePinnedOutputAction::Clear,
+            view_generation: None,
+            request_seq: 0,
         })
         .unwrap();
     let after_clear = recv_matching(&client.handle, Duration::from_secs(5), |ev| match ev {
@@ -822,6 +836,7 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
             host_id,
             thread_id: tid,
             pinned_outputs,
+            ..
         } if host_id == host.host_id && tid == thread_id => Some(pinned_outputs),
         _ => None,
     });
@@ -854,6 +869,8 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
             host_id: legacy_mock.host_id.clone(),
             thread_id: "thr-legacy".into(),
             shared_workspace_id: Some("sws-legacy".into()),
+            view_generation: None,
+            request_seq: 0,
         })
         .unwrap();
     let (supported, pins) =
@@ -863,6 +880,7 @@ fn wo211b_p1_2_remote_pinned_outputs_open_pin_unpin_live_stream_and_legacy_compa
                 thread_id,
                 supported,
                 pinned_outputs,
+                ..
             } if host_id == legacy_mock.host_id && thread_id == "thr-legacy" => {
                 Some((supported, pinned_outputs))
             }
@@ -1220,13 +1238,25 @@ fn wo211b_p1_3_remote_steer_wire_compat_feature_flag_and_legacy_rejection() {
         _ => None,
     });
 
-    let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_secs(3) {
-        if !captured_prompts.lock().unwrap().is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
+    // Wait until host actually confirms `turn/start` (`ThreadStateUpdated(Running)`) so
+    // `active_turns` has confirmed `turn_id = "turn-1"` before testing explicit `steer: true`.
+    recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id: tid,
+            state: ThreadRunState::Running { .. },
+            ..
+        } if tid == thread_id => Some(()),
+        _ => None,
+    });
+    assert!(
+        captured_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "initial running turn"),
+        "normal send must execute turn/start, got: {:?}",
+        *captured_prompts.lock().unwrap()
+    );
 
     client
         .handle
@@ -1250,6 +1280,27 @@ fn wo211b_p1_3_remote_steer_wire_compat_feature_flag_and_legacy_rejection() {
         }
         _ => None,
     });
+    let steer_wait = Instant::now();
+    while steer_wait.elapsed() < Duration::from_secs(3) {
+        if captured_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "STEER:urgent mid-turn steer")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        captured_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "STEER:urgent mid-turn steer"),
+        "explicit steer:true MUST execute underlying turn/steer, got: {:?}",
+        *captured_prompts.lock().unwrap()
+    );
 
     // 3. Legacy host WITHOUT `remote_steer_v1`: `SendRemoteThreadPrompt { steer: true }` MUST fail explicitly
     //    and NEVER invoke `thread_send` silently!
@@ -1419,4 +1470,1294 @@ fn wo211b_p1_4_remote_new_thread_draft_slash_isolation_and_remote_item_seq_resol
     // Closing the remote thread must evict its pinned outputs cache entry.
     store.apply_remote_thread_closed("host-remote-1", "rthr-42");
     assert!(store.pinned_outputs_for(&remote_key).is_empty());
+}
+
+#[test]
+fn wo211b_p1_01_host_steer_intent_turn_ended_permission_and_caps_probe_failure() {
+    let dir = wo211b_temp_dir("p1-01-steer-truth");
+    let captured_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_clone = Arc::clone(&captured_ops);
+    let (complete_tx, complete_rx) = std::sync::mpsc::channel::<()>();
+    let complete_rx = Arc::new(Mutex::new(Some(complete_rx)));
+    let complete_rx_factory = Arc::clone(&complete_rx);
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let cap = Arc::clone(&cap_clone);
+        let finish_rx = complete_rx_factory.lock().unwrap().take();
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let writer = Arc::new(Mutex::new(s2c_write));
+        let writer_for_complete = Arc::clone(&writer);
+        if let Some(rx) = finish_rx {
+            thread::spawn(move || {
+                if rx.recv().is_ok() {
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-p1-01",
+                            "turn": { "id": "turn-p1-01", "status": "completed" }
+                        }
+                    });
+                    let mut w = writer_for_complete.lock().unwrap();
+                    let _ = w.write_all(serde_json::to_string(&notif).unwrap().as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                }
+            });
+        }
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let send = |w: &Arc<Mutex<std::io::PipeWriter>>, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let mut guard = w.lock().unwrap();
+                let _ = guard.write_all(s.as_bytes());
+                let _ = guard.write_all(b"\n");
+                let _ = guard.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => {
+                            if let Some(id) = id {
+                                send(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                        "thread/start" | "thread/resume" => {
+                            if let Some(id) = id {
+                                send(
+                                    &writer,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "thread": { "id": "native-p1-01" } }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/start" => {
+                            let text = msg
+                                .pointer("/params/input/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            cap.lock().unwrap().push(format!("START:{text}"));
+                            if let Some(id) = id {
+                                send(
+                                    &writer,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "turn": { "id": "turn-p1-01" } }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/steer" => {
+                            let text = msg
+                                .pointer("/params/input/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            cap.lock().unwrap().push(format!("STEER:{text}"));
+                            if let Some(id) = id {
+                                send(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = id {
+                                send(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let host = spawn_peer_node(&dir, "host-p1-01", Some(codex_factory));
+    let client = spawn_peer_node(&dir, "client-p1-01", None);
+    mutually_pair(&host, &client);
+    let (project_id, sws_id) = open_shared_workspace(&host, &dir.join("ws-p1-01"), "sws-p1-01");
+    let thread_id = create_host_thread(&host, &project_id, "P1-01 Steer Semantics");
+
+    // Helper: connect a direct mTLS PeerRpcClient from `client` to `host` to inspect exact JSON replies.
+    let client_identity = HostIdentity::load_or_generate(&dir.join("client-p1-01").join("peer_identity")).unwrap();
+    let host_identity = HostIdentity::load_or_generate(&dir.join("host-p1-01").join("peer_identity")).unwrap();
+    let trust = Arc::new(LivePeerTrustStore::new());
+    trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: host.host_id.clone(),
+            display_name: "host-p1-01".into(),
+            cert_sha256: host_identity.cert_sha256().to_string(),
+        })
+        .unwrap();
+    let connector = crate::peer::PeerMtlsConnector::new(client_identity, trust);
+    let host_endpoint = host.listen_addr.to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Grant with allow_steer=true: sending `steer: true` on an IDLE thread MUST return 409 no_active_turn!
+    set_peer_grant(
+        &host,
+        &client.host_id,
+        0,
+        false,
+        &[&sws_id],
+        PeerCapabilities::all(),
+    );
+    let idle_steer_err = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "steer while idle".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .await
+        .unwrap_err()
+    });
+    assert_eq!(
+        idle_steer_err.status_code, 409,
+        "steer:true on idle thread must reject with 409, got: {idle_steer_err:?}"
+    );
+    assert_eq!(idle_steer_err.code, "no_active_turn");
+    assert!(
+        captured_ops.lock().unwrap().is_empty(),
+        "rejected idle steer must NOT launch a turn"
+    );
+
+    // 2. Normal `steer: false` starts a turn and returns `steered: false`!
+    let normal_resp = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "normal turn 1".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: false,
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(normal_resp.get("steered"), Some(&json!(false)));
+    recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id: tid,
+            state: ThreadRunState::Running { .. },
+            ..
+        } if tid == thread_id => Some(()),
+        _ => None,
+    });
+    assert_eq!(*captured_ops.lock().unwrap(), vec!["START:normal turn 1"]);
+
+    // 3. Downgrade grant to `allow_steer=false` while turn is running: normal `steer: false` MUST NOT auto-steer!
+    let mut no_steer = PeerCapabilities::all();
+    no_steer.allow_steer = false;
+    set_peer_grant(&host, &client.host_id, 1, false, &[&sws_id], no_steer);
+    let forbid_auto_steer_err = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "unauthorized auto steer attempt".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: false,
+        })
+        .await
+        .unwrap_err()
+    });
+    assert_eq!(forbid_auto_steer_err.status_code, 403);
+    assert_eq!(forbid_auto_steer_err.code, "permission_denied");
+    assert_eq!(
+        *captured_ops.lock().unwrap(),
+        vec!["START:normal turn 1"],
+        "normal send without allow_steer must NEVER auto-steer a running turn"
+    );
+
+    // 4. Restore `allow_steer=true`: explicit `steer: true` executes real `turn/steer` and returns `steered: true`!
+    set_peer_grant(
+        &host,
+        &client.host_id,
+        2,
+        false,
+        &[&sws_id],
+        PeerCapabilities::all(),
+    );
+    let steer_resp = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "explicit mid-turn steer".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(steer_resp.get("steered"), Some(&json!(true)));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if captured_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| op == "STEER:explicit mid-turn steer")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        *captured_ops.lock().unwrap(),
+        vec!["START:normal turn 1", "STEER:explicit mid-turn steer"]
+    );
+
+    // 5. Complete the running turn -> subsequent `steer: true` MUST return 409 no_active_turn (not fake steered:true)!
+    complete_tx.send(()).unwrap();
+    recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id: tid,
+            state: ThreadRunState::Completed,
+            ..
+        } if tid == thread_id => Some(()),
+        _ => None,
+    });
+    let after_end_err = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "late steer after turn completed".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .await
+        .unwrap_err()
+    });
+    assert_eq!(after_end_err.status_code, 409);
+    assert_eq!(after_end_err.code, "no_active_turn");
+    assert_eq!(
+        *captured_ops.lock().unwrap(),
+        vec!["START:normal turn 1", "STEER:explicit mid-turn steer"]
+    );
+
+    // 6. Client-side: when `get_capabilities` returns an error (500 / transient failure) during
+    //    `steer: true`, client MUST NOT swallow it via `.ok()` and MUST fail without calling `thread_send`!
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let send_calls_srv = Arc::clone(&send_calls);
+    let (probe_err_client, probe_err_mock) =
+        spawn_client_and_mock_server(&dir, "caps-probe-err", move |method, _params| match method {
+            METHOD_GET_CAPABILITIES => Err((
+                500,
+                "internal_error".into(),
+                "simulated capabilities probe failure".into(),
+            )),
+            METHOD_THREAD_SEND => {
+                send_calls_srv.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true, "steered": true }))
+            }
+            other => Err((404, "unknown_method".into(), other.to_string())),
+        });
+    probe_err_client
+        .handle
+        .try_send(UiCommand::SendRemoteThreadPrompt {
+            host_id: probe_err_mock.host_id.clone(),
+            thread_id: "thr-probe-err".into(),
+            shared_workspace_id: Some("sws-probe".into()),
+            content: "preserve my draft on caps failure".into(),
+            references: Vec::new(),
+            steer: true,
+            draft_key: format!("remote_thread::{}::thr-probe-err", probe_err_mock.host_id),
+            draft_version: 1,
+            submission_id: "sub-caps-probe-fail".into(),
+        })
+        .unwrap();
+    let failed_msg = recv_matching(
+        &probe_err_client.handle,
+        Duration::from_secs(5),
+        |ev| match ev {
+            CoreEvent::RemotePromptFailed {
+                submission_id,
+                message,
+                ..
+            } if submission_id == "sub-caps-probe-fail" => Some(message),
+            _ => None,
+        },
+    );
+    assert!(
+        failed_msg.contains("simulated capabilities probe failure")
+            || failed_msg.contains("remote_steer_v1"),
+        "expected explicit capabilities probe failure message, got: {failed_msg}"
+    );
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        0,
+        "client must NOT swallow get_capabilities errors or invoke thread_send when steer capability is unconfirmed"
+    );
+}
+
+/// Spawns a real-mTLS mock server supporting both RPC handling AND server-initiated push events
+/// on the active subscription connection (for P1-02 `ThreadViewLagged` & P1-03 live push races).
+fn spawn_client_and_push_mock_server<F>(
+    dir: &Path,
+    tag: &str,
+    handler: F,
+) -> (
+    Wo211bPeerNode,
+    MockLegacyServer,
+    tokio::sync::broadcast::Sender<PeerPushEvent>,
+    Arc<AtomicUsize>,
+)
+where
+    F: Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (u16, String, String)>
+        + Send
+        + Sync
+        + 'static,
+{
+    let client_dir = dir.join(format!("client-{tag}"));
+    std::fs::create_dir_all(&client_dir).unwrap();
+    let client_id_dir = client_dir.join("peer_identity");
+    let client_identity = HostIdentity::load_or_generate(&client_id_dir).unwrap();
+    let client_db_path = client_dir.join("client.sqlite");
+
+    let server_id_dir = dir.join(format!("mock-{tag}-id"));
+    let server_identity = HostIdentity::load_or_generate(&server_id_dir).unwrap();
+    let server_host_id = server_identity.host_id().to_string();
+    let server_cert_sha = server_identity.cert_sha256().to_string();
+
+    let server_trust = Arc::new(LivePeerTrustStore::new());
+    server_trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: client_identity.host_id().to_string(),
+            display_name: "desktop-client".into(),
+            cert_sha256: client_identity.cert_sha256().to_string(),
+        })
+        .unwrap();
+    let acceptor = Arc::new(PeerMtlsAcceptor::new(&server_identity, server_trust).unwrap());
+
+    let std_listener = std::net::TcpListener::bind(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+    ))
+    .unwrap();
+    let listen_addr = std_listener.local_addr().unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+
+    {
+        let mut db = WorkbenchDb::open(&client_db_path).expect("open client sqlite");
+        let now = unix_epoch_ms();
+        db.upsert_paired_peer(&PairedPeerRecord {
+            host_id: server_host_id.clone(),
+            display_name: format!("push-{tag}"),
+            cert_sha256: server_cert_sha,
+            endpoints: vec![listen_addr.to_string()],
+            relay_url: None,
+            paired_at_ms: now,
+            revoked: false,
+            updated_at_ms: now,
+        })
+        .expect("seed paired peer");
+    }
+
+    let (push_tx, _) = tokio::sync::broadcast::channel::<PeerPushEvent>(32);
+    let push_tx_bg = push_tx.clone();
+    let connect_count = Arc::new(AtomicUsize::new(0));
+    let connect_count_bg = Arc::clone(&connect_count);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handler = Arc::new(handler);
+
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            while !stop_bg.load(Ordering::Acquire) {
+                let accept =
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept()).await;
+                let Ok(Ok((tcp, _))) = accept else {
+                    continue;
+                };
+                connect_count_bg.fetch_add(1, Ordering::SeqCst);
+                let acceptor = Arc::clone(&acceptor);
+                let handler = Arc::clone(&handler);
+                let mut push_rx = push_tx_bg.subscribe();
+                tokio::spawn(async move {
+                    let Ok(authed) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let (mut reader, writer) = tokio::io::split(authed);
+                    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+                    let writer_push = Arc::clone(&writer);
+                    let push_task = tokio::spawn(async move {
+                        while let Ok(ev) = push_rx.recv().await {
+                            let mut w = writer_push.lock().await;
+                            if write_rpc_frame(&mut *w, &PeerRpcFrame::Event { event: ev })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    while let Ok(Some(frame)) = read_rpc_frame(&mut reader).await {
+                        if let PeerRpcFrame::Request { id, method, params } = frame {
+                            let handler_c = Arc::clone(&handler);
+                            let writer_c = Arc::clone(&writer);
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    handler_c(&method, &params)
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err((500, "join_error".into(), e.to_string()))
+                                });
+                                let resp = match res {
+                                    Ok(result) => PeerRpcFrame::Response {
+                                        id,
+                                        ok: true,
+                                        status_code: 200,
+                                        error_code: None,
+                                        error_message: None,
+                                        result: Some(result),
+                                    },
+                                    Err((status_code, code, msg)) => PeerRpcFrame::Response {
+                                        id,
+                                        ok: false,
+                                        status_code,
+                                        error_code: Some(code),
+                                        error_message: Some(msg),
+                                        result: None,
+                                    },
+                                };
+                                let mut w = writer_c.lock().await;
+                                let _ = write_rpc_frame(&mut *w, &resp).await;
+                            });
+                        }
+                    }
+                    push_task.abort();
+                });
+            }
+        });
+    });
+
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false)
+        .with_peer_identity_dir(Some(client_id_dir))
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let handle = CoreRuntime::spawn_file(client_db_path.clone(), cfg);
+    let (host_id, client_addr) = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
+        _ => None,
+    });
+    (
+        Wo211bPeerNode {
+            handle,
+            host_id,
+            listen_addr: client_addr,
+            db_path: client_db_path,
+        },
+        MockLegacyServer {
+            host_id: server_host_id,
+            stop,
+        },
+        push_tx,
+        connect_count,
+    )
+}
+
+#[test]
+fn wo211b_p1_02_thread_view_lagged_resync_refreshes_proposals_and_pins() {
+    use crate::context::{ContextProposal, ContextProposalPayload, ContextProposalStatus};
+
+    let dir = wo211b_temp_dir("p1-02-lagged-resync");
+    let hid_slot = Arc::new(Mutex::new(String::new()));
+    let hid_srv = Arc::clone(&hid_slot);
+    let proposals_state = Arc::new(Mutex::new(Vec::<ContextProposal>::new()));
+    let props_srv = Arc::clone(&proposals_state);
+    let pins_state = Arc::new(Mutex::new(Vec::<ThreadPinnedOutput>::new()));
+    let pins_srv = Arc::clone(&pins_state);
+
+    let (client, mock, push_tx, connect_count) =
+        spawn_client_and_push_mock_server(&dir, "lagged", move |method, _params| {
+            let hid = hid_srv.lock().unwrap().clone();
+            match method {
+                METHOD_SUBSCRIBE_THREAD_VIEW => Ok(serde_json::to_value(
+                    SubscribeThreadViewResponse {
+                        subscription_id: 77,
+                        host_id: hid.clone(),
+                        thread: RemoteThreadSummary {
+                            host_id: hid,
+                            shared_workspace_id: "sws-lag".into(),
+                            thread_id: "thr-lag".into(),
+                            title: "Lagged Stream Thread".into(),
+                            harness: HarnessKind::Codex,
+                            model_id: Some("gpt-5.4".into()),
+                            thinking_level: None,
+                            permission_mode: None,
+                            state: ThreadRunState::Idle,
+                            updated_label: "刚刚".into(),
+                            updated_at_ms: 1000,
+                            total_transcript_items: 1,
+                            parent_thread_id: None,
+                            delegation_request_id: None,
+                            delegation_phase: None,
+                            pending_interaction_count: 0,
+                            is_pinned: false,
+                            scheduled_task_id: None,
+                            scheduled_task_name: None,
+                            archived_at_ms: None,
+                            active_watch_count: 0,
+                        },
+                        snapshot: TranscriptPage {
+                            thread_id: "thr-lag".into(),
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 1,
+                                item: TranscriptItem::user("u-1", "hi", "10:00"),
+                            }],
+                            earliest_seq: Some(1),
+                            latest_seq: Some(1),
+                            total_items: 1,
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        pending_interactions: Vec::new(),
+                    },
+                )
+                .unwrap()),
+                METHOD_GET_CAPABILITIES => Ok(serde_json::to_value(RemoteCapabilitiesResponse {
+                    host_id: hid,
+                    shared_workspace_id: Some("sws-lag".into()),
+                    harnesses: vec![HarnessKind::Codex],
+                    models_by_harness: BTreeMap::new(),
+                    capabilities: PeerCapabilities::all(),
+                    features: vec![
+                        FEATURE_CONTEXT_PROPOSALS_V1.into(),
+                        FEATURE_PINNED_OUTPUTS_V1.into(),
+                    ],
+                })
+                .unwrap()),
+                METHOD_LIST_CONTEXT_PROPOSALS => Ok(serde_json::to_value(
+                    RemoteListContextProposalsResponse {
+                        host_id: hid,
+                        thread_id: "thr-lag".into(),
+                        pending_proposals: props_srv.lock().unwrap().clone(),
+                    },
+                )
+                .unwrap()),
+                METHOD_LIST_PINNED_OUTPUTS => {
+                    Ok(serde_json::to_value(RemotePinnedOutputsResponse {
+                        host_id: hid,
+                        thread_id: "thr-lag".into(),
+                        pinned_outputs: pins_srv.lock().unwrap().clone(),
+                    })
+                    .unwrap())
+                }
+                METHOD_THREAD_TRANSCRIPT_SNAPSHOT => Ok(serde_json::to_value(TranscriptPage {
+                    thread_id: "thr-lag".into(),
+                    items: vec![SequencedTranscriptItem {
+                        item_seq: 2,
+                        item: TranscriptItem::assistant("a-2", "caught up reply", "10:01", false),
+                    }],
+                    earliest_seq: Some(2),
+                    latest_seq: Some(2),
+                    total_items: 2,
+                    has_more: false,
+                    has_newer: false,
+                    payload_blobs: Vec::new(),
+                })
+                .unwrap()),
+                other => Err((404, "unknown_method".into(), other.to_string())),
+            }
+        });
+    *hid_slot.lock().unwrap() = mock.host_id.clone();
+
+    client
+        .handle
+        .try_send(UiCommand::OpenRemoteThread {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-lag".into(),
+            shared_workspace_id: Some("sws-lag".into()),
+            tail_limit: 50,
+            stream_queue_capacity: None,
+        })
+        .unwrap();
+
+    // Wait for initial open + empty proposals & pins sync.
+    let mut got_init_props = false;
+    let mut got_init_pins = false;
+    let init_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < init_deadline && (!got_init_props || !got_init_pins) {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(80)) {
+            match seq.event {
+                CoreEvent::RemoteContextProposalsLoaded {
+                    pending_proposals, ..
+                } if pending_proposals.is_empty() => got_init_props = true,
+                CoreEvent::RemotePinnedOutputsLoaded { pinned_outputs, .. }
+                    if pinned_outputs.is_empty() =>
+                {
+                    got_init_pins = true
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_init_props && got_init_pins);
+    assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+
+    // Mutate host proposals & pins while lagged events were dropped, then push `ThreadViewLagged`!
+    proposals_state.lock().unwrap().push(ContextProposal {
+        proposal_id: "prop-after-lag".into(),
+        proposal_seq: 1,
+        thread_id: "thr-lag".into(),
+        project_id: "sws-lag".into(),
+        source_item_id: Some("a-2".into()),
+        source_item_seq: Some(2),
+        payload: ContextProposalPayload::Fact {
+            topic_key: "lag.resync".into(),
+            fact_kind: FactKind::TaskConstraint,
+            content: "补齐滞后消息后同步提案".into(),
+            suggested_scope: FactScopeKind::Thread,
+        },
+        status: ContextProposalStatus::Pending,
+        created_at_ms: 2000,
+    });
+    pins_state.lock().unwrap().push(ThreadPinnedOutput {
+        thread_id: "thr-lag".into(),
+        item_id: "a-2".into(),
+        item_seq: 2,
+        preview_text: "caught up reply".into(),
+        pinned_at_ms: 2001,
+    });
+
+    let _ = push_tx.send(PeerPushEvent::ThreadViewLagged {
+        subscription_id: 77,
+        host_id: mock.host_id.clone(),
+        thread_id: "thr-lag".into(),
+        missed_from_seq: 2,
+    });
+
+    let mut got_resynced = false;
+    let mut refreshed_prop_id = None;
+    let mut refreshed_pin_id = None;
+    let lag_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < lag_deadline
+        && (!got_resynced || refreshed_prop_id.is_none() || refreshed_pin_id.is_none())
+    {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(80)) {
+            match seq.event {
+                CoreEvent::RemoteThreadResynced {
+                    reason: RemoteResyncReason::Lagged { .. },
+                    ..
+                } => got_resynced = true,
+                CoreEvent::RemoteContextProposalsLoaded {
+                    pending_proposals, ..
+                } if !pending_proposals.is_empty() => {
+                    refreshed_prop_id = Some(pending_proposals[0].proposal_id.clone());
+                }
+                CoreEvent::RemotePinnedOutputsLoaded { pinned_outputs, .. }
+                    if !pinned_outputs.is_empty() =>
+                {
+                    refreshed_pin_id = Some(pinned_outputs[0].item_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_resynced, "must emit RemoteThreadResynced(Lagged)");
+    assert_eq!(refreshed_prop_id.as_deref(), Some("prop-after-lag"));
+    assert_eq!(refreshed_pin_id.as_deref(), Some("a-2"));
+    assert_eq!(
+        connect_count.load(Ordering::SeqCst),
+        1,
+        "ThreadViewLagged catch-up must reuse the existing subscription connection"
+    );
+}
+
+#[test]
+fn wo211b_p1_03_stale_independent_rpc_dropped_on_aba_close_and_newer_push() {
+    use crate::context::{ContextProposal, ContextProposalPayload, ContextProposalStatus};
+
+    let dir = wo211b_temp_dir("p1-03-stale-rpc");
+    let hid_slot = Arc::new(Mutex::new(String::new()));
+    let hid_srv = Arc::clone(&hid_slot);
+    let sub_seq = Arc::new(AtomicU64::new(1));
+    let sub_seq_srv = Arc::clone(&sub_seq);
+
+    // Gate: when `Some((hit_tx, release_rx, stale_label))`, the NEXT `list_context_proposals` /
+    // `list_pinned_outputs` blocks until `release_rx` fires and returns `stale_label`!
+    type GateSlot = Arc<
+        Mutex<
+            Option<(
+                std::sync::mpsc::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+                String,
+            )>,
+        >,
+    >;
+    let prop_gate: GateSlot = Arc::new(Mutex::new(None));
+    let prop_gate_srv = Arc::clone(&prop_gate);
+    let pin_gate: GateSlot = Arc::new(Mutex::new(None));
+    let pin_gate_srv = Arc::clone(&pin_gate);
+    let active_label = Arc::new(Mutex::new("fresh-init".to_string()));
+    let active_label_srv = Arc::clone(&active_label);
+
+    let make_prop = |tid: &str, id: &str| ContextProposal {
+        proposal_id: id.into(),
+        proposal_seq: 1,
+        thread_id: tid.into(),
+        project_id: "sws-aba".into(),
+        source_item_id: None,
+        source_item_seq: None,
+        payload: ContextProposalPayload::Fact {
+            topic_key: id.into(),
+            fact_kind: FactKind::TaskConstraint,
+            content: id.into(),
+            suggested_scope: FactScopeKind::Thread,
+        },
+        status: ContextProposalStatus::Pending,
+        created_at_ms: 1000,
+    };
+    let make_pin = |tid: &str, id: &str| ThreadPinnedOutput {
+        thread_id: tid.into(),
+        item_id: id.into(),
+        item_seq: 1,
+        preview_text: id.into(),
+        pinned_at_ms: 1000,
+    };
+
+    let (client, mock, push_tx, _) =
+        spawn_client_and_push_mock_server(&dir, "p1-03-aba", move |method, params| {
+            let hid = hid_srv.lock().unwrap().clone();
+            let tid = params
+                .get("thread_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("thr-A")
+                .to_string();
+            match method {
+                METHOD_SUBSCRIBE_THREAD_VIEW => {
+                    let sid = sub_seq_srv.fetch_add(1, Ordering::SeqCst);
+                    Ok(serde_json::to_value(SubscribeThreadViewResponse {
+                        subscription_id: sid,
+                        host_id: hid.clone(),
+                        thread: RemoteThreadSummary {
+                            host_id: hid,
+                            shared_workspace_id: "sws-aba".into(),
+                            thread_id: tid.clone(),
+                            title: tid.clone(),
+                            harness: HarnessKind::Codex,
+                            model_id: Some("gpt-5.4".into()),
+                            thinking_level: None,
+                            permission_mode: None,
+                            state: ThreadRunState::Idle,
+                            updated_label: "刚刚".into(),
+                            updated_at_ms: 1000,
+                            total_transcript_items: 1,
+                            parent_thread_id: None,
+                            delegation_request_id: None,
+                            delegation_phase: None,
+                            pending_interaction_count: 0,
+                            is_pinned: false,
+                            scheduled_task_id: None,
+                            scheduled_task_name: None,
+                            archived_at_ms: None,
+                            active_watch_count: 0,
+                        },
+                        snapshot: TranscriptPage {
+                            thread_id: tid,
+                            items: vec![SequencedTranscriptItem {
+                                item_seq: 1,
+                                item: TranscriptItem::user("u-1", "hi", "10:00"),
+                            }],
+                            earliest_seq: Some(1),
+                            latest_seq: Some(1),
+                            total_items: 1,
+                            has_more: false,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        },
+                        pending_interactions: Vec::new(),
+                    })
+                    .unwrap())
+                }
+                METHOD_GET_CAPABILITIES => Ok(serde_json::to_value(RemoteCapabilitiesResponse {
+                    host_id: hid,
+                    shared_workspace_id: Some("sws-aba".into()),
+                    harnesses: vec![HarnessKind::Codex],
+                    models_by_harness: BTreeMap::new(),
+                    capabilities: PeerCapabilities::all(),
+                    features: vec![
+                        FEATURE_CONTEXT_PROPOSALS_V1.into(),
+                        FEATURE_PINNED_OUTPUTS_V1.into(),
+                    ],
+                })
+                .unwrap()),
+                METHOD_LIST_CONTEXT_PROPOSALS => {
+                    let gated = prop_gate_srv.lock().unwrap().take();
+                    let label = if let Some((hit_tx, rel_rx, stale_label)) = gated {
+                        let _ = hit_tx.send(());
+                        let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                        stale_label
+                    } else {
+                        active_label_srv.lock().unwrap().clone()
+                    };
+                    Ok(serde_json::to_value(RemoteListContextProposalsResponse {
+                        host_id: hid,
+                        thread_id: tid.clone(),
+                        pending_proposals: vec![make_prop(&tid, &label)],
+                    })
+                    .unwrap())
+                }
+                METHOD_LIST_PINNED_OUTPUTS => {
+                    let gated = pin_gate_srv.lock().unwrap().take();
+                    let label = if let Some((hit_tx, rel_rx, stale_label)) = gated {
+                        let _ = hit_tx.send(());
+                        let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                        stale_label
+                    } else {
+                        active_label_srv.lock().unwrap().clone()
+                    };
+                    Ok(serde_json::to_value(RemotePinnedOutputsResponse {
+                        host_id: hid,
+                        thread_id: tid.clone(),
+                        pinned_outputs: vec![make_pin(&tid, &label)],
+                    })
+                    .unwrap())
+                }
+                other => Err((404, "unknown_method".into(), other.to_string())),
+            }
+        });
+    *hid_slot.lock().unwrap() = mock.host_id.clone();
+
+    let open_and_sync = |tid: &str, expected_label: &str| -> (u64, u64) {
+        client
+            .handle
+            .try_send(UiCommand::OpenRemoteThread {
+                host_id: mock.host_id.clone(),
+                thread_id: tid.into(),
+                shared_workspace_id: Some("sws-aba".into()),
+                tail_limit: 50,
+                stream_queue_capacity: None,
+            })
+            .unwrap();
+        let mut opened = None;
+        let mut got_prop = false;
+        let mut got_pin = false;
+        let dl = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < dl && (opened.is_none() || !got_prop || !got_pin) {
+            if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(80)) {
+                match seq.event {
+                    CoreEvent::RemoteThreadOpened {
+                        thread,
+                        subscription_id,
+                        view_generation,
+                        ..
+                    } if thread.thread_id == tid => {
+                        opened = Some((subscription_id, view_generation));
+                    }
+                    CoreEvent::RemoteContextProposalsLoaded {
+                        thread_id,
+                        pending_proposals,
+                        ..
+                    } if thread_id == tid
+                        && pending_proposals
+                            .first()
+                            .is_some_and(|p| p.proposal_id == expected_label) =>
+                    {
+                        got_prop = true;
+                    }
+                    CoreEvent::RemotePinnedOutputsLoaded {
+                        thread_id,
+                        pinned_outputs,
+                        ..
+                    } if thread_id == tid
+                        && pinned_outputs
+                            .first()
+                            .is_some_and(|p| p.item_id == expected_label) =>
+                    {
+                        got_pin = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_prop && got_pin, "initial sync for {tid} timed out");
+        opened.expect("RemoteThreadOpened")
+    };
+
+    // 1. A -> B -> A: late receipts from A(gen 1) MUST be dropped after reopening A(gen 3)!
+    let (_sub_a1, gen_a1) = open_and_sync("thr-A", "fresh-init");
+    let (p_hit_tx, p_hit_rx) = std::sync::mpsc::channel();
+    let (p_rel_tx, p_rel_rx) = std::sync::mpsc::channel();
+    *prop_gate.lock().unwrap() = Some((p_hit_tx, p_rel_rx, "stale-A1".into()));
+    let (k_hit_tx, k_hit_rx) = std::sync::mpsc::channel();
+    let (k_rel_tx, k_rel_rx) = std::sync::mpsc::channel();
+    *pin_gate.lock().unwrap() = Some((k_hit_tx, k_rel_rx, "stale-A1".into()));
+
+    client
+        .handle
+        .try_send(UiCommand::LoadRemoteContextProposals {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a1),
+            request_seq: 1,
+        })
+        .unwrap();
+    client
+        .handle
+        .try_send(UiCommand::LoadRemotePinnedOutputs {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a1),
+            request_seq: 2,
+        })
+        .unwrap();
+    p_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    k_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Switch A -> B -> A with fresh snapshot!
+    *active_label.lock().unwrap() = "fresh-B".into();
+    let _ = open_and_sync("thr-B", "fresh-B");
+    *active_label.lock().unwrap() = "fresh-A3".into();
+    let (_sub_a3, gen_a3) = open_and_sync("thr-A", "fresh-A3");
+    assert!(gen_a3 > gen_a1);
+
+    // Release blocked stale A1 receipts and assert ZERO stale events reach client!
+    let _ = p_rel_tx.send(());
+    let _ = k_rel_tx.send(());
+    let quiet_dl = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < quiet_dl {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(40)) {
+            match seq.event {
+                CoreEvent::RemoteContextProposalsLoaded {
+                    pending_proposals, ..
+                } => assert!(
+                    !pending_proposals
+                        .iter()
+                        .any(|p| p.proposal_id == "stale-A1"),
+                    "stale A1 proposals must be dropped after A->B->A reopen"
+                ),
+                CoreEvent::RemotePinnedOutputsLoaded { pinned_outputs, .. } => assert!(
+                    !pinned_outputs.iter().any(|p| p.item_id == "stale-A1"),
+                    "stale A1 pins must be dropped after A->B->A reopen"
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    // 2. CloseRemoteThread: late receipts arriving after close MUST be dropped!
+    let (p_hit_tx, p_hit_rx) = std::sync::mpsc::channel();
+    let (p_rel_tx, p_rel_rx) = std::sync::mpsc::channel();
+    *prop_gate.lock().unwrap() = Some((p_hit_tx, p_rel_rx, "stale-after-close".into()));
+    let (k_hit_tx, k_hit_rx) = std::sync::mpsc::channel();
+    let (k_rel_tx, k_rel_rx) = std::sync::mpsc::channel();
+    *pin_gate.lock().unwrap() = Some((k_hit_tx, k_rel_rx, "stale-after-close".into()));
+
+    client
+        .handle
+        .try_send(UiCommand::LoadRemoteContextProposals {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a3),
+            request_seq: 10,
+        })
+        .unwrap();
+    client
+        .handle
+        .try_send(UiCommand::LoadRemotePinnedOutputs {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a3),
+            request_seq: 11,
+        })
+        .unwrap();
+    p_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    k_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    client.handle.try_send(UiCommand::CloseRemoteThread).unwrap();
+    recv_matching(&client.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadClosed { thread_id, .. } if thread_id == "thr-A" => Some(()),
+        _ => None,
+    });
+    let _ = p_rel_tx.send(());
+    let _ = k_rel_tx.send(());
+    let close_dl = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < close_dl {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(40)) {
+            assert!(
+                !matches!(
+                    seq.event,
+                    CoreEvent::RemoteContextProposalsLoaded { .. }
+                        | CoreEvent::RemotePinnedOutputsLoaded { .. }
+                ),
+                "closed session must drop late receipts, got: {:?}",
+                seq.event
+            );
+        }
+    }
+
+    // 3. Same session: older read-only query MUST NOT overwrite newer real-time push!
+    *active_label.lock().unwrap() = "fresh-A4".into();
+    let (sub_a4, gen_a4) = open_and_sync("thr-A", "fresh-A4");
+    let (p_hit_tx, p_hit_rx) = std::sync::mpsc::channel();
+    let (p_rel_tx, p_rel_rx) = std::sync::mpsc::channel();
+    *prop_gate.lock().unwrap() = Some((p_hit_tx, p_rel_rx, "older-query-prop".into()));
+    let (k_hit_tx, k_hit_rx) = std::sync::mpsc::channel();
+    let (k_rel_tx, k_rel_rx) = std::sync::mpsc::channel();
+    *pin_gate.lock().unwrap() = Some((k_hit_tx, k_rel_rx, "older-query-pin".into()));
+
+    client
+        .handle
+        .try_send(UiCommand::LoadRemoteContextProposals {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a4),
+            request_seq: 20,
+        })
+        .unwrap();
+    client
+        .handle
+        .try_send(UiCommand::LoadRemotePinnedOutputs {
+            host_id: mock.host_id.clone(),
+            thread_id: "thr-A".into(),
+            shared_workspace_id: Some("sws-aba".into()),
+            view_generation: Some(gen_a4),
+            request_seq: 21,
+        })
+        .unwrap();
+    p_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    k_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Push newer live updates while the older read-only queries are still in flight!
+    let _ = push_tx.send(PeerPushEvent::ThreadViewUpdate {
+        subscription_id: sub_a4,
+        host_id: mock.host_id.clone(),
+        thread_id: "thr-A".into(),
+        update: RemoteThreadViewUpdate::ContextProposalsUpdated {
+            thread_id: "thr-A".into(),
+            pending_count: 1,
+            pending_proposals: vec![make_prop("thr-A", "newer-live-prop")],
+        },
+    });
+    let _ = push_tx.send(PeerPushEvent::ThreadViewUpdate {
+        subscription_id: sub_a4,
+        host_id: mock.host_id.clone(),
+        thread_id: "thr-A".into(),
+        update: RemoteThreadViewUpdate::PinnedOutputsUpdated {
+            thread_id: "thr-A".into(),
+            pinned_outputs: vec![make_pin("thr-A", "newer-live-pin")],
+        },
+    });
+    let mut got_live_prop = false;
+    let mut got_live_pin = false;
+    let live_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < live_dl && (!got_live_prop || !got_live_pin) {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(80)) {
+            if let CoreEvent::RemoteThreadUpdated { update, .. } = seq.event {
+                match update {
+                    RemoteThreadViewUpdate::ContextProposalsUpdated { .. } => got_live_prop = true,
+                    RemoteThreadViewUpdate::PinnedOutputsUpdated { .. } => got_live_pin = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(got_live_prop && got_live_pin);
+
+    // Release the older read-only queries and assert they are dropped (never emitted)!
+    let _ = p_rel_tx.send(());
+    let _ = k_rel_tx.send(());
+    let stale_dl = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < stale_dl {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(40)) {
+            assert!(
+                !matches!(
+                    seq.event,
+                    CoreEvent::RemoteContextProposalsLoaded { .. }
+                        | CoreEvent::RemotePinnedOutputsLoaded { .. }
+                ),
+                "stale read-only query must NOT overwrite newer live push, got: {:?}",
+                seq.event
+            );
+        }
+    }
+}
+
+#[test]
+fn wo211b_p2_03_and_p2_04_caps_invalidation_and_remote_item_seq_index() {
+    let mut store = WorkbenchStore::empty_state();
+    // P2-03: workspace-level cache must be invalidated when host-level refresh arrives.
+    let mut old_models = BTreeMap::new();
+    old_models.insert(HarnessKind::Codex, vec!["old-model".into()]);
+    store.apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+        host_id: "host-p2".into(),
+        shared_workspace_id: Some("sws-1".into()),
+        harnesses: vec![HarnessKind::Codex],
+        models_by_harness: old_models,
+        capabilities: PeerCapabilities::all(),
+        features: Vec::new(),
+    });
+    assert_eq!(
+        store
+            .remote_capabilities_for("host-p2", Some("sws-1"))
+            .unwrap()
+            .models_by_harness
+            .get(&HarnessKind::Codex),
+        Some(&vec!["old-model".to_string()])
+    );
+
+    let mut fresh_models = BTreeMap::new();
+    fresh_models.insert(HarnessKind::Codex, vec!["fresh-model".into()]);
+    store.apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+        host_id: "host-p2".into(),
+        shared_workspace_id: None,
+        harnesses: vec![HarnessKind::Codex],
+        models_by_harness: fresh_models,
+        capabilities: PeerCapabilities::all(),
+        features: vec![FEATURE_REMOTE_STEER_V1.into()],
+    });
+    let resolved = store
+        .remote_capabilities_for("host-p2", Some("sws-1"))
+        .expect("fallback to fresh host-level capabilities");
+    assert_eq!(
+        resolved.models_by_harness.get(&HarnessKind::Codex),
+        Some(&vec!["fresh-model".to_string()])
+    );
+    assert!(
+        resolved
+            .features
+            .iter()
+            .any(|f| f == FEATURE_REMOTE_STEER_V1)
+    );
+
+    // P2-04: O(1) `transcript_item_seqs` stays aligned across open, append, streaming delta, resync.
+    let summary = RemoteThreadSummary {
+        host_id: "host-p2".into(),
+        shared_workspace_id: "sws-1".into(),
+        thread_id: "rthr-seq".into(),
+        title: "Seq Index".into(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        permission_mode: None,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 1000,
+        total_transcript_items: 40,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
+        active_watch_count: 0,
+    };
+    store.apply_remote_thread_opened(
+        "host-p2".into(),
+        summary,
+        TranscriptPage {
+            thread_id: "rthr-seq".into(),
+            items: vec![
+                SequencedTranscriptItem {
+                    item_seq: 10,
+                    item: TranscriptItem::user("u-10", "q1", "10:00"),
+                },
+                SequencedTranscriptItem {
+                    item_seq: 25,
+                    item: TranscriptItem::assistant("a-25", "r1", "10:01", false),
+                },
+            ],
+            earliest_seq: Some(10),
+            latest_seq: Some(25),
+            total_items: 40,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    );
+    store.apply_remote_thread_updated(
+        "host-p2",
+        "rthr-seq",
+        &RemoteThreadViewUpdate::TranscriptItemAppended {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 42,
+                item: TranscriptItem::assistant("a-42", "r2", "10:02", false),
+            }),
+        },
+    );
+    store.apply_remote_thread_resynced(
+        "host-p2",
+        "rthr-seq",
+        vec![SequencedTranscriptItem {
+            item_seq: 5,
+            item: TranscriptItem::user("u-5", "older", "09:59"),
+        }],
+        RemoteResyncReason::OlderHistoryPage { has_more: false },
+    );
+    let active = store.active_remote_thread.as_ref().unwrap();
+    assert_eq!(active.transcript_item_seqs, vec![5, 10, 25, 42]);
+    let thread_clone = active.thread.clone();
+    assert_eq!(store.item_seq_for_loaded_index(&thread_clone, 0), Some(5));
+    assert_eq!(store.item_seq_for_loaded_index(&thread_clone, 1), Some(10));
+    assert_eq!(store.item_seq_for_loaded_index(&thread_clone, 2), Some(25));
+    assert_eq!(store.item_seq_for_loaded_index(&thread_clone, 3), Some(42));
 }

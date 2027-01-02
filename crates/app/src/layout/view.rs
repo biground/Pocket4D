@@ -4003,7 +4003,8 @@ impl Render for WorkbenchShell {
             .hovered_inline_skill
             .clone()
             .filter(|_| {
-                !slash_overlay_open
+                !self.store.is_remote_composer_target()
+                    && !slash_overlay_open
                     && !mention_overlay_open
                     && self.composer_menu.is_none()
                     && !self.palette.open
@@ -4252,19 +4253,27 @@ impl Render for WorkbenchShell {
         let open_composer_menu = self.composer_menu;
         if self.expanded_composer.open && self.expanded_composer.mode.shows_preview() {
             let expanded_text = self.expanded_composer.textarea.read(cx).value().to_string();
-            let expanded_tokens = self
-                .store
-                .draft_inline_tokens_for(active_draft_key_for_send.as_deref())
-                .to_vec();
-            let known_skills: std::collections::BTreeSet<String> = self
-                .slash_discovered_skills
-                .iter()
-                .map(|s| s.name.to_ascii_lowercase())
-                .collect();
+            let is_remote_target = self.store.is_remote_composer_target();
+            let expanded_tokens = if is_remote_target {
+                Vec::new()
+            } else {
+                self.store
+                    .draft_inline_tokens_for(active_draft_key_for_send.as_deref())
+                    .to_vec()
+            };
+            let known_skills: std::collections::BTreeSet<String> = if is_remote_target {
+                std::collections::BTreeSet::new()
+            } else {
+                self.slash_discovered_skills
+                    .iter()
+                    .map(|s| s.name.to_ascii_lowercase())
+                    .collect()
+            };
             self.expanded_composer.sync_preview(
                 &expanded_text,
                 &expanded_tokens,
                 &known_skills,
+                is_remote_target,
                 &theme,
                 cx,
             );
@@ -4820,6 +4829,13 @@ impl Render for WorkbenchShell {
                             prompt_anchors.len(),
                         ),
                     pinned_capsule_state: &self.pinned_capsule,
+                    transcript_loading_thread_id: self
+                        .local_transcript_loading_thread_id
+                        .as_deref(),
+                    transcript_load_error: self
+                        .local_transcript_load_error
+                        .as_ref()
+                        .map(|(tid, msg)| (tid.as_str(), msg.as_str())),
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },
@@ -5262,18 +5278,21 @@ impl Render for WorkbenchShell {
                 ))
             })
             // Floating inline Skill inspector card (non-focus-stealing, unclipped by composer, `WO-173`)
-            .when_some(inline_skill_hover_card, |root, hovered| {
-                let resolved = self
-                    .slash_discovered_skills
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
-                let ws_root = store
-                    .active_thread_workspace()
-                    .map(|w| w.path.as_str());
-                root.child(crate::composer::slash::render_inline_skill_hover_card(
-                    &theme, &hovered, resolved, ws_root, vw, vh,
-                ))
-            })
+            .when_some(
+                inline_skill_hover_card.filter(|_| !store.is_remote_composer_target()),
+                |root, hovered| {
+                    let resolved = self
+                        .slash_discovered_skills
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
+                    let ws_root = store
+                        .active_thread_workspace()
+                        .map(|w| w.path.as_str());
+                    root.child(crate::composer::slash::render_inline_skill_hover_card(
+                        &theme, &hovered, resolved, ws_root, vw, vh,
+                    ))
+                },
+            )
             // Root-level Codex-minimal adaptive scheduled-task create/edit modal (`WO-224`)
             .when_some(scheduled_task_modal, |root, modal_state| {
                 root.child(crate::sidebar::render_scheduled_task_modal(

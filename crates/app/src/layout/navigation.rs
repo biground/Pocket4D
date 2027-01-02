@@ -3280,14 +3280,17 @@ impl WorkbenchShell {
                 self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
+                self.local_transcript_load_error = None;
+                self.local_transcript_loading_thread_id = None;
                 let focused_id = self.store.focused_interaction_id.clone();
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        self.dispatch_core_command(UiCommand::SelectThread {
-                            thread_id: thread_id.clone(),
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        });
+                        self.dispatch_select_thread_command(
+                            thread_id.clone(),
+                            None,
+                            DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        );
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -3437,14 +3440,17 @@ impl WorkbenchShell {
                 self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
+                self.local_transcript_load_error = None;
+                self.local_transcript_loading_thread_id = None;
                 let focused_id = self.store.focused_interaction_id.clone();
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        self.dispatch_core_command(UiCommand::SelectThread {
-                            thread_id: thread_id.clone(),
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        });
+                        self.dispatch_select_thread_command(
+                            thread_id.clone(),
+                            None,
+                            DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        );
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -3459,6 +3465,25 @@ impl WorkbenchShell {
             self.on_session_tab_opened_key(&local_key, cx);
             cx.notify();
         }
+    }
+
+    /// Retries loading the currently selected local thread's transcript after a `SelectThread`
+    /// error (`WO-211B` P2-05).
+    pub fn retry_select_active_thread(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+            return;
+        }
+        self.local_transcript_load_error = None;
+        if self.core_handle.is_some() {
+            self.dispatch_select_thread_command(thread_id, None, DEFAULT_TRANSCRIPT_PAGE_SIZE);
+        }
+        cx.notify();
     }
 
     /// Switches to `thread_id` and scrolls/highlights the matched transcript message (`V3-16`).

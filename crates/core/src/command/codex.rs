@@ -273,6 +273,7 @@ impl CoreWorker {
         crate::model::codex_permission_policy(mode.as_deref())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_codex_prompt(
         &mut self,
         thread: &ThreadSummary,
@@ -283,6 +284,30 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
     ) {
+        let _ = self.dispatch_codex_prompt_with_policy(
+            thread,
+            content,
+            images,
+            model_id,
+            thinking_level,
+            submitted_at,
+            prediction,
+            PromptSteerPolicy::Auto,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_codex_prompt_with_policy(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        images: Vec<ImageAttachment>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
+        steer_policy: PromptSteerPolicy,
+    ) -> bool {
         self.cancel_prediction(&thread.id);
         let now = unix_epoch_ms();
         let client_role = match self.try_codex_role_for_thread(&thread.id) {
@@ -296,7 +321,7 @@ impl CoreWorker {
                     true,
                     now,
                 );
-                return;
+                return false;
             }
         };
         if !self.has_codex_factory_for_role(client_role) {
@@ -312,7 +337,7 @@ impl CoreWorker {
                     now,
                 );
             }
-            return;
+            return false;
         }
         self.prune_finished_dispatch_workers();
         let has_active_turn = self.active_turns.contains_key(&thread.id);
@@ -333,7 +358,7 @@ impl CoreWorker {
                     now,
                 );
             }
-            return;
+            return false;
         }
         let cwd = self
             .db
@@ -363,7 +388,7 @@ impl CoreWorker {
                             true,
                             now,
                         );
-                        return;
+                        return false;
                     }
                 }
                 Ok(None) => {}
@@ -379,7 +404,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return;
+                    return false;
                 }
             }
         }
@@ -407,7 +432,7 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return;
+                return false;
             }
         };
         let mut prevalidated_local_images: Vec<String> = Vec::new();
@@ -431,7 +456,7 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return;
+                return false;
             }
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                 Ok(paths) => {
@@ -453,7 +478,7 @@ impl CoreWorker {
                             now,
                         );
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -479,15 +504,16 @@ impl CoreWorker {
                     now,
                 );
             }
-            return;
+            return false;
         }
 
         // P1-1 (`C-02`): if this Codex thread already has an active, non-interrupting turn,
         // steer it in place via `turn/steer` (or queue cleanly while compacting / pre-turn-id).
-        if let Some((native_tid, expected_turn_id)) = self
-            .active_turns
-            .get(&thread.id)
-            .map(|active| (active.native_thread_id.clone(), active.turn_id.clone()))
+        if steer_policy != PromptSteerPolicy::ForbidSteer
+            && let Some((native_tid, expected_turn_id)) = self
+                .active_turns
+                .get(&thread.id)
+                .map(|active| (active.native_thread_id.clone(), active.turn_id.clone()))
             && !self.interrupting_turns.contains_key(&thread.id)
         {
             if self.compacting_threads.contains(&thread.id) || expected_turn_id.trim().is_empty() {
@@ -503,7 +529,7 @@ impl CoreWorker {
                         submitted_at,
                     },
                 );
-                return;
+                return true;
             }
             // P2-R3-01 (WO-211A): Reuse the validated local image paths from the synchronous
             // preflight check above instead of re-reading and re-hashing every file a second time.
@@ -512,7 +538,7 @@ impl CoreWorker {
                 Ok(items) => items,
                 Err(err) => {
                     self.handle_codex_steer_error(thread, err, now);
-                    return;
+                    return false;
                 }
             };
             let rpc = match self
@@ -536,7 +562,7 @@ impl CoreWorker {
                     } else {
                         self.handle_codex_steer_error(thread, err, now);
                     }
-                    return;
+                    return false;
                 }
             };
             let result_tx = self.async_result_tx.clone();
@@ -560,7 +586,15 @@ impl CoreWorker {
                 })
                 .expect("failed to spawn codex-turn-steer worker");
             self.codex_dispatch_workers.push(handle);
-            return;
+            return true;
+        }
+        if steer_policy == PromptSteerPolicy::RequireSteer {
+            return false;
+        }
+        if steer_policy == PromptSteerPolicy::ForbidSteer
+            && self.active_turns.contains_key(&thread.id)
+        {
+            return false;
         }
 
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
@@ -579,7 +613,7 @@ impl CoreWorker {
                     now,
                 );
             }
-            return;
+            return false;
         }
 
         let rpc = match self
@@ -604,7 +638,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return;
+                    return false;
                 }
                 self.handle_codex_dispatch_error(
                     thread,
@@ -617,7 +651,7 @@ impl CoreWorker {
                     err,
                     now,
                 );
-                return;
+                return false;
             }
         };
 
@@ -640,7 +674,7 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return;
+                return false;
             }
         };
         if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
@@ -706,7 +740,7 @@ impl CoreWorker {
                 launch,
                 prediction,
             );
-            return;
+            return false;
         }
 
         // Compute frozen `developerInstructions` ONLY for brand-new `thread/start` (`T-04`);
@@ -740,7 +774,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -902,6 +936,7 @@ impl CoreWorker {
             })
             .expect("failed to spawn codex-thread-prepare worker");
         self.codex_dispatch_workers.push(handle);
+        false
     }
 
     #[allow(clippy::too_many_arguments)]

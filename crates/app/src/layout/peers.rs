@@ -120,15 +120,22 @@ impl WorkbenchShell {
                     ),
                 });
             } else if !is_revoked {
+                let view_gen = Some(remote.view_generation);
+                let proposals_seq = self.next_remote_ext_request_seq();
                 let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteContextProposals {
                     host_id: remote.host_id.clone(),
                     thread_id: remote.summary.thread_id.clone(),
                     shared_workspace_id: Some(remote.shared_workspace_id.clone()),
+                    view_generation: view_gen,
+                    request_seq: proposals_seq,
                 });
+                let pins_seq = self.next_remote_ext_request_seq();
                 let _ = self.try_dispatch_core_command(UiCommand::LoadRemotePinnedOutputs {
                     host_id: remote.host_id,
                     thread_id: remote.summary.thread_id,
                     shared_workspace_id: Some(remote.shared_workspace_id),
+                    view_generation: view_gen,
+                    request_seq: pins_seq,
                 });
             }
         }
@@ -813,6 +820,8 @@ impl WorkbenchShell {
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
         self.remote_pinned_outputs_supported
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
+        self.pending_remote_pinned_ops
+            .retain(|_, op| !op.remote_key.starts_with(&remote_draft_prefix));
         self.proposal_trays
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
         self.remote_mention_loading_dirs

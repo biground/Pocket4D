@@ -590,17 +590,21 @@ impl ExpandedComposerState {
         raw_text: &str,
         inline_tokens: &[DraftInlineToken],
         discovered_skill_names: &BTreeSet<String>,
+        is_remote: bool,
         theme: &GpuiTheme,
         cx: &mut App,
     ) {
         if !self.open || !self.mode.shows_preview() {
             return;
         }
-        let mut known_skills = discovered_skill_names.clone();
-        for tok in inline_tokens {
-            let trimmed = tok.text.trim().trim_start_matches('/');
-            if !trimmed.is_empty() {
-                known_skills.insert(trimmed.to_ascii_lowercase());
+        let mut known_skills = BTreeSet::new();
+        if !is_remote {
+            known_skills.extend(discovered_skill_names.iter().cloned());
+            for tok in inline_tokens {
+                let trimmed = tok.text.trim().trim_start_matches('/');
+                if !trimmed.is_empty() {
+                    known_skills.insert(trimmed.to_ascii_lowercase());
+                }
             }
         }
         let skills_sig = hash_skill_names(&known_skills);
@@ -695,6 +699,12 @@ fn hash_skill_names(names: &BTreeSet<String>) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+pub(crate) fn hash_skill_names_for_test(names: &[&str]) -> u64 {
+    let set: BTreeSet<String> = names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    hash_skill_names(&set)
 }
 
 /// Props passed from `WorkbenchShell::render` to mount the expanded Markdown composer overlay.

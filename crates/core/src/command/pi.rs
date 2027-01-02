@@ -730,6 +730,7 @@ impl CoreWorker {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_pi_prompt(
         &mut self,
         thread: &ThreadSummary,
@@ -740,10 +741,34 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
     ) {
+        let _ = self.dispatch_pi_prompt_with_policy(
+            thread,
+            content,
+            images,
+            model_id,
+            thinking_level,
+            submitted_at,
+            prediction,
+            PromptSteerPolicy::Auto,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_pi_prompt_with_policy(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        images: Vec<ImageAttachment>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
+        prediction: Option<PredictionRequest>,
+        steer_policy: PromptSteerPolicy,
+    ) -> bool {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.pi_factory.is_none() {
-            return;
+            return false;
         }
         let now = unix_epoch_ms();
         if content.trim().is_empty() && images.is_empty() {
@@ -751,13 +776,14 @@ impl CoreWorker {
                 operation: "PiSubmitPrompt".into(),
                 message: "Pi prompt 不能为空（既无正文也无图片附件）".to_string(),
             });
-            return;
+            return false;
         }
 
         let effective_content = content.to_string();
 
         // If Pi already has an active turn on this thread, inject via `steer`.
-        if self.active_pi_turns.contains_key(&thread.id)
+        if steer_policy != PromptSteerPolicy::ForbidSteer
+            && self.active_pi_turns.contains_key(&thread.id)
             && let Some(client) = self.pi_clients.get(&thread.id)
         {
             let pi_images_res: Result<Vec<PiImageContent>, HarnessError> = if images.is_empty() {
@@ -793,10 +819,10 @@ impl CoreWorker {
                         operation: "PiSteer".into(),
                         message: clean_diagnostic(&err.message),
                     });
-                    return;
+                    return false;
                 }
             };
-            match client.steer_with_images(&effective_content, &pi_images) {
+            let steered = match client.steer_with_images(&effective_content, &pi_images) {
                 Ok(res) => {
                     self.touch_pi_activity(&thread.id);
                     self.record_child_turn_activity(&thread.id);
@@ -811,15 +837,25 @@ impl CoreWorker {
                         "已向 Pi 运行中回合注入引导消息…".to_string(),
                         now,
                     );
+                    true
                 }
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
                         message: clean_diagnostic(&err.message),
                     });
+                    false
                 }
-            }
-            return;
+            };
+            return steered;
+        }
+        if steer_policy == PromptSteerPolicy::RequireSteer {
+            return false;
+        }
+        if steer_policy == PromptSteerPolicy::ForbidSteer
+            && self.active_pi_turns.contains_key(&thread.id)
+        {
+            return false;
         }
 
         let explicit_model = model_id.clone();
@@ -1093,7 +1129,7 @@ impl CoreWorker {
                         format!("Pi 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
                         now,
                     );
-                    return;
+                    return false;
                 }
                 if !attempted
                     && (message.contains("超出")
@@ -1130,6 +1166,7 @@ impl CoreWorker {
             }
         }
         config_events.replay(self, &thread.id);
+        false
     }
 
     pub(super) fn update_pi_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {

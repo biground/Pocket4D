@@ -3959,6 +3959,30 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
+                if req.steer && !self.has_steerable_active_turn(&meta.id, meta.harness) {
+                    return PeerRpcControlReply::err(
+                        409,
+                        "no_active_turn",
+                        "target thread has no active steerable turn; send a normal prompt instead",
+                    );
+                }
+                if !req.steer
+                    && !grant.has_capability(PeerCapabilityKind::Steer)
+                    && self.has_active_or_launching_turn(&meta.id, meta.harness)
+                {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        "caller peer grant lacks required capability 'allow_steer' while a turn is running",
+                    );
+                }
+                let steer_policy = if req.steer {
+                    PromptSteerPolicy::RequireSteer
+                } else if !grant.has_capability(PeerCapabilityKind::Steer) {
+                    PromptSteerPolicy::ForbidSteer
+                } else {
+                    PromptSteerPolicy::Auto
+                };
                 // P1-R12-01(b/c): Before accepting a remote prompt on an ACP thread whose live
                 // client is pending recycle, recycle it if background activity is now idle; if
                 // background activity is still running, reject with 409 rather than sending on a
@@ -4008,8 +4032,8 @@ impl CoreWorker {
                         .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
                     parent_thread_id: caller_principal,
                 };
-                let submitted = if !validated_images.is_empty() {
-                    self.handle_submit_prompt_inner_with_image_verification(
+                let outcome = if !validated_images.is_empty() {
+                    self.handle_submit_prompt_inner_with_options(
                         "SubmitMediaPrompt",
                         meta.workspace_id.clone(),
                         Some(meta.id.clone()),
@@ -4023,10 +4047,11 @@ impl CoreWorker {
                         validated_images,
                         false,
                         true,
+                        steer_policy,
                         now,
                     )
                 } else if req.annotations.is_empty() {
-                    self.handle_submit_prompt_inner(
+                    self.handle_submit_prompt_inner_with_options(
                         "SubmitPrompt",
                         meta.workspace_id.clone(),
                         Some(meta.id.clone()),
@@ -4039,10 +4064,12 @@ impl CoreWorker {
                         Vec::new(),
                         Vec::new(),
                         false,
+                        false,
+                        steer_policy,
                         now,
                     )
                 } else {
-                    self.handle_submit_prompt_inner(
+                    self.handle_submit_prompt_inner_with_options(
                         "SubmitAnnotatedPrompt",
                         meta.workspace_id.clone(),
                         Some(meta.id.clone()),
@@ -4055,10 +4082,12 @@ impl CoreWorker {
                         req.annotations,
                         Vec::new(),
                         false,
+                        false,
+                        steer_policy,
                         now,
                     )
                 };
-                if !submitted {
+                if !outcome.submitted {
                     return PeerRpcControlReply::err(
                         400,
                         "submit_rejected",
@@ -4076,7 +4105,7 @@ impl CoreWorker {
                     "thread_id": meta.id,
                     "harness": meta.harness.code(),
                     "latest_seq": latest_seq,
-                    "steered": req.steer,
+                    "steered": outcome.steered,
                 }))
             }
             METHOD_THREAD_CANCEL => {

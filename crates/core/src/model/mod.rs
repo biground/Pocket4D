@@ -2726,8 +2726,12 @@ pub struct ActiveRemoteThreadState {
     pub host_display_name: String,
     pub shared_workspace_id: String,
     pub subscription_id: u64,
+    /// Monotonic view generation assigned on each `OpenRemoteThread` (differentiates A->B->A reopens, `WO-211B` P1-03).
+    pub view_generation: u64,
     pub summary: RemoteThreadSummary,
     pub items_by_seq: BTreeMap<i64, SequencedTranscriptItem>,
+    /// Parallel O(1) index map aligned 1:1 with `thread.transcript` (`WO-211B` P2-04).
+    pub transcript_item_seqs: Vec<i64>,
     pub thread: ThreadSummary,
     pub resync_notice: Option<String>,
 }
@@ -2762,6 +2766,7 @@ impl ActiveRemoteThreadState {
         for entry in snapshot.items {
             items_by_seq.insert(entry.item_seq, entry);
         }
+        let transcript_item_seqs: Vec<i64> = items_by_seq.keys().copied().collect();
         let transcript: Vec<TranscriptItem> =
             items_by_seq.values().map(|e| e.item.clone()).collect();
         let pending_interactions: Vec<PendingInteractionRef> =
@@ -2821,8 +2826,10 @@ impl ActiveRemoteThreadState {
             host_display_name,
             shared_workspace_id: summary.shared_workspace_id.clone(),
             subscription_id,
+            view_generation: 0,
             summary,
             items_by_seq,
+            transcript_item_seqs,
             thread,
             resync_notice: None,
         }
@@ -2833,6 +2840,7 @@ impl ActiveRemoteThreadState {
     }
 
     fn rebuild_transcript_vec(&mut self) {
+        self.transcript_item_seqs = self.items_by_seq.keys().copied().collect();
         self.thread.transcript = self
             .items_by_seq
             .values()
@@ -3424,6 +3432,8 @@ pub struct WorkbenchStore {
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
     pub active_remote_thread: Option<ActiveRemoteThreadState>,
+    /// Monotonic counter used to assign distinct `view_generation` values when opening remote views (`WO-211B` P1-03).
+    next_remote_view_generation: u64,
     /// Active remote new-thread draft state when creating a session inside a remote shared workspace (`WO-119C-1`).
     pub remote_new_thread_draft: Option<RemoteNewThreadDraft>,
     /// Cached caller-scoped capabilities from paired remote hosts keyed by `(host_id, shared_workspace_id_or_empty)` (`WO-119C-1`).
@@ -3558,6 +3568,7 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
@@ -3662,6 +3673,7 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
@@ -4387,6 +4399,7 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
@@ -7266,6 +7279,25 @@ impl WorkbenchStore {
         pending_interactions: Vec<PendingInteractionRef>,
         subscription_id: u64,
     ) {
+        self.apply_remote_thread_opened_with_pending_and_generation(
+            host_id,
+            summary,
+            snapshot,
+            pending_interactions,
+            subscription_id,
+            0,
+        );
+    }
+
+    pub fn apply_remote_thread_opened_with_pending_and_generation(
+        &mut self,
+        host_id: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        pending_interactions: Vec<PendingInteractionRef>,
+        subscription_id: u64,
+        view_generation: u64,
+    ) {
         let display_name = self.peer_display_name(&host_id);
         self.cache_remote_summary_if_pinned(&host_id, &summary);
         let entry = self.remote_host_states.entry(host_id.clone()).or_default();
@@ -7284,7 +7316,15 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
-        let opened = ActiveRemoteThreadState::from_opened_with_pending(
+        let assigned_gen = if view_generation > 0 {
+            self.next_remote_view_generation =
+                self.next_remote_view_generation.max(view_generation);
+            view_generation
+        } else {
+            self.next_remote_view_generation = self.next_remote_view_generation.saturating_add(1);
+            self.next_remote_view_generation
+        };
+        let mut opened = ActiveRemoteThreadState::from_opened_with_pending(
             host_id,
             display_name,
             summary,
@@ -7292,6 +7332,7 @@ impl WorkbenchStore {
             pending_interactions,
             subscription_id,
         );
+        opened.view_generation = assigned_gen;
         self.sync_remote_host_pending_for_thread(&opened.summary, &opened.thread.pending_interactions);
         self.active_remote_thread = Some(opened);
         self.bump_transcript_revision();
@@ -7656,6 +7697,12 @@ impl WorkbenchStore {
     /// matching remote new-thread draft to permitted harness/model options (`WO-119C-1`).
     pub fn apply_remote_capabilities_loaded(&mut self, caps: RemoteCapabilitiesResponse) {
         let key_sw = caps.shared_workspace_id.clone().unwrap_or_default();
+        if key_sw.is_empty() {
+            // Host-level capability refresh invalidates stale workspace-scoped caches for this
+            // host so subsequent lookups immediately observe updated catalogs/features (`WO-211B` P2-03).
+            self.remote_capabilities_cache
+                .retain(|(h, sw), _| h != &caps.host_id || sw.is_empty());
+        }
         self.remote_capabilities_cache
             .insert((caps.host_id.clone(), key_sw.clone()), caps.clone());
         if !key_sw.is_empty() {
@@ -11111,13 +11158,19 @@ impl WorkbenchStore {
     }
 
     /// O(1) (O(log N) map lookup) resolution of a loaded transcript item's monotonic `item_seq`
-    /// without scanning the transcript (`WO-190`).
+    /// without scanning the transcript (`WO-190`, `WO-211B` P2-04).
     pub fn item_seq_for_loaded_index(&self, thread: &ThreadSummary, raw_index: usize) -> Option<i64> {
         let item = thread.transcript.get(raw_index)?;
         if let Some(ref remote) = self.active_remote_thread
             && (std::ptr::eq(&remote.thread, thread) || remote.summary.thread_id == thread.id)
         {
-            if let Some(seq) = remote.items_by_seq.iter().find_map(|(&seq, entry)| {
+            if remote.transcript_item_seqs.len() == remote.thread.transcript.len() {
+                if let Some(&seq) = remote.transcript_item_seqs.get(raw_index)
+                    && seq < crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE
+                {
+                    return Some(seq);
+                }
+            } else if let Some(seq) = remote.items_by_seq.iter().find_map(|(&seq, entry)| {
                 (seq < crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE
                     && entry.item.id() == item.id())
                 .then_some(seq)

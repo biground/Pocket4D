@@ -316,6 +316,18 @@ impl WorkbenchShell {
                     return false;
                 }
                 let selected_tid = thread.id.clone();
+                if self.local_transcript_loading_thread_id.as_deref()
+                    == Some(selected_tid.as_str())
+                {
+                    self.local_transcript_loading_thread_id = None;
+                }
+                if self
+                    .local_transcript_load_error
+                    .as_ref()
+                    .is_some_and(|(tid, _)| tid == &selected_tid)
+                {
+                    self.local_transcript_load_error = None;
+                }
                 if let Some(usage_snap) = usage {
                     self.store.apply_thread_usage_updated(&selected_tid, usage_snap);
                 }
@@ -1971,9 +1983,15 @@ impl WorkbenchShell {
                 snapshot,
                 pending_interactions,
                 subscription_id,
+                view_generation,
             } => {
                 self.cold_start_ignition.interrupt();
                 self.clear_remote_stream_batch();
+                self.local_transcript_loading_thread_id = None;
+                self.local_transcript_load_error = None;
+                self.remote_proposals_applied_version = 0;
+                self.remote_pins_applied_version = 0;
+                self.pending_remote_pinned_ops.clear();
                 let opened_tid = thread.thread_id.clone();
                 let opened_sw_id = thread.shared_workspace_id.clone();
                 // P1-01 (WO-211A): Clear post-create open tracking only when the created thread
@@ -2009,13 +2027,15 @@ impl WorkbenchShell {
                 });
                 let opened_key = crate::theme::remote_thread_pref_key(&host_id, &opened_tid);
                 let host_for_caps = host_id.clone();
-                self.store.apply_remote_thread_opened_with_pending(
-                    host_id,
-                    thread,
-                    snapshot,
-                    pending_interactions,
-                    subscription_id,
-                );
+                self.store
+                    .apply_remote_thread_opened_with_pending_and_generation(
+                        host_id,
+                        thread,
+                        snapshot,
+                        pending_interactions,
+                        subscription_id,
+                        view_generation,
+                    );
                 if self.core_handle.is_some()
                     && self
                         .store
@@ -2114,7 +2134,11 @@ impl WorkbenchShell {
                     if let RemoteThreadViewUpdate::ContextProposalsUpdated {
                         pending_proposals, ..
                     } = &update
+                        && self.active_remote_matches(&host_id, &thread_id, None)
                     {
+                        let push_ver = self.next_remote_ext_request_seq();
+                        self.remote_proposals_applied_version =
+                            self.remote_proposals_applied_version.max(push_ver);
                         let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                         let mut synth_snap =
                             workbench_core::command::ThreadContextInspectorSnapshot::default();
@@ -2133,7 +2157,11 @@ impl WorkbenchShell {
                     }
                     if let RemoteThreadViewUpdate::PinnedOutputsUpdated { pinned_outputs, .. } =
                         &update
+                        && self.active_remote_matches(&host_id, &thread_id, None)
                     {
+                        let push_ver = self.next_remote_ext_request_seq();
+                        self.remote_pins_applied_version =
+                            self.remote_pins_applied_version.max(push_ver);
                         let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                         self.remote_pinned_outputs_supported
                             .insert(remote_key, true);
@@ -2409,6 +2437,10 @@ impl WorkbenchShell {
                 self.remote_context_proposals.remove(&remote_key);
                 self.remote_pinned_outputs_supported.remove(&remote_key);
                 self.proposal_trays.remove(&remote_key);
+                self.pending_remote_pinned_ops
+                    .retain(|_, op| op.remote_key != remote_key);
+                self.remote_proposals_applied_version = 0;
+                self.remote_pins_applied_version = 0;
                 self.evict_remote_thumb_cache(cx);
                 self.clear_stop_pending_for(&remote_key);
                 if self
@@ -2742,6 +2774,36 @@ impl WorkbenchShell {
                 let sw_opt = caps.shared_workspace_id.clone();
                 let allow_files = caps.capabilities.allow_read_files;
                 self.store.apply_remote_capabilities_loaded(caps);
+                // P2-03 (`WO-211B`): After a host-level capabilities refresh invalidates stale
+                // workspace-level caches, proactively re-fetch the currently active remote target's
+                // workspace-scoped capabilities so workspace-specific grants & catalogs stay exact.
+                if sw_opt.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && self.core_handle.is_some()
+                {
+                    let active_sw = self
+                        .store
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| r.host_id == host_id && !r.shared_workspace_id.trim().is_empty())
+                        .map(|r| r.shared_workspace_id.clone())
+                        .or_else(|| {
+                            self.store
+                                .remote_new_thread_draft
+                                .as_ref()
+                                .filter(|d| {
+                                    d.host_id == host_id
+                                        && !d.shared_workspace_id.trim().is_empty()
+                                })
+                                .map(|d| d.shared_workspace_id.clone())
+                        });
+                    if let Some(sw_id) = active_sw {
+                        let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                            host_id: host_id.clone(),
+                            shared_workspace_id: Some(sw_id),
+                            refresh: false,
+                        });
+                    }
+                }
                 let matches_active_remote_files = self
                     .right_files
                     .remote_files
@@ -2813,19 +2875,50 @@ impl WorkbenchShell {
                 shared_workspace_id,
                 relative_path,
                 entries,
+                source,
             } => {
                 let was_mention_load = self.remote_mention_loading_dirs.remove(&(
                     host_id.clone(),
                     shared_workspace_id.clone(),
                     relative_path.clone(),
                 ));
-                let applied = self.right_files.remote_files.apply_dir_loaded(
+                let applied = self.right_files.remote_files.apply_dir_loaded_with_source(
                     &host_id,
                     &shared_workspace_id,
                     relative_path,
                     entries,
+                    source,
                 );
                 applied || was_mention_load
+            }
+            CoreEvent::RemoteWorkspaceDirFailed {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+                source,
+                message,
+            } => {
+                let was_mention_load = self.remote_mention_loading_dirs.remove(&(
+                    host_id.clone(),
+                    shared_workspace_id.clone(),
+                    relative_path.clone(),
+                ));
+                match source {
+                    workbench_core::command::RemoteWorkspaceDirSource::MentionAutocomplete => {
+                        // P1-05 (`WO-211B`): `@file` autocomplete failure clears ONLY its own
+                        // per-dir loading mark so retry works, and NEVER disturbs the right panel.
+                        was_mention_load
+                    }
+                    workbench_core::command::RemoteWorkspaceDirSource::RightPanel => {
+                        let applied = self.right_files.remote_files.apply_dir_error(
+                            &host_id,
+                            &shared_workspace_id,
+                            &relative_path,
+                            &message,
+                        );
+                        applied || was_mention_load
+                    }
+                }
             }
             CoreEvent::RemoteWorkspaceFileLoaded {
                 host_id,
@@ -3291,19 +3384,26 @@ impl WorkbenchShell {
                 if operation.starts_with("LoadRemoteTranscriptPage(") {
                     self.pending_history_anchor = None;
                     self.pending_newer_history_thread = None;
+                    if let Some((host_id, thread_id)) =
+                        parse_remote_op_pair(&operation, "LoadRemoteTranscriptPage(")
+                    {
+                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                        if self
+                            .pinned_capsule
+                            .pending_jump
+                            .as_ref()
+                            .is_some_and(|p| p.thread_id == remote_key)
+                        {
+                            self.pinned_capsule.pending_jump = None;
+                        }
+                    } else {
+                        self.pinned_capsule.pending_jump = None;
+                    }
                     self.show_toast(
                         crate::theme::ToastTone::Error,
                         format!("加载远端历史失败：{message}"),
                         cx,
                     );
-                }
-                if let Some((host_id, sw_id)) =
-                    parse_remote_op_pair(&operation, "LoadRemoteWorkspaceDir(")
-                {
-                    let _ = self
-                        .right_files
-                        .remote_files
-                        .apply_dir_error(&host_id, &sw_id, &message);
                 }
                 if let Some((host_id, sw_id)) =
                     parse_remote_op_pair(&operation, "ReadRemoteWorkspaceFile(")
@@ -3320,8 +3420,21 @@ impl WorkbenchShell {
                 {
                     self.right_files.panel.remote_changes_denied = Some((host_id, tid));
                 }
+                if operation == "SelectThread" || operation == "SelectThreadAtSeq" {
+                    let failed_tid = self
+                        .local_transcript_loading_thread_id
+                        .take()
+                        .or_else(|| self.store.active_thread_id.clone());
+                    if let Some(tid) = failed_tid
+                        && self.store.active_remote_thread.is_none()
+                        && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                    {
+                        self.local_transcript_load_error = Some((tid, message.clone()));
+                    }
+                }
                 if operation == "LoadTranscriptUntilSeq" || operation == "SelectThreadAtSeq" {
                     self.pending_prompt_anchor_jump = None;
+                    self.pinned_capsule.pending_jump = None;
                 }
                 if operation == "LoadNewerTranscriptPage" {
                     self.pending_newer_history_thread = None;
@@ -3764,7 +3877,19 @@ impl WorkbenchShell {
                 thread_id,
                 pending_proposals,
                 supported: _,
+                view_generation,
+                request_seq,
             } => {
+                if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
+                    return false;
+                }
+                if request_seq < self.remote_proposals_applied_version {
+                    return false;
+                }
+                self.remote_proposals_applied_version =
+                    self.remote_proposals_applied_version.max(request_seq);
+                self.next_remote_ext_request_seq =
+                    self.next_remote_ext_request_seq.max(request_seq);
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                 let mut synth_snap =
                     workbench_core::command::ThreadContextInspectorSnapshot::default();
@@ -3791,45 +3916,51 @@ impl WorkbenchShell {
                 already_resolved,
                 pending_proposals,
                 error_message,
+                view_generation,
+                request_seq,
             } => {
+                if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
+                    return false;
+                }
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
-                let mut matched_tray = self
+                let matched_tray = self
                     .proposal_trays
                     .get_mut(&remote_key)
                     .is_some_and(|tray| {
                         tray.on_mutation_result(&operation_id, ok, error_message.as_deref())
                     });
+                // P1-03 (`WO-211B`): Stale or unmatched resolution receipts MUST NEVER recreate or
+                // overwrite the active proposal tray list.
                 if !matched_tray {
-                    for tray in self.proposal_trays.values_mut() {
-                        if tray.on_mutation_result(&operation_id, ok, error_message.as_deref()) {
-                            matched_tray = true;
-                            break;
-                        }
-                    }
+                    return false;
                 }
                 if ok {
-                    let mut synth_snap =
-                        workbench_core::command::ThreadContextInspectorSnapshot::default();
-                    synth_snap.thread_id = thread_id;
-                    synth_snap.pending_proposals = pending_proposals.clone();
-                    self.proposal_trays
-                        .entry(remote_key.clone())
-                        .or_default()
-                        .reconcile_with_snapshot(&synth_snap);
-                    if pending_proposals.is_empty() {
-                        self.remote_context_proposals.remove(&remote_key);
-                    } else {
-                        self.remote_context_proposals
-                            .insert(remote_key, pending_proposals);
-                    }
-                    if matched_tray {
-                        let msg = if already_resolved {
-                            "该提议已在远端主机处理"
+                    if request_seq == 0 || request_seq >= self.remote_proposals_applied_version {
+                        self.remote_proposals_applied_version =
+                            self.remote_proposals_applied_version.max(request_seq);
+                        self.next_remote_ext_request_seq =
+                            self.next_remote_ext_request_seq.max(request_seq);
+                        let mut synth_snap =
+                            workbench_core::command::ThreadContextInspectorSnapshot::default();
+                        synth_snap.thread_id = thread_id;
+                        synth_snap.pending_proposals = pending_proposals.clone();
+                        self.proposal_trays
+                            .entry(remote_key.clone())
+                            .or_default()
+                            .reconcile_with_snapshot(&synth_snap);
+                        if pending_proposals.is_empty() {
+                            self.remote_context_proposals.remove(&remote_key);
                         } else {
-                            "远端主动记忆审批已同步"
-                        };
-                        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                            self.remote_context_proposals
+                                .insert(remote_key, pending_proposals);
+                        }
                     }
+                    let msg = if already_resolved {
+                        "该提议已在远端主机处理"
+                    } else {
+                        "远端主动记忆审批已同步"
+                    };
+                    self.show_toast(crate::theme::ToastTone::Success, msg, cx);
                 } else if let Some(ref err) = error_message {
                     self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
                 }
@@ -3840,7 +3971,19 @@ impl WorkbenchShell {
                 thread_id,
                 pinned_outputs,
                 supported,
+                view_generation,
+                request_seq,
             } => {
+                if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
+                    return false;
+                }
+                if request_seq < self.remote_pins_applied_version {
+                    return false;
+                }
+                self.remote_pins_applied_version =
+                    self.remote_pins_applied_version.max(request_seq);
+                self.next_remote_ext_request_seq =
+                    self.next_remote_ext_request_seq.max(request_seq);
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                 self.remote_pinned_outputs_supported
                     .insert(remote_key, supported);
@@ -3851,17 +3994,108 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemotePinnedOutputsUpdated {
+                operation_id,
                 host_id,
                 thread_id,
                 pinned_outputs,
+                view_generation,
+                request_seq,
             } => {
+                let pending = operation_id
+                    .as_deref()
+                    .and_then(|op_id| self.pending_remote_pinned_ops.remove(op_id));
+                if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
+                    return false;
+                }
+                let is_empty = pinned_outputs.is_empty();
+                if request_seq == 0 || request_seq >= self.remote_pins_applied_version {
+                    self.remote_pins_applied_version =
+                        self.remote_pins_applied_version.max(request_seq);
+                    self.next_remote_ext_request_seq =
+                        self.next_remote_ext_request_seq.max(request_seq);
+                    let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                    self.remote_pinned_outputs_supported
+                        .insert(remote_key, true);
+                    self.store.apply_remote_pinned_outputs_updated(
+                        &host_id,
+                        &thread_id,
+                        pinned_outputs,
+                    );
+                    self.sync_pinned_capsule_with_viewport();
+                    self.sync_prompt_nav_preview_top_clearance();
+                }
+                if let Some(op) = pending {
+                    match op.kind {
+                        super::RemotePinnedOpKind::Pin => {
+                            self.show_toast(
+                                crate::theme::ToastTone::Success,
+                                "已置顶远端输出（阅读书签，不注入上下文）",
+                                cx,
+                            );
+                        }
+                        super::RemotePinnedOpKind::Unpin => {
+                            let msg = if is_empty {
+                                "已取消全部置顶，置顶胶囊已隐藏"
+                            } else {
+                                "已取消置顶"
+                            };
+                            self.show_toast(crate::theme::ToastTone::Info, msg, cx);
+                        }
+                        super::RemotePinnedOpKind::Clear => {
+                            self.show_toast(
+                                crate::theme::ToastTone::Info,
+                                "已清空全部置顶输出",
+                                cx,
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            CoreEvent::RemotePinnedOutputFailed {
+                operation_id,
+                host_id,
+                thread_id,
+                message,
+                unsupported,
+                view_generation,
+                request_seq: _,
+            } => {
+                let pending = self.pending_remote_pinned_ops.remove(&operation_id);
+                if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
+                    return false;
+                }
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
-                self.remote_pinned_outputs_supported
-                    .insert(remote_key, true);
-                self.store
-                    .apply_remote_pinned_outputs_updated(&host_id, &thread_id, pinned_outputs);
-                self.sync_pinned_capsule_with_viewport();
-                self.sync_prompt_nav_preview_top_clearance();
+                if unsupported {
+                    self.remote_pinned_outputs_supported
+                        .insert(remote_key, false);
+                }
+                if let Some(op) = pending {
+                    let op_kind = op.kind;
+                    self.rollback_pending_remote_pinned_op(&host_id, &thread_id, op);
+                    let toast_msg = if unsupported {
+                        message
+                    } else {
+                        match op_kind {
+                            super::RemotePinnedOpKind::Pin => {
+                                format!("远端置顶失败，已恢复原状态：{message}")
+                            }
+                            super::RemotePinnedOpKind::Unpin => {
+                                format!("取消远端置顶失败，已恢复原状态：{message}")
+                            }
+                            super::RemotePinnedOpKind::Clear => {
+                                format!("清空远端置顶失败，已恢复原置顶与胶囊：{message}")
+                            }
+                        }
+                    };
+                    self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
+                } else {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端置顶操作失败：{message}"),
+                        cx,
+                    );
+                }
                 true
             }
             CoreEvent::ContextMutationResult {
@@ -4132,6 +4366,38 @@ impl WorkbenchShell {
                 } else if method == workbench_core::peer::METHOD_FORK_THREAD {
                     self.forking_in_progress = false;
                     self.show_toast(crate::theme::ToastTone::Info, message, cx);
+                    true
+                } else if method == workbench_core::peer::METHOD_SET_PINNED_OUTPUT {
+                    if let Some(remote) = self
+                        .store
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| r.host_id == host_id)
+                        .cloned()
+                    {
+                        let remote_key = remote.draft_key();
+                        self.remote_pinned_outputs_supported
+                            .insert(remote_key.clone(), false);
+                        let keys: Vec<String> = self
+                            .pending_remote_pinned_ops
+                            .iter()
+                            .filter(|(_, op)| {
+                                op.remote_key == remote_key
+                                    && op.view_generation == remote.view_generation
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in keys {
+                            if let Some(op) = self.pending_remote_pinned_ops.remove(&k) {
+                                self.rollback_pending_remote_pinned_op(
+                                    &remote.host_id,
+                                    &remote.summary.thread_id,
+                                    op,
+                                );
+                            }
+                        }
+                    }
+                    self.show_toast(crate::theme::ToastTone::Error, message, cx);
                     true
                 } else if matches!(
                     method.as_str(),

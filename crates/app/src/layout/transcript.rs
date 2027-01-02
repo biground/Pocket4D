@@ -3421,28 +3421,56 @@ impl WorkbenchShell {
                 .unwrap_or(1);
             let preview_text = workbench_core::model::extract_pinned_output_preview(&raw_content);
             let now_ms = workbench_core::store::unix_epoch_ms();
+            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
+            let prev_capsule_active_index = self.pinned_capsule.active_index;
+            let prev_capsule_list_open = self.pinned_capsule.list_open;
+            if self.core_handle.is_some() {
+                let operation_id = self.next_context_operation_id("rpin");
+                let request_seq = self.next_remote_ext_request_seq();
+                if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    operation_id: operation_id.clone(),
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id.clone(),
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    action: workbench_core::peer::RemotePinnedOutputAction::Pin {
+                        item_id: item_id.clone(),
+                        item_seq,
+                        preview_text: preview_text.clone(),
+                    },
+                    view_generation: Some(remote.view_generation),
+                    request_seq,
+                }) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端置顶操作发送失败：{err}"),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.pending_remote_pinned_ops.insert(
+                    operation_id.clone(),
+                    super::PendingRemotePinnedOp {
+                        remote_key: remote_key.clone(),
+                        view_generation: remote.view_generation,
+                        base_pins_version: self.remote_pins_applied_version,
+                        kind: super::RemotePinnedOpKind::Pin,
+                        prev_pinned_outputs,
+                        prev_capsule_active_index,
+                        prev_capsule_list_open,
+                    },
+                );
+            }
             let updated = self.store.pin_thread_output_for_key(
                 remote_key.clone(),
                 workbench_core::model::ThreadPinnedOutput {
-                    thread_id: remote.summary.thread_id.clone(),
-                    item_id: item_id.clone(),
+                    thread_id: remote.summary.thread_id,
+                    item_id,
                     item_seq,
-                    preview_text: preview_text.clone(),
+                    preview_text,
                     pinned_at_ms: now_ms,
                 },
             );
-            if self.core_handle.is_some() {
-                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
-                    host_id: remote.host_id,
-                    thread_id: remote.summary.thread_id,
-                    shared_workspace_id: Some(remote.shared_workspace_id),
-                    action: workbench_core::peer::RemotePinnedOutputAction::Pin {
-                        item_id,
-                        item_seq,
-                        preview_text,
-                    },
-                });
-            }
             let visible_seq = self
                 .store
                 .active_display_thread()
@@ -3450,11 +3478,13 @@ impl WorkbenchShell {
             self.pinned_capsule
                 .sync_with_viewport(&remote_key, &updated, visible_seq);
             self.sync_prompt_nav_preview_top_clearance();
-            self.show_toast(
-                crate::theme::ToastTone::Success,
-                "已置顶远端输出（阅读书签，不注入上下文）",
-                cx,
-            );
+            if self.core_handle.is_none() {
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    "已置顶远端输出（阅读书签，不注入上下文）",
+                    cx,
+                );
+            }
             cx.notify();
             return;
         }
@@ -3519,31 +3549,61 @@ impl WorkbenchShell {
                 return;
             }
             let remote_key = remote.draft_key();
-            let removed_index = self
-                .store
-                .pinned_outputs_for(&remote_key)
+            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
+            let prev_capsule_active_index = self.pinned_capsule.active_index;
+            let prev_capsule_list_open = self.pinned_capsule.list_open;
+            let removed_index = prev_pinned_outputs
                 .iter()
                 .position(|p| p.item_id == item_id);
-            let remaining = self.store.unpin_thread_output_local(&remote_key, &item_id);
             if self.core_handle.is_some() {
-                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                let operation_id = self.next_context_operation_id("runpin");
+                let request_seq = self.next_remote_ext_request_seq();
+                if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    operation_id: operation_id.clone(),
                     host_id: remote.host_id,
                     thread_id: remote.summary.thread_id,
                     shared_workspace_id: Some(remote.shared_workspace_id),
-                    action: workbench_core::peer::RemotePinnedOutputAction::Unpin { item_id },
-                });
+                    action: workbench_core::peer::RemotePinnedOutputAction::Unpin {
+                        item_id: item_id.clone(),
+                    },
+                    view_generation: Some(remote.view_generation),
+                    request_seq,
+                }) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("取消远端置顶操作发送失败：{err}"),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.pending_remote_pinned_ops.insert(
+                    operation_id,
+                    super::PendingRemotePinnedOp {
+                        remote_key: remote_key.clone(),
+                        view_generation: remote.view_generation,
+                        base_pins_version: self.remote_pins_applied_version,
+                        kind: super::RemotePinnedOpKind::Unpin,
+                        prev_pinned_outputs,
+                        prev_capsule_active_index,
+                        prev_capsule_list_open,
+                    },
+                );
             }
+            let remaining = self.store.unpin_thread_output_local(&remote_key, &item_id);
             self.pinned_capsule
                 .on_item_unpinned(&remaining, removed_index);
             self.sync_prompt_nav_preview_top_clearance();
-            if remaining.is_empty() {
-                self.show_toast(
-                    crate::theme::ToastTone::Info,
-                    "已取消全部置顶，置顶胶囊已隐藏",
-                    cx,
-                );
-            } else {
-                self.show_toast(crate::theme::ToastTone::Info, "已取消置顶", cx);
+            if self.core_handle.is_none() {
+                if remaining.is_empty() {
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        "已取消全部置顶，置顶胶囊已隐藏",
+                        cx,
+                    );
+                } else {
+                    self.show_toast(crate::theme::ToastTone::Info, "已取消置顶", cx);
+                }
             }
             cx.notify();
             return;
@@ -3585,18 +3645,48 @@ impl WorkbenchShell {
                 return;
             }
             let remote_key = remote.draft_key();
-            self.store.clear_thread_pinned_outputs_local(&remote_key);
-            self.pinned_capsule.on_cleared();
-            self.sync_prompt_nav_preview_top_clearance();
+            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
+            let prev_capsule_active_index = self.pinned_capsule.active_index;
+            let prev_capsule_list_open = self.pinned_capsule.list_open;
             if self.core_handle.is_some() {
-                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                let operation_id = self.next_context_operation_id("rclearpin");
+                let request_seq = self.next_remote_ext_request_seq();
+                if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    operation_id: operation_id.clone(),
                     host_id: remote.host_id,
                     thread_id: remote.summary.thread_id,
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     action: workbench_core::peer::RemotePinnedOutputAction::Clear,
-                });
+                    view_generation: Some(remote.view_generation),
+                    request_seq,
+                }) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("清空远端置顶操作发送失败：{err}"),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.pending_remote_pinned_ops.insert(
+                    operation_id,
+                    super::PendingRemotePinnedOp {
+                        remote_key: remote_key.clone(),
+                        view_generation: remote.view_generation,
+                        base_pins_version: self.remote_pins_applied_version,
+                        kind: super::RemotePinnedOpKind::Clear,
+                        prev_pinned_outputs,
+                        prev_capsule_active_index,
+                        prev_capsule_list_open,
+                    },
+                );
             }
-            self.show_toast(crate::theme::ToastTone::Info, "已清空全部置顶输出", cx);
+            self.store.clear_thread_pinned_outputs_local(&remote_key);
+            self.pinned_capsule.on_cleared();
+            self.sync_prompt_nav_preview_top_clearance();
+            if self.core_handle.is_none() {
+                self.show_toast(crate::theme::ToastTone::Info, "已清空全部置顶输出", cx);
+            }
             cx.notify();
             return;
         }

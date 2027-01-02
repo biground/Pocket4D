@@ -8282,6 +8282,7 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
     assert!(browser.apply_dir_error(
         "host-a",
         "sws-2",
+        "",
         "[403 permission_denied] caller peer grant lacks required capability 'allow_read_files'",
     ));
     assert!(browser.permission_denied);
@@ -11895,6 +11896,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 },
                                 pending_interactions: Vec::new(),
                                 subscription_id: 2,
+                                view_generation: 2,
                             },
                             &mut refresh,
                             window,
@@ -12771,6 +12773,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 },
                                 pending_interactions: Vec::new(),
                                 subscription_id: 7,
+                                view_generation: 7,
                             },
                             &mut refresh,
                             window,
@@ -13791,6 +13794,7 @@ fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
                                         is_dir: false,
                                         size_bytes: Some(256),
                                     }],
+                                    source: workbench_core::command::RemoteWorkspaceDirSource::MentionAutocomplete,
                                 },
                                 &mut refresh_anchors,
                                 window,
@@ -13924,6 +13928,8 @@ fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
                                     thread_id: "rthr-p1-12".into(),
                                     supported: true,
                                     pending_proposals: vec![prop],
+                                    view_generation: None,
+                                    request_seq: 1,
                                 },
                                 &mut refresh_anchors,
                                 window,
@@ -13948,6 +13954,8 @@ fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
                                         preview_text: "远端可置顶回复".into(),
                                         pinned_at_ms: 2002,
                                     }],
+                                    view_generation: None,
+                                    request_seq: 1,
                                 },
                                 &mut refresh_anchors,
                                 window,
@@ -13997,6 +14005,8 @@ fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
                                     thread_id: "rthr-p1-12".into(),
                                     supported: false,
                                     pinned_outputs: Vec::new(),
+                                    view_generation: None,
+                                    request_seq: 2,
                                 },
                                 &mut refresh_anchors,
                                 window,
@@ -14034,4 +14044,849 @@ fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
         .recv_timeout(Duration::from_secs(20))
         .expect("wo211b GPUI test timed out")
         .expect("wo211b GPUI test failed");
+}
+
+#[test]
+fn wo211b_p1_05_remote_files_state_right_panel_error_matches_path_only() {
+    use workbench_core::command::RemoteWorkspaceDirSource;
+    use workbench_core::peer::RemoteDirEntry;
+
+    let mut remote_files = crate::right_panel::files::RemoteFileBrowserState::default();
+    remote_files.sync_scope(Some(("host-1".into(), "sws-1".into())));
+    remote_files.apply_dir_loaded_with_source(
+        "host-1",
+        "sws-1",
+        "docs".into(),
+        vec![RemoteDirEntry {
+            name: "guide.md".into(),
+            relative_path: "docs/guide.md".into(),
+            is_dir: false,
+            size_bytes: Some(128),
+        }],
+        RemoteWorkspaceDirSource::RightPanel,
+    );
+    remote_files.current_dir = "docs".into();
+
+    // Error for an unrelated directory ("src") MUST NOT disturb right panel's `docs/` view!
+    let affected = remote_files.apply_dir_error("host-1", "sws-1", "src", "timeout");
+    assert!(!affected);
+    assert_eq!(remote_files.current_dir, "docs");
+    assert!(remote_files.dir_error.is_none());
+    assert!(remote_files.loaded_dirs.contains_key("docs"));
+
+    // MentionAutocomplete load for `src` populates cache without changing `current_dir`.
+    remote_files.apply_dir_loaded_with_source(
+        "host-1",
+        "sws-1",
+        "src".into(),
+        vec![RemoteDirEntry {
+            name: "lib.rs".into(),
+            relative_path: "src/lib.rs".into(),
+            is_dir: false,
+            size_bytes: Some(512),
+        }],
+        RemoteWorkspaceDirSource::MentionAutocomplete,
+    );
+    assert_eq!(remote_files.current_dir, "docs");
+    assert!(
+        remote_files
+            .collect_cached_file_paths("host-1", "sws-1")
+            .contains(&"src/lib.rs".to_string())
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn wo211b_gpui_review_fixes_aba_pin_rollback_mention_and_p2() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use workbench_core::command::{
+        CoreEvent, CoreRuntime, CoreRuntimeConfig, RemoteWorkspaceDirSource,
+    };
+    use workbench_core::context::{
+        ContextProposal, ContextProposalPayload, ContextProposalStatus, FactKind, FactScopeKind,
+    };
+    use workbench_core::model::{
+        HarnessKind, RemoteNewThreadDraft, SequencedTranscriptItem, SlashSkillEntry,
+        SlashSkillSource, ThinkingLevel, ThreadPinnedOutput, ThreadRunState, ThreadSummary,
+        TranscriptItem, TranscriptPage, TurnMetrics, WorkspaceProject,
+    };
+    use workbench_core::peer::{
+        FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, PeerCapabilities,
+        RemoteCapabilitiesResponse, RemoteDirEntry, RemoteThreadSummary, RemoteThreadViewUpdate,
+    };
+    use workbench_core::theme::ThemeMode;
+
+    use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode, init_theme_preference};
+    use crate::window::LaunchConfig;
+    use crate::AutomationConfig;
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
+            ..Default::default()
+        };
+        let core_for_win = Arc::clone(&core_handle);
+        let done_tx_inner = done_tx.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                let mut s = WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_win)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+                s._core_event_task = None;
+                s
+            });
+
+            let shell_for_async = shell.clone();
+            let done_tx_async = done_tx_inner.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let run_res = cx.update(|window, cx| {
+                        let make_summary = |tid: &str| RemoteThreadSummary {
+                            host_id: "host-rev".into(),
+                            shared_workspace_id: "sws-rev".into(),
+                            thread_id: tid.into(),
+                            title: tid.into(),
+                            harness: HarnessKind::Codex,
+                            model_id: Some("gpt-5.4".into()),
+                            thinking_level: None,
+                            permission_mode: None,
+                            state: ThreadRunState::Idle,
+                            updated_label: "刚刚".into(),
+                            updated_at_ms: 1000,
+                            total_transcript_items: 4,
+                            parent_thread_id: None,
+                            delegation_request_id: None,
+                            delegation_phase: None,
+                            pending_interaction_count: 0,
+                            is_pinned: false,
+                            scheduled_task_id: None,
+                            scheduled_task_name: None,
+                            archived_at_ms: None,
+                            active_watch_count: 0,
+                        };
+                        let make_page = |tid: &str| TranscriptPage {
+                            thread_id: tid.into(),
+                            items: vec![
+                                SequencedTranscriptItem {
+                                    item_seq: 1,
+                                    item: TranscriptItem::user("u-1", "hi", "10:00"),
+                                },
+                                SequencedTranscriptItem {
+                                    item_seq: 2,
+                                    item: TranscriptItem::assistant("a-2", "reply 2", "10:01", false),
+                                },
+                                SequencedTranscriptItem {
+                                    item_seq: 3,
+                                    item: TranscriptItem::assistant("a-3", "reply 3", "10:02", false),
+                                },
+                                SequencedTranscriptItem {
+                                    item_seq: 4,
+                                    item: TranscriptItem::assistant("a-4", "reply 4", "10:03", false),
+                                },
+                            ],
+                            earliest_seq: Some(1),
+                            latest_seq: Some(4),
+                            total_items: 4,
+                            has_more: true,
+                            has_newer: false,
+                            payload_blobs: Vec::new(),
+                        };
+                        let make_prop = |tid: &str, pid: &str| ContextProposal {
+                            proposal_id: pid.into(),
+                            proposal_seq: 1,
+                            thread_id: tid.into(),
+                            project_id: "sws-rev".into(),
+                            source_item_id: None,
+                            source_item_seq: None,
+                            payload: ContextProposalPayload::Fact {
+                                topic_key: pid.into(),
+                                fact_kind: FactKind::TaskConstraint,
+                                content: pid.into(),
+                                suggested_scope: FactScopeKind::Thread,
+                            },
+                            status: ContextProposalStatus::Pending,
+                            created_at_ms: 1000,
+                        };
+                        let make_pin = |tid: &str, iid: &str, seq: i64| ThreadPinnedOutput {
+                            thread_id: tid.into(),
+                            item_id: iid.into(),
+                            item_seq: seq,
+                            preview_text: iid.into(),
+                            pinned_at_ms: 1000,
+                        };
+
+                        shell_for_async.update(cx, |this, cx| {
+                            let mut refresh = false;
+                            let key_a = WorkbenchStore::remote_draft_key("host-rev", "thr-A");
+
+                            // ===== P1-03: A -> B -> A late receipts, close-session, live push precedence, matched_tray==false =====
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadOpened {
+                                    host_id: "host-rev".into(),
+                                    thread: make_summary("thr-A"),
+                                    snapshot: make_page("thr-A"),
+                                    pending_interactions: Vec::new(),
+                                    subscription_id: 1,
+                                    view_generation: 1,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadOpened {
+                                    host_id: "host-rev".into(),
+                                    thread: make_summary("thr-B"),
+                                    snapshot: make_page("thr-B"),
+                                    pending_interactions: Vec::new(),
+                                    subscription_id: 2,
+                                    view_generation: 2,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadOpened {
+                                    host_id: "host-rev".into(),
+                                    thread: make_summary("thr-A"),
+                                    snapshot: make_page("thr-A"),
+                                    pending_interactions: Vec::new(),
+                                    subscription_id: 3,
+                                    view_generation: 3,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            // Load fresh gen-3 data first.
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pending_proposals: vec![make_prop("thr-A", "prop-gen3")],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 10,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pinned_outputs: vec![make_pin("thr-A", "a-2", 2)],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 10,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            // Late gen-1 receipts MUST be dropped!
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pending_proposals: vec![make_prop("thr-A", "stale-gen1")],
+                                    supported: true,
+                                    view_generation: Some(1),
+                                    request_seq: 99,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pinned_outputs: vec![make_pin("thr-A", "a-4", 4)],
+                                    supported: true,
+                                    view_generation: Some(1),
+                                    request_seq: 99,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.remote_context_proposals[&key_a][0].proposal_id,
+                                "prop-gen3",
+                                "stale A(gen1) proposals must not overwrite A(gen3)"
+                            );
+                            assert_eq!(
+                                this.store.pinned_outputs_for(&key_a)[0].item_id,
+                                "a-2",
+                                "stale A(gen1) pins must not overwrite A(gen3)"
+                            );
+
+                            // Live push advances version -> older read-only query must NOT overwrite!
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadUpdated {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    update: RemoteThreadViewUpdate::ContextProposalsUpdated {
+                                        thread_id: "thr-A".into(),
+                                        pending_count: 1,
+                                        pending_proposals: vec![make_prop("thr-A", "live-prop")],
+                                    },
+                                    latest_seq: Some(4),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadUpdated {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    update: RemoteThreadViewUpdate::PinnedOutputsUpdated {
+                                        thread_id: "thr-A".into(),
+                                        pinned_outputs: vec![
+                                            make_pin("thr-A", "a-2", 2),
+                                            make_pin("thr-A", "a-3", 3),
+                                        ],
+                                    },
+                                    latest_seq: Some(4),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pending_proposals: vec![make_prop("thr-A", "old-query-prop")],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 10,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pinned_outputs: vec![make_pin("thr-A", "a-4", 4)],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 10,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.remote_context_proposals[&key_a][0].proposal_id,
+                                "live-prop"
+                            );
+                            assert_eq!(this.store.pinned_outputs_for(&key_a).len(), 2);
+
+                            // Unmatched proposal resolve (`matched_tray == false`) MUST NOT overwrite tray!
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalResolved {
+                                    operation_id: "op-does-not-match-tray".into(),
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    proposal_id: "live-prop".into(),
+                                    ok: true,
+                                    already_resolved: false,
+                                    pending_proposals: Vec::new(),
+                                    error_message: None,
+                                    view_generation: Some(3),
+                                    request_seq: 99,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.remote_context_proposals[&key_a][0].proposal_id,
+                                "live-prop",
+                                "unmatched proposal resolution must never clear/overwrite current tray"
+                            );
+
+                            // Close session -> late receipts MUST NOT recreate remote state!
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadClosed {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pending_proposals: vec![make_prop("thr-A", "zombie-prop")],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 100,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pinned_outputs: vec![make_pin("thr-A", "a-2", 2)],
+                                    supported: true,
+                                    view_generation: Some(3),
+                                    request_seq: 100,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(!this.remote_context_proposals.contains_key(&key_a));
+                            assert!(!this.proposal_trays.contains_key(&key_a));
+                            assert!(this.store.pinned_outputs_for(&key_a).is_empty());
+
+                            // ===== P1-04: Remote Pin & Clear All Failure Recovery =====
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadOpened {
+                                    host_id: "host-rev".into(),
+                                    thread: make_summary("thr-A"),
+                                    snapshot: make_page("thr-A"),
+                                    pending_interactions: Vec::new(),
+                                    subscription_id: 4,
+                                    view_generation: 4,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.store
+                                .apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+                                    host_id: "host-rev".into(),
+                                    shared_workspace_id: Some("sws-rev".into()),
+                                    harnesses: vec![HarnessKind::Codex],
+                                    models_by_harness: Default::default(),
+                                    capabilities: PeerCapabilities::all(),
+                                    features: vec![
+                                        FEATURE_CONTEXT_PROPOSALS_V1.into(),
+                                        FEATURE_PINNED_OUTPUTS_V1.into(),
+                                    ],
+                                });
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    pinned_outputs: vec![
+                                        make_pin("thr-A", "a-2", 2),
+                                        make_pin("thr-A", "a-3", 3),
+                                    ],
+                                    supported: true,
+                                    view_generation: Some(4),
+                                    request_seq: 1,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.pinned_capsule.active_index = 1;
+                            this.pinned_capsule.list_open = true;
+
+                            // Pin a-4 -> optimistic cache updated, NO premature success toast!
+                            this.toast.dismiss();
+                            this.toggle_pin_thread_output(
+                                "thr-A".into(),
+                                "a-4".into(),
+                                "reply 4".into(),
+                                cx,
+                            );
+                            assert!(
+                                this.toast.current().is_none(),
+                                "remote pin must NOT show premature success toast before RPC confirmation"
+                            );
+                            assert_eq!(this.store.pinned_outputs_for(&key_a).len(), 3);
+                            let pin_op_id = this
+                                .pending_remote_pinned_ops
+                                .keys()
+                                .next()
+                                .cloned()
+                                .expect("pending remote pin op");
+                            // RPC fails -> exact rollback to [a-2, a-3] + error toast!
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputFailed {
+                                    operation_id: pin_op_id,
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    message: "peer offline".into(),
+                                    unsupported: false,
+                                    view_generation: Some(4),
+                                    request_seq: 2,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.store.pinned_outputs_for(&key_a).len(),
+                                2,
+                                "failed remote pin must roll back optimistic local cache"
+                            );
+                            assert_eq!(
+                                this.toast.current().map(|t| t.tone),
+                                Some(crate::theme::ToastTone::Error)
+                            );
+
+                            // Clear all fails -> restores original [a-2, a-3] AND capsule active_index/list_open!
+                            this.pinned_capsule.active_index = 1;
+                            this.pinned_capsule.list_open = true;
+                            this.toast.dismiss();
+                            this.clear_all_pinned_outputs(cx);
+                            assert!(this.toast.current().is_none());
+                            assert!(this.store.pinned_outputs_for(&key_a).is_empty());
+                            assert!(!this.pinned_capsule.list_open);
+                            let clear_op_id = this
+                                .pending_remote_pinned_ops
+                                .keys()
+                                .next()
+                                .cloned()
+                                .expect("pending remote clear op");
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputFailed {
+                                    operation_id: clear_op_id,
+                                    host_id: "host-rev".into(),
+                                    thread_id: "thr-A".into(),
+                                    message: "rpc timeout".into(),
+                                    unsupported: false,
+                                    view_generation: Some(4),
+                                    request_seq: 3,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.store.pinned_outputs_for(&key_a).len(),
+                                2,
+                                "failed remote clear-all must restore original pinned outputs"
+                            );
+                            assert_eq!(this.pinned_capsule.active_index, 1);
+                            assert!(this.pinned_capsule.list_open);
+                            assert_eq!(
+                                this.toast.current().map(|t| t.tone),
+                                Some(crate::theme::ToastTone::Error)
+                            );
+
+                            // ===== P1-05: @src/ timeout failure + retry with ZERO right-panel docs/ interference =====
+                            this.right_files
+                                .sync_remote_scope(Some(("host-rev".into(), "sws-rev".into())));
+                            this.apply_core_event(
+                                CoreEvent::RemoteWorkspaceDirLoaded {
+                                    host_id: "host-rev".into(),
+                                    shared_workspace_id: "sws-rev".into(),
+                                    relative_path: String::new(),
+                                    entries: vec![
+                                        RemoteDirEntry {
+                                            name: "src".into(),
+                                            relative_path: "src".into(),
+                                            is_dir: true,
+                                            size_bytes: None,
+                                        },
+                                        RemoteDirEntry {
+                                            name: "docs".into(),
+                                            relative_path: "docs".into(),
+                                            is_dir: true,
+                                            size_bytes: None,
+                                        },
+                                    ],
+                                    source: RemoteWorkspaceDirSource::RightPanel,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteWorkspaceDirLoaded {
+                                    host_id: "host-rev".into(),
+                                    shared_workspace_id: "sws-rev".into(),
+                                    relative_path: "docs".into(),
+                                    entries: vec![RemoteDirEntry {
+                                        name: "spec.md".into(),
+                                        relative_path: "docs/spec.md".into(),
+                                        is_dir: false,
+                                        size_bytes: Some(256),
+                                    }],
+                                    source: RemoteWorkspaceDirSource::RightPanel,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            this.right_files.remote_files.current_dir = "docs".into();
+
+                            // Trigger `@src/` load -> inserts ("host-rev", "sws-rev", "src") into loading set.
+                            this.ensure_remote_mention_dir_loaded("host-rev", "sws-rev", "src");
+                            let src_key = (
+                                "host-rev".to_string(),
+                                "sws-rev".to_string(),
+                                "src".to_string(),
+                            );
+                            assert!(this.remote_mention_loading_dirs.contains(&src_key));
+
+                            // `@src/` times out!
+                            this.apply_core_event(
+                                CoreEvent::RemoteWorkspaceDirFailed {
+                                    host_id: "host-rev".into(),
+                                    shared_workspace_id: "sws-rev".into(),
+                                    relative_path: "src".into(),
+                                    source: RemoteWorkspaceDirSource::MentionAutocomplete,
+                                    message: "request timeout".into(),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(
+                                !this.remote_mention_loading_dirs.contains(&src_key),
+                                "failed @src/ query must clear its per-dir loading mark for retry"
+                            );
+                            assert_eq!(
+                                this.right_files.remote_files.current_dir, "docs",
+                                "right panel current_dir must remain docs/"
+                            );
+                            assert!(
+                                this.right_files.remote_files.dir_error.is_none(),
+                                "right panel dir_error must NOT be polluted by @file failure"
+                            );
+                            assert!(this.right_files.remote_files.loading_dir.is_none());
+
+                            // Retry `@src/` -> succeeds and populates @file cache while right panel stays on docs/!
+                            this.ensure_remote_mention_dir_loaded("host-rev", "sws-rev", "src");
+                            assert!(this.remote_mention_loading_dirs.contains(&src_key));
+                            this.apply_core_event(
+                                CoreEvent::RemoteWorkspaceDirLoaded {
+                                    host_id: "host-rev".into(),
+                                    shared_workspace_id: "sws-rev".into(),
+                                    relative_path: "src".into(),
+                                    entries: vec![RemoteDirEntry {
+                                        name: "app.rs".into(),
+                                        relative_path: "src/app.rs".into(),
+                                        is_dir: false,
+                                        size_bytes: Some(512),
+                                    }],
+                                    source: RemoteWorkspaceDirSource::MentionAutocomplete,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(!this.remote_mention_loading_dirs.contains(&src_key));
+                            assert_eq!(this.right_files.remote_files.current_dir, "docs");
+                            assert!(
+                                this.right_files
+                                    .remote_files
+                                    .collect_cached_file_paths("host-rev", "sws-rev")
+                                    .contains(&"src/app.rs".to_string())
+                            );
+
+                            // ===== P2-01: LoadRemoteTranscriptPage failure clears pinned_capsule.pending_jump =====
+                            this.pinned_capsule.pending_jump = Some(
+                                crate::thread::pinned_capsule::PendingPinnedJump {
+                                    thread_id: key_a.clone(),
+                                    item_id: "a-old".into(),
+                                    item_seq: 1,
+                                },
+                            );
+                            this.apply_core_event(
+                                CoreEvent::Error {
+                                    operation: "LoadRemoteTranscriptPage(host-rev/thr-A)".into(),
+                                    message: "peer unreachable".into(),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(
+                                this.pinned_capsule.pending_jump.is_none(),
+                                "remote transcript page failure must clear pinned_capsule.pending_jump"
+                            );
+
+                            // ===== P2-02: Remote new-thread draft disables expanded preview local skill highlights & hover card =====
+                            this.store.active_remote_thread = None;
+                            this.store.remote_new_thread_draft = Some(RemoteNewThreadDraft {
+                                host_id: "host-rev".into(),
+                                host_display_name: "RevHost".into(),
+                                shared_workspace_id: "sws-rev".into(),
+                                workspace_name: "repo".into(),
+                                harness: HarnessKind::Codex,
+                                model_id: Some("gpt-5.4".into()),
+                                thinking_level: ThinkingLevel::Medium,
+                                permission_mode: None,
+                            });
+                            this.slash_discovered_skills = vec![SlashSkillEntry {
+                                name: "local-only-skill".into(),
+                                description: "Local secret skill".into(),
+                                source: SlashSkillSource::Workspace,
+                                skill_md_path: Some("C:/local/SKILL.md".into()),
+                            }];
+                            this.hovered_inline_skill = Some(
+                                crate::composer::slash::HoveredInlineSkill {
+                                    token_id: "skill:ws:local-only-skill".into(),
+                                    skill_name: "local-only-skill".into(),
+                                    source_hint: Some(SlashSkillSource::Workspace),
+                                    range: 0..17,
+                                    bounds: gpui::Bounds::default(),
+                                },
+                            );
+                            this.expanded_composer.open = true;
+                            this.expanded_composer.mode = crate::composer::ExpandedEditorMode::Split;
+                            this.expanded_composer.textarea.update(cx, |ta, cx| {
+                                ta.set_value("/local-only-skill check", window, cx);
+                            });
+                        });
+
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+
+                        let hover_state = cx
+                            .try_global::<crate::composer::slash::HoveredInlineSkillState>()
+                            .expect("HoveredInlineSkillState global");
+                        assert!(
+                            hover_state.active.is_none(),
+                            "remote new-thread draft MUST suppress local inline skill hover card"
+                        );
+                        shell_for_async.update(cx, |this, cx| {
+                            assert_eq!(
+                                this.expanded_composer.preview_last_skills_sig,
+                                crate::composer::expanded_editor::hash_skill_names_for_test(&[]),
+                                "expanded editor preview under remote draft must not highlight local skills"
+                            );
+
+                            // ===== P2-05: Local SelectThread failure exits Loading and offers Retry =====
+                            this.expanded_composer.open = false;
+                            this.store.remote_new_thread_draft = None;
+                            this.store.workspaces.push(WorkspaceProject {
+                                id: "ws-local-p205".into(),
+                                name: "local".into(),
+                                path: "C:/local".into(),
+                                short_badge: "LC".into(),
+                                last_active_label: "刚刚".into(),
+                                worktree_policy: Default::default(),
+                                is_unity_project: false,
+                            });
+                            this.store.threads.push(ThreadSummary {
+                                id: "thr-local-p205".into(),
+                                workspace_id: "ws-local-p205".into(),
+                                title: "Local Thread".into(),
+                                harness: HarnessKind::Codex,
+                                native_session_id: None,
+                                model_id: None,
+                                thinking_level: None,
+                                state: ThreadRunState::Idle,
+                                updated_label: "刚刚".into(),
+                                updated_at_ms: 1000,
+                                turn_metrics: TurnMetrics::empty(),
+                                pending_interactions: Vec::new(),
+                                transcript: Vec::new(),
+                                archived_history_pages: Vec::new(),
+                                total_transcript_items: 10,
+                                earliest_loaded_seq: None,
+                                latest_loaded_seq: None,
+                                has_older_history: true,
+                                has_newer_history: false,
+                                transcript_loaded: false,
+                                turn_changes: Vec::new(),
+                                has_unread_changes: false,
+                                parent_thread_id: None,
+                                delegation_request_id: None,
+                                delegation_phase: None,
+                                permission_mode: None,
+                            });
+                            this.select_thread("thr-local-p205".into(), None, window, cx);
+                            assert_eq!(
+                                this.local_transcript_loading_thread_id.as_deref(),
+                                Some("thr-local-p205")
+                            );
+                            let mut refresh = false;
+                            this.apply_core_event(
+                                CoreEvent::Error {
+                                    operation: "SelectThread".into(),
+                                    message: "disk I/O error".into(),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(this.local_transcript_loading_thread_id.is_none());
+                            assert_eq!(
+                                this.local_transcript_load_error,
+                                Some(("thr-local-p205".into(), "disk I/O error".into()))
+                            );
+                            this.retry_select_active_thread(window, cx);
+                            assert!(this.local_transcript_load_error.is_none());
+                            assert_eq!(
+                                this.local_transcript_loading_thread_id.as_deref(),
+                                Some("thr-local-p205")
+                            );
+                        });
+                    });
+
+                    let _ = done_tx_async.send(run_res.map_err(|e| format!("{e:?}")));
+                    let _ = cx.update(|_, cx| cx.quit());
+                })
+                .detach();
+
+            shell
+        });
+
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("wo211b review fixes GPUI test timed out")
+        .expect("wo211b review fixes GPUI test failed");
 }

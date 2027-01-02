@@ -1245,11 +1245,42 @@ struct ToolGroupViewState {
     current_transcript_revision: Cell<u64>,
 }
 
+/// Distinguishes in-flight initial local `SelectThread` loading from an explicit load failure
+/// so failed loads exit the spinner and present a retry action (`WO-211B` P2-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadTranscriptLoadState {
+    Idle,
+    Loading,
+    Failed { thread_id: String, message: String },
+}
+
 /// Returns `true` when switching to a thread whose initial transcript load (`SelectThread`)
 /// is still in flight so we show a clean subtle loading state instead of the misleading
 /// standalone "加载更早历史" banner (`WO-211B` P1-5).
 pub fn is_thread_transcript_loading(thread: &ThreadSummary) -> bool {
     !thread.transcript_loaded && thread.transcript.is_empty()
+}
+
+/// Resolves whether the active thread canvas should display normal transcript (`Idle`),
+/// initial loading indicator (`Loading`), or a retryable load error (`Failed`) (`WO-211B` P2-05).
+pub fn resolve_thread_transcript_load_state(
+    thread: &ThreadSummary,
+    loading_thread_id: Option<&str>,
+    load_error: Option<(&str, &str)>,
+) -> ThreadTranscriptLoadState {
+    if thread.transcript_loaded || !thread.transcript.is_empty() {
+        return ThreadTranscriptLoadState::Idle;
+    }
+    if let Some((err_tid, msg)) = load_error
+        && err_tid == thread.id
+    {
+        return ThreadTranscriptLoadState::Failed {
+            thread_id: thread.id.clone(),
+            message: msg.to_string(),
+        };
+    }
+    let _ = loading_thread_id;
+    ThreadTranscriptLoadState::Loading
 }
 
 impl ToolGroupViewState {
@@ -2647,6 +2678,8 @@ pub struct ThreadSheetProps<'a> {
     /// navigator panel so the floating `Ctrl+F` find bar shifts left smoothly without overlap (`WO-184` × `WO-185`).
     pub find_bar_right_inset_px: f32,
     pub pinned_capsule_state: &'a pinned_capsule::PinnedCapsuleState,
+    pub transcript_loading_thread_id: Option<&'a str>,
+    pub transcript_load_error: Option<(&'a str, &'a str)>,
     pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -2939,6 +2972,15 @@ pub fn render_thread_sheet(
                         .as_deref()
                         .unwrap_or(thread.id.as_str()),
                     props.pinned_capsule_state,
+                    if active_remote.is_some() {
+                        ThreadTranscriptLoadState::Idle
+                    } else {
+                        resolve_thread_transcript_load_state(
+                            thread,
+                            props.transcript_loading_thread_id,
+                            props.transcript_load_error,
+                        )
+                    },
                     props.shell.clone(),
                     cx,
                 ))
@@ -5027,10 +5069,16 @@ fn render_thread_transcript_body(
     pinned_outputs: &[workbench_core::model::ThreadPinnedOutput],
     pinned_capsule_thread_key: &str,
     pinned_capsule_state: &pinned_capsule::PinnedCapsuleState,
+    transcript_load_state: ThreadTranscriptLoadState,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let is_transcript_loading = is_thread_transcript_loading(thread);
+    let is_transcript_loading = matches!(transcript_load_state, ThreadTranscriptLoadState::Loading);
+    let transcript_load_failed = match transcript_load_state {
+        ThreadTranscriptLoadState::Failed { thread_id, message } => Some((thread_id, message)),
+        _ => None,
+    };
+    let suppress_load_earlier = is_transcript_loading || transcript_load_failed.is_some();
     let main_width = metrics.main_width;
     let content_width = metrics.main_content_width;
     let list_shell = shell_weak.clone();
@@ -6406,8 +6454,89 @@ fn render_thread_transcript_body(
                             ),
                     )
                 })
+                // Clean retryable failure state when `SelectThread` fails (`WO-211B` P2-05).
+                .when_some(transcript_load_failed, |container, (_failed_tid, err_msg)| {
+                    let retry_shell = shell_weak.clone();
+                    container.child(
+                        div()
+                            .id("thread-transcript-load-error-state")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(20.))
+                            .child(
+                                div()
+                                    .max_w(px(380.))
+                                    .px(px(16.))
+                                    .py(px(12.))
+                                    .rounded(theme.r_shell)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.signal_error.opacity(0.45))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::CircleAlert.path())
+                                                    .size(px(14.))
+                                                    .text_color(theme.signal_error),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.ui_sm_size))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .child("加载会话记录失败"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child(err_msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-retry-load-thread-transcript")
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.floating)
+                                            .border_1()
+                                            .border_color(theme.line_strong)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child("重试加载")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(shell) = retry_shell.upgrade() {
+                                                    shell.update(cx, |this, cx| {
+                                                        this.retry_select_active_thread(window, cx);
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
                 // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
-                .when(show_load_earlier && !is_transcript_loading, |container| {
+                .when(show_load_earlier && !suppress_load_earlier, |container| {
                     container.child(
                         div()
                             .absolute()
@@ -12487,6 +12616,48 @@ mod tests {
         assert!(
             grouping.show_load_earlier_banner(&list_state, Some(&thread.id), &thread),
             "must restore load-earlier banner once transcript finishes loading"
+        );
+    }
+
+    #[test]
+    fn wo211b_p2_05_thread_transcript_load_state_distinguishes_loading_and_failed() {
+        let mut thread = make_thread("thr-load-err", Vec::new());
+        thread.transcript_loaded = false;
+
+        assert_eq!(
+            resolve_thread_transcript_load_state(&thread, Some("thr-load-err"), None),
+            ThreadTranscriptLoadState::Loading
+        );
+        assert_eq!(
+            resolve_thread_transcript_load_state(
+                &thread,
+                None,
+                Some(("thr-load-err", "sqlite busy")),
+            ),
+            ThreadTranscriptLoadState::Failed {
+                thread_id: "thr-load-err".into(),
+                message: "sqlite busy".into(),
+            }
+        );
+        // Unrelated thread's error does not mark this thread as failed.
+        assert_eq!(
+            resolve_thread_transcript_load_state(
+                &thread,
+                Some("thr-load-err"),
+                Some(("thr-other", "sqlite busy")),
+            ),
+            ThreadTranscriptLoadState::Loading
+        );
+
+        // Once loaded, state transitions to Idle even if a stale error tuple is passed.
+        thread.transcript_loaded = true;
+        assert_eq!(
+            resolve_thread_transcript_load_state(
+                &thread,
+                None,
+                Some(("thr-load-err", "sqlite busy")),
+            ),
+            ThreadTranscriptLoadState::Idle
         );
     }
 }

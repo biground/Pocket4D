@@ -223,30 +223,47 @@ impl CoreWorker {
                 .await?;
                 let mut cached_caps = None;
                 if steer {
-                    let caps = client
+                    let caps = match client
                         .get_capabilities(&RemoteGetCapabilitiesParams {
                             shared_workspace_id: resolved_sw_id.clone(),
                             refresh: false,
                         })
                         .await
-                        .ok();
-                    if let Some(ref c) = caps {
-                        if !c.capabilities.allow_steer {
-                            return Err(PeerRpcError::new(
-                                403,
-                                "permission_denied",
-                                "对端主机授权未开启「引导执行（allow_steer）」权限，无法远程插话",
-                            ));
-                        }
-                        if !c.features.iter().any(|f| f == FEATURE_REMOTE_STEER_V1) {
+                    {
+                        Ok(c) => c,
+                        Err(err) if err.is_unsupported_method() => {
                             return Err(PeerRpcError::new(
                                 501,
                                 "remote_steer_unsupported",
-                                "对端主机版本过旧，不支持显式远程插话（缺少 remote_steer_v1 能力），请升级对端主机或等待当前回合完成后再发送",
+                                "对端主机版本过旧，不支持显式远程插话（缺少 get_capabilities / remote_steer_v1 能力），请升级对端主机或等待当前回合完成后再发送",
                             ));
                         }
+                        Err(err) => {
+                            return Err(PeerRpcError::new(
+                                err.status_code,
+                                err.code,
+                                format!(
+                                    "无法确认对端主机远程插话能力（remote_steer_v1），已中止插话并保留消息：{}",
+                                    err.message
+                                ),
+                            ));
+                        }
+                    };
+                    if !caps.capabilities.allow_steer {
+                        return Err(PeerRpcError::new(
+                            403,
+                            "permission_denied",
+                            "对端主机授权未开启「引导执行（allow_steer）」权限，无法远程插话",
+                        ));
                     }
-                    cached_caps = caps;
+                    if !caps.features.iter().any(|f| f == FEATURE_REMOTE_STEER_V1) {
+                        return Err(PeerRpcError::new(
+                            501,
+                            "remote_steer_unsupported",
+                            "对端主机版本过旧，不支持显式远程插话（缺少 remote_steer_v1 能力），请升级对端主机或等待当前回合完成后再发送",
+                        ));
+                    }
+                    cached_caps = Some(caps);
                 }
                 let mut rpc_params = base_params;
                 if !local_images.is_empty() || !local_files.is_empty() {
@@ -738,14 +755,24 @@ impl CoreWorker {
         host_id: &str,
         shared_workspace_id: &str,
         relative_path: Option<String>,
+        source: RemoteWorkspaceDirSource,
     ) {
         let host = host_id.trim().to_string();
         let sw_id = shared_workspace_id.trim().to_string();
+        let rel_path_norm = relative_path
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('/')
+            .to_string();
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(err) => {
-                self.emit(CoreEvent::Error {
-                    operation: format!("LoadRemoteWorkspaceDir({host}/{sw_id})"),
+                self.emit(CoreEvent::RemoteWorkspaceDirFailed {
+                    host_id: host,
+                    shared_workspace_id: sw_id,
+                    relative_path: rel_path_norm,
+                    source,
                     message: err.to_string(),
                 });
                 return;
@@ -753,7 +780,7 @@ impl CoreWorker {
         };
         let params = RemoteListDirParams {
             shared_workspace_id: sw_id.clone(),
-            relative_path,
+            relative_path: (!rel_path_norm.is_empty()).then_some(rel_path_norm.clone()),
             limit: Some(200),
         };
         let connector = self.peer_mtls_connector();
@@ -775,6 +802,8 @@ impl CoreWorker {
             let _ = tx.send(WorkerAsyncResult::RemoteWorkspaceDirLoaded {
                 host_id: host,
                 shared_workspace_id: sw_id,
+                relative_path: rel_path_norm,
+                source,
                 result,
             });
         });
@@ -1163,6 +1192,36 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn active_remote_stream_generation_for(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+    ) -> Option<u64> {
+        self.active_remote_stream
+            .as_ref()
+            .filter(|s| s.host_id == host_id && s.thread_id == thread_id)
+            .map(|s| s.generation)
+    }
+
+    pub(super) fn remote_view_generation_matches(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        match expected_generation {
+            Some(expected) => {
+                self.active_remote_stream_generation_for(host_id, thread_id) == Some(expected)
+            }
+            None => true,
+        }
+    }
+
+    pub(super) fn alloc_remote_ext_seq(&mut self, caller_seq: u64) -> u64 {
+        self.remote_ext_op_seq = self.remote_ext_op_seq.max(caller_seq).saturating_add(1);
+        self.remote_ext_op_seq
+    }
+
     pub(super) fn dispatch_open_remote_thread(
         &mut self,
         host_id: &str,
@@ -1188,6 +1247,8 @@ impl CoreWorker {
         };
 
         self.remote_stream_gen = self.remote_stream_gen.saturating_add(1);
+        self.remote_proposals_latest_seq = 0;
+        self.remote_pins_latest_seq = 0;
         let stream_gen = self.remote_stream_gen;
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
@@ -1213,6 +1274,8 @@ impl CoreWorker {
         if let Some(stream) = had_stream {
             stream.cancel();
         }
+        self.remote_proposals_latest_seq = 0;
+        self.remote_pins_latest_seq = 0;
         let closed = self.remote_views.close_active_view();
         self.peer_shared
             .set_remote_view_cached_items(self.remote_views.cached_active_item_count());
@@ -1258,6 +1321,7 @@ impl CoreWorker {
                     snapshot,
                     pending_interactions,
                     subscription_id,
+                    view_generation: generation,
                 });
             }
             RemoteViewStreamSignal::Push { generation, event } => {
@@ -1271,6 +1335,17 @@ impl CoreWorker {
                     latest_seq,
                 }) = self.remote_views.apply_push_event(&event)
                 {
+                    match &update {
+                        RemoteThreadViewUpdate::ContextProposalsUpdated { .. } => {
+                            let seq = self.alloc_remote_ext_seq(0);
+                            self.remote_proposals_latest_seq = seq;
+                        }
+                        RemoteThreadViewUpdate::PinnedOutputsUpdated { .. } => {
+                            let seq = self.alloc_remote_ext_seq(0);
+                            self.remote_pins_latest_seq = seq;
+                        }
+                        _ => {}
+                    }
                     self.peer_shared
                         .set_remote_view_cached_items(self.remote_views.cached_active_item_count());
                     self.emit(CoreEvent::RemoteThreadUpdated {
@@ -1399,11 +1474,15 @@ impl CoreWorker {
                 if active_gen != Some(generation) {
                     return;
                 }
+                let seq = self.alloc_remote_ext_seq(0);
+                self.remote_proposals_latest_seq = self.remote_proposals_latest_seq.max(seq);
                 self.emit(CoreEvent::RemoteContextProposalsLoaded {
                     host_id,
                     thread_id,
                     pending_proposals,
                     supported,
+                    view_generation: Some(generation),
+                    request_seq: seq,
                 });
             }
             RemoteViewStreamSignal::PinnedOutputsSynced {
@@ -1416,11 +1495,15 @@ impl CoreWorker {
                 if active_gen != Some(generation) {
                     return;
                 }
+                let seq = self.alloc_remote_ext_seq(0);
+                self.remote_pins_latest_seq = self.remote_pins_latest_seq.max(seq);
                 self.emit(CoreEvent::RemotePinnedOutputsLoaded {
                     host_id,
                     thread_id,
                     pinned_outputs,
                     supported,
+                    view_generation: Some(generation),
+                    request_seq: seq,
                 });
             }
         }
@@ -1914,9 +1997,19 @@ impl CoreWorker {
         host_id: &str,
         thread_id: &str,
         shared_workspace_id: Option<String>,
+        requested_view_generation: Option<u64>,
+        caller_request_seq: u64,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
+        if requested_view_generation.is_some()
+            && !self.remote_view_generation_matches(&host, &tid, requested_view_generation)
+        {
+            return;
+        }
+        let view_generation = requested_view_generation
+            .or_else(|| self.active_remote_stream_generation_for(&host, &tid));
+        let request_seq = self.alloc_remote_ext_seq(caller_request_seq);
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(_) => {
@@ -1925,6 +2018,8 @@ impl CoreWorker {
                     thread_id: tid,
                     pending_proposals: Vec::new(),
                     supported: false,
+                    view_generation,
+                    request_seq,
                 });
                 return;
             }
@@ -1984,11 +2079,14 @@ impl CoreWorker {
             let _ = tx.send(WorkerAsyncResult::RemoteContextProposalsLoaded {
                 host_id: host,
                 thread_id: tid,
+                view_generation,
+                request_seq,
                 result,
             });
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_resolve_remote_context_proposal(
         &mut self,
         operation_id: String,
@@ -1997,10 +2095,20 @@ impl CoreWorker {
         shared_workspace_id: Option<String>,
         proposal_id: &str,
         decision: RemoteContextProposalDecision,
+        requested_view_generation: Option<u64>,
+        caller_request_seq: u64,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
         let pid = proposal_id.trim().to_string();
+        if requested_view_generation.is_some()
+            && !self.remote_view_generation_matches(&host, &tid, requested_view_generation)
+        {
+            return;
+        }
+        let view_generation = requested_view_generation
+            .or_else(|| self.active_remote_stream_generation_for(&host, &tid));
+        let request_seq = self.alloc_remote_ext_seq(caller_request_seq);
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(err) => {
@@ -2013,6 +2121,8 @@ impl CoreWorker {
                     already_resolved: false,
                     pending_proposals: Vec::new(),
                     error_message: Some(err.to_string()),
+                    view_generation,
+                    request_seq,
                 });
                 return;
             }
@@ -2052,6 +2162,8 @@ impl CoreWorker {
                 host_id: host,
                 thread_id: tid,
                 proposal_id: pid,
+                view_generation,
+                request_seq,
                 result,
             });
         });
@@ -2062,9 +2174,19 @@ impl CoreWorker {
         host_id: &str,
         thread_id: &str,
         shared_workspace_id: Option<String>,
+        requested_view_generation: Option<u64>,
+        caller_request_seq: u64,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
+        if requested_view_generation.is_some()
+            && !self.remote_view_generation_matches(&host, &tid, requested_view_generation)
+        {
+            return;
+        }
+        let view_generation = requested_view_generation
+            .or_else(|| self.active_remote_stream_generation_for(&host, &tid));
+        let request_seq = self.alloc_remote_ext_seq(caller_request_seq);
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(_) => {
@@ -2073,6 +2195,8 @@ impl CoreWorker {
                     thread_id: tid,
                     pinned_outputs: Vec::new(),
                     supported: false,
+                    view_generation,
+                    request_seq,
                 });
                 return;
             }
@@ -2130,26 +2254,45 @@ impl CoreWorker {
             let _ = tx.send(WorkerAsyncResult::RemotePinnedOutputsLoaded {
                 host_id: host,
                 thread_id: tid,
+                view_generation,
+                request_seq,
                 result,
             });
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_set_remote_pinned_output(
         &mut self,
+        operation_id: String,
         host_id: &str,
         thread_id: &str,
         shared_workspace_id: Option<String>,
         action: RemotePinnedOutputAction,
+        requested_view_generation: Option<u64>,
+        caller_request_seq: u64,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
+        if requested_view_generation.is_some()
+            && !self.remote_view_generation_matches(&host, &tid, requested_view_generation)
+        {
+            return;
+        }
+        let view_generation = requested_view_generation
+            .or_else(|| self.active_remote_stream_generation_for(&host, &tid));
+        let request_seq = self.alloc_remote_ext_seq(caller_request_seq);
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(err) => {
-                self.emit(CoreEvent::Error {
-                    operation: format!("SetRemotePinnedOutput({host}/{tid})"),
+                self.emit(CoreEvent::RemotePinnedOutputFailed {
+                    operation_id,
+                    host_id: host,
+                    thread_id: tid,
                     message: err.to_string(),
+                    unsupported: false,
+                    view_generation,
+                    request_seq,
                 });
                 return;
             }
@@ -2184,8 +2327,11 @@ impl CoreWorker {
             }
             .await;
             let _ = tx.send(WorkerAsyncResult::RemotePinnedOutputUpdated {
+                operation_id,
                 host_id: host,
                 thread_id: tid,
+                view_generation,
+                request_seq,
                 result,
             });
         });

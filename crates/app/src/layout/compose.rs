@@ -3582,7 +3582,7 @@ impl WorkbenchShell {
         );
     }
 
-    fn next_context_operation_id(&mut self, prefix: &str) -> String {
+    pub(super) fn next_context_operation_id(&mut self, prefix: &str) -> String {
         let seq = self.next_context_op_seq;
         self.next_context_op_seq = self.next_context_op_seq.saturating_add(1);
         format!("{prefix}-{seq}")
@@ -3710,6 +3710,7 @@ impl WorkbenchShell {
                 .entry(remote_key)
                 .or_default()
                 .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
             self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
                 operation_id,
                 host_id: remote.host_id,
@@ -3722,6 +3723,8 @@ impl WorkbenchShell {
                     fact_kind,
                     content: content.clone(),
                 },
+                view_generation: Some(remote.view_generation),
+                request_seq,
             });
             cx.notify();
             return;
@@ -3786,6 +3789,7 @@ impl WorkbenchShell {
                 .entry(remote_key)
                 .or_default()
                 .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
             self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
                 operation_id,
                 host_id: remote.host_id,
@@ -3800,6 +3804,8 @@ impl WorkbenchShell {
                         usage_hint: usage_hint.clone(),
                         require_approval,
                     },
+                view_generation: Some(remote.view_generation),
+                request_seq,
             });
             cx.notify();
             return;
@@ -3855,6 +3861,7 @@ impl WorkbenchShell {
                 .entry(remote_key)
                 .or_default()
                 .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
             self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
                 operation_id,
                 host_id: remote.host_id,
@@ -3862,6 +3869,8 @@ impl WorkbenchShell {
                 shared_workspace_id: Some(remote.shared_workspace_id),
                 proposal_id: proposal.proposal_id,
                 decision: workbench_core::peer::RemoteContextProposalDecision::Ignore,
+                view_generation: Some(remote.view_generation),
+                request_seq,
             });
             cx.notify();
             return;
@@ -4051,6 +4060,7 @@ impl WorkbenchShell {
                 .entry(remote_key)
                 .or_default()
                 .mark_saving(&draft.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
             self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
                 operation_id,
                 host_id: remote.host_id,
@@ -4058,6 +4068,8 @@ impl WorkbenchShell {
                 shared_workspace_id: Some(remote.shared_workspace_id),
                 proposal_id: draft.proposal_id,
                 decision: Self::remote_context_proposal_decision_from_local(decision),
+                view_generation: Some(remote.view_generation),
+                request_seq,
             });
             cx.notify();
             return;
@@ -6845,12 +6857,18 @@ impl WorkbenchShell {
             return;
         }
         if self.core_handle.is_some() {
-            self.remote_mention_loading_dirs.insert(key);
-            self.dispatch_core_command(UiCommand::LoadRemoteWorkspaceDir {
-                host_id: host_id.to_string(),
-                shared_workspace_id: shared_workspace_id.to_string(),
-                relative_path: (!dir_rel.is_empty()).then_some(dir_rel.to_string()),
-            });
+            self.remote_mention_loading_dirs.insert(key.clone());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteWorkspaceDir {
+                    host_id: host_id.to_string(),
+                    shared_workspace_id: shared_workspace_id.to_string(),
+                    relative_path: (!dir_rel.is_empty()).then_some(dir_rel.to_string()),
+                    source: workbench_core::command::RemoteWorkspaceDirSource::MentionAutocomplete,
+                })
+                .is_err()
+            {
+                self.remote_mention_loading_dirs.remove(&key);
+            }
         }
     }
 
@@ -8243,6 +8261,12 @@ impl WorkbenchShell {
         event: &InlineTokenHoverEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.store.is_remote_composer_target() {
+            if self.hovered_inline_skill.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         let token_id = event.token().id().to_string();
         let range = event.range();
         if event.is_hovered() {
