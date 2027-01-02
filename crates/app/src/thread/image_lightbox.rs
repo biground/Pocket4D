@@ -1041,9 +1041,46 @@ impl ChatImageLightbox {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_copy_for_test(&self) -> bool {
+        self.can_copy()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_raw_bytes(&self) -> bool {
+        self.raw_bytes.is_some()
+    }
+
+    #[allow(dead_code)]
     pub fn open_image(
         &mut self,
         payload: ChatImageLightboxPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_image_with_remote_dispatch(payload, None, window, cx);
+    }
+
+    /// Opens an image in the lightbox.
+    ///
+    /// When invoked from [`WorkbenchShell::open_chat_image_lightbox`], the outer shell dispatches
+    /// the remote full-res fetch directly and passes `remote_dispatch` so this method NEVER
+    /// re-entrantly updates `WorkbenchShell` (avoiding GPUI `double_lease_panic`, `WO-211A`).
+    /// Standalone callers passing `None` fall back to a deferred `cx.defer` dispatch.
+    pub fn open_image_with_remote_dispatch(
+        &mut self,
+        payload: ChatImageLightboxPayload,
+        remote_dispatch: Option<Result<(), String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1081,25 +1118,49 @@ impl ChatImageLightbox {
         window.focus(&focus, cx);
 
         if let Some(remote) = payload.remote_source {
-            self.loading = true;
             self.load_task = None;
-            let requested = self.shell.upgrade().is_some_and(|sh| {
-                sh.update(cx, |this, _| {
-                    this.request_remote_thread_attachment_bytes(
-                        remote.host_id,
-                        remote.shared_workspace_id,
-                        remote.thread_id,
-                        remote.rel_path.clone(),
-                        false,
-                        remote.rel_path,
-                        payload.expected_sha256,
-                        payload.expected_byte_len,
-                    )
-                })
-            });
-            if !requested {
-                self.loading = false;
-                self.load_error = Some("远端连接未就绪，无法加载原图".to_string());
+            match remote_dispatch {
+                Some(Ok(())) => {
+                    self.loading = true;
+                }
+                Some(Err(err)) => {
+                    self.loading = false;
+                    self.load_error = Some(err);
+                }
+                None => {
+                    self.loading = true;
+                    let shell = self.shell.clone();
+                    let weak_lb = cx.entity().downgrade();
+                    let expected_source = self.remote_source.clone();
+                    let expected_sha256 = payload.expected_sha256;
+                    let expected_byte_len = payload.expected_byte_len;
+                    cx.defer(move |cx| {
+                        let res = match shell.upgrade() {
+                            Some(sh) => sh.update(cx, |this, _| {
+                                this.request_remote_thread_attachment_bytes(
+                                    remote.host_id,
+                                    remote.shared_workspace_id,
+                                    remote.thread_id,
+                                    remote.rel_path.clone(),
+                                    false,
+                                    remote.rel_path,
+                                    expected_sha256,
+                                    expected_byte_len,
+                                )
+                            }),
+                            None => Err("远端连接未就绪，无法加载原图".to_string()),
+                        };
+                        if let Err(err) = res {
+                            let _ = weak_lb.update(cx, |view, cx| {
+                                if view.state.open && view.remote_source == expected_source {
+                                    view.loading = false;
+                                    view.load_error = Some(err);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                }
             }
             cx.notify();
             return;
@@ -1141,6 +1202,12 @@ impl ChatImageLightbox {
                         view.byte_len = Some(loaded.byte_len);
                         view.load_error = None;
                         flush_deferred_local_thumb_removals(view.active_image_id(), cx);
+                        let shell = view.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(sh) = shell.upgrade() {
+                                let _ = sh.update(cx, |this, cx| this.flush_remote_thumb_removals(cx));
+                            }
+                        });
                     }
                     Err(err) => {
                         view.load_error = Some(err);
@@ -1177,6 +1244,12 @@ impl ChatImageLightbox {
         }
         self.owns_image_asset = false;
         flush_deferred_local_thumb_removals(None, cx);
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            if let Some(sh) = shell.upgrade() {
+                let _ = sh.update(cx, |this, cx| this.flush_remote_thumb_removals(cx));
+            }
+        });
         cx.notify();
     }
 
@@ -1241,6 +1314,12 @@ impl ChatImageLightbox {
                         view.byte_len = Some(loaded.byte_len);
                         view.load_error = None;
                         flush_deferred_local_thumb_removals(view.active_image_id(), cx);
+                        let shell = view.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(sh) = shell.upgrade() {
+                                let _ = sh.update(cx, |this, cx| this.flush_remote_thumb_removals(cx));
+                            }
+                        });
                     }
                     Err(err) => {
                         view.load_error = Some(err);

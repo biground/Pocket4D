@@ -991,6 +991,7 @@ pub enum UiCommand {
         annotations: Vec<DraftAnnotation>,
         images: Vec<crate::model::ImageAttachment>,
         files: Vec<crate::model::FilePathAttachment>,
+        submission_id: String,
     },
     /// Stops an actively running turn on a remote paired host without affecting local threads (`WO-119C-1`).
     StopRemoteThread {
@@ -1067,6 +1068,7 @@ pub enum UiCommand {
         references: Vec<ThreadReference>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
     /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`).
     SendRemoteAnnotatedPrompt {
@@ -1078,6 +1080,7 @@ pub enum UiCommand {
         annotations: Vec<DraftAnnotation>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
     /// Cross-host media & file prompt variant: uploads local images/files via WO-195 chunked RPCs
     /// before dispatching `thread_send` (fails cleanly if remote host lacks `attachment_upload_v1`,
@@ -1093,6 +1096,7 @@ pub enum UiCommand {
         files: Vec<crate::model::FilePathAttachment>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
     /// Resolves a pending approval or structured question on a paired remote host over mTLS
     /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
@@ -2056,12 +2060,40 @@ pub enum CoreEvent {
         host_id: String,
         thread_id: String,
     },
-    /// Prompt accepted by remote peer over mTLS `thread_send` (`M6-06`).
+    /// Prompt accepted by remote peer over mTLS `thread_send` (`M6-06`, `WO-211A`).
     RemotePromptSubmitted {
         host_id: String,
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
+    },
+    /// Prompt rejected or failed over mTLS `thread_send`, tagged with exact `submission_id` so UI
+    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`).
+    RemotePromptFailed {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+        submission_id: String,
+        message: String,
+        is_transport_error: bool,
+    },
+    /// New remote thread created authoritatively on the peer host, decoupled from subsequent live
+    /// view subscription (`WO-211A`).
+    RemoteThreadCreated {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        submission_id: String,
+    },
+    /// Remote `create_thread` RPC failed before Turn 1 execution, tagged with exact `submission_id`
+    /// so UI rolls back or preserves only the originating draft (`WO-211A`).
+    RemoteThreadCreateFailed {
+        host_id: String,
+        shared_workspace_id: String,
+        submission_id: String,
+        message: String,
+        is_transport_error: bool,
     },
     /// Remote `thread_cancel` accepted for `(host_id, thread_id)` (`WO-119C-1`).
     RemoteThreadStopped {

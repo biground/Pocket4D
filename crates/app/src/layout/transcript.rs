@@ -205,6 +205,11 @@ impl RemoteThreadThumbCache {
         self.pending_removals = deferred;
         ready
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending_removals_len(&self) -> usize {
+        self.pending_removals.len()
+    }
 }
 
 fn infer_gpui_image_format(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {
@@ -1312,6 +1317,7 @@ impl WorkbenchShell {
         self.table_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.diagram_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.chat_image_lightbox.update(cx, |lb, cx| lb.close(cx));
+        self.flush_remote_thumb_removals(cx);
         self.right_files.panel.focus_change_path = None;
         self.right_files.panel.presented_changes = None;
         self.right_files.panel.changes_revision =
@@ -1339,7 +1345,7 @@ impl WorkbenchShell {
         self.flush_remote_thumb_removals(cx);
     }
 
-    fn flush_remote_thumb_removals(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn flush_remote_thumb_removals(&mut self, cx: &mut Context<Self>) {
         let protected = self.active_chat_image_lightbox_image_id(cx);
         for img in self.remote_thumb_cache.take_pending_removals(protected) {
             img.remove_asset(cx);
@@ -1358,11 +1364,11 @@ impl WorkbenchShell {
         request_rel_path: String,
         expected_sha256: Option<String>,
         expected_byte_len: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), String> {
         if self.core_handle.is_none() {
-            return false;
+            return Err("远端连接未就绪，无法加载原图".to_string());
         }
-        self.dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
+        self.try_dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
             host_id,
             shared_workspace_id,
             thread_id,
@@ -1371,8 +1377,7 @@ impl WorkbenchShell {
             request_rel_path,
             expected_sha256,
             expected_byte_len,
-        });
-        true
+        })
     }
 
     /// Handles `CoreEvent::RemoteThreadAttachmentBytesLoaded` for either thumbnail cache hydration
@@ -1487,18 +1492,21 @@ impl WorkbenchShell {
             if self.remote_thumb_cache.is_present(&key) {
                 return None;
             }
-            if self.core_handle.is_some() {
+            if self.core_handle.is_some()
+                && self
+                    .try_dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
+                        host_id,
+                        shared_workspace_id,
+                        thread_id,
+                        attachment_rel_path: attachment.rel_path.clone(),
+                        thumbnail: true,
+                        request_rel_path: attachment.thumbnail_rel_path(),
+                        expected_sha256: None,
+                        expected_byte_len: None,
+                    })
+                    .is_ok()
+            {
                 self.remote_thumb_cache.mark_loading(key);
-                self.dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
-                    host_id,
-                    shared_workspace_id,
-                    thread_id,
-                    attachment_rel_path: attachment.rel_path.clone(),
-                    thumbnail: true,
-                    request_rel_path: attachment.thumbnail_rel_path(),
-                    expected_sha256: None,
-                    expected_byte_len: None,
-                });
             }
             return None;
         }

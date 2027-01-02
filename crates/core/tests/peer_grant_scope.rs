@@ -1764,6 +1764,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            submission_id: "sub-grant-create-1".into(),
         })
         .unwrap();
     let (opened_tid, opened_model, opened_thinking) =

@@ -761,6 +761,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
             references: vec![local_ref],
             draft_key: draft_key.clone(),
             draft_version: 3,
+            submission_id: "sub-peer-1".into(),
         })
         .unwrap();
 
@@ -770,6 +771,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
             thread_id,
             draft_key: dk,
             draft_version,
+            ..
         } = wait_event(&host_a, &mut guard_a).event
         {
             assert_eq!(host_id, host_b_id);

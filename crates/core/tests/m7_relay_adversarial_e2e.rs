@@ -1780,6 +1780,7 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
             references: vec![local_ref],
             draft_key: format!("remote:{}:{}", host_b.host_id, child_b),
             draft_version: 1,
+            submission_id: "sub-m7-1".into(),
         })
         .unwrap();
     recv_matching(&host_a.handle, Duration::from_secs(6), |ev| match ev {

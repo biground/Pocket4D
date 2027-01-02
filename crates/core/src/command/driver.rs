@@ -780,44 +780,55 @@ impl CoreWorker {
                 thread_id,
                 draft_key,
                 draft_version,
+                submission_id,
                 result,
             } => match result {
                 Ok(_) => {
-                    let _ = self.db.save_draft_versioned(
-                        (!draft_key.is_empty()).then_some(draft_key.as_str()),
-                        "",
-                        draft_version as i64,
-                        "[]",
-                        now,
-                    );
+                    if !draft_key.is_empty() && !draft_key.starts_with("queued::") {
+                        let _ = self.db.save_draft_versioned(
+                            Some(draft_key.as_str()),
+                            "",
+                            draft_version as i64,
+                            "[]",
+                            now,
+                        );
+                    }
                     self.emit(CoreEvent::RemotePromptSubmitted {
                         host_id,
                         thread_id,
                         draft_key,
                         draft_version,
+                        submission_id,
                     });
                 }
                 Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                    let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    self.emit(CoreEvent::RemotePromptFailed {
+                        host_id,
+                        thread_id,
+                        draft_key,
+                        submission_id,
                         message: err.to_string(),
+                        is_transport_error,
                     });
                 }
             },
             WorkerAsyncResult::RemoteThreadCreated {
                 host_id,
                 shared_workspace_id,
-                permission_mode_degraded,
+                submission_id,
                 result,
             } => match result {
                 Ok(resp) => {
-                    if permission_mode_degraded {
-                        self.emit(CoreEvent::RemoteRpcUnsupported {
-                            host_id: host_id.clone(),
-                            method: METHOD_CREATE_THREAD.to_string(),
-                            message: "对端主机版本过旧，不支持新建会话时预设权限/执行模式，已按对端默认模式创建".to_string(),
-                        });
-                    }
+                    // P1-01 (WO-211A): Emit authoritative creation confirmation keyed by exact
+                    // `submission_id` immediately so UI releases the create guard before opening
+                    // the live view; an open/subscribe failure later will NEVER roll back Turn 1.
+                    self.emit(CoreEvent::RemoteThreadCreated {
+                        host_id: host_id.clone(),
+                        shared_workspace_id: resp.shared_workspace_id.clone(),
+                        thread_id: resp.thread_id.clone(),
+                        submission_id,
+                    });
                     self.dispatch_open_remote_thread(
                         &host_id,
                         &resp.thread_id,
@@ -827,9 +838,13 @@ impl CoreWorker {
                     );
                 }
                 Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
+                    let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    self.emit(CoreEvent::RemoteThreadCreateFailed {
+                        host_id,
+                        shared_workspace_id,
+                        submission_id,
                         message: err.to_string(),
+                        is_transport_error,
                     });
                 }
             },

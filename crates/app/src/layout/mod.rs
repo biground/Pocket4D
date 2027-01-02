@@ -1544,9 +1544,13 @@ pub struct WorkbenchShell {
     submit_guard: SubmitGuardState,
     submit_guard_timeout_task: Option<Task<()>>,
     queued_messages: ThreadMessageQueueState,
-    pending_remote_queued_sends:
-        BTreeMap<String, std::collections::VecDeque<compose::PendingRemoteQueuedSend>>,
+    /// In-flight queued remote dispatches indexed strictly by unique `submission_id` (`WO-211A`).
+    pending_remote_queued_sends: BTreeMap<String, compose::PendingRemoteQueuedSend>,
     next_remote_queued_send_id: u64,
+    /// Recently created remote thread waiting for its initial `RemoteThreadOpened` stream (`WO-211A`).
+    pending_created_remote_thread_open: Option<(String, String, String)>,
+    /// Failed remote new-thread drafts stashed when user already began typing a newer draft (`WO-211A`).
+    failed_remote_new_draft_recovery: BTreeMap<String, compose::OptimisticRollbackPayload>,
     last_composer_placeholder: &'static str,
     peer_manager_open: bool,
     peer_modal_selection_scope: TextSelectionScopeId,
@@ -3143,6 +3147,8 @@ impl WorkbenchShell {
             queued_messages: ThreadMessageQueueState::default(),
             pending_remote_queued_sends: BTreeMap::new(),
             next_remote_queued_send_id: 0,
+            pending_created_remote_thread_open: None,
+            failed_remote_new_draft_recovery: BTreeMap::new(),
             last_composer_placeholder: crate::composer::COMPOSER_PLACEHOLDER_DEFAULT,
             peer_manager_open: false,
             peer_modal_selection_scope: TextSelectionScopeId::new(),
@@ -4514,7 +4520,7 @@ impl WorkbenchShell {
         }
     }
 
-    pub fn retry_contextual_error(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_contextual_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(err) = self.contextual_error.take() else {
             return;
         };
@@ -4530,6 +4536,22 @@ impl WorkbenchShell {
             }
             Some(crate::theme::ContextualRetryKind::RetryPersistPrefs) => {
                 let _ = crate::theme::retry_persist_ui_preferences(cx);
+            }
+            Some(crate::theme::ContextualRetryKind::ReopenRemoteThread {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+            }) => {
+                self.open_remote_thread(
+                    host_id,
+                    thread_id,
+                    Some(shared_workspace_id),
+                    window,
+                    cx,
+                );
+            }
+            Some(crate::theme::ContextualRetryKind::RestoreFailedRemoteNewDraft(draft_key)) => {
+                let _ = self.restore_failed_remote_new_draft(&draft_key, window, cx);
             }
             None => {}
         }

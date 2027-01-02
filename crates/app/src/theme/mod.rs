@@ -3036,6 +3036,14 @@ pub enum ContextualRetryKind {
     RefreshRemoteHost(String),
     RefreshGit,
     RetryPersistPrefs,
+    /// Re-opens an already-created remote thread when the post-create live stream open failed (`WO-211A`).
+    ReopenRemoteThread {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+    },
+    /// Restores a stashed failed remote new-thread draft after user typed a newer draft (`WO-211A`).
+    RestoreFailedRemoteNewDraft(String),
 }
 
 /// Persistent in-place error banner that is NEVER overwritten by ordinary copy/success toasts (`005` / F3).

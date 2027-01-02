@@ -603,6 +603,7 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    submission_id: "rsend-guard-1".into(),
                     saved_draft_text: String::new(),
                     saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
@@ -622,6 +623,7 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    submission_id: "rsend-guard-2".into(),
                     saved_draft_text: String::new(),
                     saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
@@ -634,11 +636,7 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
             )
             .is_none()
     );
-    assert!(guard.on_remote_prompt_submitted(
-        "wb-remote-1",
-        "rthr-1",
-        "remote::wb-remote-1::rthr-1"
-    ));
+    assert!(guard.on_remote_prompt_submitted("rsend-guard-1"));
     assert!(!guard.is_submitting());
 
     // 3. Timeout fallback clears a stuck submission guard cleanly.
@@ -6446,6 +6444,7 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
                     host_id: "host-1".into(),
                     thread_id: "remote-t1".into(),
                     draft_key: "remote::host-1::remote-t1".into(),
+                    submission_id: String::new(),
                     saved_draft_text: String::new(),
                     saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
@@ -6524,6 +6523,7 @@ fn wo_005_r005_round3_remote_error_scope_includes_host_and_rejects_mismatched_ta
                     host_id: "host-a".into(),
                     thread_id: "thread-42".into(),
                     draft_key: "remote::host-a::thread-42".into(),
+                    submission_id: String::new(),
                     saved_draft_text: String::new(),
                     saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
@@ -10996,7 +10996,7 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
     };
 
     // 1. Snapshot full draft into PendingSubmitKind::RemoteNew, clear draft at 0ms, then fail RPC ->
-    //    rollback restores ALL fields when user has not typed a new draft.
+    //    exact `submission_id` match restores ALL fields when user has not typed a new draft.
     assert!(
         guard
             .try_begin(
@@ -11004,6 +11004,7 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
                     host_id: "host-wo211a".into(),
                     shared_workspace_id: "sws-alpha".into(),
                     draft_key: new_key.clone(),
+                    submission_id: "rcreate-wo211a-1".into(),
                     saved_draft_text: "/skill hello remote".into(),
                     saved_draft_inline_tokens: vec![tok.clone()],
                     saved_draft_references: vec![reference.clone()],
@@ -11016,9 +11017,14 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
             )
             .is_some()
     );
+    // Mismatched submission_id MUST NOT unlock or steal the RemoteNew guard.
+    assert!(guard.on_remote_thread_created("other-sub-id").is_none());
+    assert!(guard.on_remote_thread_create_failed("other-sub-id").is_none());
+    assert!(guard.is_submitting());
+
     let matched = guard
-        .on_core_error_with_scope("CreateRemoteThread(host-wo211a/sws-alpha)")
-        .expect("CreateRemoteThread error matches RemoteNew guard");
+        .on_remote_thread_create_failed("rcreate-wo211a-1")
+        .expect("CreateRemoteThread exact submission_id failure matches RemoteNew guard");
     let rollback = matched.rollback.expect("RemoteNew must carry rollback payload");
     let should_sync = apply_optimistic_rollback_scoped(
         &mut store,
@@ -11036,7 +11042,7 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
     assert_eq!(restored.files, vec![file.clone()]);
 
     // 2. If the user starts typing a brand-new draft while RPC is in flight, rollback on error MUST
-    //    NOT overwrite their new draft!
+    //    NOT overwrite their new draft, AND exact `submission_id` prevents queued/direct confusion!
     let v = store.draft_version_for(Some(&new_key));
     let _ = store.clear_draft_if_version_matches(Some(&new_key), v);
     store.set_draft_text(Some(&new_key), "brand new draft typed in flight".into());
@@ -11047,6 +11053,7 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
                     host_id: "host-wo211a".into(),
                     thread_id: "thr-r1".into(),
                     draft_key: new_key.clone(),
+                    submission_id: "rsend-wo211a-2".into(),
                     saved_draft_text: "old failed prompt".into(),
                     saved_draft_inline_tokens: Vec::new(),
                     saved_draft_references: Vec::new(),
@@ -11059,13 +11066,18 @@ fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
             )
             .is_some()
     );
+    // Queued batch receipt with a different submission_id MUST NOT unlock direct submit guard!
+    assert!(!guard.on_remote_prompt_submitted("rqueue-1"));
+    assert!(guard.on_remote_prompt_failed("rqueue-1").is_none());
+    assert!(guard.is_submitting());
+
     assert_eq!(
         parse_remote_submit_error_scope("SendRemoteMediaPrompt(host-wo211a/thr-r1)").as_deref(),
         Some("remote::host-wo211a::thr-r1")
     );
     let media_err = guard
-        .on_core_error_with_scope("SendRemoteMediaPrompt(host-wo211a/thr-r1)")
-        .expect("SendRemoteMediaPrompt error matches Remote guard");
+        .on_remote_prompt_failed("rsend-wo211a-2")
+        .expect("exact submission_id error matches Remote guard");
     let did_sync = apply_optimistic_rollback_scoped(
         &mut store,
         &mut empty_drafts,
@@ -11259,4 +11271,803 @@ fn wo211a_remote_thumb_cache_lru_and_lightbox_remote_payload() {
     assert_eq!(payload.expected_sha256.as_deref(), Some(att.sha256.as_str()));
     assert_eq!(payload.expected_byte_len, Some(4096));
     assert!(payload.fallback_image.is_some());
+}
+
+/// Real GPUI hidden-window interactive test verifying all WO-211A audit fixes in `WorkbenchShell`:
+/// - P0-01: Opening remote image lightbox from BOTH transcript click (`open_chat_image_lightbox`)
+///   and Prompt Rail card (`preview_prompt_image`) inside `shell.update(...)` NEVER triggers GPUI
+///   `double_lease_panic`, loads full-res bytes, enables copy, and closes cleanly.
+/// - P2-01: Protected remote thumbnail is flushed from `pending_removals` both when full-res
+///   replaces the fallback thumbnail AND when the lightbox closes.
+/// - P2-02: Synchronous core command dispatch failure NEVER leaves remote thumbnail stuck in
+///   `Loading` or `pending_agy_mode_switch` stuck in `Some(...)`.
+/// - P0-02: Concurrent in-flight remote queued batches (`q1`, `q2`) + direct submit (`direct-1`)
+///   correlate strictly by `submission_id` across out-of-order failure, out-of-order success,
+///   and stale unmatched receipts (ZERO FIFO `pop_front()` guessing).
+/// - P1-01: `RemoteThreadCreated` unlocks `RemoteNew` guard independently of `RemoteThreadOpened`;
+///   unrelated `RemoteThreadOpened` in the same workspace does NOT steal the guard, and a later
+///   `OpenRemoteThread` failure NEVER rolls back Turn 1 (offers `ReopenRemoteThread` retry).
+/// - P1-02: Failed remote direct & new-thread submits protect newly typed drafts WITHOUT losing
+///   the failed original payload (re-queuing existing thread sends, stashing remote-new drafts
+///   with one-click `RestoreFailedRemoteNewDraft` recovery + truthful `preserved_note`).
+#[test]
+fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
+    use super::compose::{PendingRemoteQueuedSend, PendingSubmitKind, QueuedMessage};
+    use super::WorkbenchShell;
+    use crate::theme::{
+        ContextualRetryKind, FontConfig, GpuiTheme, apply_theme_mode, init_theme_preference,
+    };
+    use crate::thread::image_lightbox::{ChatImageLightboxPayload, RemoteImageSource};
+    use crate::{AutomationConfig, LaunchConfig};
+    use gpui::{Image, ImageFormat};
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
+    use workbench_core::model::{
+        FilePathAttachment, HarnessKind, ImageAttachment, ThreadRunState, TranscriptPage,
+        WorkbenchStore, sha256_hex,
+    };
+    use workbench_core::peer::{
+        FEATURE_REMOTE_PERMISSION_MODE_V1, PeerCapabilities, RemoteCapabilitiesResponse,
+        RemoteThreadSummary,
+    };
+    use workbench_core::theme::ThemeMode;
+
+    // Build two real valid PNGs (thumbnail + full-res).
+    let make_png = |w: u32, h: u32, color: [u8; 4]| -> Vec<u8> {
+        let img = RgbaImage::from_pixel(w, h, Rgba(color));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), RasterFormat::Png)
+            .expect("encode png");
+        out
+    };
+    let thumb_png = make_png(16, 16, [20, 80, 200, 255]);
+    let full_png = make_png(48, 32, [220, 60, 40, 255]);
+    let full_sha = sha256_hex(&full_png);
+    let full_len = full_png.len() as u64;
+
+    let att = ImageAttachment {
+        id: "img-remote-gpui-1".into(),
+        rel_path: "img-gpui-remote-1.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: full_len,
+        width: 48,
+        height: 32,
+        sha256: full_sha.clone(),
+        file_name: Some("remote-gpui.png".into()),
+    };
+    let att_2 = ImageAttachment {
+        id: "img-remote-gpui-2".into(),
+        rel_path: "img-gpui-remote-2.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: full_len,
+        width: 48,
+        height: 32,
+        sha256: full_sha.clone(),
+        file_name: Some("remote-gpui-2.png".into()),
+    };
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let core_for_test = Arc::clone(&core_handle);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let thumb_png = thumb_png.clone();
+        let full_png = full_png.clone();
+        let att = att.clone();
+        let att_2 = att_2.clone();
+        let core_for_window = Arc::clone(&core_for_test);
+        let done_tx_inner = done_tx.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_window)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+
+            // Prepare an active remote Agy thread + cached thumbnail.
+            let remote_summary = RemoteThreadSummary {
+                host_id: "host-gpui-1".into(),
+                shared_workspace_id: "sws-gpui-1".into(),
+                thread_id: "rthr-gpui-1".into(),
+                title: "GPUI Remote".into(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: None,
+                permission_mode: Some("default".into()),
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 1000,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
+                active_watch_count: 0,
+            };
+            let fallback_thumb = Arc::new(Image::from_bytes(ImageFormat::Png, thumb_png.clone()));
+            let thumb_key = (
+                "host-gpui-1".to_string(),
+                "rthr-gpui-1".to_string(),
+                att.rel_path.clone(),
+            );
+
+            // 1. P0-01: Open remote image lightbox inside `shell.update` from BOTH
+            //    transcript click path (`open_chat_image_lightbox`) and Prompt Rail (`preview_prompt_image`)
+            //    -> MUST NOT trigger GPUI double_lease_panic!
+            shell.update(cx, |this, cx| {
+                // Stop background CoreEvent pump so synthetic `apply_core_event` calls below are
+                // 100% deterministic and never raced by unpaired-host errors from `core_for_window`.
+                this._core_event_task = None;
+                this.store.apply_remote_thread_opened(
+                    "host-gpui-1".into(),
+                    remote_summary.clone(),
+                    TranscriptPage {
+                        thread_id: "rthr-gpui-1".into(),
+                        items: Vec::new(),
+                        earliest_seq: None,
+                        latest_seq: None,
+                        total_items: 0,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    1,
+                );
+                this.store.apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+                    host_id: "host-gpui-1".into(),
+                    shared_workspace_id: Some("sws-gpui-1".into()),
+                    harnesses: vec![HarnessKind::Agy, HarnessKind::Codex],
+                    models_by_harness: std::collections::BTreeMap::new(),
+                    capabilities: PeerCapabilities::all(),
+                    features: vec![FEATURE_REMOTE_PERMISSION_MODE_V1.to_string()],
+                });
+                this.remote_thumb_cache
+                    .insert_loaded(thumb_key.clone(), fallback_thumb.clone());
+
+                // Entry A: Transcript message thumbnail click path.
+                let payload = ChatImageLightboxPayload::from_remote_attachment(
+                    &att,
+                    RemoteImageSource {
+                        host_id: "host-gpui-1".into(),
+                        shared_workspace_id: "sws-gpui-1".into(),
+                        thread_id: "rthr-gpui-1".into(),
+                        rel_path: att.rel_path.clone(),
+                    },
+                    Some(fallback_thumb.clone()),
+                );
+                this.open_chat_image_lightbox(payload, window, cx);
+                {
+                    let lb = this.chat_image_lightbox.read(cx);
+                    assert!(lb.is_open(), "remote lightbox must be open");
+                    assert!(lb.is_loading(), "remote lightbox must be loading full-res");
+                    assert!(lb.load_error().is_none());
+                    assert!(!lb.can_copy_for_test(), "cannot copy before full-res bytes arrive");
+                }
+                // Prove `WorkbenchShell::open_chat_image_lightbox` actually dispatched
+                // `UiCommand::LoadRemoteThreadAttachmentBytes` to CoreRuntime without re-entrancy!
+                let mut saw_core_fetch_reply = false;
+                let fetch_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < fetch_deadline {
+                    if let Some(seq) = core_for_window.recv_event_timeout(Duration::from_millis(40))
+                        && matches!(
+                            seq.event,
+                            CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                                ref host_id,
+                                ref thread_id,
+                                ref attachment_rel_path,
+                                thumbnail: false,
+                                ..
+                            } if host_id == "host-gpui-1"
+                                && thread_id == "rthr-gpui-1"
+                                && attachment_rel_path == &att.rel_path
+                        )
+                    {
+                        saw_core_fetch_reply = true;
+                        break;
+                    }
+                }
+                assert!(
+                    saw_core_fetch_reply,
+                    "open_chat_image_lightbox must dispatch LoadRemoteThreadAttachmentBytes to CoreRuntime"
+                );
+
+                // Entry B: Prompt preview card click path (`preview_prompt_image`).
+                this.preview_prompt_image(att.clone(), window, cx);
+                {
+                    let lb = this.chat_image_lightbox.read(cx);
+                    assert!(lb.is_open());
+                    assert!(lb.is_loading());
+                }
+
+                // P2-01 part 1: Evict remote thumb cache while lightbox protects `fallback_thumb`.
+                this.evict_remote_thumb_cache(cx);
+                assert_eq!(
+                    this.remote_thumb_cache.pending_removals_len(),
+                    1,
+                    "protected lightbox fallback thumb must remain deferred while displayed"
+                );
+
+                // Feed full-res PNG bytes asynchronously to lightbox.
+                let mut refresh = false;
+                this.apply_core_event(
+                    CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id: "host-gpui-1".into(),
+                        thread_id: "rthr-gpui-1".into(),
+                        attachment_rel_path: att.rel_path.clone(),
+                        thumbnail: false,
+                        mime_type: "image/png".into(),
+                        bytes: Some(full_png.clone()),
+                        error: None,
+                    },
+                    &mut refresh,
+                    window,
+                    cx,
+                );
+            });
+
+            // Wait inside GPUI async task for background full-res decode + `cx.defer` flush,
+            // then verify P0-01/P2-01/P0-02/P1-01/P1-02/P2-02 inside the same live window!
+            let shell_for_async = shell.clone();
+            let core_for_async = Arc::clone(&core_for_window);
+            let done_tx_async = done_tx_inner.clone();
+            let att_async = att.clone();
+            let att2_async = att_2.clone();
+            let thumb_png_async = thumb_png.clone();
+            window.spawn(cx, async move |cx| {
+                // Poll briefly until background full-res decode completes (usually <20ms).
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut decoded = false;
+                while Instant::now() < deadline {
+                    let ready = cx
+                        .update(|_, cx| {
+                            let lb = shell_for_async.read(cx).chat_image_lightbox.read(cx);
+                            !lb.is_loading() && lb.has_raw_bytes()
+                        })
+                        .unwrap_or(false);
+                    if ready {
+                        decoded = true;
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(15))
+                        .await;
+                }
+                // Give one tick for `cx.defer` flush of `pending_removals`.
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+
+                let step1_res = cx.update(|window, cx| {
+                    assert!(decoded, "remote full-res image must decode cleanly");
+                    shell_for_async.update(cx, |this, cx| {
+                        {
+                            let lb = this.chat_image_lightbox.read(cx);
+                            assert!(lb.is_open());
+                            assert!(!lb.is_loading());
+                            assert!(lb.load_error().is_none());
+                            assert!(lb.has_raw_bytes());
+                            assert!(
+                                lb.can_copy_for_test(),
+                                "copy must be unlocked once full-res remote bytes are verified"
+                            );
+                        }
+                        // P2-01: Deferred protected thumb MUST be flushed once full-res replaced it!
+                        assert_eq!(
+                            this.remote_thumb_cache.pending_removals_len(),
+                            0,
+                            "P2-01: protected fallback thumb must be flushed after full-res swap"
+                        );
+
+                        // P2-01 part 2: Re-open with a protected thumb, evict it, then call standalone
+                        // `lb.close(cx)` directly (as X button / Escape does) -> deferred flush must clear it.
+                        let thumb2 = Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            thumb_png_async.clone(),
+                        ));
+                        let k2 = (
+                            "host-gpui-1".to_string(),
+                            "rthr-gpui-1".to_string(),
+                            att2_async.rel_path.clone(),
+                        );
+                        this.remote_thumb_cache.insert_loaded(k2, thumb2.clone());
+                        this.open_chat_image_lightbox(
+                            ChatImageLightboxPayload::from_remote_attachment(
+                                &att2_async,
+                                RemoteImageSource {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    rel_path: att2_async.rel_path.clone(),
+                                },
+                                Some(thumb2),
+                            ),
+                            window,
+                            cx,
+                        );
+                        this.evict_remote_thumb_cache(cx);
+                        assert_eq!(this.remote_thumb_cache.pending_removals_len(), 1);
+                        this.chat_image_lightbox.update(cx, |lb, cx| lb.close(cx));
+                        assert!(!this.chat_image_lightbox.read(cx).is_open());
+                    });
+                });
+                assert!(step1_res.is_ok());
+
+                // One tick for `lb.close(cx)`'s `cx.defer` flush.
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+
+                let step2_res = cx.update(|window, cx| {
+                    shell_for_async.update(cx, |this, cx| {
+                        assert_eq!(
+                            this.remote_thumb_cache.pending_removals_len(),
+                            0,
+                            "P2-01: closing lightbox must flush protected remote thumbnail"
+                        );
+
+                        // 2. P0-02: Same-thread out-of-order queued failure/success + concurrent direct submit!
+                        let remote_key = WorkbenchStore::remote_draft_key("host-gpui-1", "rthr-gpui-1");
+                        let q_item_1 = QueuedMessage {
+                            id: 101,
+                            text: "queued-batch-1".into(),
+                            inline_tokens: Vec::new(),
+                            references: Vec::new(),
+                            annotations: Vec::new(),
+                            images: Vec::new(),
+                            files: Vec::new(),
+                            confirmed_slash: None,
+                        };
+                        let q_item_2 = QueuedMessage {
+                            id: 102,
+                            text: "queued-batch-2".into(),
+                            inline_tokens: Vec::new(),
+                            references: Vec::new(),
+                            annotations: Vec::new(),
+                            images: Vec::new(),
+                            files: Vec::new(),
+                            confirmed_slash: None,
+                        };
+                        this.pending_remote_queued_sends.insert(
+                            "rqueue-1".into(),
+                            PendingRemoteQueuedSend {
+                                submission_id: "rqueue-1".into(),
+                                draft_key: remote_key.clone(),
+                                items: vec![q_item_1],
+                            },
+                        );
+                        this.pending_remote_queued_sends.insert(
+                            "rqueue-2".into(),
+                            PendingRemoteQueuedSend {
+                                submission_id: "rqueue-2".into(),
+                                draft_key: remote_key.clone(),
+                                items: vec![q_item_2],
+                            },
+                        );
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::Remote {
+                                        host_id: "host-gpui-1".into(),
+                                        thread_id: "rthr-gpui-1".into(),
+                                        draft_key: remote_key.clone(),
+                                        submission_id: "rsend-direct-1".into(),
+                                        saved_draft_text: "direct-in-flight".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+
+                        let mut refresh = false;
+                        // Out-of-order failure: `rqueue-2` fails BEFORE `rqueue-1` finishes!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: "rqueue-2".into(),
+                                message: "network hiccup on q2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        // ONLY `queued-batch-2` restored; `rqueue-1` still pending; `rsend-direct-1` STILL locked!
+                        let q_after_fail = this.queued_messages.items_for(&remote_key);
+                        assert_eq!(q_after_fail.len(), 1);
+                        assert_eq!(q_after_fail[0].text, "queued-batch-2");
+                        assert!(this.pending_remote_queued_sends.contains_key("rqueue-1"));
+                        assert!(!this.pending_remote_queued_sends.contains_key("rqueue-2"));
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "queued failure MUST NOT steal direct submit guard"
+                        );
+
+                        // Unmatched stale receipt MUST NOT pop `rqueue-1` or unlock `rsend-direct-1`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: "rqueue-stale-999".into(),
+                                message: "stale error".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(this.pending_remote_queued_sends.contains_key("rqueue-1"));
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 1);
+                        assert!(this.submit_guard.is_submitting());
+
+                        // Out-of-order success: `rqueue-1` succeeds -> removed cleanly, direct guard STILL locked!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                draft_version: 0,
+                                submission_id: "rqueue-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(this.pending_remote_queued_sends.is_empty());
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "queued success MUST NOT unlock direct submit guard"
+                        );
+
+                        // Direct submit succeeds -> unlocks `submit_guard`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                draft_version: 1,
+                                submission_id: "rsend-direct-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(!this.submit_guard.is_submitting());
+
+                        // 3. P1-02 (Existing remote thread): User types new draft while direct submit
+                        //    is in flight -> failure MUST keep new draft untouched AND push failed
+                        //    original message (with image + file!) into `queued_messages` with honest note!
+                        this.queued_messages.take_all(&remote_key);
+                        this.store
+                            .set_draft_text(Some(&remote_key), "user brand new draft".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("user brand new draft", window, cx);
+                        });
+                        let failed_file = FilePathAttachment {
+                            path: r"C:\tmp\failed-report.md".into(),
+                            is_dir: false,
+                        };
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::Remote {
+                                        host_id: "host-gpui-1".into(),
+                                        thread_id: "rthr-gpui-1".into(),
+                                        draft_key: remote_key.clone(),
+                                        submission_id: "rsend-p102-1".into(),
+                                        saved_draft_text: "original failed text".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: vec![att_async.clone()],
+                                        saved_draft_files: vec![failed_file.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                submission_id: "rsend-p102-1".into(),
+                                message: "upload timeout".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert_eq!(this.store.draft_for(Some(&remote_key)), "user brand new draft");
+                        let recovered_q = this.queued_messages.items_for(&remote_key);
+                        assert_eq!(recovered_q.len(), 1);
+                        assert_eq!(recovered_q[0].text, "original failed text");
+                        assert_eq!(recovered_q[0].images.len(), 1);
+                        assert_eq!(recovered_q[0].files, vec![failed_file.clone()]);
+                        assert!(
+                            this.contextual_error
+                                .as_ref()
+                                .and_then(|e| e.preserved_note.as_deref())
+                                .is_some_and(|n| n.contains("待发队列")),
+                            "P1-02: preserved_note must truthfully state failed message was moved to queue: {:?}",
+                            this.contextual_error
+                        );
+
+                        // 4. P1-01 + P1-02 (RemoteNew):
+                        //    (a) RemoteNew guard is NOT stolen by unrelated RemoteThreadOpened in same workspace;
+                        //    (b) RemoteThreadCreated unlocks guard immediately;
+                        //    (c) Subsequent OpenRemoteThread error does NOT roll back Turn 1 and sets ReopenRemoteThread retry!
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        let new_key = WorkbenchStore::remote_new_thread_draft_key(
+                            "host-gpui-1",
+                            "sws-gpui-1",
+                        );
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p101-1".into(),
+                                        saved_draft_text: "first prompt turn 1".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        // Unrelated thread in same (host, sws) opens -> MUST NOT consume RemoteNew guard!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadOpened {
+                                host_id: "host-gpui-1".into(),
+                                thread: RemoteThreadSummary {
+                                    thread_id: "rthr-other-existing".into(),
+                                    ..remote_summary.clone()
+                                },
+                                snapshot: TranscriptPage {
+                                    thread_id: "rthr-other-existing".into(),
+                                    items: Vec::new(),
+                                    earliest_seq: None,
+                                    latest_seq: None,
+                                    total_items: 0,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                pending_interactions: Vec::new(),
+                                subscription_id: 2,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "P1-01: unrelated RemoteThreadOpened must not consume RemoteNew guard"
+                        );
+
+                        // Authoritative RemoteThreadCreated unlocks guard immediately!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-newly-created-99".into(),
+                                submission_id: "rcreate-p101-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(!this.submit_guard.is_submitting());
+
+                        // Post-create OpenRemoteThread failure MUST NOT roll back first prompt,
+                        // and MUST offer `ReopenRemoteThread` retry!
+                        this.apply_core_event(
+                            CoreEvent::Error {
+                                operation: "OpenRemoteThread(host-gpui-1/rthr-newly-created-99)".into(),
+                                message: "stream rejected".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.store.draft_for(Some(&new_key)).is_empty(),
+                            "P1-01: post-create open failure MUST NOT roll back already-created Turn 1"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::ReopenRemoteThread {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-newly-created-99".into(),
+                            })
+                        );
+
+                        // P1-02 (RemoteNew failure while user already typed a newer draft):
+                        // protects newer draft, stashes failed draft, and retry restores it cleanly!
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        this.store
+                            .set_draft_text(Some(&new_key), "newer remote-new draft".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("newer remote-new draft", window, cx);
+                        });
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p102-2".into(),
+                                        saved_draft_text: "stashed failed create prompt".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: vec![failed_file.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreateFailed {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                submission_id: "rcreate-p102-2".into(),
+                                message: "legacy host unsupported".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert_eq!(this.store.draft_for(Some(&new_key)), "newer remote-new draft");
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreFailedRemoteNewDraft(new_key.clone()))
+                        );
+                        this.retry_contextual_error(window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "stashed failed create prompt"
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file]
+                        );
+
+                        // 5. P2-02: Shut down CoreHandle so `try_dispatch_core_command` fails synchronously:
+                        //    - `ensure_thread_thumbnail` MUST NOT get stuck in `Loading`;
+                        //    - `select_agy_session_mode` MUST NOT get stuck in `pending_agy_mode_switch`;
+                        //    - `open_chat_image_lightbox` MUST surface `load_error` instead of spinning forever.
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            3,
+                        );
+                        this.evict_remote_thumb_cache(cx);
+                        core_for_async.shutdown_sync();
+
+                        assert!(this.ensure_thread_thumbnail(&att_async).is_none());
+                        assert!(
+                            !this.is_thread_thumbnail_loading(&att_async),
+                            "P2-02: failed dispatch must not leave remote thumbnail stuck in Loading"
+                        );
+                        this.select_agy_session_mode("plan".to_string(), cx);
+                        assert!(
+                            this.pending_agy_mode_switch.is_none(),
+                            "P2-02: failed dispatch must clear pending_agy_mode_switch immediately"
+                        );
+                        this.open_chat_image_lightbox(
+                            ChatImageLightboxPayload::from_remote_attachment(
+                                &att_async,
+                                RemoteImageSource {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    rel_path: att_async.rel_path.clone(),
+                                },
+                                None,
+                            ),
+                            window,
+                            cx,
+                        );
+                        {
+                            let lb = this.chat_image_lightbox.read(cx);
+                            assert!(!lb.is_loading());
+                            assert!(lb.load_error().is_some());
+                        }
+                    });
+                });
+                let _ = done_tx_async.send(step2_res.map_err(|e| format!("{e:?}")));
+                let _ = cx.update(|_, cx| cx.quit());
+            })
+            .detach();
+
+            shell
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("GPUI interactive test timed out")
+        .expect("GPUI interactive test failed");
 }

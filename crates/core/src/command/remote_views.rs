@@ -165,15 +165,21 @@ impl CoreWorker {
         local_files: Vec<crate::model::FilePathAttachment>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(err) => {
-                self.emit(CoreEvent::Error {
-                    operation: format!("SendRemoteThreadPrompt({host}/{tid})"),
+                let is_transport_error = err.code == "transport" || err.status_code == 503;
+                self.emit(CoreEvent::RemotePromptFailed {
+                    host_id: host,
+                    thread_id: tid,
+                    draft_key,
+                    submission_id,
                     message: err.to_string(),
+                    is_transport_error,
                 });
                 return;
             }
@@ -246,6 +252,7 @@ impl CoreWorker {
                 thread_id: tid,
                 draft_key,
                 draft_version,
+                submission_id,
                 result,
             });
         });
@@ -265,15 +272,20 @@ impl CoreWorker {
         annotations: Vec<crate::model::DraftAnnotation>,
         local_images: Vec<crate::model::ImageAttachment>,
         local_files: Vec<crate::model::FilePathAttachment>,
+        submission_id: String,
     ) {
         let host = host_id.trim().to_string();
         let sw_id = shared_workspace_id.trim().to_string();
         let dial_target = match self.peer_dial_target_for_host(&host) {
             Ok(t) => t,
             Err(err) => {
-                self.emit(CoreEvent::Error {
-                    operation: format!("CreateRemoteThread({host}/{sw_id})"),
+                let is_transport_error = err.code == "transport" || err.status_code == 503;
+                self.emit(CoreEvent::RemoteThreadCreateFailed {
+                    host_id: host,
+                    shared_workspace_id: sw_id,
+                    submission_id,
                     message: err.to_string(),
+                    is_transport_error,
                 });
                 return;
             }
@@ -364,15 +376,11 @@ impl CoreWorker {
                 .await
             }
             .await;
-            let (permission_mode_degraded, result) = match outcome {
-                Ok((resp, degraded)) => (degraded, Ok(resp)),
-                Err(err) => (false, Err(err)),
-            };
             let _ = tx.send(WorkerAsyncResult::RemoteThreadCreated {
                 host_id: host,
                 shared_workspace_id: sw_id,
-                permission_mode_degraded,
-                result,
+                submission_id,
+                result: outcome,
             });
         });
     }
@@ -2412,20 +2420,25 @@ pub(crate) async fn create_remote_thread_with_fallback(
     params: &RemoteCreateThreadParams,
     supports_thread_references: Option<bool>,
     supports_permission_mode: Option<bool>,
-) -> Result<(RemoteCreateThreadResponse, bool), PeerRpcError> {
+) -> Result<RemoteCreateThreadResponse, PeerRpcError> {
     let mut active = params.clone();
-    let mut permission_mode_degraded = false;
     if !active.references.is_empty() && supports_thread_references == Some(false) {
         active = build_legacy_create_thread_params_with_inlined_references(&active);
     }
+    // P1-04 (WO-211A): NEVER silently strip an explicitly selected permission/execution mode on a
+    // legacy host and execute Turn 1 under an unexpected host default mode. Fail fast before Turn 1
+    // so the UI preserves/restores the draft and lets the user upgrade or explicitly revert to default.
     if active.permission_mode.is_some() && supports_permission_mode == Some(false) {
-        active.permission_mode = None;
-        permission_mode_degraded = true;
+        return Err(PeerRpcError::new(
+            501,
+            "create_thread_permission_mode_unsupported",
+            "对端主机版本过旧，不支持在新建远端会话时预设权限/执行模式；请升级对端主机，或切换回默认模式后再发送",
+        ));
     }
 
     for _attempt in 0..3 {
         match client.create_thread(&active).await {
-            Ok(resp) => return Ok((resp, permission_mode_degraded)),
+            Ok(resp) => return Ok(resp),
             Err(err)
                 if (!active.image_attachments.is_empty() || !active.file_attachments.is_empty())
                     && is_legacy_unknown_create_attachments_field_error(&err) =>
@@ -2440,8 +2453,11 @@ pub(crate) async fn create_remote_thread_with_fallback(
                 if active.permission_mode.is_some()
                     && is_legacy_unknown_permission_mode_field_error(&err) =>
             {
-                active.permission_mode = None;
-                permission_mode_degraded = true;
+                return Err(PeerRpcError::new(
+                    501,
+                    "create_thread_permission_mode_unsupported",
+                    "对端主机版本过旧，不支持在新建远端会话时预设权限/执行模式；请升级对端主机，或切换回默认模式后再发送",
+                ));
             }
             Err(err)
                 if !active.references.is_empty()

@@ -832,6 +832,7 @@ fn wo210_ui_command_create_and_send_remote_thread_end_to_end_preserves_reference
             annotations: Vec::new(),
             images: Vec::new(),
             files: Vec::new(),
+            submission_id: "sub-wo210-create-1".into(),
         })
         .unwrap();
 
@@ -885,6 +886,7 @@ fn wo210_ui_command_create_and_send_remote_thread_end_to_end_preserves_reference
             references: vec![target_ref],
             draft_key: format!("remote:{}:{}", server.host_id, opened_tid),
             draft_version: 1,
+            submission_id: "sub-wo210-send-1".into(),
         })
         .unwrap();
 

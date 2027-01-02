@@ -179,7 +179,7 @@ use crate::peer::{
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
     read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
     spawn_remote_thread_stream_task, validate_opaque_remote_id,
-    validate_remote_send_file_attachments, validate_remote_send_image_attachments,
+    validate_remote_send_file_attachments_for_workspace, validate_remote_send_image_attachments,
 };
 use crate::peer::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
@@ -1641,13 +1641,14 @@ enum WorkerAsyncResult {
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
         result: Result<serde_json::Value, PeerRpcError>,
     },
     /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`, `WO-211A`).
     RemoteThreadCreated {
         host_id: String,
         shared_workspace_id: String,
-        permission_mode_degraded: bool,
+        submission_id: String,
         result: Result<RemoteCreateThreadResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `read_file_bytes` fetch for a remote thread image attachment (`WO-211A`).

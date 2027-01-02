@@ -681,6 +681,33 @@ pub fn validate_image_attachments_batch(
                     format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64)
                 ));
             }
+            if actual_len != att.byte_len {
+                return Err(format!(
+                    "本地图片附件 '{}' 文件大小与描述符不一致（磁盘 {}，声明 {}）",
+                    att.display_name(),
+                    format_byte_size(actual_len),
+                    format_byte_size(att.byte_len)
+                ));
+            }
+            let raw_bytes = std::fs::read(&abs).map_err(|err| {
+                format!(
+                    "读取本地图片附件失败（{}）：{err}",
+                    att.display_name()
+                )
+            })?;
+            if raw_bytes.len() as u64 != att.byte_len {
+                return Err(format!(
+                    "本地图片附件 '{}' 校验期间文件大小发生变化",
+                    att.display_name()
+                ));
+            }
+            let actual_sha = sha256_hex(&raw_bytes);
+            if !actual_sha.eq_ignore_ascii_case(att.sha256.trim()) {
+                return Err(format!(
+                    "本地图片附件 '{}' 内容 SHA-256 与描述符不匹配，文件可能已被篡改",
+                    att.display_name()
+                ));
+            }
             resolved_paths.push(abs);
             actual_len
         } else {

@@ -1455,8 +1455,9 @@ impl CoreWorker {
                         return PeerRpcControlReply::err(err.status_code, err.code, err.message);
                     }
                 };
-                let validated_files = match validate_remote_send_file_attachments(
+                let validated_files = match validate_remote_send_file_attachments_for_workspace(
                     self.db.attachments_dir(),
+                    Some(&workspace.shared_workspace_id),
                     &req.file_attachments,
                 ) {
                     Ok(files) => files,
@@ -1662,6 +1663,48 @@ impl CoreWorker {
                     None => None,
                 };
 
+                // Pre-validate permission_mode preconditions BEFORE applying any config mutations
+                // (atomic behavior + parity with local `SetAgySessionMode` / `SetThreadPermissionMode`, P1-05).
+                if let Some(ref next_mode) = requested_permission_mode {
+                    match meta.harness {
+                        HarnessKind::Codex => match self.try_codex_role_for_thread(&meta.id) {
+                            Ok(CodexClientRole::ReadOnlyReview)
+                                if next_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
+                            {
+                                return PeerRpcControlReply::err(
+                                    403,
+                                    "permission_denied",
+                                    "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式",
+                                );
+                            }
+                            Err(reason) => {
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "config_update_failed",
+                                    reason,
+                                );
+                            }
+                            Ok(_) => {}
+                        },
+                        h if h.is_acp() => {
+                            if self.acp_factory_for(h).is_none() {
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "adapter_unavailable",
+                                    format!("{} ACP 适配器未启用，无法切换执行模式", h.label()),
+                                );
+                            }
+                        }
+                        other => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                format!("{} 不支持权限或执行模式切换", other.label()),
+                            );
+                        }
+                    }
+                }
+
                 if req.model_id.is_some() || req.thinking_level.is_some() {
                     match self.apply_thread_config_update(
                         &meta.id,
@@ -1684,25 +1727,6 @@ impl CoreWorker {
                 if let Some(ref next_mode) = requested_permission_mode {
                     match meta.harness {
                         HarnessKind::Codex => {
-                            match self.try_codex_role_for_thread(&meta.id) {
-                                Ok(CodexClientRole::ReadOnlyReview)
-                                    if next_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
-                                {
-                                    return PeerRpcControlReply::err(
-                                        403,
-                                        "permission_denied",
-                                        "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式",
-                                    );
-                                }
-                                Err(reason) => {
-                                    return PeerRpcControlReply::err(
-                                        400,
-                                        "config_update_failed",
-                                        reason,
-                                    );
-                                }
-                                Ok(_) => {}
-                            }
                             if let Err(err) = self.db.update_thread_permission_mode(
                                 &meta.id,
                                 Some(next_mode),
@@ -1735,37 +1759,35 @@ impl CoreWorker {
                             effective_permission_mode = Some(next_mode.clone());
                         }
                         h if h.is_acp() => {
-                            if self.acp_factory_for(h).is_some() {
-                                let wants_skip = h.is_agy_native()
-                                    && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
-                                        next_mode,
-                                    );
-                                let res = self
-                                    .ensure_agy_client_for_thread_with_launch_hint(
-                                        &meta.id,
-                                        &meta.workspace_id,
-                                        None,
-                                        wants_skip,
-                                        now,
-                                    )
-                                    .and_then(|ensure| {
-                                        let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
-                                            HarnessError::new(format!(
-                                                "{} ACP 会话进程未就绪",
-                                                h.label()
-                                            ))
-                                        })?;
-                                        client.session_set_mode(&ensure.session_id, next_mode)
-                                    });
-                                if let Err(err) = res {
-                                    return PeerRpcControlReply::err(
-                                        400,
-                                        "config_update_failed",
-                                        err.message,
-                                    );
-                                }
-                                self.touch_agy_activity(&meta.id);
+                            let wants_skip = h.is_agy_native()
+                                && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                                    next_mode,
+                                );
+                            let res = self
+                                .ensure_agy_client_for_thread_with_launch_hint(
+                                    &meta.id,
+                                    &meta.workspace_id,
+                                    None,
+                                    wants_skip,
+                                    now,
+                                )
+                                .and_then(|ensure| {
+                                    let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
+                                        HarnessError::new(format!(
+                                            "{} ACP 会话进程未就绪",
+                                            h.label()
+                                        ))
+                                    })?;
+                                    client.session_set_mode(&ensure.session_id, next_mode)
+                                });
+                            if let Err(err) = res {
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "config_update_failed",
+                                    err.message,
+                                );
                             }
+                            self.touch_agy_activity(&meta.id);
                             self.agy_current_modes
                                 .insert(meta.id.clone(), next_mode.clone());
                             if let Err(err) = self.db.update_thread_permission_mode(
@@ -3183,7 +3205,7 @@ impl CoreWorker {
                         "thread_send message must not be empty",
                     );
                 }
-                let (meta, _ws) = match self.authorize_peer_thread(
+                let (meta, ws) = match self.authorize_peer_thread(
                     &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
@@ -3201,8 +3223,9 @@ impl CoreWorker {
                         return PeerRpcControlReply::err(err.status_code, err.code, err.message);
                     }
                 };
-                let validated_files = match validate_remote_send_file_attachments(
+                let validated_files = match validate_remote_send_file_attachments_for_workspace(
                     self.db.attachments_dir(),
+                    Some(&ws.shared_workspace_id),
                     &req.file_attachments,
                 ) {
                     Ok(files) => files,

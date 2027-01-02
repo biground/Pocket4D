@@ -149,7 +149,8 @@ pub use upload::{
     MAX_REMOTE_UPLOAD_CHUNK_BYTES, MAX_REMOTE_UPLOAD_FILE_BYTES, MAX_REMOTE_UPLOAD_IMAGE_BYTES,
     REMOTE_UPLOAD_SESSION_TTL_MS, REMOTE_UPLOAD_STAGING_SUBDIR, REMOTE_UPLOADS_SUBDIR,
     RemoteUploadError, RemoteUploadStore, sanitize_remote_upload_filename,
-    validate_remote_send_file_attachments, validate_remote_send_image_attachments,
+    validate_remote_send_file_attachments, validate_remote_send_file_attachments_for_workspace,
+    validate_remote_send_image_attachments,
 };
 pub use runtime::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,

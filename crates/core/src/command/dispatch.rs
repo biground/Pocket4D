@@ -2732,6 +2732,7 @@ impl CoreWorker {
                 annotations,
                 images,
                 files,
+                submission_id,
             } => {
                 self.dispatch_create_remote_thread(
                     &host_id,
@@ -2745,6 +2746,7 @@ impl CoreWorker {
                     annotations,
                     images,
                     files,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2861,6 +2863,7 @@ impl CoreWorker {
                 references,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
@@ -2873,6 +2876,7 @@ impl CoreWorker {
                     Vec::new(),
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2885,6 +2889,7 @@ impl CoreWorker {
                 annotations,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
@@ -2897,6 +2902,7 @@ impl CoreWorker {
                     Vec::new(),
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2911,6 +2917,7 @@ impl CoreWorker {
                 files,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
@@ -2923,6 +2930,7 @@ impl CoreWorker {
                     files,
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }

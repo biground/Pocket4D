@@ -44,7 +44,7 @@ impl WorkbenchShell {
         }
     }
 
-    fn apply_core_event(
+    pub(super) fn apply_core_event(
         &mut self,
         event: CoreEvent,
         refresh_anchors: &mut bool,
@@ -1975,15 +1975,19 @@ impl WorkbenchShell {
                 self.clear_remote_stream_batch();
                 let opened_tid = thread.thread_id.clone();
                 let opened_sw_id = thread.shared_workspace_id.clone();
+                // P1-01 (WO-211A): Clear post-create open tracking only when the created thread
+                // itself opens; `submit_guard` for `CreateRemoteThread` is settled strictly by
+                // `CoreEvent::RemoteThreadCreated` via exact `submission_id`.
                 if self
-                    .submit_guard
-                    .on_remote_thread_opened(&host_id, &opened_sw_id)
-                    .is_some()
+                    .pending_created_remote_thread_open
+                    .as_ref()
+                    .is_some_and(|(h, _, tid)| h == &host_id && tid == &opened_tid)
                 {
-                    self.clear_submit_guard_timeout();
-                    let create_scope =
-                        super::compose::remote_new_contextual_error_scope(&host_id, &opened_sw_id);
-                    self.clear_contextual_error_if_scope_matches(&create_scope);
+                    if let Some((h, sw, _)) = self.pending_created_remote_thread_open.take() {
+                        let create_scope =
+                            super::compose::remote_new_contextual_error_scope(&h, &sw);
+                        self.clear_contextual_error_if_scope_matches(&create_scope);
+                    }
                 }
                 let focus_id = self
                     .pending_remote_focus_interaction
@@ -2442,34 +2446,188 @@ impl WorkbenchShell {
             CoreEvent::RemotePromptSubmitted {
                 host_id,
                 thread_id,
-                draft_key,
+                draft_key: _,
                 draft_version: _,
+                submission_id,
             } => {
-                self.submit_guard
-                    .on_remote_prompt_submitted(&host_id, &thread_id, &draft_key);
-                self.clear_submit_guard_timeout();
                 let remote_scope =
                     super::compose::remote_contextual_error_scope(&host_id, &thread_id);
-                let is_queued_origin =
-                    draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
-                if is_queued_origin {
-                    if let Some(queue) = self.pending_remote_queued_sends.get_mut(&remote_scope) {
-                        if let Some(pos) = queue
-                            .iter()
-                            .position(|entry| entry.send_tag_draft_key == draft_key)
-                        {
-                            queue.remove(pos);
-                        } else {
-                            let _ = queue.pop_front();
-                        }
-                        if queue.is_empty() {
-                            self.pending_remote_queued_sends.remove(&remote_scope);
-                        }
-                    }
-                } else {
+                // P0-02 (WO-211A): Correlate queued vs direct submissions strictly by unique
+                // `submission_id` — NEVER guess via `pop_front()` or conflate direct & queued sends.
+                if self
+                    .pending_remote_queued_sends
+                    .remove(&submission_id)
+                    .is_none()
+                    && self.submit_guard.on_remote_prompt_submitted(&submission_id)
+                {
+                    self.clear_submit_guard_timeout();
                     self.clear_contextual_error_if_scope_matches(&remote_scope);
                 }
                 self.sync_composer_placeholder(window, cx);
+                true
+            }
+            CoreEvent::RemotePromptFailed {
+                host_id,
+                thread_id,
+                draft_key: _,
+                submission_id,
+                message,
+                is_transport_error,
+            } => {
+                let remote_scope =
+                    super::compose::remote_contextual_error_scope(&host_id, &thread_id);
+                self.last_core_error = Some(message.clone());
+                if is_transport_error {
+                    if self.remote_stream_batcher.matches_host(&host_id) {
+                        self.clear_remote_stream_batch();
+                    }
+                    self.remote_sync.mark_finished(&host_id);
+                    self.store.mark_remote_host_offline(&host_id, message.clone());
+                }
+                if let Some(restored) = self.pending_remote_queued_sends.remove(&submission_id) {
+                    self.queued_messages
+                        .restore_front_batch(&restored.draft_key, restored.items);
+                    self.sync_composer_placeholder(window, cx);
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端排队消息发送失败，已恢复到队列：{message}"),
+                        cx,
+                    );
+                } else if let Some(matched) = self.submit_guard.on_remote_prompt_failed(&submission_id) {
+                    self.clear_submit_guard_timeout();
+                    let outcome = if let Some(payload) = matched.rollback {
+                        self.rollback_optimistic_new_thread_ui(payload, window, cx)
+                    } else {
+                        super::compose::OptimisticRollbackOutcome::NotApplied
+                    };
+                    let toast_msg = match &outcome {
+                        super::compose::OptimisticRollbackOutcome::RestoredToDraft => {
+                            format!("远端消息发送失败，草稿与附件已恢复：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
+                            format!("远端消息发送失败，已保留新草稿并将失败消息退回待发队列：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. } => {
+                            format!("远端消息发送失败，已暂存原草稿供恢复：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::NotApplied => {
+                            format!("远端消息发送失败：{message}")
+                        }
+                    };
+                    self.set_submit_contextual_error_with_outcome(
+                        matched.origin_scope,
+                        format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message.clone(),
+                        outcome,
+                    );
+                    self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
+                    let host_name = self.store.peer_display_name(&host_id);
+                    self.maybe_dispatch_native_notification(
+                        NotificationCandidate {
+                            dedup_key: format!("error:{remote_scope}:{submission_id}"),
+                            category: NotificationCategory::TaskFailed,
+                            title: format!("任务异常 · @{host_name}"),
+                            body: message,
+                            target: NotificationJumpTarget::remote(
+                                host_id,
+                                None,
+                                thread_id,
+                                None,
+                            ),
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端消息发送失败：{message}"),
+                        cx,
+                    );
+                }
+                true
+            }
+            CoreEvent::RemoteThreadCreated {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                submission_id,
+            } => {
+                // P1-01 (WO-211A): Release the create submit guard strictly by `submission_id` as
+                // soon as `create_thread` succeeds on the remote host, before opening the live view.
+                if self
+                    .submit_guard
+                    .on_remote_thread_created(&submission_id)
+                    .is_some()
+                {
+                    self.clear_submit_guard_timeout();
+                    let create_scope = super::compose::remote_new_contextual_error_scope(
+                        &host_id,
+                        &shared_workspace_id,
+                    );
+                    self.clear_contextual_error_if_scope_matches(&create_scope);
+                    self.failed_remote_new_draft_recovery.remove(
+                        &WorkbenchStore::remote_new_thread_draft_key(&host_id, &shared_workspace_id),
+                    );
+                }
+                self.pending_created_remote_thread_open =
+                    Some((host_id.clone(), shared_workspace_id, thread_id));
+                self.refresh_remote_host_threads(host_id, cx);
+                true
+            }
+            CoreEvent::RemoteThreadCreateFailed {
+                host_id,
+                shared_workspace_id,
+                submission_id,
+                message,
+                is_transport_error,
+            } => {
+                self.last_core_error = Some(message.clone());
+                if is_transport_error {
+                    if self.remote_stream_batcher.matches_host(&host_id) {
+                        self.clear_remote_stream_batch();
+                    }
+                    self.remote_sync.mark_finished(&host_id);
+                    self.store.mark_remote_host_offline(&host_id, message.clone());
+                }
+                if let Some(matched) = self
+                    .submit_guard
+                    .on_remote_thread_create_failed(&submission_id)
+                {
+                    self.clear_submit_guard_timeout();
+                    let outcome = if let Some(payload) = matched.rollback {
+                        self.rollback_optimistic_new_thread_ui(payload, window, cx)
+                    } else {
+                        super::compose::OptimisticRollbackOutcome::NotApplied
+                    };
+                    let toast_msg = match &outcome {
+                        super::compose::OptimisticRollbackOutcome::RestoredToDraft => {
+                            format!("新建远端会话失败，草稿与附件已恢复：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. } => {
+                            format!("新建远端会话失败，已保留新草稿并暂存原草稿（点击提示条重试可恢复）：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
+                            format!("新建远端会话失败，原消息已退回队列：{message}")
+                        }
+                        super::compose::OptimisticRollbackOutcome::NotApplied => {
+                            format!("新建远端会话失败：{message}")
+                        }
+                    };
+                    self.set_submit_contextual_error_with_outcome(
+                        matched.origin_scope,
+                        format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
+                        message,
+                        outcome,
+                    );
+                    self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
+                } else {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("新建远端会话失败：{message}"),
+                        cx,
+                    );
+                }
                 true
             }
             CoreEvent::RemoteThreadStopped { host_id, thread_id } => {
@@ -2914,35 +3072,49 @@ impl WorkbenchShell {
                 }
                 let submit_error_match = self.submit_guard.on_core_error_with_scope(&operation);
                 let submit_error_scope = submit_error_match.as_ref().map(|m| m.origin_scope.clone());
-                let matched_direct_submit = submit_error_match.is_some();
-                if let Some(payload) = submit_error_match.and_then(|m| m.rollback) {
-                    self.rollback_optimistic_new_thread_ui(payload, window, cx);
-                }
-                if !matched_direct_submit
-                    && (operation.starts_with("SendRemoteThreadPrompt(")
-                        || operation.starts_with("SendRemoteAnnotatedPrompt(")
-                        || operation.starts_with("SendRemoteMediaPrompt("))
-                    && let Some(scope) = super::compose::parse_remote_submit_error_scope(&operation)
-                    && let Some(restored) = self
-                        .pending_remote_queued_sends
-                        .get_mut(&scope)
-                        .and_then(|q| q.pop_front())
+                let submit_rollback_outcome = if let Some(payload) =
+                    submit_error_match.and_then(|m| m.rollback)
                 {
-                    if self
-                        .pending_remote_queued_sends
-                        .get(&scope)
-                        .is_some_and(|q| q.is_empty())
-                    {
-                        self.pending_remote_queued_sends.remove(&scope);
-                    }
-                    self.queued_messages
-                        .restore_front_batch(&restored.draft_key, restored.items);
-                    self.sync_composer_placeholder(window, cx);
-                    self.show_toast(
-                        crate::theme::ToastTone::Error,
-                        format!("远端排队消息发送失败，已恢复到队列：{message}"),
-                        cx,
+                    self.rollback_optimistic_new_thread_ui(payload, window, cx)
+                } else {
+                    super::compose::OptimisticRollbackOutcome::RestoredToDraft
+                };
+                // P1-01 (WO-211A): If post-create `OpenRemoteThread` / `RemoteThreadStream` fails
+                // after `RemoteThreadCreated`, NEVER roll back Turn 1 — preserve the created thread
+                // reference and offer a direct one-click reopen retry action.
+                if let Some((err_host, err_tid)) =
+                    parse_remote_op_pair(&operation, "OpenRemoteThread(")
+                        .or_else(|| parse_remote_op_pair(&operation, "RemoteThreadStream("))
+                    && self
+                        .pending_created_remote_thread_open
+                        .as_ref()
+                        .is_some_and(|(h, _, tid)| h == &err_host && tid == &err_tid)
+                    && let Some((created_host, created_sw, created_tid)) =
+                        self.pending_created_remote_thread_open.take()
+                {
+                    let create_scope = super::compose::remote_new_contextual_error_scope(
+                        &created_host,
+                        &created_sw,
                     );
+                    let open_err_msg = format!(
+                        "远端会话已创建（{created_tid}），但打开实时视图失败：{message}"
+                    );
+                    self.contextual_error = Some(crate::theme::ContextualError {
+                        scope: create_scope,
+                        operation: operation.clone(),
+                        message: open_err_msg.clone(),
+                        preserved_note: Some(
+                            "首条消息已提交，点击“重试”重新打开会话（不会重复创建）".into(),
+                        ),
+                        retry_kind: Some(
+                            crate::theme::ContextualRetryKind::ReopenRemoteThread {
+                                host_id: created_host,
+                                shared_workspace_id: created_sw,
+                                thread_id: created_tid,
+                            },
+                        ),
+                    });
+                    self.show_toast(crate::theme::ToastTone::Error, open_err_msg, cx);
                 }
                 self.clear_submit_guard_timeout();
                 if let Some(host_id) = extract_remote_error_host_id(&operation) {
@@ -3123,10 +3295,11 @@ impl WorkbenchShell {
                         } else {
                             None
                         };
-                        self.set_submit_contextual_error_for_scope(
+                        self.set_submit_contextual_error_with_outcome(
                             err_scope.clone(),
                             operation.clone(),
                             message.clone(),
+                            submit_rollback_outcome,
                         );
                         if let Some((label, target)) = notify_target {
                             self.maybe_dispatch_native_notification(
@@ -3755,8 +3928,7 @@ impl WorkbenchShell {
                     true
                 } else if matches!(
                     method.as_str(),
-                    workbench_core::peer::METHOD_CREATE_THREAD
-                        | workbench_core::peer::METHOD_RENAME_THREAD
+                    workbench_core::peer::METHOD_RENAME_THREAD
                         | workbench_core::peer::METHOD_ARCHIVE_THREAD
                         | workbench_core::peer::METHOD_UNARCHIVE_THREAD
                         | workbench_core::peer::METHOD_RUN_SCHEDULED_TASK

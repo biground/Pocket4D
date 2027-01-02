@@ -50,6 +50,47 @@ pub const MAX_REMOTE_UPLOAD_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const REMOTE_UPLOADS_SUBDIR: &str = "remote-uploads";
 /// Hidden staging subdirectory under `<attachments_dir>/remote-uploads/` holding `.part` uploads.
 pub const REMOTE_UPLOAD_STAGING_SUBDIR: &str = ".staging";
+/// Hidden receipt subdirectory under `<attachments_dir>/remote-uploads/` recording committed SHA-256
+/// and exact byte length per uploaded file for send-time integrity verification (`WO-211A`).
+pub const REMOTE_UPLOAD_RECEIPTS_SUBDIR: &str = ".receipts";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RemoteFileUploadReceipt {
+    upload_id: String,
+    shared_workspace_id: String,
+    caller_peer_id: String,
+    sha256: String,
+    byte_len: u64,
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<(String, u64), RemoteUploadError> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|_| {
+        RemoteUploadError::new(
+            500,
+            "fs_io_error",
+            "failed to open attachment file for integrity verification",
+        )
+    })?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            RemoteUploadError::new(
+                500,
+                "fs_io_error",
+                "failed to read attachment file for integrity verification",
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((encode_lower_hex(ctx.finish().as_ref()), total))
+}
 /// Maximum number of concurrent in-flight upload sessions per caller peer.
 pub const MAX_ACTIVE_UPLOADS_PER_CALLER: usize = 8;
 /// Maximum total concurrent in-flight upload sessions across all peers.
@@ -624,6 +665,38 @@ impl RemoteUploadStore {
                     cleanup.armed = false;
                 }
 
+                // Write persisted upload receipt for send-time integrity & workspace verification (`WO-211A`).
+                let receipts_dir = uploads_dir.join(REMOTE_UPLOAD_RECEIPTS_SUBDIR);
+                fs::create_dir_all(&receipts_dir).map_err(|_| {
+                    RemoteUploadError::new(
+                        500,
+                        "fs_io_error",
+                        "failed to prepare remote upload receipts directory",
+                    )
+                })?;
+                let receipt = RemoteFileUploadReceipt {
+                    upload_id: session.upload_id.clone(),
+                    shared_workspace_id: session.shared_workspace_id.clone(),
+                    caller_peer_id: session.caller_host_id.clone(),
+                    sha256: actual_sha256.clone(),
+                    byte_len: session.total_bytes,
+                };
+                let receipt_bytes = serde_json::to_vec(&receipt).map_err(|_| {
+                    RemoteUploadError::new(
+                        500,
+                        "fs_io_error",
+                        "failed to serialize remote upload receipt",
+                    )
+                })?;
+                let receipt_path = receipts_dir.join(format!("{final_name}.json"));
+                fs::write(&receipt_path, &receipt_bytes).map_err(|_| {
+                    RemoteUploadError::new(
+                        500,
+                        "fs_io_error",
+                        "failed to persist remote upload receipt",
+                    )
+                })?;
+
                 let file_att = FilePathAttachment {
                     path: target_path.to_string_lossy().into_owned(),
                     is_dir: false,
@@ -722,6 +795,37 @@ pub fn validate_remote_send_image_attachments(
                 "referenced image attachment escapes host attachments directory",
             ));
         }
+
+        // P1-03 (WO-211A): Verify on-disk image byte length & real SHA-256 strictly match descriptor.
+        if meta.len() != img.byte_len {
+            return Err(RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "referenced image attachment byte_len does not match file on disk",
+            ));
+        }
+        let expected_sha = normalize_sha256_hex(&img.sha256).map_err(|_| {
+            RemoteUploadError::new(
+                400,
+                "invalid_payload",
+                "image attachment sha256 must be a valid 64-char hex digest",
+            )
+        })?;
+        let (actual_sha, actual_len) = sha256_file_streaming(&canonical_candidate)?;
+        if actual_len != img.byte_len {
+            return Err(RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "referenced image attachment size changed during integrity verification",
+            ));
+        }
+        if !constant_time_eq_ascii(&actual_sha, &expected_sha) {
+            return Err(RemoteUploadError::new(
+                422,
+                "sha256_mismatch",
+                "referenced image attachment SHA-256 does not match file content on disk",
+            ));
+        }
     }
 
     validate_image_attachments_batch(images, Some(attachments_dir))
@@ -730,14 +834,23 @@ pub fn validate_remote_send_image_attachments(
     Ok(images.to_vec())
 }
 
-/// Strictly validates remote `FilePathAttachment` references supplied on `SendMessage`:
-/// - Rejects directories (`is_dir == true`), NUL/control characters, `..` traversal components,
-///   symlinks/reparse points, staging files, and ANY path whose canonical parent is not strictly
-///   `<attachments_dir>/remote-uploads/`.
-/// - Returns normalized host-owned [`FilePathAttachment`] entries rooted directly under
-///   `<attachments_dir>/remote-uploads/`.
+/// Strictly validates remote `FilePathAttachment` references supplied on `SendMessage` / `CreateThread`.
 pub fn validate_remote_send_file_attachments(
     attachments_dir: &Path,
+    files: &[FilePathAttachment],
+) -> Result<Vec<FilePathAttachment>, RemoteUploadError> {
+    validate_remote_send_file_attachments_for_workspace(attachments_dir, None, files)
+}
+
+/// Strictly validates remote `FilePathAttachment` references supplied on `SendMessage` / `CreateThread`:
+/// - Rejects directories (`is_dir == true`), NUL/control characters, `..` traversal components,
+///   symlinks/reparse points, staging/receipt files, and ANY path whose canonical parent is not strictly
+///   `<attachments_dir>/remote-uploads/`.
+/// - Verifies the committed upload receipt under `remote-uploads/.receipts/<file_name>.json`
+///   (optional workspace match, exact on-disk `byte_len`, and real streaming SHA-256 match, `WO-211A`).
+pub fn validate_remote_send_file_attachments_for_workspace(
+    attachments_dir: &Path,
+    expected_shared_workspace_id: Option<&str>,
     files: &[FilePathAttachment],
 ) -> Result<Vec<FilePathAttachment>, RemoteUploadError> {
     if files.is_empty() {
@@ -833,6 +946,74 @@ pub fn validate_remote_send_file_attachments(
                 "referenced file attachment has no valid file name",
             ));
         };
+        let Some(file_name_str) = file_name.to_str() else {
+            return Err(RemoteUploadError::new(
+                403,
+                "path_traversal_forbidden",
+                "referenced file attachment name is not valid UTF-8",
+            ));
+        };
+
+        // P1-03 (WO-211A): Require a committed upload receipt and verify workspace scope, exact
+        // byte length, and real on-disk SHA-256 against the committed upload digest.
+        let receipt_path = uploads_dir
+            .join(REMOTE_UPLOAD_RECEIPTS_SUBDIR)
+            .join(format!("{file_name_str}.json"));
+        let receipt_raw = fs::read(&receipt_path).map_err(|_| {
+            RemoteUploadError::new(
+                403,
+                "upload_receipt_missing",
+                "referenced file attachment lacks a valid committed upload receipt",
+            )
+        })?;
+        let receipt: RemoteFileUploadReceipt = serde_json::from_slice(&receipt_raw).map_err(|_| {
+            RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "referenced file attachment upload receipt is malformed",
+            )
+        })?;
+        if let Some(expected_sw) = expected_shared_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && receipt.shared_workspace_id != expected_sw
+        {
+            return Err(RemoteUploadError::new(
+                403,
+                "workspace_scope_mismatch",
+                "referenced file attachment was uploaded for a different shared workspace",
+            ));
+        }
+        if meta.len() != receipt.byte_len || meta.len() > MAX_REMOTE_UPLOAD_FILE_BYTES {
+            return Err(RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "referenced file attachment byte_len does not match committed upload receipt",
+            ));
+        }
+        let expected_sha = normalize_sha256_hex(&receipt.sha256).map_err(|_| {
+            RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "committed upload receipt contains invalid sha256 digest",
+            )
+        })?;
+        let (actual_sha, actual_len) = sha256_file_streaming(&canonical_candidate)?;
+        if actual_len != receipt.byte_len {
+            return Err(RemoteUploadError::new(
+                422,
+                "integrity_mismatch",
+                "referenced file attachment size changed during integrity verification",
+            ));
+        }
+        if !constant_time_eq_ascii(&actual_sha, &expected_sha) {
+            return Err(RemoteUploadError::new(
+                422,
+                "sha256_mismatch",
+                "referenced file attachment SHA-256 does not match committed upload digest",
+            ));
+        }
+
         let host_clean_path = uploads_dir.join(file_name);
         validated.push(FilePathAttachment {
             path: host_clean_path.to_string_lossy().into_owned(),
