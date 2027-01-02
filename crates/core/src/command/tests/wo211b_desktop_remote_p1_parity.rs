@@ -2898,23 +2898,48 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
                                 .unwrap_or("")
                                 .to_string();
                             cap.lock().unwrap().push(format!("STEER:{text}"));
-                            if text.contains("race-after-complete") {
-                                if let Some(tx) = s_hit_tx.lock().unwrap().take() {
-                                    let _ = tx.send(());
+                            if text.contains("steer-ok") {
+                                let cur = turn_seq_srv.load(Ordering::SeqCst);
+                                if let Some(id) = id {
+                                    send_json(
+                                        &writer,
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "turnId": format!("turn-{cur}") }
+                                        }),
+                                    );
                                 }
-                                if let Some(rx) = s_rel_rx.lock().unwrap().take() {
-                                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                            } else if text.contains("keep my codex steer draft") {
+                                if let Some(id) = id {
+                                    send_json(
+                                        &writer,
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32000, "message": "activeTurnNotSteerable: turn is not steerable" }
+                                        }),
+                                    );
                                 }
-                            }
-                            if let Some(id) = id {
-                                send_json(
-                                    &writer,
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": { "code": -32000, "message": "no active turn (expectedTurnId mismatch)" }
-                                    }),
-                                );
+                            } else {
+                                if text.contains("race-after-complete") {
+                                    if let Some(tx) = s_hit_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = s_rel_rx.lock().unwrap().take() {
+                                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                                    }
+                                }
+                                if let Some(id) = id {
+                                    send_json(
+                                        &writer,
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32000, "message": "no active turn (expectedTurnId mismatch)" }
+                                        }),
+                                    );
+                                }
                             }
                         }
                         _ => {
@@ -2990,9 +3015,34 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
         _ => None,
     });
 
-    // 2. Async `turn/steer` fails with `no active turn` while turn is still active ->
-    //    MUST emit `CodexTurnSteer` error and MUST NOT enqueue into deferred queue!
-    let _ = rt.block_on(async {
+    // 2a. Async `turn/steer` succeeding returns `{ ok: true, steered: true }`.
+    let steer_ok_resp = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "steer-ok".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(steer_ok_resp.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        steer_ok_resp.get("steered").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // 2b. Async `turn/steer` fails with `no active turn` while turn is still active ->
+    //     MUST return `409 steer_failed` over Peer RPC (NOT early ok:true!), emit `CodexTurnSteer`
+    //     error, and MUST NOT enqueue into deferred queue!
+    let active_steer_err = rt.block_on(async {
         let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
             .await
             .unwrap();
@@ -3007,13 +3057,94 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
             steer: true,
         })
         .await
-        .unwrap()
+        .unwrap_err()
     });
+    assert_eq!(active_steer_err.status_code, 409);
+    assert_eq!(active_steer_err.code, "steer_failed");
+    assert!(
+        active_steer_err.message.contains("no active turn"),
+        "unexpected rpc err: {active_steer_err:?}"
+    );
     let err_msg = recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Error { operation, message } if operation == "CodexTurnSteer" => Some(message),
         _ => None,
     });
     assert!(err_msg.contains("no active turn"), "unexpected err: {err_msg}");
+
+    // 2c. Client end-to-end async Codex `activeTurnNotSteerable` failure MUST trigger
+    //     `RemotePromptFailed` (NEVER `RemotePromptSubmitted`) and preserve saved client draft!
+    let codex_draft_key = format!("remote::{}::{thread_id}", host.host_id);
+    {
+        let mut db = WorkbenchDb::open(&client.db_path).unwrap();
+        db.save_draft_versioned(
+            Some(&codex_draft_key),
+            "keep my codex steer draft",
+            11,
+            "[]",
+            unix_epoch_ms(),
+        )
+        .unwrap();
+    }
+    client
+        .handle
+        .try_send(UiCommand::SendRemoteThreadPrompt {
+            host_id: host.host_id.clone(),
+            thread_id: thread_id.clone(),
+            shared_workspace_id: Some(sws_id.clone()),
+            content: "keep my codex steer draft".into(),
+            references: Vec::new(),
+            steer: true,
+            draft_key: codex_draft_key.clone(),
+            draft_version: 11,
+            submission_id: "sub-codex-steer-fail".into(),
+        })
+        .unwrap();
+    let mut got_codex_client_failed = false;
+    let client_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < client_dl && !got_codex_client_failed {
+        if let Some(seq) = client.handle.recv_event_timeout(Duration::from_millis(80)) {
+            match seq.event {
+                CoreEvent::RemotePromptSubmitted { submission_id, .. }
+                    if submission_id == "sub-codex-steer-fail" =>
+                {
+                    panic!("async failed Codex steer must NEVER emit RemotePromptSubmitted");
+                }
+                CoreEvent::RemotePromptFailed {
+                    submission_id,
+                    message,
+                    ..
+                } if submission_id == "sub-codex-steer-fail" => {
+                    assert!(
+                        message.contains("steer_failed")
+                            || message.contains("activeTurnNotSteerable"),
+                        "unexpected client failure message: {message}"
+                    );
+                    got_codex_client_failed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        got_codex_client_failed,
+        "expected RemotePromptFailed for async Codex activeTurnNotSteerable"
+    );
+    {
+        let db = WorkbenchDb::open(&client.db_path).unwrap();
+        let saved = db
+            .load_draft(Some(&codex_draft_key))
+            .unwrap()
+            .expect("client draft must be preserved after async Codex steer failure");
+        assert_eq!(saved.text, "keep my codex steer draft");
+    }
+    let _ = recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Error { operation, message }
+            if operation == "CodexTurnSteer" && message.contains("activeTurnNotSteerable") =>
+        {
+            Some(message)
+        }
+        _ => None,
+    });
 
     // 3. Enter compacting state on Turn 1 -> explicit `steer: true` MUST be rejected (409) and
     //    MUST NOT enqueue into deferred queue!
@@ -3052,13 +3183,19 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
     thread::sleep(Duration::from_millis(200));
     assert_eq!(
         *captured_ops.lock().unwrap(),
-        vec!["START:turn 1", "STEER:steer-fail-while-active"],
+        vec![
+            "START:turn 1",
+            "STEER:steer-ok",
+            "STEER:steer-fail-while-active",
+            "STEER:keep my codex steer draft",
+        ],
         "RequireSteer async failure & compacting rejection must NEVER queue or launch a new turn"
     );
 
     // 4. Race case: Turn 2 completes AFTER `turn/steer` is dispatched but BEFORE `turn/steer`
-    //    returns `no active turn` (`active_turns` is already empty!) -> MUST NOT fallback to
-    //    `dispatch_codex_prompt` to launch Turn 3!
+    //    returns `no active turn` (`active_turns` is already empty!) -> CoreWorker MUST NOT block
+    //    while waiting for `turn/steer`, RPC MUST return `409 steer_failed`, and host MUST NOT
+    //    fallback to `dispatch_codex_prompt` to launch Turn 3!
     let _ = rt.block_on(async {
         let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
             .await
@@ -3084,25 +3221,39 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
         } if tid == thread_id => Some(()),
         _ => None,
     });
-    let _ = rt.block_on(async {
-        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+    let race_connector = connector.clone();
+    let race_host_id = host.host_id.clone();
+    let race_endpoint = host_endpoint.clone();
+    let race_sws_id = sws_id.clone();
+    let race_thread_id = thread_id.clone();
+    let race_rpc_handle = thread::spawn(move || {
+        let race_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        race_rt.block_on(async move {
+            let rpc = crate::peer::PeerRpcClient::connect_tcp(
+                &race_connector,
+                &race_host_id,
+                &race_endpoint,
+            )
             .await
             .unwrap();
-        rpc.thread_send(&RemoteThreadSendParams {
-            shared_workspace_id: Some(sws_id.clone()),
-            thread_id: thread_id.clone(),
-            message: "race-after-complete".into(),
-            references: Vec::new(),
-            annotations: Vec::new(),
-            image_attachments: Vec::new(),
-            file_attachments: Vec::new(),
-            steer: true,
+            rpc.thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: Some(race_sws_id),
+                thread_id: race_thread_id,
+                message: "race-after-complete".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                steer: true,
+            })
+            .await
         })
-        .await
-        .unwrap()
     });
     steer_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    // Finish Turn 2 while `turn/steer` is still in flight!
+    // Finish Turn 2 while `turn/steer` is still in flight — proves CoreWorker is NOT blocked!
     complete_tx.send(()).unwrap();
     recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ThreadStateUpdated {
@@ -3114,6 +3265,16 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
     });
     // Now release the `no active turn` reply from `turn/steer`!
     steer_release_tx.send(()).unwrap();
+    let race_rpc_err = race_rpc_handle
+        .join()
+        .expect("race rpc thread must not panic")
+        .expect_err("async Codex steer failing after turn end MUST return RPC error");
+    assert_eq!(race_rpc_err.status_code, 409);
+    assert_eq!(race_rpc_err.code, "steer_failed");
+    assert!(
+        race_rpc_err.message.contains("no active turn"),
+        "unexpected race rpc err: {race_rpc_err:?}"
+    );
     let race_err = recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Error { operation, message } if operation == "CodexTurnSteer" => Some(message),
         _ => None,
@@ -3124,7 +3285,9 @@ fn wo211b_r2_p1_01_codex_require_steer_async_failure_and_compacting_never_start_
         *captured_ops.lock().unwrap(),
         vec![
             "START:turn 1",
+            "STEER:steer-ok",
             "STEER:steer-fail-while-active",
+            "STEER:keep my codex steer draft",
             "START:turn 2",
             "STEER:race-after-complete",
         ],
@@ -3959,6 +4122,531 @@ fn wo211b_r2_p2_04_capabilities_refresh_epoch_drops_stale_workspace_receipt() {
                 seq.event
             );
         }
+    }
+
+    // 3. Same-epoch out-of-order scenario (R2-P2-04):
+    //    host refresh (epoch=1) -> workspace query (epoch=1) returns FIRST ->
+    //    host receipt (epoch=1) returns SECOND & clears workspace cache ->
+    //    UI automatically re-fetches workspace query (epoch=1) ->
+    //    Store MUST keep epoch=1 (NOT overshoot to 2) and accept the workspace receipt!
+    let mut ooo_store = WorkbenchStore::empty_state();
+    assert!(ooo_store.apply_remote_capabilities_loaded_with_epoch(
+        make_caps(Some("sws-ooo"), "ws-first-v1"),
+        Some(1),
+    ));
+    assert_eq!(ooo_store.capabilities_refresh_epoch_for("host-epoch"), 1);
+    assert!(ooo_store.apply_remote_capabilities_loaded_with_epoch(
+        make_caps(None, "host-second-v1"),
+        Some(1),
+    ));
+    assert_eq!(
+        ooo_store.capabilities_refresh_epoch_for("host-epoch"),
+        1,
+        "same-epoch host receipt MUST NOT overshoot Store epoch from 1 to 2"
+    );
+    assert_eq!(
+        ooo_store
+            .remote_capabilities_for("host-epoch", Some("sws-ooo"))
+            .unwrap()
+            .models_by_harness[&HarnessKind::Codex],
+        vec!["host-second-v1".to_string()],
+        "host receipt must clear stale workspace cache until UI re-fetches"
+    );
+    assert!(
+        ooo_store.apply_remote_capabilities_loaded_with_epoch(
+            make_caps(Some("sws-ooo"), "ws-refetched-v1"),
+            Some(1),
+        ),
+        "UI auto-refetched workspace capabilities at same epoch=1 MUST be accepted"
+    );
+    assert_eq!(
+        ooo_store
+            .remote_capabilities_for("host-epoch", Some("sws-ooo"))
+            .unwrap()
+            .models_by_harness[&HarnessKind::Codex],
+        vec!["ws-refetched-v1".to_string()]
+    );
+    // Older epoch=0 receipt is STILL rejected, and legacy `None` host refresh still bumps epoch.
+    assert!(!ooo_store.apply_remote_capabilities_loaded_with_epoch(
+        make_caps(Some("sws-ooo"), "ws-stale-v0"),
+        Some(0),
+    ));
+    assert!(ooo_store.apply_remote_capabilities_loaded_with_epoch(
+        make_caps(None, "host-legacy-none"),
+        None,
+    ));
+    assert_eq!(ooo_store.capabilities_refresh_epoch_for("host-epoch"), 2);
+
+    // 4. End-to-end CoreWorker + Store same-epoch out-of-order flow (R2-P2-04):
+    //    host refresh (epoch=1, gated) -> workspace query (epoch=1) returns FIRST ->
+    //    host receipt (epoch=1) returns SECOND & clears workspace cache ->
+    //    UI auto-refetches workspace query (epoch=1) -> Store accepts it!
+    let dir_ooo = wo211b_temp_dir("r2-p2-04-same-epoch-ooo");
+    let ooo_hid_slot = Arc::new(Mutex::new(String::new()));
+    let ooo_hid_srv = Arc::clone(&ooo_hid_slot);
+    let (host_hit_tx, host_hit_rx) = std::sync::mpsc::channel::<()>();
+    let (host_rel_tx, host_rel_rx) = std::sync::mpsc::channel::<()>();
+    let host_gate = Arc::new(Mutex::new(Some((host_hit_tx, host_rel_rx))));
+    let host_gate_srv = Arc::clone(&host_gate);
+    let ws_calls = Arc::new(AtomicUsize::new(0));
+    let ws_calls_srv = Arc::clone(&ws_calls);
+
+    let (ooo_client, ooo_mock, _ooo_push_tx, _ooo_conn) =
+        spawn_client_and_push_mock_server(&dir_ooo, "r2-p2-04-ooo", move |method, params| {
+            let hid = ooo_hid_srv.lock().unwrap().clone();
+            match method {
+                METHOD_GET_CAPABILITIES => {
+                    let sw = params
+                        .get("shared_workspace_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let refresh = params
+                        .get("refresh")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if sw.is_none() && refresh {
+                        if let Some((hit_tx, rel_rx)) = host_gate_srv.lock().unwrap().take() {
+                            let _ = hit_tx.send(());
+                            let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        let mut m = BTreeMap::new();
+                        m.insert(HarnessKind::Codex, vec!["host-refreshed-e1".into()]);
+                        return Ok(serde_json::to_value(RemoteCapabilitiesResponse {
+                            host_id: hid,
+                            shared_workspace_id: None,
+                            harnesses: vec![HarnessKind::Codex],
+                            models_by_harness: m,
+                            capabilities: PeerCapabilities::all(),
+                            features: vec![FEATURE_REMOTE_STEER_V1.into()],
+                        })
+                        .unwrap());
+                    }
+                    let n = ws_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut m = BTreeMap::new();
+                    m.insert(HarnessKind::Codex, vec![format!("ws-e1-call-{n}")]);
+                    Ok(serde_json::to_value(RemoteCapabilitiesResponse {
+                        host_id: hid,
+                        shared_workspace_id: sw,
+                        harnesses: vec![HarnessKind::Codex],
+                        models_by_harness: m,
+                        capabilities: PeerCapabilities::all(),
+                        features: vec![FEATURE_REMOTE_STEER_V1.into()],
+                    })
+                    .unwrap())
+                }
+                other => Err((404, "unknown_method".into(), other.to_string())),
+            }
+        });
+    *ooo_hid_slot.lock().unwrap() = ooo_mock.host_id.clone();
+
+    // Start host-level refresh (bumps CoreWorker epoch 0 -> 1, gated on mock server).
+    ooo_client
+        .handle
+        .try_send(UiCommand::LoadRemoteCapabilities {
+            host_id: ooo_mock.host_id.clone(),
+            shared_workspace_id: None,
+            refresh: true,
+        })
+        .unwrap();
+    host_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // While host refresh is still in flight, issue workspace query (captures same epoch=1)
+    // and observe it returning FIRST!
+    ooo_client
+        .handle
+        .try_send(UiCommand::LoadRemoteCapabilities {
+            host_id: ooo_mock.host_id.clone(),
+            shared_workspace_id: Some("sws-ooo".into()),
+            refresh: false,
+        })
+        .unwrap();
+    let (ws_first_caps, ws_first_ep) =
+        recv_matching(&ooo_client.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::RemoteCapabilitiesLoaded {
+                capabilities,
+                refresh_epoch,
+            } if capabilities.host_id == ooo_mock.host_id
+                && capabilities.shared_workspace_id.as_deref() == Some("sws-ooo") =>
+            {
+                Some((capabilities, refresh_epoch))
+            }
+            _ => None,
+        });
+    assert_eq!(ws_first_ep, 1);
+
+    let mut live_store = WorkbenchStore::empty_state();
+    assert!(live_store.apply_remote_capabilities_loaded_with_epoch(
+        ws_first_caps,
+        Some(ws_first_ep),
+    ));
+    assert_eq!(live_store.capabilities_refresh_epoch_for(&ooo_mock.host_id), 1);
+
+    // Release host refresh -> arrives SECOND with same epoch=1, clears workspace cache,
+    // and MUST keep Store epoch at 1!
+    let _ = host_rel_tx.send(());
+    let (host_e1_caps, host_e1_ep) =
+        recv_matching(&ooo_client.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::RemoteCapabilitiesLoaded {
+                capabilities,
+                refresh_epoch,
+            } if capabilities.host_id == ooo_mock.host_id
+                && capabilities.shared_workspace_id.is_none() =>
+            {
+                Some((capabilities, refresh_epoch))
+            }
+            _ => None,
+        });
+    assert_eq!(host_e1_ep, 1);
+    assert!(live_store.apply_remote_capabilities_loaded_with_epoch(
+        host_e1_caps,
+        Some(host_e1_ep),
+    ));
+    assert_eq!(
+        live_store.capabilities_refresh_epoch_for(&ooo_mock.host_id),
+        1
+    );
+
+    // Simulate UI auto-refetching workspace capabilities (`refresh: false`) -> CoreWorker emits
+    // epoch=1 -> Store MUST accept it instead of falsely dropping it as stale!
+    ooo_client
+        .handle
+        .try_send(UiCommand::LoadRemoteCapabilities {
+            host_id: ooo_mock.host_id.clone(),
+            shared_workspace_id: Some("sws-ooo".into()),
+            refresh: false,
+        })
+        .unwrap();
+    let (ws_refetch_caps, ws_refetch_ep) =
+        recv_matching(&ooo_client.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::RemoteCapabilitiesLoaded {
+                capabilities,
+                refresh_epoch,
+            } if capabilities.host_id == ooo_mock.host_id
+                && capabilities.shared_workspace_id.as_deref() == Some("sws-ooo") =>
+            {
+                Some((capabilities, refresh_epoch))
+            }
+            _ => None,
+        });
+    assert_eq!(ws_refetch_ep, 1);
+    assert!(
+        live_store.apply_remote_capabilities_loaded_with_epoch(
+            ws_refetch_caps,
+            Some(ws_refetch_ep),
+        ),
+        "auto-refetched workspace receipt at epoch=1 MUST be accepted by Store"
+    );
+    assert_eq!(
+        live_store
+            .remote_capabilities_for(&ooo_mock.host_id, Some("sws-ooo"))
+            .unwrap()
+            .models_by_harness[&HarnessKind::Codex],
+        vec!["ws-e1-call-2".to_string()]
+    );
+}
+
+#[test]
+fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_receipt() {
+    use super::agy::FixedAgyStatus;
+    use super::prediction::user_turn;
+    use crate::control::control_oneshot;
+    use crate::peer::{METHOD_LIST_SHARED_WORKSPACES, PeerContext};
+
+    let setup_delayed_acp_worker = || {
+        let (mut worker, thread, user, mut agy, _seed_now) = user_turn(HarnessKind::Agy);
+        let tid = thread.id.clone();
+        let mut req = worker
+            .prediction_request(true, &thread, "原始问题", &user)
+            .unwrap();
+        req.nonce = "17d4f30ac8ab0123".into();
+        agy.prediction = TurnPrediction::new(Some(req));
+        agy.in_flight_prompt_ids = HashSet::from([999]);
+        worker.active_agy_turns.insert(tid.clone(), agy);
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        worker.agy_factory = Some(Arc::new(|_| {
+            panic!("RequireSteer delayed ACP steer must NEVER fall back to Auto / spawn new client")
+        }));
+
+        let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured_prompts);
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let reader_handle = thread::spawn(move || {
+            let _keep_s2c_writer = s2c_write;
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    && msg.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                {
+                    let text = msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    cap_srv.lock().unwrap().push(text);
+                }
+                line.clear();
+            }
+        });
+        let client = AgyClient::from_io(s2c_read, c2s_write);
+        worker.agy_clients.insert(tid.clone(), client);
+        worker.agy_session_ids.insert(tid.clone(), "acp-native-1".into());
+
+        let now = unix_epoch_ms();
+        let sws_id = "sws-acp-delayed".to_string();
+        let _ = worker
+            .db
+            .update_thread_config(&tid, Some("gemini-3-pro"), None, now);
+        worker
+            .db
+            .upsert_shared_workspace(&thread.workspace_id, Some(&sws_id), true, now)
+            .unwrap();
+        let peer_fp = "a".repeat(64);
+        worker
+            .db
+            .upsert_paired_peer(&PairedPeerRecord {
+                host_id: "peer-acp-caller".into(),
+                display_name: "peer-acp-caller".into(),
+                cert_sha256: peer_fp.clone(),
+                endpoints: vec!["127.0.0.1:1".into()],
+                relay_url: None,
+                paired_at_ms: now,
+                revoked: false,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Agy, vec!["gemini-3-pro".to_string()]);
+        worker
+            .db
+            .upsert_peer_grant_with_version(
+                "peer-acp-caller",
+                0,
+                &PeerGrantDraft {
+                    allow_all_workspaces: false,
+                    allowed_workspace_ids: vec![sws_id.clone()],
+                    allowed_harnesses: vec![HarnessKind::Agy],
+                    allowed_models,
+                    capabilities: PeerCapabilities::all(),
+                    expires_at_ms: None,
+                },
+                now,
+            )
+            .expect("test peer grant must be persisted");
+        let ctx = PeerContext {
+            caller_host_id: "peer-acp-caller".into(),
+            caller_fp: peer_fp,
+            conn_id: 1,
+        };
+
+        // Emit an unclosed prediction frame so the next steer enters `deferred_steers`.
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-1".into(),
+                update: AgySessionUpdate::AgentText {
+                    text: "正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏".into(),
+                    message_id: Some("msg-old".into()),
+                },
+            },
+        );
+        (worker, tid, sws_id, ctx, now, captured_prompts, reader_handle)
+    };
+
+    let make_steer_params = |sws_id: &str, tid: &str, msg: &str| {
+        serde_json::to_value(RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.to_string()),
+            thread_id: tid.to_string(),
+            message: msg.to_string(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .unwrap()
+    };
+
+    // Case 1: Deferred ACP RequireSteer suspends reply without blocking CoreWorker, then replies
+    //         `{ ok: true, steered: true }` ONLY once the owner settles and real steer succeeds.
+    {
+        let (mut worker, tid, sws_id, ctx, now, captured_prompts, reader_handle) =
+            setup_delayed_acp_worker();
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-ok"),
+            reply_tx,
+            now,
+        );
+        thread::sleep(Duration::from_millis(50));
+        if reply_handle.is_finished() {
+            panic!(
+                "deferred ACP steer MUST NOT reply before real dispatch, got: {:?}",
+                reply_handle.join()
+            );
+        }
+        {
+            let turn = &worker.active_agy_turns[&tid];
+            let (owner, waiting) = turn.deferred_steers.as_ref().unwrap();
+            assert_eq!(*owner, 999);
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].steer_policy, PromptSteerPolicy::RequireSteer);
+            assert!(waiting[0].pending_remote_reply.is_some());
+        }
+        // Prove CoreWorker is non-blocking: another Peer RPC completes immediately!
+        let (ws_tx, ws_rx) = control_oneshot();
+        worker.handle_peer_rpc_control_call(&ctx, METHOD_LIST_SHARED_WORKSPACES, json!({}), ws_tx, now);
+        match ws_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => assert!(r.ok),
+            other => panic!("unexpected list_shared_workspaces response: {other:?}"),
+        }
+
+        // Settle owner prompt normally -> deferred RequireSteer dispatches on existing ACP client!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(r.ok, "expected ok steer reply, got: {r:?}");
+                let body = r.result.as_ref().expect("expected ok steer payload");
+                assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(true));
+                assert_eq!(body.get("steered").and_then(|v| v.as_bool()), Some(true));
+            }
+            other => panic!("unexpected deferred ACP steer response: {other:?}"),
+        }
+        // Drop client writer cleanly so fake ACP reader thread observes EOF and records prompt.
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        assert_eq!(*captured_prompts.lock().unwrap(), vec!["acp-delayed-ok"]);
+    }
+
+    // Case 2: ACP client disappears before owner settles -> MUST keep RequireSteer (NEVER degrade
+    //         to Auto / call `agy_factory` to start a new turn!) and reply `409 steer_failed`.
+    {
+        let (mut worker, tid, sws_id, ctx, now, _captured_prompts, reader_handle) =
+            setup_delayed_acp_worker();
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-client-gone"),
+            reply_tx,
+            now,
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert!(!reply_handle.is_finished());
+        let _ = worker.agy_clients.remove(&tid);
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "missing ACP client must fail steer");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(!worker.active_agy_turns.contains_key(&tid));
+        let _ = reader_handle.join();
+    }
+
+    // Case 3: Owner prompt finishes as `cancelled` -> deferred RequireSteer MUST NOT dispatch
+    //         a new prompt on the ACP client and MUST reply `409 steer_failed`.
+    {
+        let (mut worker, tid, sws_id, ctx, now, captured_prompts, reader_handle) =
+            setup_delayed_acp_worker();
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-owner-cancelled"),
+            reply_tx,
+            now,
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert!(!reply_handle.is_finished());
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "cancelled".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "cancelled owner turn must fail deferred RequireSteer");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(!worker.active_agy_turns.contains_key(&tid));
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        assert!(
+            captured_prompts.lock().unwrap().is_empty(),
+            "deferred RequireSteer must NOT dispatch after owner turn was cancelled"
+        );
+    }
+
+    // Case 4: ACP client disconnects while deferred RequireSteer is queued -> Drop fail-closed
+    //         replies `409 steer_failed` immediately.
+    {
+        let (mut worker, tid, sws_id, ctx, now, _captured_prompts, reader_handle) =
+            setup_delayed_acp_worker();
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-disconnect"),
+            reply_tx,
+            now,
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert!(!reply_handle.is_finished());
+        worker.handle_agy_disconnect(
+            tid.clone(),
+            "simulated acp disconnect".into(),
+            Vec::new(),
+            now,
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "ACP disconnect must fail deferred RequireSteer");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let _ = reader_handle.join();
     }
 }
 

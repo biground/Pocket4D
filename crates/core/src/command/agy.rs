@@ -3276,6 +3276,7 @@ impl CoreWorker {
             submitted_at,
             prediction,
             PromptSteerPolicy::Auto,
+            &mut None,
         );
     }
 
@@ -3290,6 +3291,7 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
     ) -> (bool, Option<String>) {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
@@ -3332,6 +3334,11 @@ impl CoreWorker {
                 .get_mut(&thread.id)
                 .and_then(ActiveAgyTurn::deferred_steer_queue)
             {
+                let pending_remote_reply = if steer_policy == PromptSteerPolicy::RequireSteer {
+                    pending_steer_reply.take()
+                } else {
+                    None
+                };
                 queue.push(QueuedAgyPrompt {
                     thread: thread.clone(),
                     content: content.to_owned(),
@@ -3340,6 +3347,8 @@ impl CoreWorker {
                     thinking_level,
                     submitted_at,
                     prediction: None,
+                    steer_policy,
+                    pending_remote_reply,
                 });
                 return (true, None);
             }
@@ -4651,11 +4660,13 @@ impl CoreWorker {
         local_tid: &str,
         request_id: i64,
         message_id: Option<&str>,
+        owner_abort_reason: Option<&str>,
         now: i64,
     ) -> bool {
         let Some(turn) = self.active_agy_turns.get_mut(local_tid) else {
             return false;
         };
+        let other_prompts_in_flight = !turn.in_flight_prompt_ids.is_empty();
         let deferred = turn
             .deferred_steers
             .take_if(|(owner, _)| *owner == request_id);
@@ -4686,8 +4697,20 @@ impl CoreWorker {
         if let Some((_, prompts)) = deferred {
             // Keep the active turn across the handoff. The normal steer path
             // registers the new IDs before the caller checks for terminal state.
-            for prompt in prompts {
-                self.dispatch_agy_prompt(
+            // Preserve the original `PromptSteerPolicy` and remote RPC reply handle
+            // (`WO-211B` R2-P1-02) so `RequireSteer` never degrades to `Auto` or
+            // launches a fresh turn when the active turn fails/cancels/disconnects.
+            for mut prompt in prompts {
+                if prompt.steer_policy == PromptSteerPolicy::RequireSteer
+                    && !other_prompts_in_flight
+                    && let Some(reason) = owner_abort_reason
+                {
+                    if let Some(reply) = prompt.pending_remote_reply.take() {
+                        reply.reply_steer_failed(reason);
+                    }
+                    continue;
+                }
+                let (steered, steer_err) = self.dispatch_agy_prompt_with_policy(
                     &prompt.thread,
                     &prompt.content,
                     prompt.images,
@@ -4695,7 +4718,25 @@ impl CoreWorker {
                     prompt.thinking_level,
                     prompt.submitted_at,
                     prompt.prediction,
+                    prompt.steer_policy,
+                    &mut prompt.pending_remote_reply,
                 );
+                if let Some(reply) = prompt.pending_remote_reply.take() {
+                    if steered {
+                        let latest_seq = self
+                            .db
+                            .load_transcript_tail(&prompt.thread.id, 1)
+                            .ok()
+                            .and_then(|p| p.latest_seq);
+                        reply.reply_steered(latest_seq);
+                    } else {
+                        reply.reply_steer_failed(
+                            steer_err.unwrap_or_else(|| {
+                                "ACP 延迟插话执行失败，未启动新回合".to_string()
+                            }),
+                        );
+                    }
+                }
             }
             return true;
         }
@@ -5932,8 +5973,20 @@ impl CoreWorker {
                 }
                 // Do not bind a late completion for the detached text block to
                 // the new message that replaced it after a steer.
-                let retired =
-                    self.settle_agy_frames(&local_tid, request_id, message_id.as_deref(), now);
+                let owner_abort_reason: Option<String> = if let Some(ref err) = error {
+                    Some(clean_diagnostic(&err.message))
+                } else if stop_reason == "cancelled" {
+                    Some("ACP 活跃回合已取消，延迟插话未生效".to_string())
+                } else {
+                    None
+                };
+                let retired = self.settle_agy_frames(
+                    &local_tid,
+                    request_id,
+                    message_id.as_deref(),
+                    owner_abort_reason.as_deref(),
+                    now,
+                );
                 let message_id = message_id.filter(|_| !retired);
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                     if !turn.in_flight_prompt_ids.is_empty()

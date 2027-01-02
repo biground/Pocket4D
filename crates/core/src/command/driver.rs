@@ -579,6 +579,7 @@ impl CoreWorker {
                 effective_thinking,
                 submitted_at,
                 steer_policy,
+                pending_remote_reply,
                 result,
             } => {
                 // B4: Never let an in-flight `turn/steer` reply resurrect or mutate a turn
@@ -591,6 +592,11 @@ impl CoreWorker {
                 match result {
                     Ok(steered) => {
                         if turn_cancelled || !self.active_turns.contains_key(&thread.id) {
+                            if let Some(reply) = pending_remote_reply {
+                                reply.reply_steer_failed(
+                                    "Codex 活跃回合已结束或已取消，插话未生效",
+                                );
+                            }
                             return;
                         }
                         self.record_child_turn_activity(&thread.id);
@@ -610,8 +616,20 @@ impl CoreWorker {
                             "Codex 正在处理插话指令…".to_string(),
                             now,
                         );
+                        if let Some(reply) = pending_remote_reply {
+                            let latest_seq = self
+                                .db
+                                .load_transcript_tail(&thread.id, 1)
+                                .ok()
+                                .and_then(|p| p.latest_seq);
+                            reply.reply_steered(latest_seq);
+                        }
                     }
                     Err(err) if is_codex_steer_fallback_error(&err) => {
+                        let reason = clean_diagnostic(&err.message);
+                        if let Some(reply) = pending_remote_reply {
+                            reply.reply_steer_failed(reason.clone());
+                        }
                         if turn_cancelled {
                             let _ = self.db.append_journal_event(
                                 Some(&thread.id),
@@ -619,7 +637,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": native_tid,
                                     "expected_turn_id": expected_turn_id,
-                                    "reason": clean_diagnostic(&err.message),
+                                    "reason": reason,
                                 })
                                 .to_string(),
                                 now,
@@ -636,7 +654,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": native_tid,
                                     "expected_turn_id": expected_turn_id,
-                                    "reason": clean_diagnostic(&err.message),
+                                    "reason": reason,
                                 })
                                 .to_string(),
                                 now,
@@ -650,7 +668,7 @@ impl CoreWorker {
                             &serde_json::json!({
                                 "native_session_id": native_tid,
                                 "expected_turn_id": expected_turn_id,
-                                "reason": clean_diagnostic(&err.message),
+                                "reason": reason,
                             })
                             .to_string(),
                             now,
@@ -687,6 +705,9 @@ impl CoreWorker {
                         }
                     }
                     Err(err) => {
+                        if let Some(reply) = pending_remote_reply {
+                            reply.reply_steer_failed(clean_diagnostic(&err.message));
+                        }
                         if self.active_turns.contains_key(&thread.id)
                             && !is_transport_disconnect_error(&err)
                         {

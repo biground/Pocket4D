@@ -114,6 +114,7 @@ impl CoreWorker {
             thinking_level,
             prediction,
             PromptSteerPolicy::Auto,
+            &mut None,
             now,
         );
     }
@@ -128,6 +129,7 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
         now: i64,
     ) -> (bool, Option<String>) {
         let effective_harness = submitted_thread.harness;
@@ -174,6 +176,7 @@ impl CoreWorker {
                             prompt.submitted_at,
                             prompt.prediction,
                             steer_policy,
+                            pending_steer_reply,
                         );
                     }
                     PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -285,6 +288,8 @@ impl CoreWorker {
                     model_id: effective_model_id,
                     thinking_level: effective_thinking_level,
                     submitted_at: Instant::now(),
+                    steer_policy,
+                    pending_remote_reply: None,
                 };
                 let enqueue_action = self
                     .agy_lifecycles
@@ -302,6 +307,7 @@ impl CoreWorker {
                             prompt.submitted_at,
                             prompt.prediction,
                             steer_policy,
+                            pending_steer_reply,
                         );
                     }
                     PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -597,6 +603,7 @@ impl CoreWorker {
             request_next_prompts,
             images_already_verified_on_disk,
             PromptSteerPolicy::Auto,
+            &mut None,
             now,
         )
         .submitted
@@ -619,6 +626,7 @@ impl CoreWorker {
         request_next_prompts: bool,
         images_already_verified_on_disk: bool,
         steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
         now: i64,
     ) -> SubmitPromptOutcome {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
@@ -887,6 +895,7 @@ impl CoreWorker {
                     thinking_level,
                     prediction,
                     steer_policy,
+                    pending_steer_reply,
                     now,
                 );
                 SubmitPromptOutcome {

@@ -1626,6 +1626,76 @@ pub(super) struct SubmitPromptOutcome {
     pub steer_error: Option<String>,
 }
 
+/// Holds an unsettled remote `METHOD_THREAD_SEND` (`req.steer == true`) control reply channel
+/// across asynchronous Codex `turn/steer` or deferred ACP steer handoffs without blocking
+/// `CoreWorker` (`WO-211B` R2-P1-02). Dropping without explicitly replying fails closed with
+/// `409 steer_failed` so remote clients recover their draft instead of hanging or losing input.
+pub(super) struct PendingRemoteSteerReply {
+    reply_tx: Option<ControlOneshotSender<Result<ControlResponse, ControlError>>>,
+    host_id: String,
+    thread_id: String,
+    harness_code: &'static str,
+}
+
+impl PendingRemoteSteerReply {
+    pub(super) fn new(
+        reply_tx: ControlOneshotSender<Result<ControlResponse, ControlError>>,
+        host_id: String,
+        thread_id: String,
+        harness: HarnessKind,
+    ) -> Self {
+        Self {
+            reply_tx: Some(reply_tx),
+            host_id,
+            thread_id,
+            harness_code: harness.code(),
+        }
+    }
+
+    pub(super) fn reply_steered(mut self, latest_seq: Option<i64>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::ok(serde_json::json!({
+                    "ok": true,
+                    "host_id": self.host_id,
+                    "thread_id": self.thread_id,
+                    "harness": self.harness_code,
+                    "latest_seq": latest_seq,
+                    "steered": true,
+                })),
+            )));
+        }
+    }
+
+    pub(super) fn reply_steer_failed(mut self, reason: impl Into<String>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(409, "steer_failed", reason),
+            )));
+        }
+    }
+
+    pub(super) fn into_raw_sender(
+        mut self,
+    ) -> Option<ControlOneshotSender<Result<ControlResponse, ControlError>>> {
+        self.reply_tx.take()
+    }
+}
+
+impl Drop for PendingRemoteSteerReply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(
+                    409,
+                    "steer_failed",
+                    "steer aborted: active turn ended, stopped, or host session disconnected",
+                ),
+            )));
+        }
+    }
+}
+
 struct QueuedCodexPrompt {
     thread: ThreadSummary,
     prediction: Option<PredictionRequest>,
@@ -1770,6 +1840,8 @@ struct QueuedAgyPrompt {
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     submitted_at: Instant,
+    steer_policy: PromptSteerPolicy,
+    pending_remote_reply: Option<PendingRemoteSteerReply>,
 }
 
 struct AgyReclaimTeardownOutcome {
@@ -1986,7 +2058,7 @@ enum WorkerAsyncResult {
         launch: PendingTurnLaunch,
         result: Result<TurnStartResult, HarnessError>,
     },
-    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`, `WO-211B` R2-P1-01).
+    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`, `WO-211B` R2-P1-01/R2-P1-02).
     CodexTurnSteered {
         thread: ThreadSummary,
         native_tid: String,
@@ -1997,6 +2069,7 @@ enum WorkerAsyncResult {
         effective_thinking: Option<ThinkingLevel>,
         submitted_at: Instant,
         steer_policy: PromptSteerPolicy,
+        pending_remote_reply: Option<PendingRemoteSteerReply>,
         result: Result<TurnSteerResult, HarnessError>,
     },
     /// Completed background Phase-3 end-of-review workspace fingerprint (`WO-160`, `R3-P1-05`).

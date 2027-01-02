@@ -293,6 +293,7 @@ impl CoreWorker {
             submitted_at,
             prediction,
             PromptSteerPolicy::Auto,
+            &mut None,
         );
     }
 
@@ -307,6 +308,7 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
     ) -> (bool, Option<String>) {
         self.cancel_prediction(&thread.id);
         let now = unix_epoch_ms();
@@ -589,6 +591,11 @@ impl CoreWorker {
             let result_tx = self.async_result_tx.clone();
             let thread_owned = thread.clone();
             let content_owned = content.to_string();
+            let pending_remote_reply = if steer_policy == PromptSteerPolicy::RequireSteer {
+                pending_steer_reply.take()
+            } else {
+                None
+            };
             let handle = thread::Builder::new()
                 .name("codex-turn-steer".to_string())
                 .spawn(move || {
@@ -603,6 +610,7 @@ impl CoreWorker {
                         effective_thinking,
                         submitted_at,
                         steer_policy,
+                        pending_remote_reply,
                         result: res,
                     });
                 })

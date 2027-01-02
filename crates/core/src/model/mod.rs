@@ -7730,7 +7730,7 @@ impl WorkbenchStore {
         }
         if key_sw.is_empty() {
             let next_epoch = match refresh_epoch {
-                Some(ep) => current_epoch.max(ep).max(current_epoch.saturating_add(1)),
+                Some(ep) => current_epoch.max(ep),
                 None => current_epoch.saturating_add(1),
             };
             self.capabilities_refresh_epoch
