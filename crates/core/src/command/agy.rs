@@ -902,13 +902,20 @@ impl CoreWorker {
     }
 
     pub(super) fn live_agy_current_model(&self, local_tid: &str) -> Option<String> {
-        self.agy_config_options.get(local_tid).and_then(|opts| {
-            opts.iter()
-                .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
-                .map(|o| o.current_value.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+        self.agy_config_options
+            .get(local_tid)
+            .and_then(|opts| {
+                opts.iter()
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .map(|o| o.current_value.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.agy_clients
+                    .get(local_tid)
+                    .and_then(AgyClient::acp_reported_model)
+            })
     }
 
     pub(super) fn live_agy_session_family(
@@ -1483,11 +1490,16 @@ impl CoreWorker {
                 open_res.current_model_id.as_deref(),
             )
         };
-        if is_agy_native {
-            let effective_opened_model = target_model_id
-                .as_deref()
-                .or(current_model.as_deref());
-            client.set_opened_model_family(agy_model_family_for_model(effective_opened_model));
+        // P1-R5-01: Record `acp_reported_model` and `opened_model_family` strictly from ACP's
+        // actual reported `current_model` (NEVER optimistically from `target_model_id`), updating
+        // `opened_model_family` only after a real ACP model switch is confirmed.
+        if let Some(ref actual_model) = current_model {
+            client.set_acp_reported_model(Some(actual_model));
+        }
+        if is_agy_native
+            && let Some(ref actual_model) = current_model
+        {
+            client.set_opened_model_family(agy_model_family_for_model(Some(actual_model)));
         }
         let saved_config_was_empty = saved_meta
             .as_ref()
@@ -1811,34 +1823,40 @@ impl CoreWorker {
     }
 
     /// Commits deferred ACP ensure side effects after remote `update_thread_config` has succeeded
-    /// (`P1-R4-01`, `P1-R4-02`, `P1-R4-03`).
+    /// (`P1-R4-01`, `P1-R4-02`, `P1-R4-03`, `P1-R5-02`, `P1-R5-03`).
     ///
     /// Re-verifies that the live ACP client and `agy_session_ids` still point to `commit.session_id`
-    /// so a closed/superseded session is NEVER re-bound to SQLite or given a background observer.
-    /// Returns the preserved `deferred_events` (in exact original arrival order) for post-mode-update
-    /// replay when committed, or `None` if the probed session is no longer live.
+    /// so a closed/superseded session is NEVER re-bound to SQLite or given a background observer,
+    /// then persists all critical SQLite mutations atomically in a single transaction BEFORE
+    /// clearing `agy_pending_mode_restore` or emitting any events.
     pub(super) fn commit_deferred_agy_ensure(
         &mut self,
         local_tid: &str,
         commit: DeferredAgyEnsureCommit,
         config_db_updated: bool,
         now: i64,
-    ) -> Option<Vec<AgyEvent>> {
+    ) -> DeferredAgyEnsureCommitResult {
         let still_live_same_session = self.agy_clients.contains_key(local_tid)
             && self
                 .agy_session_ids
                 .get(local_tid)
                 .is_some_and(|live_sid| live_sid == &commit.session_id);
         if !still_live_same_session {
-            return None;
+            return DeferredAgyEnsureCommitResult::StaleSession;
+        }
+
+        let had_model_family_reset = commit.deferred_model_family_reset.is_some();
+        if let Err(err) = self.db.commit_deferred_native_session_binding(
+            local_tid,
+            &commit.session_id,
+            had_model_family_reset,
+            now,
+        ) {
+            return DeferredAgyEnsureCommitResult::DbError(err.to_string());
         }
 
         if let Some(reset) = commit.deferred_model_family_reset {
             self.agy_pending_mode_restore.remove(local_tid);
-            let _ = self.db.update_thread_native_session(local_tid, None, now);
-            let _ = self
-                .db
-                .advance_thread_native_epoch_for_relay(local_tid, None, now);
             self.emit(CoreEvent::NativeSessionUpdated {
                 thread_id: local_tid.to_string(),
                 native_session_id: None,
@@ -1872,9 +1890,6 @@ impl CoreWorker {
             );
         }
 
-        let _ = self
-            .db
-            .update_thread_native_session(local_tid, Some(&commit.session_id), now);
         let _ = self.db.append_journal_event(
             Some(local_tid),
             "agy.session.bound",
@@ -1930,7 +1945,7 @@ impl CoreWorker {
             );
         }
 
-        Some(commit.deferred_events)
+        DeferredAgyEnsureCommitResult::Committed(commit.deferred_events)
     }
 
     pub(super) fn init_agy_background(&mut self, local_tid: &str, sid: &str, cold: bool) {
@@ -1989,6 +2004,38 @@ impl CoreWorker {
         desired_model: Option<&str>,
         desired_thinking: Option<ThinkingLevel>,
     ) -> Result<(), HarnessError> {
+        self.apply_agy_config_overrides_with_options(
+            local_tid,
+            sid,
+            desired_model,
+            desired_thinking,
+            AgyConfigOverrideOptions::default(),
+        )
+        .map(|_| ())
+    }
+
+    pub(super) fn apply_agy_config_overrides_with_options(
+        &mut self,
+        local_tid: &str,
+        sid: &str,
+        desired_model: Option<&str>,
+        desired_thinking: Option<ThinkingLevel>,
+        options: AgyConfigOverrideOptions,
+    ) -> Result<AgyConfigOverrideOutcome, HarnessError> {
+        let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
+        let is_agy_native = harness.is_agy_native();
+        let harness_label = harness.label();
+        let prev_opts = self.agy_config_options.get(local_tid).cloned();
+        let prev_reported_model = self
+            .agy_clients
+            .get(local_tid)
+            .and_then(AgyClient::acp_reported_model);
+        let prev_opened_family = self
+            .agy_clients
+            .get(local_tid)
+            .and_then(AgyClient::opened_model_family);
+        let mut outcome = AgyConfigOverrideOutcome::default();
+
         if let Some(mid) = desired_model {
             let trimmed_mid = mid.trim();
             if !trimmed_mid.is_empty() {
@@ -1997,14 +2044,12 @@ impl CoreWorker {
                     .get(local_tid)
                     .cloned()
                     .unwrap_or_default();
-                let available: Vec<&str> = current_opts
+                let model_opt = current_opts
                     .iter()
-                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model");
+                let available: Vec<&str> = model_opt
                     .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
                     .unwrap_or_default();
-                // Cold-resumed (`session/load`) or not-yet-populated ACP sessions may omit the
-                // model catalog (`available.is_empty()`); safely skip preflight and keep the
-                // resumed session's active model instead of blocking dispatch.
                 if !available.is_empty() {
                     let Some((cfg_id, target_val)) =
                         resolve_agy_model_config_target(&current_opts, trimmed_mid)
@@ -2014,79 +2059,222 @@ impl CoreWorker {
                             available.join(", ")
                         )));
                     };
-                    let already_selected = current_opts
+                    let prev_val = current_opts
                         .iter()
                         .find(|o| o.id == cfg_id)
-                        .is_some_and(|o| o.current_value == target_val);
-                    if !already_selected {
+                        .map(|o| o.current_value.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let already_selected = prev_val.as_deref() == Some(target_val.as_str());
+                    if already_selected {
+                        if let Some(client) = self.agy_clients.get(local_tid) {
+                            client.set_acp_reported_model(Some(&target_val));
+                            if is_agy_native {
+                                client.set_opened_model_family(agy_model_family_for_model(Some(
+                                    &target_val,
+                                )));
+                            }
+                        }
+                        outcome.updated_current_model = Some(target_val);
+                    } else {
                         let Some(client) = self.agy_clients.get(local_tid) else {
                             return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换模型"));
                         };
                         let updated =
                             client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                        let returned_model = updated
+                            .iter()
+                            .find(|o| {
+                                o.id == cfg_id
+                                    || o.category.as_deref() == Some("model")
+                                    || o.id == "model"
+                            })
+                            .map(|o| o.current_value.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(ref actual) = returned_model {
+                            if actual != &target_val && actual != trimmed_mid {
+                                return Err(HarnessError::new(format!(
+                                    "{harness_label} ACP 未切换到目标模型 '{target_val}'（实际当前模型：'{actual}'）"
+                                )));
+                            }
+                        } else if options.require_confirmed_model_switch {
+                            return Err(HarnessError::new(format!(
+                                "{harness_label} ACP 未确认将模型切换到 '{target_val}'"
+                            )));
+                        }
+                        let confirmed_model = returned_model.unwrap_or_else(|| target_val.clone());
+                        if let Some(prev) = prev_val {
+                            outcome.switched_from_model = Some((cfg_id.clone(), prev));
+                        }
+                        if let Some(client) = self.agy_clients.get(local_tid) {
+                            client.set_acp_reported_model(Some(&confirmed_model));
+                            if is_agy_native {
+                                client.set_opened_model_family(agy_model_family_for_model(Some(
+                                    &confirmed_model,
+                                )));
+                            }
+                        }
                         if !updated.is_empty() {
-                            let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
-                            let avail = self
-                                .agy_available_models
-                                .get(local_tid)
-                                .cloned()
-                                .unwrap_or_default();
                             self.agy_config_options
                                 .insert(local_tid.to_string(), updated.clone());
-                            let _ = self.emit_acp_catalog(harness, &updated, &avail, Some(&target_val));
+                            outcome.updated_config_options = Some(updated);
                         }
+                        outcome.updated_current_model = Some(confirmed_model);
+                    }
+                } else if options.require_confirmed_model_switch {
+                    // P1-R5-01: When the caller explicitly requested `model_id` and ACP omitted
+                    // model choices in `configOptions`, check whether ACP already reports the
+                    // target model; preserve cold-resume empty-catalog compatibility ONLY when
+                    // ACP reported neither `currentModelId` nor `configOptions`. Otherwise execute
+                    // `session/set_config_option` and verify ACP confirmed the target model.
+                    let reported_current = self.live_agy_current_model(local_tid);
+                    if reported_current.as_deref() == Some(trimmed_mid) {
+                        if let Some(client) = self.agy_clients.get(local_tid) {
+                            client.set_acp_reported_model(Some(trimmed_mid));
+                            if is_agy_native {
+                                client.set_opened_model_family(agy_model_family_for_model(Some(
+                                    trimmed_mid,
+                                )));
+                            }
+                        }
+                        outcome.updated_current_model = Some(trimmed_mid.to_string());
+                    } else if !(reported_current.is_none()
+                        && options.allow_cold_resume_empty_catalog
+                        && model_opt.is_none())
+                    {
+                        let cfg_id = model_opt
+                            .map(|o| o.id.clone())
+                            .unwrap_or_else(|| "model".to_string());
+                        let Some(client) = self.agy_clients.get(local_tid) else {
+                            return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换模型"));
+                        };
+                        let updated =
+                            client.session_set_config_option(sid, &cfg_id, trimmed_mid)?;
+                        let returned_model = updated
+                            .iter()
+                            .find(|o| {
+                                o.id == cfg_id
+                                    || o.category.as_deref() == Some("model")
+                                    || o.id == "model"
+                            })
+                            .map(|o| o.current_value.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let Some(confirmed_model) =
+                            returned_model.filter(|actual| actual == trimmed_mid)
+                        else {
+                            return Err(HarnessError::new(format!(
+                                "{harness_label} ACP 无法将当前模型（{}）切换到目标模型 '{trimmed_mid}'",
+                                reported_current.as_deref().unwrap_or("unknown")
+                            )));
+                        };
+                        if let Some(prev) = reported_current {
+                            outcome.switched_from_model = Some((cfg_id.clone(), prev));
+                        }
+                        if let Some(client) = self.agy_clients.get(local_tid) {
+                            client.set_acp_reported_model(Some(&confirmed_model));
+                            if is_agy_native {
+                                client.set_opened_model_family(agy_model_family_for_model(Some(
+                                    &confirmed_model,
+                                )));
+                            }
+                        }
+                        if !updated.is_empty() {
+                            self.agy_config_options
+                                .insert(local_tid.to_string(), updated.clone());
+                            outcome.updated_config_options = Some(updated);
+                        }
+                        outcome.updated_current_model = Some(confirmed_model);
                     }
                 }
             }
         }
         if let Some(level) = desired_thinking {
-            let current_opts = self
-                .agy_config_options
+            let thinking_res: Result<(), HarnessError> = (|| {
+                let current_opts = self
+                    .agy_config_options
+                    .get(local_tid)
+                    .cloned()
+                    .unwrap_or_default();
+                let available: Vec<&str> = current_opts
+                    .iter()
+                    .find(|o| {
+                        o.id == "thought_level" || o.category.as_deref() == Some("thought_level")
+                    })
+                    .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
+                    .unwrap_or_default();
+                // Skip preflight when ACP has not reported `thought_level` options (e.g. cold resume).
+                if !available.is_empty() {
+                    let Some((cfg_id, target_val)) =
+                        resolve_agy_thought_level_target(&current_opts, level)
+                    else {
+                        return Err(HarnessError::new(format!(
+                            "agy 当前会话不支持思考档位 '{}'（可用列表：[{}]）",
+                            level.code(),
+                            available.join(", ")
+                        )));
+                    };
+                    let already_selected = current_opts
+                        .iter()
+                        .find(|o| o.id == cfg_id)
+                        .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
+                    if !already_selected {
+                        let Some(client) = self.agy_clients.get(local_tid) else {
+                            return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换思考档位"));
+                        };
+                        let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                        if !updated.is_empty() {
+                            self.agy_config_options
+                                .insert(local_tid.to_string(), updated.clone());
+                            outcome.updated_config_options = Some(updated);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = thinking_res {
+                // Roll back in-memory model/catalog changes (and live model RPC when reusing an
+                // existing client) so partial failures never leak catalog or model state (`P1-R5-02`).
+                if options.restore_model_on_failure
+                    && let Some((ref cfg_id, ref prev_model)) = outcome.switched_from_model
+                    && let Some(client) = self.agy_clients.get(local_tid)
+                {
+                    let _ = client.session_set_config_option(sid, cfg_id, prev_model);
+                }
+                match prev_opts {
+                    Some(opts) => {
+                        self.agy_config_options.insert(local_tid.to_string(), opts);
+                    }
+                    None => {
+                        self.agy_config_options.remove(local_tid);
+                    }
+                }
+                if let Some(client) = self.agy_clients.get(local_tid) {
+                    client.set_acp_reported_model(prev_reported_model.as_deref());
+                    client.restore_opened_model_family(prev_opened_family);
+                }
+                return Err(err);
+            }
+        }
+        // P1-R5-02: Only emit catalog once AFTER both model & thinking succeed, and suppress
+        // completely when `defer_catalog_emit` is set (caller merges into deferred commit / emits
+        // once after all persistence succeeds).
+        if !options.defer_catalog_emit
+            && let Some(ref latest_opts) = outcome.updated_config_options
+        {
+            let avail = self
+                .agy_available_models
                 .get(local_tid)
                 .cloned()
                 .unwrap_or_default();
-            let available: Vec<&str> = current_opts
-                .iter()
-                .find(|o| {
-                    o.id == "thought_level" || o.category.as_deref() == Some("thought_level")
-                })
-                .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
-                .unwrap_or_default();
-            // Skip preflight when ACP has not reported `thought_level` options (e.g. cold resume).
-            if !available.is_empty() {
-                let Some((cfg_id, target_val)) =
-                    resolve_agy_thought_level_target(&current_opts, level)
-                else {
-                    return Err(HarnessError::new(format!(
-                        "agy 当前会话不支持思考档位 '{}'（可用列表：[{}]）",
-                        level.code(),
-                        available.join(", ")
-                    )));
-                };
-                let already_selected = current_opts
-                    .iter()
-                    .find(|o| o.id == cfg_id)
-                    .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
-                if !already_selected {
-                    let Some(client) = self.agy_clients.get(local_tid) else {
-                        return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换思考档位"));
-                    };
-                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
-                    if !updated.is_empty() {
-                        let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
-                        let avail = self
-                            .agy_available_models
-                            .get(local_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        self.agy_config_options
-                            .insert(local_tid.to_string(), updated.clone());
-                        let _ = self.emit_acp_catalog(harness, &updated, &avail, None);
-                    }
-                }
-            }
+            let _ = self.emit_acp_catalog(
+                harness,
+                latest_opts,
+                &avail,
+                outcome.updated_current_model.as_deref(),
+            );
         }
-        Ok(())
+        Ok(outcome)
     }
 
     pub(super) fn is_compact_slash_prompt(content: &str) -> bool {
@@ -4120,6 +4308,21 @@ impl CoreWorker {
                             && let Some(client) = self.agy_clients.get(&local_tid)
                         {
                             client.set_acp_reported_mode(Some(&mode_opt.current_value));
+                        }
+                        if let Some(model_opt) = config_options
+                            .iter()
+                            .find(|opt| {
+                                opt.category.as_deref() == Some("model") || opt.id == "model"
+                            })
+                            && !model_opt.current_value.trim().is_empty()
+                            && let Some(client) = self.agy_clients.get(&local_tid)
+                        {
+                            client.set_acp_reported_model(Some(&model_opt.current_value));
+                            if is_agy_native {
+                                client.set_opened_model_family(agy_model_family_for_model(Some(
+                                    &model_opt.current_value,
+                                )));
+                            }
                         }
                         let avail = self
                             .agy_available_models

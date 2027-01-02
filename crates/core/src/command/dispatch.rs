@@ -794,7 +794,36 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
+        self.apply_thread_config_update_with_options(
+            thread_id,
+            model_id,
+            thinking_level,
+            ApplyThreadConfigOptions::default(),
+            now,
+        )
+        .map(|outcome| outcome.event)
+    }
+
+    pub(super) fn apply_thread_config_update_with_options(
+        &mut self,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        options: ApplyThreadConfigOptions,
+        now: i64,
+    ) -> Result<ApplyThreadConfigOutcome, String> {
         let existing_meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
+        let prev_agy_config_options = self.agy_config_options.get(thread_id).cloned();
+        let prev_agy_reported_model = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::acp_reported_model);
+        let prev_agy_opened_family = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::opened_model_family);
+        let mut agy_override = AgyConfigOverrideOutcome::default();
+        let mut agy_live_sid: Option<String> = None;
         let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
@@ -859,7 +888,11 @@ impl CoreWorker {
                             let live_model = self.live_agy_current_model(thread_id);
                             agy_model_family_for_model(live_model.as_deref().or(saved_model))
                         });
-                    let crosses_family = is_agy_native
+                    // P1-R5-01: When the session was freshly opened via `session/new` for the
+                    // target model family in the current remote combined update, switch it
+                    // in-place via ACP RPC rather than destroying the freshly provisioned session.
+                    let crosses_family = !options.acp_fresh_session_for_target_family
+                        && is_agy_native
                         && next_model.is_some_and(|next| {
                             agy_model_family_for_model(Some(next)) != prev_family
                         });
@@ -882,13 +915,16 @@ impl CoreWorker {
                             );
                         }
                     } else {
-                        self.apply_agy_config_overrides(
-                            thread_id,
-                            &sid,
-                            model_id.as_deref(),
-                            thinking_level,
-                        )
-                        .map_err(|err| err.to_string())?;
+                        agy_live_sid = Some(sid.clone());
+                        agy_override = self
+                            .apply_agy_config_overrides_with_options(
+                                thread_id,
+                                &sid,
+                                model_id.as_deref(),
+                                thinking_level,
+                                options.agy_overrides,
+                            )
+                            .map_err(|err| err.to_string())?;
                         self.touch_agy_activity(thread_id);
                     }
                 } else if is_agy_native
@@ -916,11 +952,12 @@ impl CoreWorker {
         })();
         config_events.replay(self, thread_id);
         match live_result {
-            Ok(()) => self
+            Ok(()) => match self
                 .db
                 .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
-                .map(|updated| {
-                    if updated {
+            {
+                Ok(updated) => Ok(ApplyThreadConfigOutcome {
+                    event: if updated {
                         Some(CoreEvent::ThreadConfigUpdated {
                             thread_id: thread_id.to_string(),
                             model_id,
@@ -928,9 +965,37 @@ impl CoreWorker {
                         })
                     } else {
                         None
+                    },
+                    agy_override,
+                    prev_agy_config_options,
+                    prev_agy_reported_model,
+                    prev_agy_opened_family,
+                }),
+                Err(err) => {
+                    if options.agy_overrides.restore_model_on_failure {
+                        if let (Some(sid), Some((cfg_id, prev_model))) = (
+                            agy_live_sid.as_deref(),
+                            agy_override.switched_from_model.as_ref(),
+                        ) && let Some(client) = self.agy_clients.get(thread_id)
+                        {
+                            let _ = client.session_set_config_option(sid, cfg_id, prev_model);
+                        }
+                        match prev_agy_config_options {
+                            Some(opts) => {
+                                self.agy_config_options.insert(thread_id.to_string(), opts);
+                            }
+                            None => {
+                                self.agy_config_options.remove(thread_id);
+                            }
+                        }
+                        if let Some(client) = self.agy_clients.get(thread_id) {
+                            client.set_acp_reported_model(prev_agy_reported_model.as_deref());
+                            client.restore_opened_model_family(prev_agy_opened_family);
+                        }
                     }
-                })
-                .map_err(|e| e.to_string()),
+                    Err(err.to_string())
+                }
+            },
             Err(err) => Err(err),
         }
     }

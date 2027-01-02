@@ -1703,6 +1703,63 @@ struct AgyEnsureOutcome {
     deferred_commit: Option<DeferredAgyEnsureCommit>,
 }
 
+/// Explicit outcome of [`CoreWorker::commit_deferred_agy_ensure`] (`P1-R5-03`).
+pub(super) enum DeferredAgyEnsureCommitResult {
+    Committed(Vec<AgyEvent>),
+    StaleSession,
+    DbError(String),
+}
+
+/// Controls catalog deferral, strict model-switch verification, and partial-failure rollback
+/// inside [`CoreWorker::apply_agy_config_overrides_with_options`] (`P1-R5-01`, `P1-R5-02`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AgyConfigOverrideOptions {
+    /// Suppresses immediate `emit_acp_catalog` calls and returns the latest updated catalog in
+    /// [`AgyConfigOverrideOutcome`] so the caller emits once after full persistence succeeds.
+    pub defer_catalog_emit: bool,
+    /// Requires ACP to either already be on the explicitly requested `model_id` or confirm
+    /// switching via a supported ACP RPC; rejects unconfirmed switches instead of returning
+    /// optimistic success (`P1-R5-01`).
+    pub require_confirmed_model_switch: bool,
+    /// Preserves cold-resume (`session/load`) empty-catalog compatibility when ACP omitted both
+    /// `currentModelId` and `configOptions` (`P1-R5-01`).
+    pub allow_cold_resume_empty_catalog: bool,
+    /// When `true` (reused live ACP client), attempts best-effort RPC rollback of an already
+    /// switched model if a subsequent thinking-level or DB step fails.
+    pub restore_model_on_failure: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct AgyConfigOverrideOutcome {
+    /// Latest non-empty `configOptions` returned by ACP during this override pass.
+    pub updated_config_options: Option<Vec<AgyConfigOption>>,
+    /// Latest confirmed active model ID (if switched or verified during this pass).
+    pub updated_current_model: Option<String>,
+    /// Previous `(config_id, model_value)` before an in-place model switch, used for best-effort
+    /// rollback when a later persistence step fails on a reused client.
+    pub switched_from_model: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ApplyThreadConfigOptions {
+    /// Set when the live ACP session was freshly opened via `session/new` with
+    /// `additionalDirectories` already provisioned for the target model family in the current
+    /// remote combined update (`P1-R5-01`): switches the fresh session in-place instead of
+    /// closing/resetting it.
+    pub acp_fresh_session_for_target_family: bool,
+    /// Options forwarded to `apply_agy_config_overrides_with_options`.
+    pub agy_overrides: AgyConfigOverrideOptions,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ApplyThreadConfigOutcome {
+    pub event: Option<CoreEvent>,
+    pub agy_override: AgyConfigOverrideOutcome,
+    pub prev_agy_config_options: Option<Vec<AgyConfigOption>>,
+    pub prev_agy_reported_model: Option<String>,
+    pub prev_agy_opened_family: Option<AgyModelFamily>,
+}
+
 struct CodexPreparedThread {
     native_tid: String,
     cold_resume_info: Option<(String, u64)>,

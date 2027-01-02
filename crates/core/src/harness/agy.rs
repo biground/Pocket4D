@@ -1812,6 +1812,9 @@ pub struct AgyClient {
     /// Latest session mode ID reported by ACP (`session/new`, `session/load`, `session/set_mode`,
     /// or `session/update` mode/config updates), used to guard full-access auto-approval against `plan`.
     acp_reported_mode: Arc<Mutex<Option<String>>>,
+    /// Latest active model ID reported by ACP (`session/new`, `session/load`,
+    /// `session/set_config_option`, or `session/update` config updates).
+    acp_reported_model: Arc<Mutex<Option<String>>>,
     /// Model family bound to this client's opened ACP session (`WO-175`).
     opened_model_family: Arc<Mutex<Option<AgyModelFamily>>>,
     /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
@@ -2003,6 +2006,7 @@ impl AgyClient {
             launched_with_skip_permissions,
             acp_available_mode_ids: Arc::new(Mutex::new(Vec::new())),
             acp_reported_mode: Arc::new(Mutex::new(None)),
+            acp_reported_model: Arc::new(Mutex::new(None)),
             opened_model_family: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
             next_id: AtomicI64::new(1),
@@ -2052,6 +2056,25 @@ impl AgyClient {
         }
     }
 
+    /// Returns the latest active model ID reported by ACP (`session/new`, `session/load`,
+    /// `session/set_config_option`, or `session/update` config updates).
+    pub fn acp_reported_model(&self) -> Option<String> {
+        self.acp_reported_model
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Updates the cached ACP-reported active model ID.
+    pub fn set_acp_reported_model(&self, model_id: Option<&str>) {
+        if let Ok(mut guard) = self.acp_reported_model.lock() {
+            *guard = model_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
     /// Returns the [`AgyModelFamily`] bound to this client's opened ACP session (`WO-175`).
     pub fn opened_model_family(&self) -> Option<AgyModelFamily> {
         self.opened_model_family
@@ -2064,6 +2087,13 @@ impl AgyClient {
     pub fn set_opened_model_family(&self, family: AgyModelFamily) {
         if let Ok(mut guard) = self.opened_model_family.lock() {
             *guard = Some(family);
+        }
+    }
+
+    /// Restores or clears the recorded [`AgyModelFamily`] (used when rolling back a reused client).
+    pub fn restore_opened_model_family(&self, family: Option<AgyModelFamily>) {
+        if let Ok(mut guard) = self.opened_model_family.lock() {
+            *guard = family;
         }
     }
 
@@ -2083,6 +2113,9 @@ impl AgyClient {
             .filter(|s| !s.is_empty());
         if let Some(mode) = mode_from_modes.or(mode_from_config) {
             self.set_acp_reported_mode(Some(mode));
+        }
+        if let Some(ref model) = parsed.current_model_id {
+            self.set_acp_reported_model(Some(model));
         }
     }
 
@@ -2707,6 +2740,13 @@ impl AgyClient {
             && !mode_opt.current_value.trim().is_empty()
         {
             self.set_acp_reported_mode(Some(&mode_opt.current_value));
+        }
+        if let Some(model_opt) = updated
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("model") || opt.id == "model")
+            && !model_opt.current_value.trim().is_empty()
+        {
+            self.set_acp_reported_model(Some(&model_opt.current_value));
         }
         Ok(updated)
     }

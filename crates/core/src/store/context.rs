@@ -2033,6 +2033,65 @@ impl WorkbenchDb {
         Ok(next_epoch)
     }
 
+    /// Atomically persists deferred ACP session binding (`P1-R5-03`): when `reset_model_family`
+    /// is `true`, advances `thread_context_states.native_epoch` and clears relay/prefix state,
+    /// then binds `threads.native_session_id = new_native_session_id` in the SAME `IMMEDIATE`
+    /// SQLite transaction so a failure in either step rolls back both cleanly.
+    pub fn commit_deferred_native_session_binding(
+        &mut self,
+        thread_id: &str,
+        new_native_session_id: &str,
+        reset_model_family: bool,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if reset_model_family {
+            ensure_thread_context_state_in_tx(&tx, thread_id, now_ms)?;
+            let current_epoch: i64 = tx.query_row(
+                "SELECT native_epoch FROM thread_context_states WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )?;
+            let next_epoch = current_epoch.saturating_add(1);
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET native_session_id = NULL,
+                     native_epoch = ?1,
+                     frozen_prefix_hash = NULL,
+                     compaction_generation = 0,
+                     max_observed_agy_compaction_step = NULL,
+                     agy_bootstrap_delivered_epoch = NULL,
+                     agy_bootstrap_delivered_generation = NULL,
+                     agy_billing_provenance = 'default_agent_clean',
+                     sidecar_synced_epoch = NULL,
+                     sidecar_synced_native_session_id = NULL,
+                     sidecar_synced_digest = NULL,
+                     pi_last_leaf_id = NULL,
+                     native_prefix_invalidated_reason = NULL,
+                     codex_context_tool_sid = NULL,
+                     delivery_status = 'pending',
+                     pending_relay_excerpt = NULL,
+                     pending_relay_epoch = NULL,
+                     updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![next_epoch, now_ms, thread_id],
+            )?;
+        }
+        let rows = tx.execute(
+            "UPDATE threads
+             SET native_session_id = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![Some(new_native_session_id), now_ms, thread_id],
+        )?;
+        if rows == 0 {
+            return Err(StoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Clears `pending_relay_excerpt` after the relayed turn has been accepted.
     pub fn clear_pending_relay_excerpt(
         &mut self,
