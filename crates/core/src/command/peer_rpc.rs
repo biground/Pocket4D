@@ -1833,13 +1833,50 @@ impl CoreWorker {
                             );
                         }
                     };
-                    if ensure.spawned_new_client
-                        && let Some(client) = self.agy_clients.get(&meta.id)
-                    {
-                        _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
-                        if will_update_config {
+                    if ensure.spawned_new_client {
+                        // P1-R9 boundary guard: if cold-resuming (`session/load`) produced
+                        // pending bidirectional interactions (`PermissionRequested` /
+                        // `ElicitationRequested`) while the caller also requested a multi-step
+                        // `model + thinking` update, reject with 409 BEFORE dispatching any
+                        // mutating RPC so post-commit idle client recycling can never orphan
+                        // pending bidirectional interactions.
+                        let has_cold_resume_bidir = ensure
+                            .deferred_commit
+                            .as_ref()
+                            .is_some_and(
+                                DeferredAgyEnsureCommit::has_pending_bidirectional_interactions,
+                            )
+                            || self
+                                .agy_clients
+                                .get(&meta.id)
+                                .is_some_and(|c| c.pending_server_request_count() > 0);
+                        let requests_multi_step_config = will_update_config
+                            && ((req.model_id.is_some() && req.thinking_level.is_some())
+                                || self.would_send_multi_step_agy_config_rpcs(
+                                    &meta.id,
+                                    target_model.as_deref(),
+                                    target_thinking,
+                                    explicit_target_model.is_some(),
+                                    ensure.cold_resumed,
+                                ));
+                        if has_cold_resume_bidir && requests_multi_step_config {
+                            rollback_acp_on_failure(self, ensure.spawned_new_client, false);
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} 冷恢复会话存在待处理用户交互，无法同时执行多步模型与思考档位配置更新",
+                                    meta.harness.label()
+                                ),
+                            );
+                        }
+                        if let Some(client) = self.agy_clients.get(&meta.id) {
                             _acp_config_update_suppress_guards
-                                .push(client.suppress_config_option_updates());
+                                .push(client.suppress_mode_updates());
+                            if will_update_config {
+                                _acp_config_update_suppress_guards
+                                    .push(client.suppress_config_option_updates());
+                            }
                         }
                     }
                     if self.agy_clients.contains_key(&meta.id) {
@@ -1877,8 +1914,7 @@ impl CoreWorker {
                 let mut pending_config_event: Option<CoreEvent> = None;
                 let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
                 let mut pending_agy_catalog_model: Option<String> = None;
-                let mut pending_agy_intermediate_config: Option<AgyPendingIntermediateConfig> =
-                    None;
+                let mut sent_multi_step_config_rpcs = false;
                 let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
                 if will_update_config {
                     let spawned_temp_acp = acp_mode_guard
@@ -1913,8 +1949,8 @@ impl CoreWorker {
                         Ok(mut outcome) => {
                             pending_config_event = outcome.event;
                             sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
-                            pending_agy_intermediate_config =
-                                outcome.agy_override.pending_intermediate_config.take();
+                            sent_multi_step_config_rpcs |=
+                                outcome.agy_override.sent_multi_step_config_rpcs;
                             deferred_config_family_reset =
                                 outcome.deferred_model_family_reset.take();
                             // P1-R5-02: Merge updated catalog into deferred ensure commit so we
@@ -1992,6 +2028,39 @@ impl CoreWorker {
                 let reset_model_family =
                     ensure_reset_model_family || deferred_config_family_reset.is_some();
 
+                // P1-R9 safety invariant: before committing a multi-step config update that will
+                // gracefully recycle the idle ACP client, verify zero bidirectional interactions
+                // arrived mid-flight so recycling can never orphan a pending server request.
+                if sent_multi_step_config_rpcs {
+                    let has_pending_bidir = acp_mode_guard
+                        .as_ref()
+                        .and_then(|g| g.deferred_commit.as_ref())
+                        .is_some_and(
+                            DeferredAgyEnsureCommit::has_pending_bidirectional_interactions,
+                        )
+                        || self
+                            .agy_clients
+                            .get(&meta.id)
+                            .is_some_and(|c| c.pending_server_request_count() > 0)
+                        || self
+                            .pending_agy_interactions
+                            .values()
+                            .any(|p| p.local_thread_id == meta.id);
+                    if has_pending_bidir {
+                        let spawned_new =
+                            acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                        rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                        return PeerRpcControlReply::err(
+                            409,
+                            "config_update_failed",
+                            format!(
+                                "{} 会话在多步配置更新期间收到待处理用户交互，配置更新已回滚",
+                                meta.harness.label()
+                            ),
+                        );
+                    }
+                }
+
                 // P1-R6-04 + P1-R7-05: Commit `model_id`, `thinking_level`, `permission_mode`,
                 // cross-family `native_epoch` advance, and `native_session_id` reset/binding in ONE
                 // SQLite `IMMEDIATE` transaction — zero partial writes and zero compensating DB
@@ -2012,16 +2081,6 @@ impl CoreWorker {
                         acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
                     rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                     return PeerRpcControlReply::err(500, "store_error", err.to_string());
-                }
-
-                // P1-R8-02 (WO-211A): Record the multi-step intermediate snapshot ONLY after the
-                // atomic SQLite transaction commits (and clear any stale tracker on single-step
-                // config updates).
-                if let Some(pending) = pending_agy_intermediate_config.take() {
-                    self.agy_pending_intermediate_configs
-                        .insert(meta.id.clone(), pending);
-                } else if will_update_config {
-                    self.agy_pending_intermediate_configs.remove(&meta.id);
                 }
 
                 let mut effective_permission_mode = meta.permission_mode.clone();
@@ -2129,7 +2188,26 @@ impl CoreWorker {
                         self.handle_agy_event(meta.id.clone(), ev);
                     }
                 }
-                if committed_deferred_agy_ensure {
+                if !self.agy_clients.contains_key(&meta.id)
+                    && will_update_config
+                    && deferred_config_family_reset.is_none()
+                {
+                    self.sync_cached_agy_config_options_after_offline_commit(
+                        &meta.id,
+                        target_model.as_deref(),
+                        target_thinking,
+                    );
+                }
+                // P1-R8-02 / P1-R9: After a committed multi-step (`model` + `thought_level`) ACP
+                // config update, gracefully recycle the idle ACP subprocess while preserving
+                // SQLite persistence (`native_session_id`, config, mode) and the committed
+                // in-memory config/catalog snapshots. Closing its stdout reader & event channel
+                // physically prevents any late step-1 intermediate notification from arriving
+                // post-commit, while single-step updates keep hot clients alive.
+                if sent_multi_step_config_rpcs {
+                    self.recycle_idle_agy_client_preserving_committed_config(&meta.id);
+                }
+                if committed_deferred_agy_ensure || sent_multi_step_config_rpcs {
                     self.sample_and_emit_memory();
                 }
                 if emit_codex_next_turn_notice {

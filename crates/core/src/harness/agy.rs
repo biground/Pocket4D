@@ -2797,38 +2797,6 @@ impl AgyClient {
         config_id: &str,
         value: &str,
     ) -> Result<Vec<AgyConfigOption>, HarnessError> {
-        self.session_set_config_option_with_timeout(
-            session_id,
-            config_id,
-            value,
-            DEFAULT_RPC_TIMEOUT,
-        )
-    }
-
-    /// Authoritatively queries the live ACP session's current `configOptions` by re-applying an
-    /// unchanged `(config_id, current_value)` pair agreed upon by both the committed state and a
-    /// candidate stale intermediate notification (`P1-R8-02`).
-    pub fn probe_config_option_state(
-        &self,
-        session_id: &str,
-        config_id: &str,
-        current_value: &str,
-    ) -> Result<Vec<AgyConfigOption>, HarnessError> {
-        self.session_set_config_option_with_timeout(
-            session_id,
-            config_id,
-            current_value,
-            Duration::from_secs(5),
-        )
-    }
-
-    fn session_set_config_option_with_timeout(
-        &self,
-        session_id: &str,
-        config_id: &str,
-        value: &str,
-        timeout: Duration,
-    ) -> Result<Vec<AgyConfigOption>, HarnessError> {
         let res = self.request(
             "session/set_config_option",
             json!({
@@ -2836,7 +2804,7 @@ impl AgyClient {
                 "configId": config_id,
                 "value": value,
             }),
-            timeout,
+            DEFAULT_RPC_TIMEOUT,
         )?;
         let updated = parse_config_options(res.get("configOptions"));
         if let Some(mode_opt) = updated

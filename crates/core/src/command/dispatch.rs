@@ -400,13 +400,6 @@ impl CoreWorker {
                         }
                     }
                     self.touch_agy_activity(&pending.local_thread_id);
-                    let agy_harness = self.acp_harness_for_thread(&pending.local_thread_id, now);
-                    self.reconcile_deferred_agy_intermediate_config(
-                        &pending.local_thread_id,
-                        agy_harness,
-                        agy_harness.is_agy_native(),
-                        now,
-                    );
                 }
                 if self.has_active_foreground_turn(&thread_id) {
                     self.record_child_turn_activity(&thread_id);
@@ -1048,27 +1041,19 @@ impl CoreWorker {
                     .db
                     .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
                 {
-                    Ok(updated) => {
-                        if let Some(pending) = agy_override.pending_intermediate_config.clone() {
-                            self.agy_pending_intermediate_configs
-                                .insert(thread_id.to_string(), pending);
-                        } else if agy_override.sent_live_mutation_rpc {
-                            self.agy_pending_intermediate_configs.remove(thread_id);
-                        }
-                        Ok(ApplyThreadConfigOutcome {
-                            event: if updated {
-                                Some(CoreEvent::ThreadConfigUpdated {
-                                    thread_id: thread_id.to_string(),
-                                    model_id,
-                                    thinking_level,
-                                })
-                            } else {
-                                None
-                            },
-                            agy_override,
-                            deferred_model_family_reset,
-                        })
-                    }
+                    Ok(updated) => Ok(ApplyThreadConfigOutcome {
+                        event: if updated {
+                            Some(CoreEvent::ThreadConfigUpdated {
+                                thread_id: thread_id.to_string(),
+                                model_id,
+                                thinking_level,
+                            })
+                        } else {
+                            None
+                        },
+                        agy_override,
+                        deferred_model_family_reset,
+                    }),
                     Err(err) => {
                         if options.agy_overrides.teardown_on_live_rpc_failure
                             && agy_override.sent_live_mutation_rpc

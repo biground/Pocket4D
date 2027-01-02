@@ -1710,6 +1710,17 @@ struct DeferredAgyEnsureCommit {
     deferred_events: Vec<AgyEvent>,
 }
 
+impl DeferredAgyEnsureCommit {
+    pub(super) fn has_pending_bidirectional_interactions(&self) -> bool {
+        self.deferred_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AgyEvent::PermissionRequested(_) | AgyEvent::ElicitationRequested(_)
+            )
+        })
+    }
+}
+
 struct AgyEnsureOutcome {
     session_id: String,
     cold_resumed: bool,
@@ -1739,20 +1750,6 @@ pub(super) struct AgyConfigOverrideOptions {
     pub teardown_on_live_rpc_failure: bool,
 }
 
-/// Tracks the intermediate `configOptions` snapshot produced by step 1 of a committed multi-step
-/// ACP config update (`model` -> `thought_level`) so a cross-commit-boundary late intermediate
-/// `ConfigUpdate` notification can be authoritatively distinguished from a genuine external revert
-/// without any time-window heuristic (`P1-R8-02`).
-#[derive(Debug, Clone)]
-pub(super) struct AgyPendingIntermediateConfig {
-    pub session_id: String,
-    pub intermediate_options: Vec<AgyConfigOption>,
-    pub final_options: Vec<AgyConfigOption>,
-    pub probe_config_id: String,
-    pub probe_value: String,
-    pub deferred_reconcile: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub(super) struct AgyConfigOverrideOutcome {
     /// Latest non-empty `configOptions` returned by ACP during this override pass.
@@ -1762,9 +1759,11 @@ pub(super) struct AgyConfigOverrideOutcome {
     /// Set whenever at least one live mutating ACP RPC (`session/set_config_option`) was
     /// dispatched during this override pass (`P1-R7-03`, `P1-R7-04`).
     pub sent_live_mutation_rpc: bool,
-    /// Intermediate step-1 snapshot produced when both `model` and `thought_level` live RPCs
-    /// executed in sequence (`P1-R8-02`).
-    pub pending_intermediate_config: Option<AgyPendingIntermediateConfig>,
+    /// Set when two or more live `session/set_config_option` RPCs (`model` followed by
+    /// `thought_level`) executed in sequence during this override pass. Callers gracefully
+    /// recycle the idle ACP client after SQLite commit so late step-1 intermediate notifications
+    /// can never arrive post-commit (`P1-R8-02`, `P1-R9`).
+    pub sent_multi_step_config_rpcs: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2237,7 +2236,6 @@ struct CoreWorker {
     agy_clients: HashMap<String, AgyClient>,
     agy_session_ids: HashMap<String, String>,
     agy_config_options: HashMap<String, Vec<AgyConfigOption>>,
-    agy_pending_intermediate_configs: HashMap<String, AgyPendingIntermediateConfig>,
     agy_available_models: HashMap<String, Vec<AgyAvailableModel>>,
     agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,

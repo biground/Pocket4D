@@ -2267,6 +2267,7 @@ fn wo211a_p0_02_p1_01_core_submission_id_events_and_failure_correlation() {
 
 #[derive(Debug, Default)]
 struct R4AcpMockLog {
+    created_sessions: Vec<String>,
     set_modes: Vec<(String, String)>,
     set_config_options: Vec<(String, String, String)>,
     current_model_by_session: std::collections::HashMap<String, String>,
@@ -2376,6 +2377,7 @@ fn make_r4_acp_factory(
                         active_sid = format!("agy-r4-sess-{n}");
                         {
                             let mut guard = log.lock().unwrap();
+                            guard.created_sessions.push(active_sid.clone());
                             guard
                                 .current_model_by_session
                                 .insert(active_sid.clone(), current_model.clone());
@@ -3176,16 +3178,28 @@ fn wo211a_p1_r4_02_acp_mode_probe_defers_family_reset_permission_restart_and_pen
         Some(orig_sid.as_str()),
         "P1-R4-02(commit): succeeding cross-family switch must bind the new Claude session"
     );
-    assert_eq!(
-        final_meta.native_session_id,
-        server.handle.test_agy_session_id(&tid)
-    );
     let committed_sid = final_meta
         .native_session_id
         .clone()
         .expect("committed Claude session id");
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R9: multi-step model+thinking commit must gracefully recycle the idle ACP client"
+    );
+    assert_eq!(
+        server.handle.test_agy_current_mode(&tid).as_deref(),
+        Some("plan")
+    );
     {
         let log_guard = log.lock().unwrap();
+        assert!(
+            log_guard.created_sessions.contains(&committed_sid),
+            "P1-R4-02(commit): bound native_session_id must be a created session: {committed_sid}"
+        );
+        assert!(
+            !log_guard.closed_sessions.contains(&committed_sid),
+            "P1-R4-02(commit): graceful recycle must never call session/close on bound session"
+        );
         assert!(
             log_guard.set_config_options.iter().any(|(s, cfg, val)| {
                 s == &committed_sid && cfg == "model" && val == "claude-sonnet-4-5"
@@ -3279,26 +3293,39 @@ fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_
         .get_thread_metadata(&tid, unix_epoch_ms())
         .unwrap()
         .expect("thread meta");
-    let live_sid = server
-        .handle
-        .test_agy_session_id(&tid)
-        .expect("live ACP session id must be active");
+    let bound_sid = meta
+        .native_session_id
+        .clone()
+        .expect("P1-R4-03: DB native_session_id must be bound to the created Claude-family session");
+    // P1-R9: Multi-step (`model` + `thought_level`) update gracefully recycles the idle ACP
+    // subprocess after commit WITHOUT sending `session/close` and while preserving SQLite
+    // `native_session_id`, committed config/mode, and in-memory catalog snapshots.
     assert!(
-        server.handle.test_has_live_agy_client(&tid),
-        "P1-R4-03: live Claude-family ACP client must remain alive"
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R9: idle ACP client must be gracefully recycled after multi-step model+thinking commit"
     );
     assert_eq!(
-        server
-            .handle
-            .test_agy_live_opened_model_family(&tid)
-            .as_deref(),
-        Some("claude"),
-        "P1-R4-03: probed ACP session must launch directly in final target model family ('claude')"
+        server.handle.test_agy_current_mode(&tid).as_deref(),
+        Some("plan"),
+        "P1-R9: committed in-memory agy_current_modes must be preserved after recycle"
+    );
+    let cached_opts = server
+        .handle
+        .test_agy_config_options(&tid)
+        .expect("P1-R9: committed in-memory agy_config_options must be preserved after recycle");
+    assert_eq!(
+        cached_opts
+            .iter()
+            .find(|o| o.id == "model")
+            .map(|o| o.current_value.as_str()),
+        Some("claude-sonnet-4-5")
     );
     assert_eq!(
-        meta.native_session_id.as_deref(),
-        Some(live_sid.as_str()),
-        "P1-R4-03: DB native_session_id must point to the LIVE Claude-family session"
+        cached_opts
+            .iter()
+            .find(|o| o.id == "thought_level")
+            .map(|o| o.current_value.as_str()),
+        Some("high")
     );
     assert_eq!(
         meta.model_id.as_deref(),
@@ -3312,16 +3339,21 @@ fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_
     );
     {
         let log_guard = log.lock().unwrap();
+        assert_eq!(
+            log_guard.created_sessions,
+            vec![bound_sid.clone()],
+            "P1-R4-03: launching directly in target model family must create ONLY the final bound session"
+        );
         assert!(
             log_guard.set_config_options.iter().any(|(s, cfg, val)| {
-                s == &live_sid && cfg == "model" && val == "claude-sonnet-4-5"
+                s == &bound_sid && cfg == "model" && val == "claude-sonnet-4-5"
             }),
             "P1-R5-01: ACP must receive real session/set_config_option(model, claude-sonnet-4-5): {:?}",
             log_guard.set_config_options
         );
         assert!(
             log_guard.set_config_options.iter().any(|(s, cfg, val)| {
-                s == &live_sid && cfg == "thought_level" && val == "high"
+                s == &bound_sid && cfg == "thought_level" && val == "high"
             }),
             "P1-R5-01: ACP must receive real session/set_config_option(thought_level, high): {:?}",
             log_guard.set_config_options
@@ -3329,7 +3361,7 @@ fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_
         assert_eq!(
             log_guard
                 .current_model_by_session
-                .get(&live_sid)
+                .get(&bound_sid)
                 .map(String::as_str),
             Some("claude-sonnet-4-5"),
             "P1-R5-01: mock ACP actual currentModelId must strictly match DB/RPC return"
@@ -3337,7 +3369,7 @@ fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_
         assert_eq!(
             log_guard
                 .current_thought_by_session
-                .get(&live_sid)
+                .get(&bound_sid)
                 .map(String::as_str),
             Some("high"),
             "P1-R5-01: mock ACP actual thought_level must strictly match DB/RPC return"
@@ -3345,12 +3377,12 @@ fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_
     }
     let closed_sessions = log.lock().unwrap().closed_sessions.clone();
     assert!(
-        !closed_sessions.contains(&live_sid),
-        "P1-R4-03: DB MUST NEVER be bound to an already-closed session id: closed={closed_sessions:?}, bound={live_sid}"
+        !closed_sessions.contains(&bound_sid),
+        "P1-R4-03: DB MUST NEVER be bound to an already-closed session id: closed={closed_sessions:?}, bound={bound_sid}"
     );
     assert!(
         closed_sessions.is_empty(),
-        "P1-R4-03: launching directly in target model family must not spawn & close a throwaway Gemini session: {closed_sessions:?}"
+        "P1-R4-03: launching directly in target model family & graceful recycle must never call session/close: {closed_sessions:?}"
     );
 
     client.handle.shutdown_sync();
@@ -4682,14 +4714,30 @@ fn wo211a_p1_r5_03_commit_deferred_agy_ensure_propagates_sqlite_errors_without_f
         .get_thread_metadata(&tid, unix_epoch_ms())
         .unwrap()
         .unwrap();
-    assert_ne!(
-        final_meta.native_session_id.as_deref(),
-        Some(orig_sid.as_str())
+    let committed_sid = final_meta
+        .native_session_id
+        .clone()
+        .expect("P1-R5-03(C): committed Claude session id must be bound in SQLite");
+    assert_ne!(committed_sid, orig_sid);
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R9: multi-step model+thinking commit must gracefully recycle the idle ACP client"
     );
     assert_eq!(
-        final_meta.native_session_id,
-        server.handle.test_agy_session_id(&tid)
+        server.handle.test_agy_current_mode(&tid).as_deref(),
+        Some("plan")
     );
+    {
+        let log_guard = log.lock().unwrap();
+        assert!(
+            log_guard.created_sessions.contains(&committed_sid),
+            "P1-R5-03(C): bound native_session_id must match a created session: {committed_sid}"
+        );
+        assert!(
+            !log_guard.closed_sessions.contains(&committed_sid),
+            "P1-R5-03(C): graceful recycle must never call session/close on bound session"
+        );
+    }
 
     client.handle.shutdown_sync();
     server.handle.shutdown_sync();
@@ -5451,9 +5499,13 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
             "after"
         };
         let sess_seq = Arc::new(AtomicU64::new(1));
+        let persisted_sessions: Arc<
+            Mutex<std::collections::HashMap<String, (String, String, String)>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
             let seq = Arc::clone(&sess_seq);
+            let persisted = Arc::clone(&persisted_sessions);
             let launched_skip = req.require_skip_permissions;
             let (c2s_read, c2s_write) = std::io::pipe().expect("r6-02 c2s pipe");
             let (s2c_read, s2c_write) = std::io::pipe().expect("r6-02 s2c pipe");
@@ -5464,6 +5516,7 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
                 let mut active_sid = String::new();
                 let mut cur_model = "gemini-3-pro".to_string();
                 let mut cur_thought = "medium".to_string();
+                let mut cur_mode = "default".to_string();
                 let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
                     let s = serde_json::to_string(&val).unwrap();
                     let _ = w.write_all(s.as_bytes());
@@ -5614,6 +5667,11 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
                             active_sid = format!("agy-r6-02-{tag}-sess-{n}");
                             cur_model = "gemini-3-pro".to_string();
                             cur_thought = "medium".to_string();
+                            cur_mode = "default".to_string();
+                            persisted.lock().unwrap().insert(
+                                active_sid.clone(),
+                                (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                            );
                             send(
                                 &mut w,
                                 json!({
@@ -5630,7 +5688,7 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
                                             ]
                                         },
                                         "modes": {
-                                            "currentModeId": "default",
+                                            "currentModeId": cur_mode,
                                             "availableModes": [
                                                 { "id": "default", "name": "Default" },
                                                 { "id": "plan", "name": "Plan" }
@@ -5640,6 +5698,54 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
                                     }
                                 }),
                             );
+                        }
+                        "session/load" => {
+                            active_sid = params["sessionId"]
+                                .as_str()
+                                .unwrap_or("agy-r6-02-loaded")
+                                .to_string();
+                            if let Some((m, t, mode)) =
+                                persisted.lock().unwrap().get(&active_sid).cloned()
+                            {
+                                cur_model = m;
+                                cur_thought = t;
+                                cur_mode = mode;
+                            }
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": active_sid,
+                                        "models": {
+                                            "currentModelId": cur_model,
+                                            "availableModels": [
+                                                { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                                { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                                { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                            ]
+                                        },
+                                        "modes": {
+                                            "currentModeId": cur_mode,
+                                            "availableModes": [
+                                                { "id": "default", "name": "Default" },
+                                                { "id": "plan", "name": "Plan" }
+                                            ]
+                                        },
+                                        "configOptions": make_opts(&cur_model, &cur_thought, false)
+                                    }
+                                }),
+                            );
+                        }
+                        "session/set_mode" => {
+                            let mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                            cur_mode = mode;
+                            persisted.lock().unwrap().insert(
+                                active_sid.clone(),
+                                (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                            );
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }));
                         }
                         "session/set_config_option" => {
                             let sid = params["sessionId"]
@@ -5663,6 +5769,10 @@ fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_
                                 } else if cfg == "thought_level" {
                                     cur_thought = val.to_string();
                                 }
+                                persisted.lock().unwrap().insert(
+                                    sid.clone(),
+                                    (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                                );
                                 let opts = make_opts(&cur_model, &cur_thought, false);
                                 let notif = json!({
                                     "jsonrpc": "2.0",
@@ -7178,8 +7288,12 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
         .unwrap();
 
     let sess_seq = Arc::new(AtomicU64::new(1));
+    let persisted_sessions: Arc<
+        Mutex<std::collections::HashMap<String, (String, String, String)>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
         let seq = Arc::clone(&sess_seq);
+        let persisted = Arc::clone(&persisted_sessions);
         let launched_skip = req.require_skip_permissions;
         let (c2s_read, c2s_write) = std::io::pipe().expect("r7-01-02 c2s pipe");
         let (s2c_read, s2c_write) = std::io::pipe().expect("r7-01-02 s2c pipe");
@@ -7190,6 +7304,7 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
             let mut active_sid = String::new();
             let mut cur_model = "gemini-3-pro".to_string();
             let mut cur_thought = "medium".to_string();
+            let mut cur_mode = "default".to_string();
             let mut pending_a_notif: Option<serde_json::Value> = None;
             let mut pending_mode_notif: Option<serde_json::Value> = None;
             let send = |w_arc: &Arc<Mutex<std::io::PipeWriter>>, val: serde_json::Value| {
@@ -7264,8 +7379,22 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
                                 let n = seq.fetch_add(1, Ordering::SeqCst);
                                 format!("agy-r7-01-02-sid-{n}")
                             });
-                        cur_model = "gemini-3-pro".to_string();
-                        cur_thought = "medium".to_string();
+                        if method == "session/load"
+                            && let Some((m, t, mode)) =
+                                persisted.lock().unwrap().get(&active_sid).cloned()
+                        {
+                            cur_model = m;
+                            cur_thought = t;
+                            cur_mode = mode;
+                        } else {
+                            cur_model = "gemini-3-pro".to_string();
+                            cur_thought = "medium".to_string();
+                            cur_mode = "default".to_string();
+                            persisted.lock().unwrap().insert(
+                                active_sid.clone(),
+                                (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                            );
+                        }
                         send(
                             &shared_writer,
                             json!({
@@ -7281,7 +7410,7 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
                                         ]
                                     },
                                     "modes": {
-                                        "currentModeId": "default",
+                                        "currentModeId": cur_mode,
                                         "availableModes": [
                                             { "id": "default", "name": "Default" },
                                             { "id": "plan", "name": "Plan" },
@@ -7299,6 +7428,11 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
                             .unwrap_or(&active_sid)
                             .to_string();
                         let mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                        cur_mode = mode.clone();
+                        persisted.lock().unwrap().insert(
+                            sid.clone(),
+                            (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                        );
                         let mode_notif = json!({
                             "jsonrpc": "2.0",
                             "method": "session/update",
@@ -7347,6 +7481,10 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
                         } else if cfg == "model" {
                             // RPC A: send response FIRST, hold A's late notification until RPC B!
                             cur_model = val.to_string();
+                            persisted.lock().unwrap().insert(
+                                sid.clone(),
+                                (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                            );
                             let opts_a = make_opts(&cur_model, &cur_thought);
                             pending_a_notif = Some(json!({
                                 "jsonrpc": "2.0",
@@ -7376,6 +7514,10 @@ fn wo211a_p1_r7_01_r7_02_interleaved_late_notifications_historical_revert_and_mo
                                 send(&shared_writer, a_notif);
                             }
                             cur_thought = val.to_string();
+                            persisted.lock().unwrap().insert(
+                                sid.clone(),
+                                (cur_model.clone(), cur_thought.clone(), cur_mode.clone()),
+                            );
                             let opts_b = make_opts(&cur_model, &cur_thought);
                             send(
                                 &shared_writer,
@@ -9141,28 +9283,49 @@ fn wo211a_p1_r8_03_split_suppression_preserves_independent_mode_and_config_updat
 
 #[test]
 fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_revert() {
-    let dir = wo211a_temp_dir("p1-r8-02-late-intermediate-vs-revert");
+    let dir = wo211a_temp_dir("p1-r8-02-recycle-vs-revert-and-409-guard");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
+    #[derive(Default)]
+    struct R9MockState {
+        model: String,
+        thought: String,
+        mode: String,
+        sid: String,
+        emit_bidir_on_next_load: bool,
+        set_config_calls: Vec<(String, String)>,
+        set_mode_calls: Vec<String>,
+        closed_sessions: Vec<String>,
+        server_request_replies: Vec<(i64, serde_json::Value)>,
+    }
+
     let sess_seq = Arc::new(AtomicU64::new(1));
-    let shared_live_state = Arc::new(Mutex::new((
-        "gemini-3-pro".to_string(),
-        "medium".to_string(),
-        String::new(),
-    )));
-    let shared_writer_slot: Arc<Mutex<Option<Arc<Mutex<std::io::PipeWriter>>>>> =
-        Arc::new(Mutex::new(None));
+    let shared_state = Arc::new(Mutex::new(R9MockState {
+        model: "gemini-3-pro".to_string(),
+        thought: "medium".to_string(),
+        mode: "default".to_string(),
+        sid: String::new(),
+        emit_bidir_on_next_load: false,
+        set_config_calls: Vec::new(),
+        set_mode_calls: Vec::new(),
+        closed_sessions: Vec::new(),
+        server_request_replies: Vec::new(),
+    }));
     let delay_next_rpc_a = Arc::new(AtomicBool::new(true));
     let (late_a_sent_tx, late_a_sent_rx) = flume::bounded::<()>(2);
-    let probe_calls = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+    // Only populated on-demand for Scenario (b) hot-client external push, and explicitly dropped
+    // before any shutdown so pipe EOF closes cleanly.
+    let hot_writer_slot: Arc<Mutex<Option<Arc<Mutex<std::io::PipeWriter>>>>> =
+        Arc::new(Mutex::new(None));
+    let capture_hot_writer = Arc::new(AtomicBool::new(false));
 
-    let live_state_ref = Arc::clone(&shared_live_state);
-    let writer_slot_ref = Arc::clone(&shared_writer_slot);
+    let state_ref = Arc::clone(&shared_state);
     let delay_flag_ref = Arc::clone(&delay_next_rpc_a);
-    let probe_calls_ref = Arc::clone(&probe_calls);
+    let hot_writer_ref = Arc::clone(&hot_writer_slot);
+    let capture_writer_ref = Arc::clone(&capture_hot_writer);
 
     let make_opts = |m: &str, t: &str| {
         json!([
@@ -9193,16 +9356,18 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
 
     let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
         let seq = Arc::clone(&sess_seq);
-        let live_state = Arc::clone(&live_state_ref);
-        let writer_slot = Arc::clone(&writer_slot_ref);
+        let state = Arc::clone(&state_ref);
         let delay_flag = Arc::clone(&delay_flag_ref);
         let late_a_tx = late_a_sent_tx.clone();
-        let probe_log = Arc::clone(&probe_calls_ref);
+        let hot_writer_slot = Arc::clone(&hot_writer_ref);
+        let capture_writer = Arc::clone(&capture_writer_ref);
         let launched_skip = req.require_skip_permissions;
         let (c2s_read, c2s_write) = std::io::pipe().expect("r8-02 c2s pipe");
         let (s2c_read, s2c_write) = std::io::pipe().expect("r8-02 s2c pipe");
         let shared_writer = Arc::new(Mutex::new(s2c_write));
-        *writer_slot.lock().unwrap() = Some(Arc::clone(&shared_writer));
+        if capture_writer.load(Ordering::Acquire) {
+            *hot_writer_slot.lock().unwrap() = Some(Arc::clone(&shared_writer));
+        }
         thread::spawn(move || {
             let mut br = BufReader::new(c2s_read);
             let mut line = String::new();
@@ -9224,6 +9389,17 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                     line.clear();
                     continue;
                 };
+                if msg.get("method").is_none()
+                    && let Some(reply_id) = msg.get("id").and_then(|v| v.as_i64())
+                {
+                    state
+                        .lock()
+                        .unwrap()
+                        .server_request_replies
+                        .push((reply_id, msg.clone()));
+                    line.clear();
+                    continue;
+                }
                 let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
                 let id = msg.get("id").cloned();
@@ -9235,7 +9411,7 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                             "id": id.unwrap(),
                             "result": {
                                 "protocolVersion": 1,
-                                "agentInfo": { "name": "wo211a-r8-02-mock", "version": "1.8.0" },
+                                "agentInfo": { "name": "wo211a-r8-02-r9-mock", "version": "1.9.0" },
                                 "agentCapabilities": {
                                     "loadSession": true,
                                     "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
@@ -9246,12 +9422,14 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                     "session/new" => {
                         let n = seq.fetch_add(1, Ordering::SeqCst);
                         let sid = format!("agy-r8-02-sess-{n}");
-                        {
-                            let mut st = live_state.lock().unwrap();
-                            st.0 = "gemini-3-pro".to_string();
-                            st.1 = "medium".to_string();
-                            st.2 = sid.clone();
-                        }
+                        let (m, t, mode) = {
+                            let mut st = state.lock().unwrap();
+                            st.model = "gemini-3-pro".to_string();
+                            st.thought = "medium".to_string();
+                            st.mode = "default".to_string();
+                            st.sid = sid.clone();
+                            (st.model.clone(), st.thought.clone(), st.mode.clone())
+                        };
                         send(
                             &shared_writer,
                             json!({
@@ -9260,50 +9438,133 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                                 "result": {
                                     "sessionId": sid,
                                     "models": {
-                                        "currentModelId": "gemini-3-pro",
+                                        "currentModelId": m,
                                         "availableModels": [
                                             { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
                                             { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
                                         ]
                                     },
                                     "modes": {
-                                        "currentModeId": "default",
+                                        "currentModeId": mode,
                                         "availableModes": [
                                             { "id": "default", "name": "Default" },
                                             { "id": "plan", "name": "Plan" }
                                         ]
                                     },
-                                    "configOptions": make_opts("gemini-3-pro", "medium")
+                                    "configOptions": make_opts(&m, &t)
                                 }
                             }),
+                        );
+                    }
+                    "session/load" => {
+                        let req_sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or("agy-r8-02-loaded")
+                            .to_string();
+                        let (m, t, mode, emit_bidir) = {
+                            let mut st = state.lock().unwrap();
+                            st.sid = req_sid.clone();
+                            let bidir = st.emit_bidir_on_next_load;
+                            st.emit_bidir_on_next_load = false;
+                            (st.model.clone(), st.thought.clone(), st.mode.clone(), bidir)
+                        };
+                        if emit_bidir {
+                            send(
+                                &shared_writer,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 901,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": req_sid,
+                                        "toolCall": {
+                                            "toolCallId": "call-r9-901",
+                                            "name": "run_command",
+                                            "kind": "execute",
+                                            "args": { "CommandLine": "echo r9-bidir" }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            send(
+                                &shared_writer,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 902,
+                                    "method": "elicitation/create",
+                                    "params": {
+                                        "sessionId": req_sid,
+                                        "mode": "form",
+                                        "message": "R9 Cold-Resume Elicitation",
+                                        "requestedSchema": {
+                                            "type": "object",
+                                            "title": "R9Choice",
+                                            "properties": {
+                                                "answer": { "type": "string", "title": "Answer" }
+                                            }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        send(
+                            &shared_writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": req_sid,
+                                    "models": {
+                                        "currentModelId": m,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": mode,
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&m, &t)
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_mode" => {
+                        let mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.mode = mode.clone();
+                            st.set_mode_calls.push(mode);
+                        }
+                        send(
+                            &shared_writer,
+                            json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }),
                         );
                     }
                     "session/set_config_option" => {
                         let cfg = params["configId"].as_str().unwrap_or("");
                         let val = params["value"].as_str().unwrap_or("");
                         let (m, t, sid) = {
-                            let mut st = live_state.lock().unwrap();
-                            let was_same = (cfg == "model" && st.0 == val)
-                                || (cfg == "thought_level" && st.1 == val);
+                            let mut st = state.lock().unwrap();
+                            st.set_config_calls.push((cfg.to_string(), val.to_string()));
                             if cfg == "model" {
-                                st.0 = val.to_string();
+                                st.model = val.to_string();
                             } else if cfg == "thought_level" {
-                                st.1 = val.to_string();
+                                st.thought = val.to_string();
                             }
-                            if was_same {
-                                probe_log.lock().unwrap().push((
-                                    cfg.to_string(),
-                                    val.to_string(),
-                                    st.0.clone(),
-                                    st.1.clone(),
-                                ));
-                            }
-                            (st.0.clone(), st.1.clone(), st.2.clone())
+                            (st.model.clone(), st.thought.clone(), st.sid.clone())
                         };
                         let opts = make_opts(&m, &t);
                         if cfg == "model" && delay_flag.load(Ordering::Acquire) {
-                            // Hold RPC A's intermediate notification `(Flash, medium)` so it can
-                            // be emitted AFTER RPC B completes, commits, and drops the guard!
+                            // Hold RPC A's intermediate notification `(Flash, medium)` so it tries
+                            // to arrive 150ms AFTER RPC B commits!
                             held_rpc_a_notif = Some(json!({
                                 "jsonrpc": "2.0",
                                 "method": "session/update",
@@ -9331,8 +9592,8 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                             let writer_clone = Arc::clone(&shared_writer);
                             let sent_tx = late_a_tx.clone();
                             thread::spawn(move || {
-                                // Sleep well past commit & suppression guard drop before sending
-                                // RPC A's stale intermediate notification `(Flash, medium)`.
+                                // Sleep 150ms post-commit before attempting to send RPC A's stale
+                                // intermediate notification `(Flash, medium)`.
                                 thread::sleep(Duration::from_millis(150));
                                 let s = serde_json::to_string(&late_a_notif).unwrap();
                                 {
@@ -9343,6 +9604,16 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                                 }
                                 let _ = sent_tx.send(());
                             });
+                        }
+                    }
+                    "session/close" => {
+                        let sid = params["sessionId"].as_str().unwrap_or("").to_string();
+                        state.lock().unwrap().closed_sessions.push(sid);
+                        if let Some(id_val) = id {
+                            send(
+                                &shared_writer,
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+                            );
                         }
                     }
                     "session/prompt" => {
@@ -9411,11 +9682,23 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
     });
     while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
     let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let orig_meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    let orig_sid = orig_meta
+        .native_session_id
+        .clone()
+        .expect("seeded native_session_id");
+    let orig_epoch = query_native_epoch(&db, &tid);
+    shared_state.lock().unwrap().set_config_calls.clear();
 
-    // Scenario (a): Cross-commit-boundary out-of-order late intermediate notification:
-    // RPC A returns (Flash, medium) -> RPC B returns (Flash, high) -> commit & release guard ->
-    // 150ms later RPC A's late notification (Flash, medium) arrives while server state is STILL high.
-    // MUST keep final SQLite & catalog at (Flash, High)!
+    // Scenario (a): Multi-step `model + thinking` update (`Pro+medium -> Flash+high`).
+    // Mock attempts to deliver RPC A's stale intermediate notification `(Flash, medium)` 150ms
+    // after commit. Because the idle ACP client is gracefully recycled on multi-step commit, its
+    // pipe/channel is closed so the late intermediate notification CANNOT overwrite final state;
+    // SQLite & in-memory catalog stay at `(Flash, High)`, `native_session_id` & `native_epoch`
+    // stay intact, ZERO `NativeSessionUpdated(None)` / `session/close` / write-probes occur!
     let res_ab = rt.block_on(async {
         let rpc = connect_rpc_client(&client, &server).await;
         rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
@@ -9433,63 +9716,140 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
 
     late_a_sent_rx
         .recv_timeout(Duration::from_secs(3))
-        .expect("delayed RPC A notification must be emitted after commit & guard drop");
+        .expect("delayed RPC A notification writer must have executed");
     let mut cfg_events_a = Vec::new();
+    let mut cleared_native_events_a = Vec::new();
     let drain_until = Instant::now() + Duration::from_millis(350);
     while Instant::now() < drain_until {
-        if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(60))
-            && let CoreEvent::ThreadConfigUpdated {
-                thread_id,
-                model_id,
-                thinking_level,
-            } = seq.event
-            && thread_id == tid
-        {
-            cfg_events_a.push((model_id, thinking_level));
+        if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(60)) {
+            match seq.event {
+                CoreEvent::ThreadConfigUpdated {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == tid => {
+                    cfg_events_a.push((model_id, thinking_level));
+                }
+                CoreEvent::NativeSessionUpdated {
+                    thread_id,
+                    native_session_id: None,
+                } if thread_id == tid => {
+                    cleared_native_events_a.push(thread_id);
+                }
+                _ => {}
+            }
         }
     }
     assert_eq!(
         cfg_events_a,
         vec![(Some("gemini-3-flash".to_string()), Some(ThinkingLevel::High))],
-        "P1-R8-02(a): late intermediate RPC A notification MUST NOT regress ThreadConfigUpdated to Medium"
+        "P1-R8-02(a)/R9: late intermediate RPC A notification MUST NOT regress ThreadConfigUpdated"
     );
     assert!(
-        !probe_calls.lock().unwrap().is_empty(),
-        "P1-R8-02(a): worker must authoritatively probe live ACP server state when late intermediate ConfigUpdate arrives"
+        cleared_native_events_a.is_empty(),
+        "P1-R8-02(a)/R9: graceful recycle MUST NOT emit NativeSessionUpdated(None)"
     );
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R8-02(a)/R9: idle ACP client MUST be gracefully recycled after multi-step commit"
+    );
+    {
+        let st = shared_state.lock().unwrap();
+        assert_eq!(
+            st.set_config_calls,
+            vec![
+                ("model".to_string(), "gemini-3-flash".to_string()),
+                ("thought_level".to_string(), "high".to_string()),
+            ],
+            "P1-R8-02(a)/R9: ZERO write-probe session/set_config_option RPCs may be sent"
+        );
+        assert!(
+            st.closed_sessions.is_empty(),
+            "P1-R8-02(a)/R9: graceful recycle MUST NOT call session/close: {:?}",
+            st.closed_sessions
+        );
+    }
     let meta_a = db
         .get_thread_metadata(&tid, unix_epoch_ms())
         .unwrap()
         .unwrap();
     assert_eq!(meta_a.model_id.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(meta_a.thinking_level, Some(ThinkingLevel::High));
     assert_eq!(
-        meta_a.thinking_level,
-        Some(ThinkingLevel::High),
-        "P1-R8-02(a): SQLite thinking_level MUST stay High"
+        meta_a.native_session_id.as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R8-02(a)/R9: SQLite native_session_id MUST remain intact"
+    );
+    assert_eq!(
+        query_native_epoch(&db, &tid),
+        orig_epoch,
+        "P1-R8-02(a)/R9: native_epoch MUST NOT advance on graceful recycle"
+    );
+    assert!(
+        !query_journal_event_types(&db, &tid)
+            .iter()
+            .any(|t| t == "agy.session.model_family_reset"),
+        "P1-R8-02(a)/R9: graceful recycle MUST NOT write model_family_reset journal"
     );
     let opts_a = server
         .handle
         .test_agy_config_options(&tid)
-        .expect("agy_config_options present after scenario a");
+        .expect("agy_config_options must be preserved after graceful recycle");
+    assert_eq!(
+        opts_a
+            .iter()
+            .find(|o| o.id == "model")
+            .map(|o| o.current_value.as_str()),
+        Some("gemini-3-flash")
+    );
     assert_eq!(
         opts_a
             .iter()
             .find(|o| o.id == "thought_level")
             .map(|o| o.current_value.as_str()),
         Some("high"),
-        "P1-R8-02(a): live catalog MUST stay at high"
+        "P1-R8-02(a)/R9: in-memory catalog MUST preserve final committed 'high'"
     );
 
-    // Scenario (b1): Immediately after Scenario (a) while IDLE (zero time window!), ACP server
-    // genuinely flips its own live state back to (Flash, medium) and emits `config_option_update`.
-    // Authoritative probe observes server's actual state is `medium`, so the genuine external
-    // revert MUST apply immediately!
-    let emit_genuine_idle_revert = |next_model: &str, next_thought: &str| {
+    // Scenario (b): Next single-step update (mode-only `plan`) cleanly cold-resumes the preserved
+    // `native_session_id` via `session/load` and keeps the hot client alive; a subsequent
+    // single-step update (`thinking_level` only) ALSO keeps the hot client alive; and a genuine
+    // external notification reverting back to historical value `(Flash, medium)` on that hot
+    // session applies 100% immediately with ZERO write-probes and ZERO swallowing!
+    capture_hot_writer.store(true, Ordering::Release);
+    shared_state.lock().unwrap().set_config_calls.clear();
+    let res_mode = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect("single-step mode update cold-resume must succeed")
+    });
+    capture_hot_writer.store(false, Ordering::Release);
+    assert_eq!(res_mode.permission_mode.as_deref(), Some("plan"));
+    assert!(
+        server.handle.test_has_live_agy_client(&tid),
+        "P1-R8-02(b)/R9: single-step mode update MUST keep the hot ACP client alive"
+    );
+    assert_eq!(
+        server.handle.test_agy_session_id(&tid).as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R8-02(b)/R9: cold-resume MUST reload the preserved native_session_id"
+    );
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+
+    // Push genuine external revert back to historical `(Flash, medium)` directly on the hot session!
+    {
         let sid = {
-            let mut st = shared_live_state.lock().unwrap();
-            st.0 = next_model.to_string();
-            st.1 = next_thought.to_string();
-            st.2.clone()
+            let mut st = shared_state.lock().unwrap();
+            st.model = "gemini-3-flash".to_string();
+            st.thought = "medium".to_string();
+            st.sid.clone()
         };
         let notif = json!({
             "jsonrpc": "2.0",
@@ -9498,23 +9858,21 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
                 "sessionId": sid,
                 "update": {
                     "sessionUpdate": "config_option_update",
-                    "configOptions": make_opts(next_model, next_thought)
+                    "configOptions": make_opts("gemini-3-flash", "medium")
                 }
             }
         });
-        let w_arc = shared_writer_slot
+        let w_arc = hot_writer_slot
             .lock()
             .unwrap()
             .clone()
-            .expect("live mock writer");
+            .expect("live hot mock writer");
         let s = serde_json::to_string(&notif).unwrap();
         let mut w = w_arc.lock().unwrap();
         let _ = w.write_all(s.as_bytes());
         let _ = w.write_all(b"\n");
         let _ = w.flush();
-    };
-
-    emit_genuine_idle_revert("gemini-3-flash", "medium");
+    }
     recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ThreadConfigUpdated {
             thread_id,
@@ -9528,76 +9886,184 @@ fn wo211a_p1_r8_02_post_commit_late_intermediate_config_vs_genuine_external_reve
         }
         _ => None,
     });
-    let meta_b1 = db
+    let meta_b = db
         .get_thread_metadata(&tid, unix_epoch_ms())
         .unwrap()
         .unwrap();
-    assert_eq!(meta_b1.model_id.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(meta_b.model_id.as_deref(), Some("gemini-3-flash"));
     assert_eq!(
-        meta_b1.thinking_level,
+        meta_b.thinking_level,
         Some(ThinkingLevel::Medium),
-        "P1-R8-02(b1): genuine idle external revert back to Medium MUST update SQLite"
+        "P1-R8-02(b)/R9: genuine external revert to historical (Flash, medium) MUST apply immediately"
     );
-    let opts_b1 = server
+    let opts_b = server
         .handle
         .test_agy_config_options(&tid)
-        .expect("agy_config_options present after scenario b1");
+        .expect("agy_config_options present after scenario b");
     assert_eq!(
-        opts_b1
+        opts_b
             .iter()
             .find(|o| o.id == "thought_level")
             .map(|o| o.current_value.as_str()),
-        Some("medium"),
-        "P1-R8-02(b1): live catalog MUST update to medium"
+        Some("medium")
+    );
+    assert!(
+        shared_state.lock().unwrap().set_config_calls.is_empty(),
+        "P1-R8-02(b)/R9: external revert MUST apply with ZERO write-probe RPCs: {:?}",
+        shared_state.lock().unwrap().set_config_calls
     );
 
-    // Scenario (b2): Second multi-step update (Flash, Medium) -> (Pro, High) with NO delayed
-    // RPC A notification, followed IMMEDIATELY (0ms after commit!) by a genuine idle external
-    // revert to step-1 intermediate value (Pro, medium) -> MUST apply immediately!
-    while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
-    let res_b2 = rt.block_on(async {
+    // Also verify a single-step `thinking_level` update keeps the hot client alive and allows an
+    // immediate external revert right after.
+    let res_single = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: None,
+        })
+        .await
+        .expect("single-step thinking update must succeed")
+    });
+    assert_eq!(res_single.thinking_level, Some(ThinkingLevel::High));
+    assert!(
+        server.handle.test_has_live_agy_client(&tid),
+        "P1-R8-02(b)/R9: single-step thinking update MUST keep the hot ACP client alive"
+    );
+
+    // Drop external pipe writer reference before shutting down the hot client for Scenario (c).
+    *hot_writer_slot.lock().unwrap() = None;
+    server.handle.test_shutdown_agy_client_for_cold_resume(&tid);
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+
+    // Scenario (c): Cold-resume `session/load` emits pending bidirectional interactions
+    // (`PermissionRequested(901)` + `ElicitationRequested(902)`) while the caller simultaneously
+    // requests a multi-step `model + thinking` (+ `permission_mode`) update -> MUST reject with
+    // 409 BEFORE dispatching any `session/set_mode` / `session/set_config_option` RPC, cancel
+    // both bidirectional requests, tear down the temporary client, write ZERO DB / journal
+    // entries, and leave ZERO orphaned pending interactions!
+    {
+        let mut st = shared_state.lock().unwrap();
+        st.emit_bidir_on_next_load = true;
+        st.set_config_calls.clear();
+        st.set_mode_calls.clear();
+        st.server_request_replies.clear();
+    }
+    let journal_before_c = query_journal_event_types(&db, &tid);
+    let err_c = rt.block_on(async {
         let rpc = connect_rpc_client(&client, &server).await;
         rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
             shared_workspace_id: Some(sws_id.clone()),
             thread_id: tid.clone(),
             model_id: Some("gemini-3-pro".into()),
-            thinking_level: Some(ThinkingLevel::High),
-            permission_mode: None,
+            thinking_level: Some(ThinkingLevel::Medium),
+            permission_mode: Some("default".into()),
         })
         .await
-        .expect("second multi-step update must succeed")
+        .expect_err("cold-resume with pending bidir interactions + multi-step update MUST fail 409")
     });
-    assert_eq!(res_b2.model_id.as_deref(), Some("gemini-3-pro"));
-    assert_eq!(res_b2.thinking_level, Some(ThinkingLevel::High));
-
-    emit_genuine_idle_revert("gemini-3-pro", "medium");
-    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ThreadConfigUpdated {
-            thread_id,
-            model_id,
-            thinking_level,
-        } if thread_id == tid
-            && model_id.as_deref() == Some("gemini-3-pro")
-            && thinking_level == Some(ThinkingLevel::Medium) =>
-        {
-            Some(())
+    assert_eq!(
+        err_c.status_code, 409,
+        "P1-R9(c): expected 409 Conflict, got {err_c:?}"
+    );
+    assert_eq!(err_c.code, "config_update_failed");
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R9(c): temporary cold-resumed client MUST be torn down on 409 reject"
+    );
+    assert_eq!(
+        server.handle.test_agy_pending_interaction_count(&tid),
+        0,
+        "P1-R9(c): ZERO orphaned pending interactions allowed"
+    );
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cancel_deadline {
+        let replies = shared_state.lock().unwrap().server_request_replies.clone();
+        if replies.iter().any(|(id, _)| *id == 901) && replies.iter().any(|(id, _)| *id == 902) {
+            break;
         }
-        _ => None,
-    });
-    let meta_b2 = db
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let st = shared_state.lock().unwrap();
+        assert!(
+            st.server_request_replies.iter().any(|(id, _)| *id == 901),
+            "P1-R9(c): pending PermissionRequested(901) MUST be cancelled: {:?}",
+            st.server_request_replies
+        );
+        assert!(
+            st.server_request_replies.iter().any(|(id, _)| *id == 902),
+            "P1-R9(c): pending ElicitationRequested(902) MUST be cancelled: {:?}",
+            st.server_request_replies
+        );
+        assert!(
+            st.set_mode_calls.is_empty(),
+            "P1-R9(c): MUST reject BEFORE dispatching session/set_mode: {:?}",
+            st.set_mode_calls
+        );
+        assert!(
+            st.set_config_calls.is_empty(),
+            "P1-R9(c): MUST reject BEFORE dispatching session/set_config_option: {:?}",
+            st.set_config_calls
+        );
+        assert!(
+            st.closed_sessions.is_empty(),
+            "P1-R9(c): teardown MUST NOT call session/close: {:?}",
+            st.closed_sessions
+        );
+    }
+    let meta_c = db
         .get_thread_metadata(&tid, unix_epoch_ms())
         .unwrap()
         .unwrap();
-    assert_eq!(meta_b2.model_id.as_deref(), Some("gemini-3-pro"));
     assert_eq!(
-        meta_b2.thinking_level,
-        Some(ThinkingLevel::Medium),
-        "P1-R8-02(b2): immediate genuine idle external revert without prior late notif MUST apply"
+        meta_c.model_id.as_deref(),
+        Some("gemini-3-flash"),
+        "P1-R9(c): SQLite model_id MUST remain untouched"
+    );
+    assert_eq!(
+        meta_c.thinking_level,
+        Some(ThinkingLevel::High),
+        "P1-R9(c): SQLite thinking_level MUST remain untouched"
+    );
+    assert_eq!(
+        meta_c.permission_mode.as_deref(),
+        Some("plan"),
+        "P1-R9(c): SQLite permission_mode MUST remain untouched"
+    );
+    assert_eq!(
+        meta_c.native_session_id.as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R9(c): SQLite native_session_id MUST remain untouched"
+    );
+    assert_eq!(
+        query_journal_event_types(&db, &tid),
+        journal_before_c,
+        "P1-R9(c): event_journal MUST remain untouched on 409 reject"
+    );
+    let mut leaked_c = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(120)) {
+        if matches!(
+            seq.event,
+            CoreEvent::InteractionRequested { .. }
+                | CoreEvent::ThreadConfigUpdated { .. }
+                | CoreEvent::SessionModeUpdated { .. }
+                | CoreEvent::ModelsLoaded { .. }
+                | CoreEvent::ThinkingLevelsLoaded { .. }
+                | CoreEvent::AgyModesLoaded { .. }
+                | CoreEvent::NativeSessionUpdated { .. }
+        ) {
+            leaked_c.push(format!("{:?}", seq.event));
+        }
+    }
+    assert!(
+        leaked_c.is_empty(),
+        "P1-R9(c): ZERO interaction/config/mode/catalog/session events may leak on 409 reject: {leaked_c:?}"
     );
 
-    // Drop our external reference to `s2c_write` before shutdown so the mock's EOF closes the
-    // reader pipe cleanly instead of keeping the pipe write end open across `shutdown_sync`.
-    *shared_writer_slot.lock().unwrap() = None;
     client.handle.shutdown_sync();
     server.handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
