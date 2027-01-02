@@ -613,17 +613,7 @@ pub fn resolve_composer_actions(
             queued_count,
         };
     }
-    if is_remote && has_draft_images {
-        return ComposerActions {
-            primary: ComposerPrimaryAction::Blocked,
-            enter_hint: "远端暂不支持附图",
-            can_send_or_queue: false,
-            can_stop: can_stop_active,
-            stop_pending: stop_pending && can_stop_active,
-            blocked_reason: Some("远端暂不支持发送图片，请先移除图片".into()),
-            queued_count,
-        };
-    }
+    let _ = has_draft_images;
     if has_stale_annotations {
         return ComposerActions {
             primary: ComposerPrimaryAction::Blocked,
@@ -3415,7 +3405,6 @@ pub fn render_composer_card(
                                 })
                         })
                         .when_some(actions.blocked_reason.clone(), |col, reason| {
-                            let show_remove_imgs = props.is_remote && !props.images.is_empty();
                             col.child(
                                 div()
                                     .id("composer-blocked-reason")
@@ -3432,29 +3421,7 @@ pub fn render_composer_card(
                                             .text_color(theme.signal_pending_ink)
                                             .truncate()
                                             .child(reason),
-                                    )
-                                    .when(show_remove_imgs, |row| {
-                                        row.child(
-                                            div()
-                                                .id("btn-composer-clear-remote-imgs")
-                                                .px(px(6.))
-                                                .h(px(20.))
-                                                .rounded(theme.r_chip)
-                                                .bg(theme.inset)
-                                                .border_1()
-                                                .border_color(theme.line)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(theme.fonts.meta())
-                                                .text_color(theme.text)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.clear_active_draft_images(cx);
-                                                }))
-                                                .child("移除图片"),
-                                        )
-                                    }),
+                                    ),
                             )
                         })
                         .child({
@@ -5861,6 +5828,57 @@ fn render_plus_popover(
                 )
                 .child(
                     div()
+                        .id("btn-composer-plus-attach")
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_expanded_image_picker(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    svg()
+                                        .path(IconName::Image.path())
+                                        .size(px(12.))
+                                        .text_color(theme.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child("添加图片或文件…"),
+                        ),
+                )
+                .child(
+                    div()
                         .id("btn-composer-plus-tpl-mgr")
                         .w_full()
                         .min_w(px(0.))
@@ -5925,7 +5943,7 @@ fn render_plus_popover(
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child(if is_remote {
-                    "远端会话仅支持文字与会话引用".to_owned()
+                    crate::shortcut_label("提示：支持 Ctrl+V 粘贴截图或拖入图片/文件上传至远端")
                 } else {
                     crate::shortcut_label("提示：支持 Ctrl+V 直接粘贴截图附件")
                 }),
@@ -7111,6 +7129,7 @@ mod tests {
             harness: HarnessKind::Pi,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms: 3000,
@@ -7324,6 +7343,7 @@ mod tests {
             harness: HarnessKind::Agy,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 4000,
@@ -7359,9 +7379,11 @@ mod tests {
             store.active_agy_mode_view(),
             None,
         );
+        // WO-211A (P0-4): Remote Agy threads expose the remote mode capsule (isolated from local prefs)
+        // while never surfacing Codex permission views on non-Codex harnesses.
         assert!(
-            !remote_state.visible,
-            "remote agy thread must hide local agy mode escalation capsule"
+            remote_state.visible,
+            "WO-211A remote agy thread should expose remote agy mode capsule"
         );
         assert!(store.active_codex_permission_view().is_none());
     }

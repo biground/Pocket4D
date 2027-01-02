@@ -122,7 +122,8 @@ use crate::model::{
 };
 use crate::theme::ToolCategory;
 pub use crate::peer::{
-    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1,
+    FEATURE_THREAD_REFERENCES_V1,
 };
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
@@ -174,7 +175,7 @@ use crate::peer::{
     RemoteUploadAttachmentCommitResponse, RemoteUploadStore, RemoteViewPushOutcome,
     RemoteViewStreamSignal, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
     ScopedFileChunkRequest, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
-    WatchTerminalCallbackParams, audit_remote_json_value, connect_peer_with_fallback,
+    WatchTerminalCallbackParams, audit_remote_json_value_for_method, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
     read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
     spawn_remote_thread_stream_task, validate_opaque_remote_id,
@@ -1642,11 +1643,20 @@ enum WorkerAsyncResult {
         draft_version: u64,
         result: Result<serde_json::Value, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`).
+    /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`, `WO-211A`).
     RemoteThreadCreated {
         host_id: String,
         shared_workspace_id: String,
+        permission_mode_degraded: bool,
         result: Result<RemoteCreateThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `read_file_bytes` fetch for a remote thread image attachment (`WO-211A`).
+    RemoteThreadAttachmentBytesLoaded {
+        host_id: String,
+        thread_id: String,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        result: Result<(String, Vec<u8>), PeerRpcError>,
     },
     /// Completed UI-initiated remote `thread_cancel` RPC (`WO-119C-1`).
     RemoteThreadStopped {

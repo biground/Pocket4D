@@ -6136,15 +6136,15 @@ fn render_thread_transcript_body(
                                         } else {
                                             (None, None)
                                         };
-                                        let thumbs: Vec<Option<Arc<Image>>> =
-                                            if remote_host_label.is_some() {
-                                                vec![None; images.len()]
-                                            } else {
-                                                images
-                                                    .iter()
-                                                    .map(|att| this.ensure_thread_thumbnail(att))
-                                                    .collect()
-                                            };
+                                        let thumbs: Vec<(Option<Arc<Image>>, bool)> = images
+                                            .iter()
+                                            .map(|att| {
+                                                let img = this.ensure_thread_thumbnail(att);
+                                                let loading = img.is_none()
+                                                    && this.is_thread_thumbnail_loading(att);
+                                                (img, loading)
+                                            })
+                                            .collect();
                                         (tv, tilde_escapes, thumbs)
                                     });
                                 (tv, tilde_escapes, Vec::new(), thumbs)
@@ -6849,7 +6849,7 @@ fn render_virtual_transcript_row(
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
-    user_image_thumbs: &[Option<Arc<Image>>],
+    user_image_thumbs: &[(Option<Arc<Image>>, bool)],
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -6950,7 +6950,7 @@ fn render_transcript_item(
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
-    user_image_thumbs: &[Option<Arc<Image>>],
+    user_image_thumbs: &[(Option<Arc<Image>>, bool)],
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -7534,7 +7534,7 @@ fn render_user_message(
     references: &[ThreadReference],
     annotations: &[DraftAnnotation],
     images: &[workbench_core::model::ImageAttachment],
-    image_thumbs: &[Option<Arc<Image>>],
+    image_thumbs: &[(Option<Arc<Image>>, bool)],
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     single_tilde_escapes: Option<rich_markdown::SharedSingleTildeEscapeMap>,
@@ -8132,7 +8132,7 @@ fn render_user_message_images(
     slip: WishSlipColors,
     item_id: &str,
     images: &[workbench_core::model::ImageAttachment],
-    image_thumbs: &[Option<Arc<Image>>],
+    image_thumbs: &[(Option<Arc<Image>>, bool)],
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let (max_w, max_h) = match images.len() {
@@ -8149,7 +8149,10 @@ fn render_user_message_images(
         .items_start()
         .gap(px(6.))
         .children(images.iter().enumerate().map(|(idx, att)| {
-            let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
+            let (thumb, is_loading) = image_thumbs
+                .get(idx)
+                .map(|(img, loading)| (img.clone(), *loading))
+                .unwrap_or((None, false));
             let (thumb_w, thumb_h) =
                 image_lightbox::compute_aspect_thumbnail_size(att.width, att.height, max_w, max_h);
             let name = att.display_name();
@@ -8160,6 +8163,8 @@ fn render_user_message_images(
                     att.height,
                     att.format_size()
                 )
+            } else if is_loading {
+                format!("加载缩略图中… · {name}（点击查看大图）")
             } else {
                 format!("图片缺失 · {name}")
             };
@@ -8181,12 +8186,25 @@ fn render_user_message_images(
                     cx.stop_propagation();
                     let Some(shell) = shell.upgrade() else { return };
                     shell.update(cx, |this, cx| {
-                        let path = this.original_image_path(&attachment.rel_path);
-                        let payload = image_lightbox::ChatImageLightboxPayload::from_attachment(
-                            &attachment,
-                            path,
-                            thumb_for_open.clone(),
-                        );
+                        let payload = if let Some(remote) = this.store().active_remote_thread.as_ref() {
+                            image_lightbox::ChatImageLightboxPayload::from_remote_attachment(
+                                &attachment,
+                                image_lightbox::RemoteImageSource {
+                                    host_id: remote.host_id.clone(),
+                                    shared_workspace_id: remote.shared_workspace_id.clone(),
+                                    thread_id: remote.summary.thread_id.clone(),
+                                    rel_path: attachment.rel_path.clone(),
+                                },
+                                thumb_for_open.clone(),
+                            )
+                        } else {
+                            let path = this.original_image_path(&attachment.rel_path);
+                            image_lightbox::ChatImageLightboxPayload::from_attachment(
+                                &attachment,
+                                path,
+                                thumb_for_open.clone(),
+                            )
+                        };
                         this.open_chat_image_lightbox(payload, window, cx);
                     });
                 })
@@ -8224,7 +8242,11 @@ fn render_user_message_images(
                         .gap(px(4.))
                         .child(
                             svg()
-                                .path(IconName::CircleAlert.path())
+                                .path(if is_loading {
+                                    IconName::Image.path()
+                                } else {
+                                    IconName::CircleAlert.path()
+                                })
                                 .size(px(13.))
                                 .flex_shrink_0()
                                 .text_color(theme.text_faint),
@@ -8233,7 +8255,7 @@ fn render_user_message_images(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
-                                .child("图片缺失"),
+                                .child(if is_loading { "加载中…" } else { "图片缺失" }),
                         ),
                 })
         }))

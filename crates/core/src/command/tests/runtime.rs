@@ -2502,7 +2502,7 @@ rl.on('line', (line) => {{
         "agy MUST NOT silently drop images and send plain text"
     );
 
-    // 6. Cross-host remote thread image submission -> explicit error, ZERO silent drop.
+    // 6. Cross-host remote thread image submission to unpaired host -> explicit error, ZERO silent drop.
     handle
         .try_send(UiCommand::SendRemoteMediaPrompt {
             host_id: "peer-host-b".into(),
@@ -2512,14 +2512,15 @@ rl.on('line', (line) => {{
             references: Vec::new(),
             annotations: Vec::new(),
             images: vec![valid_att],
+            files: Vec::new(),
             draft_key: "remote::peer-host-b::remote-thr-1".into(),
             draft_version: 1,
         })
         .unwrap();
     let err_remote = wait_for_error("remote-image", &handle, &mut guard);
     assert!(
-        err_remote.contains("跨电脑远端会话不支持发送图片附件"),
-        "unexpected remote image error: {err_remote}"
+        !err_remote.trim().is_empty(),
+        "unpaired remote image send must emit explicit error without silently dropping images"
     );
 
     handle.shutdown_sync();

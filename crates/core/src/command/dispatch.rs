@@ -2726,9 +2726,12 @@ impl CoreWorker {
                 harness,
                 model_id,
                 thinking_level,
+                permission_mode,
                 first_prompt,
                 references,
                 annotations,
+                images,
+                files,
             } => {
                 self.dispatch_create_remote_thread(
                     &host_id,
@@ -2736,9 +2739,12 @@ impl CoreWorker {
                     harness,
                     model_id,
                     thinking_level,
+                    permission_mode,
                     first_prompt,
                     references,
                     annotations,
+                    images,
+                    files,
                 );
                 Ok(None)
             }
@@ -2759,6 +2765,7 @@ impl CoreWorker {
                 shared_workspace_id,
                 model_id,
                 thinking_level,
+                permission_mode,
             } => {
                 self.dispatch_update_remote_thread_config(
                     &host_id,
@@ -2766,6 +2773,29 @@ impl CoreWorker {
                     shared_workspace_id,
                     model_id,
                     thinking_level,
+                    permission_mode,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteThreadAttachmentBytes {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                request_rel_path,
+                expected_sha256,
+                expected_byte_len,
+            } => {
+                self.dispatch_load_remote_thread_attachment_bytes(
+                    &host_id,
+                    &shared_workspace_id,
+                    &thread_id,
+                    attachment_rel_path,
+                    thumbnail,
+                    request_rel_path,
+                    expected_sha256,
+                    expected_byte_len,
                 );
                 Ok(None)
             }
@@ -2832,25 +2862,14 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
             } => {
-                let has_persisted_images = self
-                    .db
-                    .list_draft_attachments(&draft_key)
-                    .map(|imgs| !imgs.is_empty())
-                    .unwrap_or(false);
-                if has_persisted_images {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
                     shared_workspace_id,
                     content,
                     references,
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     draft_key,
                     draft_version,
@@ -2867,19 +2886,6 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
             } => {
-                let has_persisted_images = self
-                    .db
-                    .list_draft_attachments(&draft_key)
-                    .map(|imgs| !imgs.is_empty())
-                    .unwrap_or(false);
-                if has_persisted_images {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -2887,6 +2893,8 @@ impl CoreWorker {
                     content,
                     references,
                     annotations,
+                    Vec::new(),
+                    Vec::new(),
                     draft_key,
                     draft_version,
                 );
@@ -2900,17 +2908,10 @@ impl CoreWorker {
                 references,
                 annotations,
                 images,
+                files,
                 draft_key,
                 draft_version,
             } => {
-                if !images.is_empty() {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -2918,6 +2919,8 @@ impl CoreWorker {
                     content,
                     references,
                     annotations,
+                    images,
+                    files,
                     draft_key,
                     draft_version,
                 );

@@ -807,9 +807,17 @@ impl CoreWorker {
             WorkerAsyncResult::RemoteThreadCreated {
                 host_id,
                 shared_workspace_id,
+                permission_mode_degraded,
                 result,
             } => match result {
                 Ok(resp) => {
+                    if permission_mode_degraded {
+                        self.emit(CoreEvent::RemoteRpcUnsupported {
+                            host_id: host_id.clone(),
+                            method: METHOD_CREATE_THREAD.to_string(),
+                            message: "对端主机版本过旧，不支持新建会话时预设权限/执行模式，已按对端默认模式创建".to_string(),
+                        });
+                    }
                     self.dispatch_open_remote_thread(
                         &host_id,
                         &resp.thread_id,
@@ -822,6 +830,36 @@ impl CoreWorker {
                     self.emit(CoreEvent::Error {
                         operation: format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
                         message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadAttachmentBytesLoaded {
+                host_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                result,
+            } => match result {
+                Ok((mime_type, bytes)) => {
+                    self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id,
+                        thread_id,
+                        attachment_rel_path,
+                        thumbnail,
+                        mime_type,
+                        bytes: Some(bytes),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id,
+                        thread_id,
+                        attachment_rel_path,
+                        thumbnail,
+                        mime_type: String::new(),
+                        bytes: None,
+                        error: Some(err.to_string()),
                     });
                 }
             },
@@ -862,12 +900,14 @@ impl CoreWorker {
                         &resp.thread_id,
                         resp.model_id.clone(),
                         resp.thinking_level,
+                        resp.permission_mode.clone(),
                     );
                     self.emit(CoreEvent::RemoteThreadConfigUpdated {
                         host_id: resp.host_id,
                         thread_id: resp.thread_id,
                         model_id: resp.model_id,
                         thinking_level: resp.thinking_level,
+                        permission_mode: resp.permission_mode,
                     });
                 }
                 Err(err) => {

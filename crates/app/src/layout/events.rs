@@ -1975,20 +1975,15 @@ impl WorkbenchShell {
                 self.clear_remote_stream_batch();
                 let opened_tid = thread.thread_id.clone();
                 let opened_sw_id = thread.shared_workspace_id.clone();
-                if let Some(created_draft_key) = self
+                if self
                     .submit_guard
                     .on_remote_thread_opened(&host_id, &opened_sw_id)
+                    .is_some()
                 {
                     self.clear_submit_guard_timeout();
                     let create_scope =
                         super::compose::remote_new_contextual_error_scope(&host_id, &opened_sw_id);
                     self.clear_contextual_error_if_scope_matches(&create_scope);
-                    let ver = self.store.draft_version_for(Some(&created_draft_key));
-                    let _ = self
-                        .store
-                        .clear_draft_if_version_matches(Some(&created_draft_key), ver);
-                    self.confirmed_slash_commands
-                        .remove(&Some(created_draft_key));
                 }
                 let focus_id = self
                     .pending_remote_focus_interaction
@@ -2365,6 +2360,7 @@ impl WorkbenchShell {
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                self.evict_remote_thumb_cache(cx);
                 self.clear_stop_pending_for(&remote_key);
                 if self
                     .pending_history_anchor
@@ -2447,32 +2443,31 @@ impl WorkbenchShell {
                 host_id,
                 thread_id,
                 draft_key,
-                draft_version,
+                draft_version: _,
             } => {
                 self.submit_guard
                     .on_remote_prompt_submitted(&host_id, &thread_id, &draft_key);
                 self.clear_submit_guard_timeout();
+                let remote_scope =
+                    super::compose::remote_contextual_error_scope(&host_id, &thread_id);
                 let is_queued_origin =
                     draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
-                if !is_queued_origin {
-                    let remote_scope =
-                        super::compose::remote_contextual_error_scope(&host_id, &thread_id);
+                if is_queued_origin {
+                    if let Some(queue) = self.pending_remote_queued_sends.get_mut(&remote_scope) {
+                        if let Some(pos) = queue
+                            .iter()
+                            .position(|entry| entry.send_tag_draft_key == draft_key)
+                        {
+                            queue.remove(pos);
+                        } else {
+                            let _ = queue.pop_front();
+                        }
+                        if queue.is_empty() {
+                            self.pending_remote_queued_sends.remove(&remote_scope);
+                        }
+                    }
+                } else {
                     self.clear_contextual_error_if_scope_matches(&remote_scope);
-                    let cleared = self
-                        .store
-                        .clear_draft_if_version_matches(Some(&draft_key), draft_version);
-                    if cleared {
-                        self.confirmed_slash_commands
-                            .remove(&Some(draft_key.clone()));
-                    }
-                    let active_key = self.store.active_composer_draft_key();
-                    if cleared
-                        && active_key.as_deref() == Some(draft_key.as_str())
-                        && !self.composer_textarea.read(cx).is_composing()
-                    {
-                        self.composer_textarea
-                            .update(cx, |textarea, cx| textarea.set_value("", window, cx));
-                    }
                 }
                 self.sync_composer_placeholder(window, cx);
                 true
@@ -2524,15 +2519,43 @@ impl WorkbenchShell {
                 thread_id,
                 model_id,
                 thinking_level,
+                permission_mode,
             } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                if self
+                    .pending_agy_mode_switch
+                    .as_ref()
+                    .is_some_and(|(pt, _)| pt == &remote_key)
+                {
+                    self.pending_agy_mode_switch = None;
+                }
                 self.store.apply_remote_thread_config_updated(
                     &host_id,
                     &thread_id,
                     model_id,
                     thinking_level,
+                    permission_mode,
                 );
                 true
             }
+            CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                host_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                mime_type,
+                bytes,
+                error,
+            } => self.on_remote_thread_attachment_bytes_loaded(
+                host_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                mime_type,
+                bytes,
+                error,
+                cx,
+            ),
             CoreEvent::RemoteWorkspaceDirLoaded {
                 host_id,
                 shared_workspace_id,
@@ -2891,8 +2914,35 @@ impl WorkbenchShell {
                 }
                 let submit_error_match = self.submit_guard.on_core_error_with_scope(&operation);
                 let submit_error_scope = submit_error_match.as_ref().map(|m| m.origin_scope.clone());
+                let matched_direct_submit = submit_error_match.is_some();
                 if let Some(payload) = submit_error_match.and_then(|m| m.rollback) {
                     self.rollback_optimistic_new_thread_ui(payload, window, cx);
+                }
+                if !matched_direct_submit
+                    && (operation.starts_with("SendRemoteThreadPrompt(")
+                        || operation.starts_with("SendRemoteAnnotatedPrompt(")
+                        || operation.starts_with("SendRemoteMediaPrompt("))
+                    && let Some(scope) = super::compose::parse_remote_submit_error_scope(&operation)
+                    && let Some(restored) = self
+                        .pending_remote_queued_sends
+                        .get_mut(&scope)
+                        .and_then(|q| q.pop_front())
+                {
+                    if self
+                        .pending_remote_queued_sends
+                        .get(&scope)
+                        .is_some_and(|q| q.is_empty())
+                    {
+                        self.pending_remote_queued_sends.remove(&scope);
+                    }
+                    self.queued_messages
+                        .restore_front_batch(&restored.draft_key, restored.items);
+                    self.sync_composer_placeholder(window, cx);
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("远端排队消息发送失败，已恢复到队列：{message}"),
+                        cx,
+                    );
                 }
                 self.clear_submit_guard_timeout();
                 if let Some(host_id) = extract_remote_error_host_id(&operation) {
@@ -2957,6 +3007,7 @@ impl WorkbenchShell {
                     }
                 }
                 if operation.starts_with("UpdateRemoteThreadConfig(") {
+                    self.pending_agy_mode_switch = None;
                     self.show_toast(
                         crate::theme::ToastTone::Error,
                         format!("切换远端配置失败：{message}"),
@@ -3704,7 +3755,8 @@ impl WorkbenchShell {
                     true
                 } else if matches!(
                     method.as_str(),
-                    workbench_core::peer::METHOD_RENAME_THREAD
+                    workbench_core::peer::METHOD_CREATE_THREAD
+                        | workbench_core::peer::METHOD_RENAME_THREAD
                         | workbench_core::peer::METHOD_ARCHIVE_THREAD
                         | workbench_core::peer::METHOD_UNARCHIVE_THREAD
                         | workbench_core::peer::METHOD_RUN_SCHEDULED_TASK

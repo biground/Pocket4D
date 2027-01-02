@@ -71,7 +71,8 @@ pub use pairing::{
 pub use policy::{
     AuthorizedRemoteAction, AuthorizedRemoteRequest, FORBIDDEN_REMOTE_FIELDS, PeerPolicyRejection,
     RemoteDelegateRequest, RemotePeerRequest, RemoteThreadReadRequest, audit_remote_json_value,
-    authorize_remote_request_json, dispatch_authorized_remote_request, validate_opaque_remote_id,
+    audit_remote_json_value_for_method, authorize_remote_request_json,
+    dispatch_authorized_remote_request, validate_opaque_remote_id,
 };
 pub use relay_client::{
     HEADER_RELAY_AUTH_TOKEN, HEADER_TUNNEL_TOKEN, LEGACY_HEADER_RELAY_AUTH_TOKEN, ParsedRelayUrl,
@@ -93,8 +94,8 @@ pub use remote_view::{
 pub use rpc::{
     FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_CREATION_INTENT_V1,
     FEATURE_DELEGATION_ROUTES_V1, FEATURE_FILE_BYTES_V1, FEATURE_LIVE_CATALOG_REFRESH_V1,
-    FEATURE_PINNED_OUTPUTS_V1, FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1,
-    FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
+    FEATURE_THREAD_INDEX_V1, FEATURE_THREAD_REFERENCES_V1,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, ListThreadIndexParams, ListThreadIndexResponse,
     MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_ARCHIVE_THREAD,

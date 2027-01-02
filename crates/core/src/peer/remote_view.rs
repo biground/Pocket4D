@@ -501,14 +501,15 @@ impl RemoteHostViewManager {
         }
     }
 
-    /// Updates cached `model_id` / `thinking_level` on the active remote view after a confirmed
-    /// `update_thread_config` RPC (`WO-119C-1`).
+    /// Updates cached `model_id` / `thinking_level` / `permission_mode` on the active remote view
+    /// after a confirmed `update_thread_config` RPC (`WO-119C-1`, `WO-211A`).
     pub fn update_active_config(
         &mut self,
         host_id: &str,
         thread_id: &str,
         model_id: Option<String>,
         thinking_level: Option<crate::model::ThinkingLevel>,
+        permission_mode: Option<String>,
     ) {
         if let Some(view) = self.active_view.as_mut()
             && view.host_id == host_id
@@ -516,6 +517,9 @@ impl RemoteHostViewManager {
         {
             view.summary.model_id = model_id;
             view.summary.thinking_level = thinking_level;
+            if permission_mode.is_some() {
+                view.summary.permission_mode = permission_mode;
+            }
         }
     }
 
@@ -736,6 +740,7 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                permission_mode: None,
                 state: ThreadRunState::Idle,
                 updated_label: "刚刚".into(),
                 updated_at_ms: 1000,

@@ -1,0 +1,1024 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD;
+use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+use serde_json::json;
+
+use super::super::*;
+use crate::model::{
+    CODEX_MODE_ASK, CODEX_MODE_FULL_ACCESS, FilePathAttachment, HarnessKind, ImageAttachment,
+    ThinkingLevel, TranscriptItem, attachments_dir_for_db_path, ingest_image_bytes, sha256_hex,
+};
+use crate::peer::{
+    FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_REMOTE_PERMISSION_MODE_V1, HostIdentity,
+    LivePeerTrustStore, METHOD_CREATE_THREAD, METHOD_DELEGATE_START, METHOD_UPDATE_THREAD_CONFIG,
+    PeerCapabilities, PeerGrantDraft, PeerMtlsConnector, PeerRpcClient, RemoteCreateThreadParams,
+    RemoteGetCapabilitiesParams, RemoteUpdateThreadConfigParams,
+    RemoteUploadAttachmentBeginParams, RemoteUploadAttachmentChunkParams,
+    RemoteUploadAttachmentCommitParams, RemoteUploadPurpose, ThreadTranscriptSnapshotParams,
+    TrustedPeer, audit_remote_json_value, audit_remote_json_value_for_method,
+};
+use crate::store::{WorkbenchDb, unix_epoch_ms};
+
+static WO211A_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn wo211a_temp_dir(tag: &str) -> PathBuf {
+    let seq = WO211A_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo211a-{tag}-{}-{seq}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create wo211a temp dir");
+    dir
+}
+
+fn recv_matching<F, T>(handle: &CoreHandle, timeout: Duration, mut pred: F) -> T
+where
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(seq) = handle.recv_event_timeout(remaining.min(Duration::from_millis(80)))
+            && let Some(found) = pred(seq.event)
+        {
+            return found;
+        }
+    }
+    panic!("timed out waiting for expected CoreEvent after {timeout:?}");
+}
+
+fn make_test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = RgbaImage::from_pixel(width, height, Rgba(rgba));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), RasterFormat::Png)
+        .expect("encode test png");
+    out
+}
+
+struct Wo211aPeerNode {
+    handle: CoreHandle,
+    host_id: String,
+    listen_addr: SocketAddr,
+    identity_dir: PathBuf,
+    db_path: PathBuf,
+}
+
+fn spawn_peer_node(
+    dir: &Path,
+    name: &str,
+    codex_factory: Option<CodexClientFactory>,
+) -> Wo211aPeerNode {
+    let node_dir = dir.join(name);
+    std::fs::create_dir_all(&node_dir).expect("create node dir");
+    let identity_dir = node_dir.join("peer_identity");
+    let db_path = node_dir.join(format!("{name}.sqlite"));
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false)
+        .with_peer_identity_dir(Some(identity_dir.clone()))
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let handle = match codex_factory {
+        Some(factory) => CoreRuntime::spawn_file_with_codex_factory(db_path.clone(), cfg, factory),
+        None => CoreRuntime::spawn_file(db_path.clone(), cfg),
+    };
+    let (host_id, listen_addr) = recv_matching(&handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
+        _ => None,
+    });
+    Wo211aPeerNode {
+        handle,
+        host_id,
+        listen_addr,
+        identity_dir,
+        db_path,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapturedCodexLaunch {
+    thread_start_approval_policy: Option<String>,
+    thread_start_sandbox: Option<String>,
+    turn_start_approval_policy: Option<String>,
+    turn_start_sandbox_type: Option<String>,
+}
+
+fn make_policy_capturing_codex_factory(
+    captured: Arc<Mutex<Vec<CapturedCodexLaunch>>>,
+) -> CodexClientFactory {
+    let turn_seq = Arc::new(AtomicU64::new(1));
+    Arc::new(move || {
+        let cap = Arc::clone(&captured);
+        let turns = Arc::clone(&turn_seq);
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut last_thread_start: (Option<String>, Option<String>) = (None, None);
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/wo211a",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "model/list" => send(
+                        &mut w,
+                        json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "data": [
+                                    {
+                                        "id": "gpt-5.4",
+                                        "model": "gpt-5.4",
+                                        "displayName": "GPT-5.4",
+                                        "description": "mock vision model",
+                                        "defaultReasoningEffort": "high",
+                                        "supportedReasoningEfforts": ["low", "medium", "high"],
+                                        "inputModalities": ["text", "image"],
+                                        "isDefault": true,
+                                        "hidden": false
+                                    }
+                                ],
+                                "nextCursor": null
+                            }
+                        }),
+                    ),
+                    "thread/start" => {
+                        let ap = msg["params"]["approvalPolicy"]
+                            .as_str()
+                            .map(str::to_string);
+                        let sb = msg["params"]["sandbox"].as_str().map(str::to_string);
+                        last_thread_start = (ap, sb);
+                        let tid = format!("codex-wo211a-thr-{}", turns.fetch_add(1, Ordering::SeqCst));
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": tid },
+                                    "model": msg["params"]["model"].as_str().unwrap_or("gpt-5.4"),
+                                    "cwd": msg["params"]["cwd"]
+                                }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        let turn_id = format!("turn-wo211a-{}", turns.fetch_add(1, Ordering::SeqCst));
+                        let turn_ap = msg["params"]["approvalPolicy"]
+                            .as_str()
+                            .map(str::to_string);
+                        let turn_sb_type = msg["params"]["sandboxPolicy"]["type"]
+                            .as_str()
+                            .map(str::to_string);
+                        cap.lock().unwrap().push(CapturedCodexLaunch {
+                            thread_start_approval_policy: last_thread_start.0.clone(),
+                            thread_start_sandbox: last_thread_start.1.clone(),
+                            turn_start_approval_policy: turn_ap,
+                            turn_start_sandbox_type: turn_sb_type,
+                        });
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": msg["params"]["threadId"],
+                                    "turn": { "id": turn_id, "status": "completed", "items": [] }
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    })
+}
+
+fn mutually_pair(a: &Wo211aPeerNode, b: &Wo211aPeerNode) {
+    a.handle
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-A".to_string(),
+            endpoints: vec![a.listen_addr.to_string()],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = recv_matching(&a.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(issued) => Some(issued.code),
+        _ => None,
+    });
+    b.handle
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-B".to_string(),
+            endpoints: vec![b.listen_addr.to_string()],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = recv_matching(&b.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(issued) => Some(issued.code),
+        _ => None,
+    });
+
+    a.handle
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    recv_matching(&a.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == b.host_id => Some(()),
+        _ => None,
+    });
+
+    b.handle
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    recv_matching(&b.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == a.host_id => Some(()),
+        _ => None,
+    });
+}
+
+fn open_shared_workspace(host: &Wo211aPeerNode, ws_path: &Path, sws_id: &str) -> (String, String) {
+    std::fs::create_dir_all(ws_path).expect("create workspace dir");
+    host.handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_path.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let project_id = recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project.id),
+        _ => None,
+    });
+    host.handle
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: project_id.clone(),
+            shared_workspace_id: Some(sws_id.to_string()),
+            enabled: true,
+        })
+        .unwrap();
+    let enabled_sws = recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+            if workspace.project_id == project_id && workspace.enabled =>
+        {
+            Some(workspace.shared_workspace_id)
+        }
+        _ => None,
+    });
+    (project_id, enabled_sws)
+}
+
+fn set_peer_grant(host: &Wo211aPeerNode, peer_id: &str, caps: PeerCapabilities) {
+    let mut allowed_models = BTreeMap::new();
+    allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".to_string()]);
+    allowed_models.insert(HarnessKind::Agy, vec!["gemini-3-pro".to_string()]);
+    allowed_models.insert(HarnessKind::OpenCode, vec!["deepseek-r1".to_string()]);
+    allowed_models.insert(HarnessKind::QwenCode, vec!["qwen-coder".to_string()]);
+    let draft = PeerGrantDraft {
+        allow_all_workspaces: true,
+        allowed_workspace_ids: Vec::new(),
+        allowed_harnesses: vec![
+            HarnessKind::Codex,
+            HarnessKind::Agy,
+            HarnessKind::OpenCode,
+            HarnessKind::QwenCode,
+        ],
+        allowed_models,
+        capabilities: caps,
+        expires_at_ms: None,
+    };
+    host.handle
+        .try_send(UiCommand::UpdatePeerGrant {
+            peer_id: peer_id.to_string(),
+            expected_version: 0,
+            draft,
+        })
+        .unwrap();
+    recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == peer_id => Some(()),
+        _ => None,
+    });
+}
+
+async fn connect_rpc_client(client_node: &Wo211aPeerNode, server_node: &Wo211aPeerNode) -> PeerRpcClient {
+    let client_id = HostIdentity::load_or_generate(&client_node.identity_dir).expect("client id");
+    let server_id = HostIdentity::load_or_generate(&server_node.identity_dir).expect("server id");
+    let trust = LivePeerTrustStore::new();
+    trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: server_node.host_id.clone(),
+            cert_sha256: server_id.cert_sha256().to_string(),
+            display_name: "Server".to_string(),
+        })
+        .expect("upsert trusted server");
+    let connector = PeerMtlsConnector::new(client_id, Arc::new(trust));
+    PeerRpcClient::connect_tcp(
+        &connector,
+        &server_node.host_id,
+        &server_node.listen_addr.to_string(),
+    )
+    .await
+    .expect("mTLS connect")
+}
+
+#[test]
+fn wo211a_remote_create_thread_params_serde_wire_compat_and_policy_gate() {
+    let img = ImageAttachment {
+        id: "img-1".into(),
+        rel_path: "img-abc123.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 1234,
+        width: 100,
+        height: 80,
+        sha256: "a".repeat(64),
+        file_name: Some("screen.png".into()),
+    };
+    let file = FilePathAttachment {
+        path: "remote-uploads/u1-report.txt".into(),
+        is_dir: false,
+    };
+
+    // 1. Populated fields roundtrip cleanly and serialize `file_attachments` with `file_path`
+    //    (NEVER `"path"`, keeping `FORBIDDEN_REMOTE_FIELDS` satisfied!).
+    let full = RemoteCreateThreadParams {
+        shared_workspace_id: "sws-wo211a".into(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.4".into()),
+        thinking_level: Some(ThinkingLevel::High),
+        first_prompt: "请看附图与附件".into(),
+        client_op_id: Some("op-1".into()),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        creation_intent: Some("interactive".into()),
+        image_attachments: vec![img.clone()],
+        file_attachments: vec![file.clone()],
+        permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
+    };
+    let full_val = serde_json::to_value(&full).expect("serialize full params");
+    let full_json = serde_json::to_string(&full).expect("serialize full json");
+    assert!(full_json.contains("\"image_attachments\""));
+    assert!(full_json.contains("\"file_attachments\""));
+    assert!(full_json.contains("\"file_path\""));
+    assert!(!full_json.contains("\"path\":"));
+    assert!(full_json.contains("\"permission_mode\":\"codex-full-access\""));
+
+    // Method-scoped audit allows top-level `permission_mode` on `create_thread` & `update_thread_config`,
+    // while strictly rejecting it on `delegate_start` and in general `audit_remote_json_value`!
+    audit_remote_json_value_for_method(METHOD_CREATE_THREAD, &full_val)
+        .expect("create_thread top-level permission_mode allowed");
+    let update_val = serde_json::to_value(&RemoteUpdateThreadConfigParams {
+        shared_workspace_id: Some("sws-wo211a".into()),
+        thread_id: "thr-1".into(),
+        model_id: None,
+        thinking_level: None,
+        permission_mode: Some(CODEX_MODE_ASK.into()),
+    })
+    .unwrap();
+    audit_remote_json_value_for_method(METHOD_UPDATE_THREAD_CONFIG, &update_val)
+        .expect("update_thread_config top-level permission_mode allowed");
+    assert!(
+        audit_remote_json_value_for_method(METHOD_DELEGATE_START, &full_val).is_err(),
+        "delegate_start MUST still forbid permission_mode"
+    );
+    assert!(
+        audit_remote_json_value(&full_val).is_err(),
+        "default audit_remote_json_value MUST still forbid permission_mode"
+    );
+
+    let decoded: RemoteCreateThreadParams =
+        serde_json::from_str(&full_json).expect("roundtrip decode");
+    assert_eq!(decoded, full);
+
+    // 2. Empty/None fields MUST be omitted on the wire for strict compatibility with legacy hosts.
+    let plain = RemoteCreateThreadParams {
+        shared_workspace_id: "sws-wo211a".into(),
+        harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
+        first_prompt: "plain prompt".into(),
+        client_op_id: None,
+        references: Vec::new(),
+        annotations: Vec::new(),
+        creation_intent: None,
+        image_attachments: Vec::new(),
+        file_attachments: Vec::new(),
+        permission_mode: None,
+    };
+    let plain_json = serde_json::to_string(&plain).expect("serialize plain");
+    assert!(!plain_json.contains("image_attachments"));
+    assert!(!plain_json.contains("file_attachments"));
+    assert!(!plain_json.contains("permission_mode"));
+
+    let plain_update = RemoteUpdateThreadConfigParams {
+        shared_workspace_id: None,
+        thread_id: "thr-1".into(),
+        model_id: Some("gpt-5.4".into()),
+        thinking_level: None,
+        permission_mode: None,
+    };
+    let plain_update_json = serde_json::to_string(&plain_update).expect("serialize plain update");
+    assert!(!plain_update_json.contains("permission_mode"));
+}
+
+#[test]
+fn wo211a_create_thread_persists_permission_mode_before_codex_launch_and_rejects_non_agy_skip() {
+    let dir = wo211a_temp_dir("perm-create");
+    let captured = Arc::new(Mutex::new(Vec::<CapturedCodexLaunch>::new()));
+    let server = spawn_peer_node(
+        &dir,
+        "server",
+        Some(make_policy_capturing_codex_factory(Arc::clone(&captured))),
+    );
+    let client_node = spawn_peer_node(&dir, "client", None);
+    mutually_pair(&server, &client_node);
+
+    let (_project_id, sws_id) = open_shared_workspace(&server, &dir.join("ws"), "sws-perm");
+    set_peer_grant(&server, &client_node.host_id, PeerCapabilities::all());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let created_tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_node, &server).await;
+
+        // Capabilities advertise `remote_permission_mode_v1`.
+        let caps = rpc
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                refresh: false,
+            })
+            .await
+            .expect("get_capabilities");
+        assert!(
+            caps.features
+                .iter()
+                .any(|f| f == FEATURE_REMOTE_PERMISSION_MODE_V1),
+            "expected {FEATURE_REMOTE_PERMISSION_MODE_V1} in capabilities: {:?}",
+            caps.features
+        );
+        assert!(
+            caps.features.iter().any(|f| f == FEATURE_ATTACHMENT_UPLOAD_V1),
+            "expected {FEATURE_ATTACHMENT_UPLOAD_V1} in capabilities"
+        );
+
+        // 1. Non-Agy ACP (OpenCode & QwenCode) MUST reject `dangerously-skip-permissions`.
+        for (harness, model) in [
+            (HarnessKind::OpenCode, "deepseek-r1"),
+            (HarnessKind::QwenCode, "qwen-coder"),
+        ] {
+            let err = rpc
+                .create_thread(&RemoteCreateThreadParams {
+                    shared_workspace_id: sws_id.clone(),
+                    harness,
+                    model_id: Some(model.into()),
+                    thinking_level: None,
+                    first_prompt: "try skip perms on non-agy".into(),
+                    client_op_id: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    creation_intent: Some("interactive".into()),
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
+                    permission_mode: Some("dangerously-skip-permissions".into()),
+                })
+                .await
+                .expect_err("non-Agy ACP must reject dangerously-skip-permissions");
+            assert_eq!(err.status_code, 400);
+            assert_eq!(err.code, "invalid_payload");
+        }
+
+        // 2. Codex create_thread with `codex-full-access` persists mode BEFORE harness launch
+        //    so Turn 1 receives `approvalPolicy=never` and `sandbox=danger-full-access` immediately!
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "run with full access on turn 1".into(),
+                client_op_id: Some("op-full-access".into()),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
+            })
+            .await
+            .expect("create_thread codex-full-access");
+        assert_eq!(
+            created.permission_mode.as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+        created.thread_id
+    });
+
+    // Wait for mock Codex to receive `thread/start` + `turn/start`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !captured.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let launches = captured.lock().unwrap().clone();
+    assert!(!launches.is_empty(), "mock Codex must have received Turn 1");
+    assert_eq!(
+        launches[0].thread_start_approval_policy.as_deref(),
+        Some("never")
+    );
+    assert_eq!(
+        launches[0].thread_start_sandbox.as_deref(),
+        Some("danger-full-access")
+    );
+    assert_eq!(
+        launches[0].turn_start_approval_policy.as_deref(),
+        Some("never")
+    );
+    assert_eq!(
+        launches[0].turn_start_sandbox_type.as_deref(),
+        Some("dangerFullAccess")
+    );
+
+    // Verify SQLite persisted `permission_mode = codex-full-access`.
+    let db = WorkbenchDb::open(&server.db_path).expect("open server db");
+    assert_eq!(
+        db.get_thread_permission_mode(&created_tid).unwrap().as_deref(),
+        Some(CODEX_MODE_FULL_ACCESS)
+    );
+
+    client_node.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_update_thread_config_updates_permission_mode_on_existing_thread() {
+    let dir = wo211a_temp_dir("perm-update");
+    let server = spawn_peer_node(&dir, "server", None);
+    let client_node = spawn_peer_node(&dir, "client", None);
+    mutually_pair(&server, &client_node);
+
+    let (_project_id, sws_id) = open_shared_workspace(&server, &dir.join("ws"), "sws-upd");
+    set_peer_grant(&server, &client_node.host_id, PeerCapabilities::all());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (codex_tid, oc_tid) = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_node, &server).await;
+
+        let codex_created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "initial codex ask".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some(CODEX_MODE_ASK.into()),
+            })
+            .await
+            .expect("create codex thread");
+
+        let updated = rpc
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: codex_created.thread_id.clone(),
+                model_id: None,
+                thinking_level: None,
+                permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
+            })
+            .await
+            .expect("update_thread_config codex permission_mode");
+        assert_eq!(
+            updated.permission_mode.as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+
+        // OpenCode thread: update `build` -> `plan` succeeds; `dangerously-skip-permissions` rejected.
+        let oc_created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::OpenCode,
+                model_id: Some("deepseek-r1".into()),
+                thinking_level: None,
+                first_prompt: "initial opencode build".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some("build".into()),
+            })
+            .await
+            .expect("create opencode thread");
+        let oc_updated = rpc
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: oc_created.thread_id.clone(),
+                model_id: None,
+                thinking_level: None,
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect("update opencode mode to plan");
+        assert_eq!(oc_updated.permission_mode.as_deref(), Some("plan"));
+
+        let oc_rejected = rpc
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: oc_created.thread_id.clone(),
+                model_id: None,
+                thinking_level: None,
+                permission_mode: Some("dangerously-skip-permissions".into()),
+            })
+            .await
+            .expect_err("opencode update_thread_config must reject dangerously-skip-permissions");
+        assert_eq!(oc_rejected.status_code, 400);
+
+        (codex_created.thread_id, oc_created.thread_id)
+    });
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open server db");
+    assert_eq!(
+        db.get_thread_permission_mode(&codex_tid).unwrap().as_deref(),
+        Some(CODEX_MODE_FULL_ACCESS)
+    );
+    assert_eq!(
+        db.get_thread_permission_mode(&oc_tid).unwrap().as_deref(),
+        Some("plan")
+    );
+
+    client_node.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_create_thread_accepts_wo195_uploads_rejects_traversal_and_fetches_remote_attachment_bytes() {
+    let dir = wo211a_temp_dir("create-attachments");
+    let server = spawn_peer_node(&dir, "server", None);
+    let client_node = spawn_peer_node(&dir, "client", None);
+    mutually_pair(&server, &client_node);
+
+    let (_project_id, sws_id) = open_shared_workspace(&server, &dir.join("ws"), "sws-att");
+    set_peer_grant(&server, &client_node.host_id, PeerCapabilities::all());
+
+    let png_bytes = make_test_png(48, 32, [40, 120, 220, 255]);
+    let png_sha = sha256_hex(&png_bytes);
+    let file_bytes = b"hello wo211a remote uploaded file\nline 2\n".to_vec();
+    let file_sha = sha256_hex(&file_bytes);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (created_tid, uploaded_img) = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_node, &server).await;
+
+        // 1. Path traversal in `image_attachments` or `file_attachments` MUST be rejected!
+        let bad_img = ImageAttachment {
+            id: "evil-1".into(),
+            rel_path: "../outside.png".into(),
+            mime_type: "image/png".into(),
+            byte_len: png_bytes.len() as u64,
+            width: 48,
+            height: 32,
+            sha256: png_sha.clone(),
+            file_name: Some("outside.png".into()),
+        };
+        let err_img = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.4".into()),
+                thinking_level: None,
+                first_prompt: "evil img".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: None,
+                image_attachments: vec![bad_img],
+                file_attachments: Vec::new(),
+                permission_mode: None,
+            })
+            .await
+            .expect_err("traversal image_attachments must be rejected");
+        assert_eq!(err_img.status_code, 403);
+        assert_eq!(err_img.code, "path_traversal_forbidden");
+
+        let bad_file = FilePathAttachment {
+            path: r"C:\Windows\System32\drivers\etc\hosts".into(),
+            is_dir: false,
+        };
+        let err_file = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.4".into()),
+                thinking_level: None,
+                first_prompt: "evil file".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: vec![bad_file],
+                permission_mode: None,
+            })
+            .await
+            .expect_err("arbitrary host path in file_attachments must be rejected");
+        assert!(err_file.status_code == 400 || err_file.status_code == 403);
+
+        // 2. Upload image & general file via WO-195 chunked RPCs, then pass both to `create_thread`.
+        let img_begin = rpc
+            .upload_attachment_begin(&RemoteUploadAttachmentBeginParams {
+                shared_workspace_id: sws_id.clone(),
+                purpose: RemoteUploadPurpose::Image,
+                file_name: "capture.png".into(),
+                mime_type: Some("image/png".into()),
+                total_bytes: png_bytes.len() as u64,
+            })
+            .await
+            .expect("upload image begin");
+        rpc.upload_attachment_chunk(&RemoteUploadAttachmentChunkParams {
+            shared_workspace_id: sws_id.clone(),
+            upload_id: img_begin.upload_id.clone(),
+            offset: 0,
+            data_base64: STANDARD.encode(&png_bytes),
+        })
+        .await
+        .expect("upload image chunk");
+        let img_commit = rpc
+            .upload_attachment_commit(&RemoteUploadAttachmentCommitParams {
+                shared_workspace_id: sws_id.clone(),
+                upload_id: img_begin.upload_id,
+                expected_sha256: png_sha.clone(),
+            })
+            .await
+            .expect("upload image commit");
+        let host_img = img_commit.image_attachment.expect("host image descriptor");
+
+        let file_begin = rpc
+            .upload_attachment_begin(&RemoteUploadAttachmentBeginParams {
+                shared_workspace_id: sws_id.clone(),
+                purpose: RemoteUploadPurpose::File,
+                file_name: "notes.txt".into(),
+                mime_type: None,
+                total_bytes: file_bytes.len() as u64,
+            })
+            .await
+            .expect("upload file begin");
+        rpc.upload_attachment_chunk(&RemoteUploadAttachmentChunkParams {
+            shared_workspace_id: sws_id.clone(),
+            upload_id: file_begin.upload_id.clone(),
+            offset: 0,
+            data_base64: STANDARD.encode(&file_bytes),
+        })
+        .await
+        .expect("upload file chunk");
+        let file_commit = rpc
+            .upload_attachment_commit(&RemoteUploadAttachmentCommitParams {
+                shared_workspace_id: sws_id.clone(),
+                upload_id: file_begin.upload_id,
+                expected_sha256: file_sha.clone(),
+            })
+            .await
+            .expect("upload file commit");
+        let host_file = file_commit.file_attachment.expect("host file descriptor");
+
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "请分析上传的截图与文本文件".into(),
+                client_op_id: Some("op-wo211a-media-create".into()),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: vec![host_img.clone()],
+                file_attachments: vec![host_file.clone()],
+                permission_mode: None,
+            })
+            .await
+            .expect("create_thread with WO-195 attachments succeeds");
+
+        // Verify persisted UserMessage carries both `images` and the host-jailed uploaded file path.
+        let snap = rpc
+            .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: created.thread_id.clone(),
+                after_seq: None,
+                before_seq: None,
+                limit: Some(10),
+                ack_subscription_id: None,
+            })
+            .await
+            .expect("snapshot");
+        let user_msg = snap
+            .items
+            .iter()
+            .find_map(|entry| match &entry.item {
+                TranscriptItem::UserMessage {
+                    content, images, ..
+                } => Some((content.clone(), images.clone())),
+                _ => None,
+            })
+            .expect("persisted UserMessage");
+        assert_eq!(user_msg.1.len(), 1);
+        assert_eq!(user_msg.1[0].sha256, png_sha);
+        assert!(
+            user_msg.0.contains("notes.txt"),
+            "composed content must contain uploaded file path: {}",
+            user_msg.0
+        );
+
+        (created.thread_id, user_msg.1[0].clone())
+    });
+
+    // 3. E2E `UiCommand::LoadRemoteThreadAttachmentBytes` (P0-3) fetches both thumbnail & full-res
+    //    original with SHA-256 verification!
+    client_node
+        .handle
+        .try_send(UiCommand::LoadRemoteThreadAttachmentBytes {
+            host_id: server.host_id.clone(),
+            shared_workspace_id: sws_id.clone(),
+            thread_id: created_tid.clone(),
+            attachment_rel_path: uploaded_img.rel_path.clone(),
+            thumbnail: true,
+            request_rel_path: uploaded_img.thumbnail_rel_path(),
+            expected_sha256: None,
+            expected_byte_len: None,
+        })
+        .unwrap();
+    let thumb_bytes = recv_matching(&client_node.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadAttachmentBytesLoaded {
+            host_id,
+            thread_id,
+            attachment_rel_path,
+            thumbnail: true,
+            bytes,
+            error,
+            ..
+        } if host_id == server.host_id
+            && thread_id == created_tid
+            && attachment_rel_path == uploaded_img.rel_path =>
+        {
+            assert!(error.is_none(), "thumb load error: {error:?}");
+            bytes
+        }
+        _ => None,
+    });
+    assert!(thumb_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    client_node
+        .handle
+        .try_send(UiCommand::LoadRemoteThreadAttachmentBytes {
+            host_id: server.host_id.clone(),
+            shared_workspace_id: sws_id.clone(),
+            thread_id: created_tid.clone(),
+            attachment_rel_path: uploaded_img.rel_path.clone(),
+            thumbnail: false,
+            request_rel_path: uploaded_img.rel_path.clone(),
+            expected_sha256: Some(png_sha.clone()),
+            expected_byte_len: Some(png_bytes.len() as u64),
+        })
+        .unwrap();
+    let orig_bytes = recv_matching(&client_node.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadAttachmentBytesLoaded {
+            host_id,
+            thread_id,
+            attachment_rel_path,
+            thumbnail: false,
+            bytes,
+            error,
+            ..
+        } if host_id == server.host_id
+            && thread_id == created_tid
+            && attachment_rel_path == uploaded_img.rel_path =>
+        {
+            assert!(error.is_none(), "orig load error: {error:?}");
+            bytes
+        }
+        _ => None,
+    });
+    assert_eq!(orig_bytes, png_bytes);
+
+    // 4. E2E `UiCommand::CreateRemoteThread` with local image + local file auto-uploads via WO-195!
+    let client_att_dir = attachments_dir_for_db_path(&client_node.db_path);
+    let local_img = ingest_image_bytes(
+        &client_att_dir,
+        &png_bytes,
+        Some("image/png"),
+        Some("desktop-shot.png"),
+        unix_epoch_ms(),
+    )
+    .expect("ingest local client image");
+    let local_txt_path = dir.join("client-report.md");
+    std::fs::write(&local_txt_path, &file_bytes).expect("write client report");
+    let local_file = FilePathAttachment::from_path(&local_txt_path).expect("file att");
+
+    client_node
+        .handle
+        .try_send(UiCommand::CreateRemoteThread {
+            host_id: server.host_id.clone(),
+            shared_workspace_id: sws_id,
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
+            first_prompt: "桌面端直传图片与文件新建远端会话".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![local_img],
+            files: vec![local_file],
+        })
+        .unwrap();
+    let (opened_thread, opened_imgs, opened_content) =
+        recv_matching(&client_node.handle, Duration::from_secs(8), |ev| match ev {
+            CoreEvent::RemoteThreadOpened {
+                host_id,
+                thread,
+                snapshot,
+                ..
+            } if host_id == server.host_id && thread.thread_id != created_tid => {
+                let (content, imgs) = snapshot.items.iter().find_map(|e| match &e.item {
+                    TranscriptItem::UserMessage {
+                        content, images, ..
+                    } => Some((content.clone(), images.clone())),
+                    _ => None,
+                })?;
+                Some((thread, imgs, content))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        opened_thread.permission_mode.as_deref(),
+        Some(CODEX_MODE_FULL_ACCESS)
+    );
+    assert_eq!(opened_imgs.len(), 1);
+    assert_eq!(opened_imgs[0].sha256, png_sha);
+    assert!(opened_content.contains("client-report.md"));
+
+    client_node.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

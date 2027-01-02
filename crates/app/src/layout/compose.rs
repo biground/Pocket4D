@@ -49,7 +49,6 @@ use super::view::{
 pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(super) const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "queued::";
-pub(super) const REMOTE_LOCAL_PATH_BLOCKED_MSG: &str = "远端会话不支持直接附加本机绝对路径";
 
 /// Extracts serializable [`DraftInlineToken`] spans from a live `TextareaState::content()` snapshot
 /// (`WO-173`).
@@ -173,16 +172,18 @@ pub(crate) fn build_pin_selection_fact_command(
 
 /// Composes user text with optional local file path attachments.
 ///
-/// P0 security ban (`WO-119C-1`): when targeting a remote host thread or remote new-thread draft,
-/// NEVER auto-concatenates controller-local absolute paths into outbound prompt text.
+/// P0 security invariant (`WO-119C-1` / `WO-211A`): when targeting a remote host thread or remote
+/// new-thread draft, NEVER auto-concatenates controller-local absolute paths into outbound prompt
+/// text; regular files are uploaded via WO-195 chunked RPCs separately while directories remain
+/// explicitly rejected.
 pub(super) fn compose_prompt_for_target(
     is_remote: bool,
     text: &str,
     files: &[FilePathAttachment],
 ) -> Result<String, &'static str> {
     if is_remote {
-        if !files.is_empty() {
-            return Err(REMOTE_LOCAL_PATH_BLOCKED_MSG);
+        if files.iter().any(|f| f.is_dir) {
+            return Err("远端会话暂不支持上传文件夹，请仅附加具体文件");
         }
         Ok(text.to_string())
     } else {
@@ -399,25 +400,28 @@ pub(super) struct ResolvedQueuedSubmission {
     pub references: Vec<ThreadReference>,
     pub annotations: Vec<DraftAnnotation>,
     pub images: Vec<ImageAttachment>,
+    pub files: Vec<FilePathAttachment>,
 }
 
 /// Merges one or more queued messages (in FIFO order) into a single harness-formatted submission
 /// payload for either a local (`is_remote == false`) or remote (`is_remote == true`) target.
 ///
-/// When `is_remote == true`, rejects any queued message carrying controller-local file path
-/// attachments (`WO-119C-1` P0 security ban) instead of auto-concatenating local absolute paths.
+/// When `is_remote == true`, NEVER auto-concatenates controller-local absolute file paths into
+/// outbound prompt text; regular files are collected into `files` for WO-195 chunked upload while
+/// directories remain explicitly rejected (`WO-211A`).
 pub(super) fn merge_queued_messages_for_target(
     items: &[QueuedMessage],
     harness: HarnessKind,
     is_remote: bool,
 ) -> Result<Option<ResolvedQueuedSubmission>, &'static str> {
-    if is_remote && items.iter().any(|item| !item.files.is_empty()) {
-        return Err(REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    if is_remote && items.iter().any(|item| item.files.iter().any(|f| f.is_dir)) {
+        return Err("远端会话暂不支持上传文件夹，请仅附加具体文件");
     }
     let mut text_parts: Vec<String> = Vec::new();
     let mut references: Vec<ThreadReference> = Vec::new();
     let mut annotations: Vec<DraftAnnotation> = Vec::new();
     let mut images: Vec<ImageAttachment> = Vec::new();
+    let mut files: Vec<FilePathAttachment> = Vec::new();
 
     for item in items {
         let expanded_text =
@@ -445,10 +449,21 @@ pub(super) fn merge_queued_messages_for_target(
         }
         annotations.extend(item.annotations.iter().cloned());
         images.extend(item.images.iter().cloned());
+        if is_remote {
+            for f in &item.files {
+                if !files.iter().any(|existing| existing.matches_same_path(f)) {
+                    files.push(f.clone());
+                }
+            }
+        }
     }
 
     let content = text_parts.join("\n\n");
-    if content.trim().is_empty() && annotations.is_empty() && images.is_empty() {
+    if content.trim().is_empty()
+        && annotations.is_empty()
+        && images.is_empty()
+        && files.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(ResolvedQueuedSubmission {
@@ -456,6 +471,7 @@ pub(super) fn merge_queued_messages_for_target(
         references,
         annotations,
         images,
+        files,
     }))
 }
 
@@ -847,10 +863,21 @@ pub(super) fn apply_queued_message_to_store_in_memory(
     appended_idx
 }
 
+/// In-flight async remote queued send tracked for safe restoration on RPC error (`WO-211A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingRemoteQueuedSend {
+    pub send_tag_draft_key: String,
+    pub draft_key: String,
+    pub items: Vec<QueuedMessage>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct OptimisticRollbackPayload {
     pub temp_thread_id: String,
     pub saved_workspace_id: String,
+    /// When `Some`, targets a remote composer draft key (`remote::...` or `remote_new::...`)
+    /// instead of a local optimistic new-thread placeholder (`WO-211A`).
+    pub remote_draft_key: Option<String>,
     pub saved_draft_text: String,
     pub saved_draft_inline_tokens: Vec<DraftInlineToken>,
     pub saved_draft_references: Vec<ThreadReference>,
@@ -900,7 +927,8 @@ pub(super) fn parse_remote_submit_error_scope(operation: &str) -> Option<String>
     }
     let inner = operation
         .strip_prefix("SendRemoteThreadPrompt(")
-        .or_else(|| operation.strip_prefix("SendRemoteAnnotatedPrompt("))?
+        .or_else(|| operation.strip_prefix("SendRemoteAnnotatedPrompt("))
+        .or_else(|| operation.strip_prefix("SendRemoteMediaPrompt("))?
         .strip_suffix(')')?;
     let (host_id, thread_id) = inner.split_once('/')?;
     if host_id.is_empty() || thread_id.is_empty() {
@@ -935,6 +963,67 @@ impl PendingSubmitKind {
             } => remote_new_contextual_error_scope(host_id, shared_workspace_id),
         }
     }
+
+    pub(super) fn into_rollback_payload(self) -> Option<OptimisticRollbackPayload> {
+        match self {
+            Self::OptimisticNewLocal {
+                temp_thread_id,
+                saved_workspace_id,
+                saved_draft_text,
+                saved_draft_inline_tokens,
+                saved_draft_references,
+                saved_draft_annotations,
+                saved_draft_images,
+                saved_draft_files,
+                saved_confirmed_slash,
+            } => Some(OptimisticRollbackPayload {
+                temp_thread_id,
+                saved_workspace_id,
+                remote_draft_key: None,
+                saved_draft_text,
+                saved_draft_inline_tokens,
+                saved_draft_references,
+                saved_draft_annotations,
+                saved_draft_images,
+                saved_draft_files,
+                saved_confirmed_slash,
+            }),
+            Self::Remote {
+                draft_key,
+                saved_draft_text,
+                saved_draft_inline_tokens,
+                saved_draft_references,
+                saved_draft_annotations,
+                saved_draft_images,
+                saved_draft_files,
+                saved_confirmed_slash,
+                ..
+            }
+            | Self::RemoteNew {
+                draft_key,
+                saved_draft_text,
+                saved_draft_inline_tokens,
+                saved_draft_references,
+                saved_draft_annotations,
+                saved_draft_images,
+                saved_draft_files,
+                saved_confirmed_slash,
+                ..
+            } => Some(OptimisticRollbackPayload {
+                temp_thread_id: String::new(),
+                saved_workspace_id: String::new(),
+                remote_draft_key: Some(draft_key),
+                saved_draft_text,
+                saved_draft_inline_tokens,
+                saved_draft_references,
+                saved_draft_annotations,
+                saved_draft_images,
+                saved_draft_files,
+                saved_confirmed_slash,
+            }),
+            Self::ExistingLocal { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -943,7 +1032,7 @@ pub(super) struct SubmitCoreErrorMatch {
     pub rollback: Option<OptimisticRollbackPayload>,
 }
 
-/// Active submission kind protected by [`SubmitGuardState`] (`WO-033`).
+/// Active submission kind protected by [`SubmitGuardState`] (`WO-033`, `WO-211A`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PendingSubmitKind {
     OptimisticNewLocal {
@@ -964,11 +1053,25 @@ pub(super) enum PendingSubmitKind {
         host_id: String,
         thread_id: String,
         draft_key: String,
+        saved_draft_text: String,
+        saved_draft_inline_tokens: Vec<DraftInlineToken>,
+        saved_draft_references: Vec<ThreadReference>,
+        saved_draft_annotations: Vec<DraftAnnotation>,
+        saved_draft_images: Vec<ImageAttachment>,
+        saved_draft_files: Vec<FilePathAttachment>,
+        saved_confirmed_slash: Option<ConfirmedSlashCommand>,
     },
     RemoteNew {
         host_id: String,
         shared_workspace_id: String,
         draft_key: String,
+        saved_draft_text: String,
+        saved_draft_inline_tokens: Vec<DraftInlineToken>,
+        saved_draft_references: Vec<ThreadReference>,
+        saved_draft_annotations: Vec<DraftAnnotation>,
+        saved_draft_images: Vec<ImageAttachment>,
+        saved_draft_files: Vec<FilePathAttachment>,
+        saved_confirmed_slash: Option<ConfirmedSlashCommand>,
     },
 }
 
@@ -1068,6 +1171,7 @@ impl SubmitGuardState {
                     host_id: ph,
                     thread_id: pt,
                     draft_key: pk,
+                    ..
                 },
                 ..
             }) if (ph == host_id && pt == thread_id) || pk == draft_key
@@ -1116,33 +1220,9 @@ impl SubmitGuardState {
                     return None;
                 };
                 let origin_scope = kind.origin_scope();
-                let PendingSubmitKind::OptimisticNewLocal {
-                    temp_thread_id,
-                    saved_workspace_id,
-                    saved_draft_text,
-                    saved_draft_inline_tokens,
-                    saved_draft_references,
-                    saved_draft_annotations,
-                    saved_draft_images,
-                    saved_draft_files,
-                    saved_confirmed_slash,
-                } = kind
-                else {
-                    return None;
-                };
                 Some(SubmitCoreErrorMatch {
                     origin_scope,
-                    rollback: Some(OptimisticRollbackPayload {
-                        temp_thread_id,
-                        saved_workspace_id,
-                        saved_draft_text,
-                        saved_draft_inline_tokens,
-                        saved_draft_references,
-                        saved_draft_annotations,
-                        saved_draft_images,
-                        saved_draft_files,
-                        saved_confirmed_slash,
-                    }),
+                    rollback: kind.into_rollback_payload(),
                 })
             }
             (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt" | "SubmitMediaPrompt") => {
@@ -1158,7 +1238,8 @@ impl SubmitGuardState {
                 },
                 op,
             ) if op.starts_with("SendRemoteThreadPrompt")
-                || op.starts_with("SendRemoteAnnotatedPrompt") =>
+                || op.starts_with("SendRemoteAnnotatedPrompt")
+                || op.starts_with("SendRemoteMediaPrompt") =>
             {
                 let expected = remote_contextual_error_scope(host_id, thread_id);
                 if let Some(parsed) = parse_remote_submit_error_scope(op)
@@ -1166,10 +1247,11 @@ impl SubmitGuardState {
                 {
                     return None;
                 }
-                let origin_scope = self.active.take()?.kind.origin_scope();
+                let kind = self.active.take()?.kind;
+                let origin_scope = kind.origin_scope();
                 Some(SubmitCoreErrorMatch {
                     origin_scope,
-                    rollback: None,
+                    rollback: kind.into_rollback_payload(),
                 })
             }
             (
@@ -1186,10 +1268,11 @@ impl SubmitGuardState {
                 {
                     return None;
                 }
-                let origin_scope = self.active.take()?.kind.origin_scope();
+                let kind = self.active.take()?.kind;
+                let origin_scope = kind.origin_scope();
                 Some(SubmitCoreErrorMatch {
                     origin_scope,
-                    rollback: None,
+                    rollback: kind.into_rollback_payload(),
                 })
             }
             _ => None,
@@ -1255,6 +1338,35 @@ pub(super) fn apply_optimistic_rollback_scoped(
     confirmed_slash_commands: &mut BTreeMap<Option<String>, ConfirmedSlashCommand>,
     payload: OptimisticRollbackPayload,
 ) -> bool {
+    if let Some(remote_draft_key) = payload.remote_draft_key {
+        let current = store.draft_payload_for(Some(&remote_draft_key));
+        let current_empty = current.text.is_empty()
+            && current.inline_tokens.is_empty()
+            && current.references.is_empty()
+            && current.annotations.is_empty()
+            && current.images.is_empty()
+            && current.files.is_empty()
+            && !confirmed_slash_commands.contains_key(&Some(remote_draft_key.clone()));
+        if !current_empty {
+            return false;
+        }
+        let mut recovered = current;
+        recovered.text = payload.saved_draft_text;
+        recovered.inline_tokens = payload.saved_draft_inline_tokens;
+        recovered.references = payload.saved_draft_references;
+        recovered.annotations = payload.saved_draft_annotations;
+        recovered.images = payload.saved_draft_images;
+        recovered.files = payload.saved_draft_files;
+        recovered.version = store
+            .draft_version_for(Some(&remote_draft_key))
+            .saturating_add(1);
+        store.hydrate_draft_from_db(Some(&remote_draft_key), Some(recovered));
+        if let Some(chip) = payload.saved_confirmed_slash {
+            confirmed_slash_commands.insert(Some(remote_draft_key.clone()), chip);
+        }
+        return store.active_composer_draft_key().as_deref() == Some(remote_draft_key.as_str());
+    }
+
     let was_viewing_temp = store.active_remote_thread.is_none()
         && store.active_thread_id.as_deref() == Some(payload.temp_thread_id.as_str());
     store.threads.retain(|t| t.id != payload.temp_thread_id);
@@ -1480,37 +1592,18 @@ impl WorkbenchShell {
                 };
                 this.submit_guard_timeout_task = None;
                 let origin_scope = expired.kind.origin_scope();
-                if let PendingSubmitKind::OptimisticNewLocal {
-                    temp_thread_id,
-                    saved_workspace_id,
-                    saved_draft_text,
-                    saved_draft_inline_tokens,
-                    saved_draft_references,
-                    saved_draft_annotations,
-                    saved_draft_images,
-                    saved_draft_files,
-                    saved_confirmed_slash,
-                } = expired.kind
-                {
-                    this.rollback_optimistic_new_thread_ui(
-                        OptimisticRollbackPayload {
-                            temp_thread_id,
-                            saved_workspace_id,
-                            saved_draft_text,
-                            saved_draft_inline_tokens,
-                            saved_draft_references,
-                            saved_draft_annotations,
-                            saved_draft_images,
-                            saved_draft_files,
-                            saved_confirmed_slash,
-                        },
-                        window,
-                        cx,
-                    );
+                let timeout_op = match &expired.kind {
+                    PendingSubmitKind::Remote { .. } => "SendRemoteThreadPrompt",
+                    PendingSubmitKind::RemoteNew { .. } => "CreateRemoteThread",
+                    PendingSubmitKind::OptimisticNewLocal { .. }
+                    | PendingSubmitKind::ExistingLocal { .. } => "SubmitPrompt",
+                };
+                if let Some(rollback) = expired.kind.into_rollback_payload() {
+                    this.rollback_optimistic_new_thread_ui(rollback, window, cx);
                 }
                 this.set_submit_contextual_error_for_scope(
                     origin_scope,
-                    "SubmitPrompt",
+                    timeout_op,
                     "提交响应超时，已解除发送锁定，请重试",
                 );
                 this.last_core_error = Some("提交响应超时，已解除发送锁定，请重试".to_string());
@@ -1531,6 +1624,44 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(remote_draft_key) = payload.remote_draft_key.clone() {
+            let viewing_same_remote = self.store.active_composer_draft_key().as_deref()
+                == Some(remote_draft_key.as_str());
+            if viewing_same_remote {
+                let compact = self.composer_textarea.read(cx);
+                let expanded = self.expanded_composer.textarea.read(cx);
+                if compact.is_composing()
+                    || !compact.value().is_empty()
+                    || (self.expanded_composer.open
+                        && (expanded.is_composing() || !expanded.value().is_empty()))
+                {
+                    return;
+                }
+            }
+            let version_before = self.store.draft_version_for(Some(&remote_draft_key));
+            let should_sync_composer = apply_optimistic_rollback_scoped(
+                &mut self.store,
+                &mut self.empty_drafts,
+                &mut self.confirmed_slash_commands,
+                payload,
+            );
+            let version_after = self.store.draft_version_for(Some(&remote_draft_key));
+            if version_after != version_before {
+                if self.core_handle.is_some() {
+                    let restored = self.store.draft_payload_for(Some(&remote_draft_key));
+                    self.dispatch_core_command(UiCommand::SaveDraft { payload: restored });
+                }
+                self.sync_active_draft_thumbnails(cx);
+                if should_sync_composer {
+                    self.sync_composer_from_store_draft(window, cx);
+                    if self.expanded_composer.open {
+                        self.mirror_composer_textareas(false, window, cx);
+                    }
+                    self.sync_composer_placeholder(window, cx);
+                }
+            }
+            return;
+        }
         self.predictions.remove(&payload.temp_thread_id);
         let switched_back = apply_optimistic_rollback_scoped(
             &mut self.store,
@@ -1820,17 +1951,10 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Opens the OS file picker from the expanded toolbar's "添加图片" button and attaches picked
-    /// images directly into the active shared composer draft (`WO-189`).
+    /// Opens the OS file picker from the `+` menu or expanded toolbar and attaches picked
+    /// images or files directly into the active shared composer draft (`WO-189`, `WO-211A`).
     pub fn open_expanded_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.is_remote_composer_target() {
-            self.show_toast(
-                crate::theme::ToastTone::Info,
-                "远端会话暂不支持添加图片附件",
-                cx,
-            );
-            return;
-        }
+        self.composer_menu = None;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1860,15 +1984,33 @@ impl WorkbenchShell {
         self.submit_composer(window, cx);
     }
 
+    /// Unconditionally clears both compact and expanded composer textareas (resetting any active
+    /// IME composition via `TextareaState::set_value("")` so stale preedit text NEVER remains
+    /// behind after an optimistic 0ms submit clear, `WO-211A`).
+    fn clear_composer_editors_unconditionally(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.expanded_composer.syncing = true;
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+        self.expanded_composer
+            .textarea
+            .update(cx, |ta, cx| ta.set_value("", window, cx));
+        self.expanded_composer.syncing = false;
+        self.collapse_expanded_after_submit(false, window, cx);
+    }
+
     /// Auto-collapses the expanded writing canvas after a successful send/queue dispatch and
-    /// returns focus cleanly to the main conversation composer (`WO-189`).
+    /// returns focus cleanly to the main conversation composer (`WO-189`, `WO-211A`).
     fn collapse_expanded_after_submit(
         &mut self,
         clear_expanded_editor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if clear_expanded_editor && !self.expanded_composer.textarea.read(cx).is_composing() {
+        if clear_expanded_editor {
             self.expanded_composer.syncing = true;
             self.expanded_composer
                 .textarea
@@ -3145,6 +3287,7 @@ impl WorkbenchShell {
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     model_id: Some(model_id),
                     thinking_level: None,
+                    permission_mode: None,
                 });
             } else {
                 self.store.apply_remote_thread_config_updated(
@@ -3152,6 +3295,7 @@ impl WorkbenchShell {
                     &remote.summary.thread_id,
                     Some(model_id),
                     remote.summary.thinking_level,
+                    None,
                 );
             }
             self.composer_menu = None;
@@ -3225,6 +3369,7 @@ impl WorkbenchShell {
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     model_id: None,
                     thinking_level: Some(level),
+                    permission_mode: None,
                 });
             } else {
                 self.store.apply_remote_thread_config_updated(
@@ -3232,6 +3377,7 @@ impl WorkbenchShell {
                     &remote.summary.thread_id,
                     remote.summary.model_id,
                     Some(level),
+                    None,
                 );
             }
             self.composer_menu = None;
@@ -3292,7 +3438,106 @@ impl WorkbenchShell {
     ///   so it is staged via `UiCommand::StageNewCodexThreadPermission` before `SubmitPrompt*`.
     pub fn select_agy_session_mode(&mut self, mode_id: String, cx: &mut Context<Self>) {
         self.composer_menu = None;
-        if self.store.active_remote_thread.is_some() {
+        // Remote active thread: dispatch `UpdateRemoteThreadConfig { permission_mode }` without
+        // ever mutating local preferences (`WO-211A`).
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let normalized = match remote.summary.harness {
+                HarnessKind::Codex => {
+                    match workbench_core::model::normalize_codex_permission_mode(&mode_id) {
+                        Some(m) => m,
+                        None => {
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                HarnessKind::Agy => {
+                    let norm = workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id);
+                    if norm.is_empty() {
+                        cx.notify();
+                        return;
+                    }
+                    norm
+                }
+                h if h.is_acp() => {
+                    let trimmed = mode_id.trim();
+                    if trimmed.is_empty()
+                        || workbench_core::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                            trimmed,
+                        )
+                    {
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            format!("{} 不支持该执行模式", h.label()),
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    trimmed.to_string()
+                }
+                _ => {
+                    cx.notify();
+                    return;
+                }
+            };
+            if let Some(caps) = self
+                .store
+                .remote_capabilities_for(&remote.host_id, Some(&remote.shared_workspace_id))
+            {
+                if !caps.capabilities.allow_change_config {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        "当前远端授权未开启配置修改（ChangeConfig）权限，无法切换模式",
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                if !caps
+                    .features
+                    .iter()
+                    .any(|f| f == workbench_core::peer::FEATURE_REMOTE_PERMISSION_MODE_V1)
+                {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        "对端主机版本过旧，不支持远程切换权限或执行模式，请升级对端版本",
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+            let remote_key = remote.draft_key();
+            if self.core_handle.is_some() {
+                self.pending_agy_mode_switch = Some((remote_key, normalized.clone()));
+                self.dispatch_core_command(UiCommand::UpdateRemoteThreadConfig {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    model_id: None,
+                    thinking_level: None,
+                    permission_mode: Some(normalized),
+                });
+            } else {
+                self.store.apply_remote_thread_config_updated(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    None,
+                    None,
+                    Some(normalized),
+                );
+            }
+            cx.notify();
+            return;
+        }
+        // Remote new-thread draft: mutate ONLY `remote_new_thread_draft.permission_mode`, NEVER
+        // local `codex_new_thread_permission_pref` / `agy_new_thread_mode_pref` / `acp_new_thread_mode_prefs` (`WO-211A`).
+        if self.store.remote_new_thread_draft.is_some() {
+            if let Err(msg) = self.store.set_remote_new_thread_permission_mode(&mode_id) {
+                self.last_core_error = Some(msg.to_string());
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+            }
             cx.notify();
             return;
         }
@@ -3821,33 +4066,8 @@ impl WorkbenchShell {
             .expire_if_timed_out(Instant::now(), SUBMIT_GUARD_TIMEOUT)
         {
             self.submit_guard_timeout_task = None;
-            if let PendingSubmitKind::OptimisticNewLocal {
-                temp_thread_id,
-                saved_workspace_id,
-                saved_draft_text,
-                saved_draft_inline_tokens,
-                saved_draft_references,
-                saved_draft_annotations,
-                saved_draft_images,
-                saved_draft_files,
-                saved_confirmed_slash,
-            } = expired.kind
-            {
-                self.rollback_optimistic_new_thread_ui(
-                    OptimisticRollbackPayload {
-                        temp_thread_id,
-                        saved_workspace_id,
-                        saved_draft_text,
-                        saved_draft_inline_tokens,
-                        saved_draft_references,
-                        saved_draft_annotations,
-                        saved_draft_images,
-                        saved_draft_files,
-                        saved_confirmed_slash,
-                    },
-                    window,
-                    cx,
-                );
+            if let Some(rollback) = expired.kind.into_rollback_payload() {
+                self.rollback_optimistic_new_thread_ui(rollback, window, cx);
             }
         }
         // Re-entrancy guard: block rapid button clicks and repeated Enter presses while an
@@ -3919,7 +4139,7 @@ impl WorkbenchShell {
             .store
             .draft_images_for(active_draft_key.as_deref())
             .is_empty();
-        if raw.trim().is_empty() && annotations.is_empty() && !has_images {
+        if raw.trim().is_empty() && annotations.is_empty() && !has_images && draft_files.is_empty() {
             return;
         }
         // Recheck Git once per action, before clearing the draft or cancelling its save.
@@ -3989,12 +4209,23 @@ impl WorkbenchShell {
         if let Some(remote) = self.store.active_remote_thread.clone() {
             let draft_key = remote.draft_key();
             let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            let saved_confirmed_slash = self
+                .confirmed_slash_commands
+                .get(&Some(draft_key.clone()))
+                .cloned();
             if self.core_handle.is_some() {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::Remote {
                         host_id: remote.host_id.clone(),
                         thread_id: remote.summary.thread_id.clone(),
                         draft_key: draft_key.clone(),
+                        saved_draft_text: textarea_text.clone(),
+                        saved_draft_inline_tokens: textarea_tokens.clone(),
+                        saved_draft_references: draft_payload.references.clone(),
+                        saved_draft_annotations: draft_payload.annotations.clone(),
+                        saved_draft_images: draft_payload.images.clone(),
+                        saved_draft_files: draft_payload.files.clone(),
+                        saved_confirmed_slash,
                     },
                     Instant::now(),
                 ) else {
@@ -4002,14 +4233,27 @@ impl WorkbenchShell {
                 };
                 let origin_scope =
                     remote_contextual_error_scope(&remote.host_id, &remote.summary.thread_id);
-                let cmd = if draft_payload.annotations.is_empty() {
+                let cmd = if !draft_payload.images.is_empty() || !draft_payload.files.is_empty() {
+                    UiCommand::SendRemoteMediaPrompt {
+                        host_id: remote.host_id,
+                        thread_id: remote.summary.thread_id,
+                        shared_workspace_id: Some(remote.shared_workspace_id),
+                        content: raw,
+                        references: draft_payload.references,
+                        annotations: draft_payload.annotations,
+                        images: draft_payload.images,
+                        files: draft_payload.files,
+                        draft_key: draft_key.clone(),
+                        draft_version: draft_payload.version,
+                    }
+                } else if draft_payload.annotations.is_empty() {
                     UiCommand::SendRemoteThreadPrompt {
                         host_id: remote.host_id,
                         thread_id: remote.summary.thread_id,
                         shared_workspace_id: Some(remote.shared_workspace_id),
                         content: raw,
                         references: draft_payload.references,
-                        draft_key,
+                        draft_key: draft_key.clone(),
                         draft_version: draft_payload.version,
                     }
                 } else {
@@ -4020,12 +4264,27 @@ impl WorkbenchShell {
                         content: raw,
                         references: draft_payload.references,
                         annotations: draft_payload.annotations,
-                        draft_key,
+                        draft_key: draft_key.clone(),
                         draft_version: draft_payload.version,
                     }
                 };
                 match self.try_dispatch_core_command(cmd) {
                     Ok(()) => {
+                        // 0ms optimistic clear: immediately clear store, SQLite draft, and editors
+                        // (resetting any active IME composition) while rollback snapshot guards failures (`WO-211A`).
+                        let cur_ver = self.store.draft_version_for(Some(&draft_key));
+                        let _ = self
+                            .store
+                            .clear_draft_if_version_matches(Some(&draft_key), cur_ver);
+                        self.confirmed_slash_commands
+                            .remove(&Some(draft_key.clone()));
+                        let cleared_payload = self.store.draft_payload_for(Some(&draft_key));
+                        self.dispatch_core_command(UiCommand::SaveDraft {
+                            payload: cleared_payload,
+                        });
+                        self.prune_unused_draft_thumbnails(cx);
+                        self.clear_composer_editors_unconditionally(window, cx);
+                        self.sync_composer_placeholder(window, cx);
                         self.clear_contextual_error_if_scope_matches(&origin_scope);
                         self.button_sweep.trigger(
                             crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
@@ -4033,7 +4292,6 @@ impl WorkbenchShell {
                             cx.reduce_motion(),
                         );
                         self.arm_submit_guard_timeout(guard_id, window, cx);
-                        self.collapse_expanded_after_submit(false, window, cx);
                     }
                     Err(err) => {
                         self.submit_guard.cancel_active();
@@ -4052,12 +4310,23 @@ impl WorkbenchShell {
         if let Some(remote_draft) = self.store.remote_new_thread_draft.clone() {
             let draft_key = remote_draft.draft_key();
             let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            let saved_confirmed_slash = self
+                .confirmed_slash_commands
+                .get(&Some(draft_key.clone()))
+                .cloned();
             if self.core_handle.is_some() {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::RemoteNew {
                         host_id: remote_draft.host_id.clone(),
                         shared_workspace_id: remote_draft.shared_workspace_id.clone(),
                         draft_key: draft_key.clone(),
+                        saved_draft_text: textarea_text.clone(),
+                        saved_draft_inline_tokens: textarea_tokens.clone(),
+                        saved_draft_references: draft_payload.references.clone(),
+                        saved_draft_annotations: draft_payload.annotations.clone(),
+                        saved_draft_images: draft_payload.images.clone(),
+                        saved_draft_files: draft_payload.files.clone(),
+                        saved_confirmed_slash,
                     },
                     Instant::now(),
                 ) else {
@@ -4073,12 +4342,30 @@ impl WorkbenchShell {
                     harness: remote_draft.harness,
                     model_id: remote_draft.model_id,
                     thinking_level: Some(remote_draft.thinking_level),
+                    permission_mode: remote_draft.permission_mode,
                     first_prompt: raw,
                     references: draft_payload.references,
                     annotations: draft_payload.annotations,
+                    images: draft_payload.images,
+                    files: draft_payload.files,
                 };
                 match self.try_dispatch_core_command(cmd) {
                     Ok(()) => {
+                        // 0ms optimistic clear + persist empty SaveDraft for `remote_new::...` so
+                        // stale drafts never resurrect in SQLite (`WO-211A`).
+                        let cur_ver = self.store.draft_version_for(Some(&draft_key));
+                        let _ = self
+                            .store
+                            .clear_draft_if_version_matches(Some(&draft_key), cur_ver);
+                        self.confirmed_slash_commands
+                            .remove(&Some(draft_key.clone()));
+                        let cleared_payload = self.store.draft_payload_for(Some(&draft_key));
+                        self.dispatch_core_command(UiCommand::SaveDraft {
+                            payload: cleared_payload,
+                        });
+                        self.prune_unused_draft_thumbnails(cx);
+                        self.clear_composer_editors_unconditionally(window, cx);
+                        self.sync_composer_placeholder(window, cx);
                         self.clear_contextual_error_if_scope_matches(&origin_scope);
                         self.button_sweep.trigger(
                             crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
@@ -4086,7 +4373,6 @@ impl WorkbenchShell {
                             cx.reduce_motion(),
                         );
                         self.arm_submit_guard_timeout(guard_id, window, cx);
-                        self.collapse_expanded_after_submit(false, window, cx);
                     }
                     Err(err) => {
                         self.submit_guard.cancel_active();
@@ -4175,6 +4461,7 @@ impl WorkbenchShell {
                         OptimisticRollbackPayload {
                             temp_thread_id,
                             saved_workspace_id: workspace_id,
+                            remote_draft_key: None,
                             saved_draft_text: textarea_text,
                             saved_draft_inline_tokens: textarea_tokens,
                             saved_draft_references: references,
@@ -4282,37 +4569,12 @@ impl WorkbenchShell {
                             }
                             HarnessKind::Pi => {}
                         }
-                        if let Some(PendingSubmitGuard {
-                            kind:
-                                PendingSubmitKind::OptimisticNewLocal {
-                                    temp_thread_id,
-                                    saved_workspace_id,
-                                    saved_draft_text,
-                                    saved_draft_inline_tokens,
-                                    saved_draft_references,
-                                    saved_draft_annotations,
-                                    saved_draft_images,
-                                    saved_draft_files,
-                                    saved_confirmed_slash,
-                                },
-                            ..
-                        }) = self.submit_guard.cancel_active()
+                        if let Some(rollback) = self
+                            .submit_guard
+                            .cancel_active()
+                            .and_then(|g| g.kind.into_rollback_payload())
                         {
-                            self.rollback_optimistic_new_thread_ui(
-                                OptimisticRollbackPayload {
-                                    temp_thread_id,
-                                    saved_workspace_id,
-                                    saved_draft_text,
-                                    saved_draft_inline_tokens,
-                                    saved_draft_references,
-                                    saved_draft_annotations,
-                                    saved_draft_images,
-                                    saved_draft_files,
-                                    saved_confirmed_slash,
-                                },
-                                window,
-                                cx,
-                            );
+                            self.rollback_optimistic_new_thread_ui(rollback, window, cx);
                         }
                         self.set_submit_contextual_error_for_scope(
                             origin_scope,
@@ -4875,6 +5137,7 @@ impl WorkbenchShell {
             }
         };
 
+        let item_cloned = item.clone();
         let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
             self.dispatch_resolved_to_remote_thread(
                 remote.host_id,
@@ -4882,6 +5145,7 @@ impl WorkbenchShell {
                 remote.shared_workspace_id,
                 thread_key.clone(),
                 resolved,
+                vec![item_cloned],
                 cx,
             )
         } else {
@@ -4966,13 +5230,6 @@ impl WorkbenchShell {
         }
 
         let is_remote = self.store.active_remote_thread.is_some();
-        if is_remote && !draft_payload.images.is_empty() {
-            self.last_core_error = Some(
-                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）".to_string(),
-            );
-            cx.notify();
-            return;
-        }
 
         self.hovered_inline_skill = None;
         self.cold_start_ignition.interrupt();
@@ -5021,6 +5278,7 @@ impl WorkbenchShell {
                 remote.shared_workspace_id,
                 thread_key.clone(),
                 resolved,
+                combined_items,
                 cx,
             )
         } else {
@@ -5122,6 +5380,7 @@ impl WorkbenchShell {
                 remote.shared_workspace_id,
                 draft_key.clone(),
                 resolved,
+                vec![item.clone()],
                 cx,
             )
             .is_err()
@@ -5237,6 +5496,7 @@ impl WorkbenchShell {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_resolved_to_remote_thread(
         &mut self,
         host_id: String,
@@ -5244,25 +5504,38 @@ impl WorkbenchShell {
         shared_workspace_id: String,
         draft_key: String,
         resolved: ResolvedQueuedSubmission,
+        restore_items: Vec<QueuedMessage>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.reject_stale_annotations(&draft_key, &resolved.annotations, cx)?;
-        if !resolved.images.is_empty() {
-            let msg =
-                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）".to_string();
-            self.last_core_error = Some(msg.clone());
-            return Err(msg);
-        }
         if self.core_handle.is_some() {
-            let queued_draft_key = format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}{draft_key}");
-            let cmd = if resolved.annotations.is_empty() {
+            self.next_remote_queued_send_id = self.next_remote_queued_send_id.saturating_add(1);
+            let queued_draft_key = format!(
+                "{QUEUED_SUBMIT_ORIGIN_PREFIX}{draft_key}::q{}",
+                self.next_remote_queued_send_id
+            );
+            let scope = remote_contextual_error_scope(&host_id, &thread_id);
+            let cmd = if !resolved.images.is_empty() || !resolved.files.is_empty() {
+                UiCommand::SendRemoteMediaPrompt {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: Some(shared_workspace_id),
+                    content: resolved.content,
+                    references: resolved.references,
+                    annotations: resolved.annotations,
+                    images: resolved.images,
+                    files: resolved.files,
+                    draft_key: queued_draft_key.clone(),
+                    draft_version: 0,
+                }
+            } else if resolved.annotations.is_empty() {
                 UiCommand::SendRemoteThreadPrompt {
                     host_id,
                     thread_id,
                     shared_workspace_id: Some(shared_workspace_id),
                     content: resolved.content,
                     references: resolved.references,
-                    draft_key: queued_draft_key,
+                    draft_key: queued_draft_key.clone(),
                     draft_version: 0,
                 }
             } else {
@@ -5273,11 +5546,21 @@ impl WorkbenchShell {
                     content: resolved.content,
                     references: resolved.references,
                     annotations: resolved.annotations,
-                    draft_key: queued_draft_key,
+                    draft_key: queued_draft_key.clone(),
                     draft_version: 0,
                 }
             };
             self.try_dispatch_core_command(cmd)?;
+            if !restore_items.is_empty() {
+                self.pending_remote_queued_sends
+                    .entry(scope)
+                    .or_default()
+                    .push_back(PendingRemoteQueuedSend {
+                        send_tag_draft_key: queued_draft_key,
+                        draft_key,
+                        items: restore_items,
+                    });
+            }
             self.button_sweep.trigger(
                 crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
                 Instant::now(),
@@ -6834,7 +7117,8 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Removes all draft images in the active composer (e.g. quick recovery when switching to remote, `005` / D5).
+    /// Removes all draft images in the active composer.
+    #[allow(dead_code)]
     pub fn clear_active_draft_images(&mut self, cx: &mut Context<Self>) {
         let active_key = self.store.active_composer_draft_key();
         let ids: Vec<String> = self
@@ -7358,14 +7642,6 @@ pub(super) fn ingest_external_paths_into_store(
 
     for path in paths {
         if path.is_file() && is_supported_image_file_extension(path) {
-            if is_remote {
-                if first_error.is_none() {
-                    first_error = Some(
-                        "跨电脑远端会话不支持拖入或发送图片附件，请切换至本机会话".to_string(),
-                    );
-                }
-                continue;
-            }
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -7408,10 +7684,55 @@ pub(super) fn ingest_external_paths_into_store(
         }
 
         if is_remote {
-            if first_error.is_none() {
-                first_error = Some(REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string());
+            if path.is_dir() || !path.is_file() {
+                if first_error.is_none() {
+                    first_error =
+                        Some("远端会话暂不支持上传文件夹，请拖入具体文件或图片".to_string());
+                }
+                continue;
             }
-            continue;
+            let current_count = store.draft_files_for(active_key.as_deref()).len();
+            if current_count >= workbench_core::peer::MAX_REMOTE_FILE_ATTACHMENTS_PER_MESSAGE {
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "单条远端消息最多附加 {} 个文件",
+                        workbench_core::peer::MAX_REMOTE_FILE_ATTACHMENTS_PER_MESSAGE
+                    ));
+                }
+                continue;
+            }
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.len() == 0 => {
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "文件 '{}' 为空，无法上传至远端",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                        ));
+                    }
+                    continue;
+                }
+                Ok(meta) if meta.len() > workbench_core::peer::MAX_REMOTE_UPLOAD_FILE_BYTES => {
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "文件体积（{}）超出远端单文件上传上限（{}）",
+                            workbench_core::model::format_byte_size(meta.len()),
+                            workbench_core::model::format_byte_size(
+                                workbench_core::peer::MAX_REMOTE_UPLOAD_FILE_BYTES
+                            )
+                        ));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("读取文件失败（{}）：{err}", path.display()));
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
         }
 
         if let Some(file_att) = FilePathAttachment::from_path(path)
@@ -7462,7 +7783,7 @@ pub(super) fn ingest_clipboard_item_into_store(
 
     let mut clipboard_images: Vec<(Vec<u8>, Option<&'static str>, Option<String>)> = Vec::new();
     let mut file_image_paths = Vec::new();
-    let mut has_non_image_external_paths = false;
+    let mut non_image_external_paths = Vec::new();
 
     for entry in clip.entries() {
         match entry {
@@ -7482,7 +7803,7 @@ pub(super) fn ingest_clipboard_item_into_store(
                     if p.is_file() && is_supported_image_file_extension(p) {
                         file_image_paths.push(p.clone());
                     } else {
-                        has_non_image_external_paths = true;
+                        non_image_external_paths.push(p.clone());
                     }
                 }
             }
@@ -7490,38 +7811,33 @@ pub(super) fn ingest_clipboard_item_into_store(
         }
     }
 
-    // P0 security ban: pasting local file paths into a remote session is blocked cleanly.
-    if store.is_remote_composer_target()
-        && has_non_image_external_paths
-        && clipboard_images.is_empty()
-        && file_image_paths.is_empty()
-    {
-        let err = REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string();
-        *last_error = Some(err.clone());
-        return ClipboardPasteOutcome {
-            handled: true,
-            draft_payload: None,
-            error: Some(err),
-        };
+    // Remote sessions support pasting copied regular files via WO-195 upload (rejecting directories).
+    let mut pre_file_payload: Option<DraftPayload> = None;
+    let mut pre_file_error: Option<String> = None;
+    if store.is_remote_composer_target() && !non_image_external_paths.is_empty() {
+        let drop_out = ingest_external_paths_into_store(
+            &non_image_external_paths,
+            store,
+            attachments_dir,
+            last_error,
+        );
+        pre_file_payload = drop_out.draft_payload;
+        pre_file_error = drop_out.error;
+        if clipboard_images.is_empty() && file_image_paths.is_empty() {
+            return ClipboardPasteOutcome {
+                handled: true,
+                draft_payload: pre_file_payload,
+                error: pre_file_error,
+            };
+        }
     }
 
-    // Ordinary text or non-image paths fall through untouched to `Textarea`.
+    // Ordinary text or non-image paths on local sessions fall through untouched to `Textarea`.
     if clipboard_images.is_empty() && file_image_paths.is_empty() {
         return ClipboardPasteOutcome {
             handled: false,
             draft_payload: None,
             error: None,
-        };
-    }
-
-    // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
-    if store.is_remote_composer_target() {
-        let err = "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string();
-        *last_error = Some(err.clone());
-        return ClipboardPasteOutcome {
-            handled: true,
-            draft_payload: None,
-            error: Some(err),
         };
     }
 
@@ -7551,8 +7867,8 @@ pub(super) fn ingest_clipboard_item_into_store(
 
     let active_key = store.active_composer_draft_key();
     let now_ms = unix_epoch_ms();
-    let mut last_payload: Option<DraftPayload> = None;
-    let mut first_error: Option<String> = None;
+    let mut last_payload: Option<DraftPayload> = pre_file_payload;
+    let mut first_error: Option<String> = pre_file_error;
 
     for (raw_bytes, mime_hint, file_name) in clipboard_images {
         match ingest_image_bytes(

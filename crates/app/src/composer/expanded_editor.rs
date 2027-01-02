@@ -1349,9 +1349,9 @@ pub fn render_expanded_composer_overlay(
                                                 IconName::Image,
                                                 (!compact_toolbar).then_some("图片"),
                                                 if props.is_remote {
-                                                    "远端会话暂不支持添加图片".to_string()
+                                                    "添加图片或文件附件（上传至远端主机）".to_string()
                                                 } else {
-                                                    "添加图片附件".to_string()
+                                                    "添加图片或文件附件".to_string()
                                                 },
                                                 false,
                                                 |this, window, cx| {

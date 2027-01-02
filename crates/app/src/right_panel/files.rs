@@ -11110,6 +11110,7 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                permission_mode: None,
                 state: ThreadRunState::Idle,
                 updated_label: "刚刚".into(),
                 updated_at_ms: 0,

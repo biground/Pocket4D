@@ -2813,7 +2813,7 @@ impl ActiveRemoteThreadState {
             parent_thread_id: summary.parent_thread_id.clone(),
             delegation_request_id: summary.delegation_request_id.clone(),
             delegation_phase: summary.delegation_phase,
-            permission_mode: None,
+            permission_mode: summary.permission_mode.clone(),
         };
         Self {
             host_id,
@@ -3167,6 +3167,9 @@ impl ActiveRemoteThreadState {
             self.thread.parent_thread_id = self.summary.parent_thread_id.clone();
             self.thread.delegation_request_id = self.summary.delegation_request_id.clone();
             self.thread.delegation_phase = self.summary.delegation_phase;
+            if self.summary.permission_mode.is_some() {
+                self.thread.permission_mode = self.summary.permission_mode.clone();
+            }
         }
         self.thread.pending_interactions = match server_pending_interactions {
             Some(pending) => pending,
@@ -3245,6 +3248,10 @@ pub struct RemoteNewThreadDraft {
     pub harness: HarnessKind,
     pub model_id: Option<String>,
     pub thinking_level: ThinkingLevel,
+    /// Remote-only permission / ACP execution mode for this pending new remote thread (`WO-211A`).
+    /// Strictly isolated from local `codex_new_thread_permission_pref` / `agy_new_thread_mode_pref`
+    /// / `acp_new_thread_mode_prefs`.
+    pub permission_mode: Option<String>,
 }
 
 impl RemoteNewThreadDraft {
@@ -7477,6 +7484,7 @@ impl WorkbenchStore {
             harness,
             model_id,
             thinking_level: ThinkingLevel::High,
+            permission_mode: None,
         });
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
@@ -7510,24 +7518,99 @@ impl WorkbenchStore {
         true
     }
 
-    /// Updates a remote thread's effective `model_id` / `thinking_level` in `active_remote_thread`,
-    /// sidebar cache, and pinned cache without touching local defaults (`WO-119C-1`).
+    /// Sets the isolated permission / ACP execution mode on the active [`RemoteNewThreadDraft`]
+    /// without ever mutating local `codex_new_thread_permission_pref`, `agy_new_thread_mode_pref`,
+    /// or `acp_new_thread_mode_prefs` (`WO-211A`).
+    pub fn set_remote_new_thread_permission_mode(
+        &mut self,
+        mode_id: &str,
+    ) -> Result<Option<String>, &'static str> {
+        let Some(draft) = self.remote_new_thread_draft.as_mut() else {
+            return Err("当前未处于远端新建会话草稿");
+        };
+        let trimmed = mode_id.trim();
+        match draft.harness {
+            HarnessKind::Codex => {
+                if trimmed.is_empty() {
+                    draft.permission_mode = None;
+                    return Ok(None);
+                }
+                let Some(normalized) = normalize_codex_permission_mode(trimmed) else {
+                    return Err("不支持的 Codex 权限模式");
+                };
+                draft.permission_mode = Some(normalized.clone());
+                Ok(Some(normalized))
+            }
+            HarnessKind::Agy => {
+                let normalized = AgyModeOption::normalize_mode_id(trimmed);
+                if !AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                    return Err("新会话未确认前禁止预设 Auto 自动升权模式");
+                }
+                if normalized.eq_ignore_ascii_case(AGY_MODE_DEFAULT) {
+                    draft.permission_mode = None;
+                    Ok(None)
+                } else {
+                    draft.permission_mode = Some(normalized.clone());
+                    Ok(Some(normalized))
+                }
+            }
+            h if h.is_acp() => {
+                if trimmed.is_empty() {
+                    return Err("ACP 模式 ID 不能为空");
+                }
+                if AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+                    return Err("非 agy ACP 引擎不支持 agy 专属跳过权限模式");
+                }
+                let catalog = acp_mode_catalog(h);
+                let Some(canonical) = catalog
+                    .iter()
+                    .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+                    .map(|opt| opt.id.clone())
+                else {
+                    return Err("不支持的 ACP 执行模式");
+                };
+                let default_mode = acp_default_mode_id(h).unwrap_or("default");
+                if canonical.eq_ignore_ascii_case(default_mode) {
+                    draft.permission_mode = None;
+                    Ok(None)
+                } else {
+                    draft.permission_mode = Some(canonical.clone());
+                    Ok(Some(canonical))
+                }
+            }
+            HarnessKind::Pi => Err("Pi 引擎不支持权限或执行模式设置"),
+            _ => Err("当前引擎不支持权限或执行模式设置"),
+        }
+    }
+
+    /// Updates a remote thread's effective `model_id` / `thinking_level` / `permission_mode` in
+    /// `active_remote_thread`, sidebar cache, and pinned cache without touching local defaults
+    /// (`WO-119C-1`, `WO-211A`).
     pub fn apply_remote_thread_config_updated(
         &mut self,
         host_id: &str,
         thread_id: &str,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
     ) -> bool {
         let mut updated = false;
         if let Some(view) = self.active_remote_thread.as_mut()
             && view.host_id == host_id
             && view.summary.thread_id == thread_id
         {
-            view.summary.model_id = model_id.clone();
-            view.summary.thinking_level = thinking_level;
-            view.thread.model_id = model_id.clone();
-            view.thread.thinking_level = thinking_level;
+            if model_id.is_some() {
+                view.summary.model_id = model_id.clone();
+                view.thread.model_id = model_id.clone();
+            }
+            if thinking_level.is_some() {
+                view.summary.thinking_level = thinking_level;
+                view.thread.thinking_level = thinking_level;
+            }
+            if permission_mode.is_some() {
+                view.summary.permission_mode = permission_mode.clone();
+                view.thread.permission_mode = permission_mode.clone();
+            }
             updated = true;
         }
         if let Some(host_state) = self.remote_host_states.get_mut(host_id)
@@ -7536,16 +7619,30 @@ impl WorkbenchStore {
                 .iter_mut()
                 .find(|t| t.thread_id == thread_id)
         {
-            row.model_id = model_id.clone();
-            row.thinking_level = thinking_level;
+            if model_id.is_some() {
+                row.model_id = model_id.clone();
+            }
+            if thinking_level.is_some() {
+                row.thinking_level = thinking_level;
+            }
+            if permission_mode.is_some() {
+                row.permission_mode = permission_mode.clone();
+            }
             updated = true;
         }
         if let Some(cached) = self
             .pinned_remote_thread_cache
             .get_mut(&(host_id.to_string(), thread_id.to_string()))
         {
-            cached.model_id = model_id;
-            cached.thinking_level = thinking_level;
+            if model_id.is_some() {
+                cached.model_id = model_id;
+            }
+            if thinking_level.is_some() {
+                cached.thinking_level = thinking_level;
+            }
+            if permission_mode.is_some() {
+                cached.permission_mode = permission_mode;
+            }
             updated = true;
         }
         updated
@@ -7569,6 +7666,7 @@ impl WorkbenchStore {
             if !caps.harnesses.is_empty() && !caps.harnesses.contains(&draft.harness) {
                 draft.harness = caps.harnesses[0];
                 draft.model_id = None;
+                draft.permission_mode = None;
             }
             if let Some(allowed) = caps.models_by_harness.get(&draft.harness)
                 && !allowed.is_empty()
@@ -9743,17 +9841,44 @@ impl WorkbenchStore {
             .and_then(|m| normalize_codex_permission_mode(&m))
     }
 
-    /// Resolves the composer Codex permission view model for the currently active view (`WO-088`, `C-01`).
+    /// Resolves the composer Codex permission view model for the currently active view (`WO-088`, `C-01`, `WO-211A`).
     ///
-    /// Strictly returns `None` for remote threads and for non-`Codex` harnesses.
+    /// Supports local threads/drafts, active remote threads, and remote new-thread drafts while
+    /// keeping remote draft state strictly isolated from local `codex_new_thread_permission_pref`.
     pub fn active_codex_permission_view(&self) -> Option<AgyActiveModeView> {
-        if self.active_remote_thread.is_some() {
-            return None;
-        }
         if self.active_harness() != HarnessKind::Codex {
             return None;
         }
         let available_modes = codex_permission_catalog();
+        if let Some(remote) = self.active_remote_thread.as_ref() {
+            let confirmed = remote
+                .summary
+                .permission_mode
+                .as_deref()
+                .or(remote.thread.permission_mode.as_deref())
+                .and_then(normalize_codex_permission_mode);
+            return Some(AgyActiveModeView {
+                thread_id: Some(remote.draft_key()),
+                mode_id: confirmed.clone().unwrap_or_default(),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            });
+        }
+        if let Some(draft) = self.remote_new_thread_draft.as_ref() {
+            let draft_mode = draft
+                .permission_mode
+                .as_deref()
+                .and_then(normalize_codex_permission_mode)
+                .unwrap_or_default();
+            return Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: draft_mode,
+                is_confirmed: false,
+                allow_auto: true,
+                available_modes,
+            });
+        }
         if let Some(tid) = self
             .active_thread_id
             .as_deref()
@@ -9797,18 +9922,47 @@ impl WorkbenchStore {
         }
     }
 
-    /// Resolves the composer `agy` execution mode view model for the currently active view (`V3-09`).
+    /// Resolves the composer `agy` execution mode view model for the currently active view (`V3-09`, `WO-211A`).
     ///
-    /// Strictly returns `None` for remote threads (preventing remote privilege escalation) and for
-    /// non-`Agy` harnesses (`Codex` / `Pi` never fabricate agy's 4 execution modes).
+    /// Supports local threads/drafts, active remote threads, and remote new-thread drafts while
+    /// keeping remote draft state strictly isolated from local `agy_new_thread_mode_pref`.
     pub fn active_agy_mode_view(&self) -> Option<AgyActiveModeView> {
-        if self.active_remote_thread.is_some() {
-            return None;
-        }
         if self.active_harness() != HarnessKind::Agy {
             return None;
         }
         let available_modes = self.agy_available_modes();
+        if let Some(remote) = self.active_remote_thread.as_ref() {
+            let confirmed = remote
+                .summary
+                .permission_mode
+                .as_deref()
+                .or(remote.thread.permission_mode.as_deref())
+                .map(AgyModeOption::normalize_mode_id)
+                .filter(|s| !s.is_empty());
+            return Some(AgyActiveModeView {
+                thread_id: Some(remote.draft_key()),
+                mode_id: confirmed
+                    .clone()
+                    .unwrap_or_else(|| AGY_MODE_DEFAULT.to_string()),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            });
+        }
+        if let Some(draft) = self.remote_new_thread_draft.as_ref() {
+            let safe_draft_mode = draft
+                .permission_mode
+                .as_deref()
+                .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+                .unwrap_or(AGY_MODE_DEFAULT);
+            return Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: safe_draft_mode.to_string(),
+                is_confirmed: false,
+                allow_auto: false,
+                available_modes,
+            });
+        }
         if let Some(tid) = self
             .active_thread_id
             .as_deref()
@@ -9911,19 +10065,53 @@ impl WorkbenchStore {
     }
 
     /// Resolves the composer interaction mode view model for any non-Agy ACP harness
-    /// (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`, `WO-204` / `WO-205`).
+    /// (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`, `WO-204` / `WO-205` / `WO-211A`).
     ///
-    /// Strictly returns `None` for remote threads, for `Agy`/`Codex`/`Pi`, or when the active
-    /// harness does not match `harness`.
+    /// Supports local threads/drafts, active remote threads, and remote new-thread drafts while
+    /// keeping remote draft state strictly isolated from local `acp_new_thread_mode_prefs`.
     pub fn active_acp_mode_view(&self, harness: HarnessKind) -> Option<AgyActiveModeView> {
-        if self.active_remote_thread.is_some() {
-            return None;
-        }
         if !harness.is_acp() || harness.is_agy_native() || self.active_harness() != harness {
             return None;
         }
         let available_modes = acp_mode_catalog(harness);
         let default_mode = acp_default_mode_id(harness).unwrap_or("default");
+        if let Some(remote) = self.active_remote_thread.as_ref() {
+            let confirmed = remote
+                .summary
+                .permission_mode
+                .as_deref()
+                .or(remote.thread.permission_mode.as_deref())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && !AgyModeOption::is_dangerously_skip_permissions_mode_id(s)
+                })
+                .map(str::to_string);
+            return Some(AgyActiveModeView {
+                thread_id: Some(remote.draft_key()),
+                mode_id: confirmed.clone().unwrap_or_else(|| default_mode.to_string()),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            });
+        }
+        if let Some(draft) = self.remote_new_thread_draft.as_ref() {
+            let draft_mode = draft
+                .permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| {
+                    !m.is_empty() && !AgyModeOption::is_dangerously_skip_permissions_mode_id(m)
+                })
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_else(|| default_mode.to_string());
+            return Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: draft_mode,
+                is_confirmed: false,
+                allow_auto: true,
+                available_modes,
+            });
+        }
         if let Some(tid) = self
             .active_thread_id
             .as_deref()
@@ -12600,6 +12788,7 @@ mod tests {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 2000,
@@ -12716,6 +12905,7 @@ mod tests {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Running {
                 action_summary: "运行中".into(),
             },
@@ -12854,6 +13044,7 @@ mod tests {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms,

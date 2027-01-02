@@ -1,8 +1,11 @@
 //! On-demand remote host thread listing, remote prompt sending, reference excerpt extraction, and view streaming.
 
 use super::*;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use crate::peer::{
+    FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_REMOTE_PERMISSION_MODE_V1, MAX_REMOTE_FILE_BYTES_TOTAL,
     RemoteInteractionAction, RemoteResolveInteractionParams, RemoteThreadViewUpdate,
+    RemoteUploadPurpose, decode_standard_base64_strict,
 };
 
 impl CoreWorker {
@@ -158,6 +161,8 @@ impl CoreWorker {
         content: String,
         references: Vec<ThreadReference>,
         annotations: Vec<crate::model::DraftAnnotation>,
+        local_images: Vec<crate::model::ImageAttachment>,
+        local_files: Vec<crate::model::FilePathAttachment>,
         draft_key: String,
         draft_version: u64,
     ) {
@@ -173,11 +178,19 @@ impl CoreWorker {
                 return;
             }
         };
+        let resolved_sw_id = shared_workspace_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.remote_views
+                    .active_view()
+                    .filter(|v| v.host_id == host && v.thread_id == tid)
+                    .map(|v| v.shared_workspace_id.clone())
+            });
         let local_host_id = self.host_identity.host_id().to_string();
         let normalized_refs =
             normalize_references_for_remote_host(references, &local_host_id, &host);
-        let rpc_params = RemoteThreadSendParams {
-            shared_workspace_id,
+        let base_params = RemoteThreadSendParams {
+            shared_workspace_id: resolved_sw_id.clone(),
             thread_id: tid.clone(),
             message: content,
             references: normalized_refs,
@@ -186,6 +199,7 @@ impl CoreWorker {
             image_attachments: Vec::new(),
             file_attachments: Vec::new(),
         };
+        let attachments_dir = self.db.attachments_dir().to_path_buf();
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
@@ -199,6 +213,31 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
+                let mut rpc_params = base_params;
+                if !local_images.is_empty() || !local_files.is_empty() {
+                    let sw_id = resolved_sw_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PeerRpcError::new(
+                                400,
+                                "missing_shared_workspace_id",
+                                "无法上传远端附件：缺少 shared_workspace_id",
+                            )
+                        })?;
+                    let (uploaded_images, uploaded_files) = upload_local_attachments_to_remote(
+                        &client,
+                        sw_id,
+                        &attachments_dir,
+                        &local_images,
+                        &local_files,
+                        None,
+                    )
+                    .await?;
+                    rpc_params.image_attachments = uploaded_images;
+                    rpc_params.file_attachments = uploaded_files;
+                }
                 send_remote_thread_prompt_with_fallback(&client, &rpc_params).await
             }
             .await;
@@ -220,9 +259,12 @@ impl CoreWorker {
         harness: HarnessKind,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
         first_prompt: String,
         references: Vec<ThreadReference>,
         annotations: Vec<crate::model::DraftAnnotation>,
+        local_images: Vec<crate::model::ImageAttachment>,
+        local_files: Vec<crate::model::FilePathAttachment>,
     ) {
         let host = host_id.trim().to_string();
         let sw_id = shared_workspace_id.trim().to_string();
@@ -240,6 +282,11 @@ impl CoreWorker {
         let normalized_refs =
             normalize_references_for_remote_host(references, &local_host_id, &host);
         let op_id = self.next_notice_id("rcreate");
+        let cleaned_perm_mode = permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let base_params = RemoteCreateThreadParams {
             shared_workspace_id: sw_id.clone(),
             harness,
@@ -250,14 +297,18 @@ impl CoreWorker {
             references: normalized_refs,
             annotations,
             creation_intent: None,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            permission_mode: cleaned_perm_mode,
         };
+        let attachments_dir = self.db.attachments_dir().to_path_buf();
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let peer_shared = Arc::clone(&self.peer_shared);
         let rt = self.peer_net.handle();
         let sw_for_rpc = sw_id.clone();
         rt.spawn(async move {
-            let result = async {
+            let outcome = async {
                 let client = connect_peer_and_report_transport(
                     &connector,
                     &dial_target,
@@ -267,7 +318,7 @@ impl CoreWorker {
                 .await?;
                 let caps = client
                     .get_capabilities(&RemoteGetCapabilitiesParams {
-                        shared_workspace_id: Some(sw_for_rpc),
+                        shared_workspace_id: Some(sw_for_rpc.clone()),
                         refresh: false,
                     })
                     .await
@@ -282,17 +333,45 @@ impl CoreWorker {
                         .iter()
                         .any(|f| f == crate::peer::FEATURE_THREAD_REFERENCES_V1)
                 });
+                let supports_permission_mode = caps.as_ref().map(|c| {
+                    c.features
+                        .iter()
+                        .any(|f| f == FEATURE_REMOTE_PERMISSION_MODE_V1)
+                });
                 let mut params = base_params;
                 if supports_creation_intent {
                     params.creation_intent = Some("interactive".to_string());
                 }
-                create_remote_thread_with_fallback(&client, &params, supports_thread_references)
-                    .await
+                if !local_images.is_empty() || !local_files.is_empty() {
+                    let (uploaded_images, uploaded_files) = upload_local_attachments_to_remote(
+                        &client,
+                        &sw_for_rpc,
+                        &attachments_dir,
+                        &local_images,
+                        &local_files,
+                        caps.as_ref(),
+                    )
+                    .await?;
+                    params.image_attachments = uploaded_images;
+                    params.file_attachments = uploaded_files;
+                }
+                create_remote_thread_with_fallback(
+                    &client,
+                    &params,
+                    supports_thread_references,
+                    supports_permission_mode,
+                )
+                .await
             }
             .await;
+            let (permission_mode_degraded, result) = match outcome {
+                Ok((resp, degraded)) => (degraded, Ok(resp)),
+                Err(err) => (false, Err(err)),
+            };
             let _ = tx.send(WorkerAsyncResult::RemoteThreadCreated {
                 host_id: host,
                 shared_workspace_id: sw_id,
+                permission_mode_degraded,
                 result,
             });
         });
@@ -390,6 +469,7 @@ impl CoreWorker {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_update_remote_thread_config(
         &mut self,
         host_id: &str,
@@ -397,6 +477,7 @@ impl CoreWorker {
         shared_workspace_id: Option<String>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
@@ -410,11 +491,18 @@ impl CoreWorker {
                 return;
             }
         };
+        let cleaned_perm = permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_perm = cleaned_perm.is_some();
         let params = RemoteUpdateThreadConfigParams {
             shared_workspace_id,
             thread_id: tid.clone(),
             model_id,
             thinking_level,
+            permission_mode: cleaned_perm,
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
@@ -429,12 +517,102 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
-                client.update_thread_config(&params).await
+                match client.update_thread_config(&params).await {
+                    Ok(resp) => Ok(resp),
+                    Err(err) if has_perm && is_legacy_unknown_permission_mode_field_error(&err) => {
+                        Err(PeerRpcError::new(
+                            501,
+                            "remote_permission_mode_unsupported",
+                            "对端主机版本过旧，不支持远程切换权限或执行模式（缺少 remote_permission_mode_v1 能力），请升级对端版本",
+                        ))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             .await;
             let _ = tx.send(WorkerAsyncResult::RemoteThreadConfigUpdated {
                 host_id: host,
                 thread_id: tid,
+                result,
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_load_remote_thread_attachment_bytes(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        thread_id: &str,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        request_rel_path: String,
+        expected_sha256: Option<String>,
+        expected_byte_len: Option<u64>,
+    ) {
+        let host = host_id.trim().to_string();
+        let sw_id = shared_workspace_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                    host_id: host,
+                    thread_id: tid,
+                    attachment_rel_path,
+                    thumbnail,
+                    mime_type: String::new(),
+                    bytes: None,
+                    error: Some(err.to_string()),
+                });
+                return;
+            }
+        };
+        let virtual_path =
+            match crate::model::build_thread_attachment_virtual_path(&tid, &request_rel_path) {
+                Ok(vp) => vp,
+                Err(err) => {
+                    self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id: host,
+                        thread_id: tid,
+                        attachment_rel_path,
+                        thumbnail,
+                        mime_type: String::new(),
+                        bytes: None,
+                        error: Some(err),
+                    });
+                    return;
+                }
+            };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                fetch_remote_thread_attachment_bytes_chunked(
+                    &client,
+                    &sw_id,
+                    &virtual_path,
+                    thumbnail,
+                    expected_sha256.as_deref(),
+                    expected_byte_len,
+                )
+                .await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteThreadAttachmentBytesLoaded {
+                host_id: host,
+                thread_id: tid,
+                attachment_rel_path,
+                thumbnail,
                 result,
             });
         });
@@ -1711,6 +1889,475 @@ pub(crate) fn is_legacy_unknown_references_field_error(err: &PeerRpcError) -> bo
         && (code == "unknown_field" || msg.contains("unknown field"))
 }
 
+/// Returns `true` when an older host rejected `permission_mode` via `deny_unknown_fields` or
+/// legacy `forbidden_field` (`WO-211A`).
+pub(crate) fn is_legacy_unknown_permission_mode_field_error(err: &PeerRpcError) -> bool {
+    let code = err.code.trim().to_ascii_lowercase();
+    let msg = err.message.to_ascii_lowercase();
+    let mentions_perm = msg.contains("permission_mode") || msg.contains("permissionmode");
+    if !mentions_perm {
+        return false;
+    }
+    (err.status_code == 400
+        && (code == "unknown_field"
+            || (code == "invalid_payload" && msg.contains("unknown field"))))
+        || (err.status_code == 403 && code == "forbidden_field")
+}
+
+/// Returns `true` when an older host rejected `image_attachments` or `file_attachments` on
+/// `create_thread` (`WO-211A`).
+pub(crate) fn is_legacy_unknown_create_attachments_field_error(err: &PeerRpcError) -> bool {
+    if err.status_code != 400 {
+        return false;
+    }
+    let code = err.code.trim().to_ascii_lowercase();
+    let msg = err.message.to_ascii_lowercase();
+    (code == "unknown_field" || (code == "invalid_payload" && msg.contains("unknown field")))
+        && (msg.contains("image_attachments") || msg.contains("file_attachments"))
+}
+
+async fn upload_single_attachment_chunked(
+    client: &PeerRpcClient,
+    shared_workspace_id: &str,
+    purpose: RemoteUploadPurpose,
+    file_name: String,
+    mime_type: Option<String>,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<RemoteUploadAttachmentCommitResponse, PeerRpcError> {
+    let total_bytes = bytes.len() as u64;
+    let begin_resp = client
+        .upload_attachment_begin(&RemoteUploadAttachmentBeginParams {
+            shared_workspace_id: shared_workspace_id.to_string(),
+            purpose,
+            file_name,
+            mime_type,
+            total_bytes,
+        })
+        .await
+        .map_err(|err| {
+            if err.is_unsupported_method() {
+                PeerRpcError::new(
+                    501,
+                    "attachment_upload_unsupported",
+                    "对端主机版本过旧，不支持跨电脑上传图片或文件附件，请升级对端版本",
+                )
+            } else {
+                err
+            }
+        })?;
+    let chunk_size = begin_resp
+        .max_chunk_bytes
+        .clamp(1, MAX_REMOTE_UPLOAD_CHUNK_BYTES);
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + chunk_size).min(bytes.len());
+        let encoded = BASE64_STANDARD.encode(&bytes[offset..end]);
+        client
+            .upload_attachment_chunk(&RemoteUploadAttachmentChunkParams {
+                shared_workspace_id: shared_workspace_id.to_string(),
+                upload_id: begin_resp.upload_id.clone(),
+                offset: offset as u64,
+                data_base64: encoded,
+            })
+            .await?;
+        offset = end;
+    }
+    let commit = client
+        .upload_attachment_commit(&RemoteUploadAttachmentCommitParams {
+            shared_workspace_id: shared_workspace_id.to_string(),
+            upload_id: begin_resp.upload_id,
+            expected_sha256: expected_sha256.to_string(),
+        })
+        .await?;
+    if !commit.sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(PeerRpcError::new(
+            502,
+            "sha256_mismatch",
+            "远端附件上传校验失败：服务端返回的 SHA-256 与本地文件不一致",
+        ));
+    }
+    Ok(commit)
+}
+
+/// Uploads local image & file attachments to the remote host using WO-195 chunked upload RPCs
+/// (`begin` -> `chunk` in 192 KiB slices -> `commit` with SHA-256 verification, `WO-211A`).
+/// Fails cleanly if the remote host lacks `attachment_upload_v1` (NEVER silently drops attachments).
+pub(crate) async fn upload_local_attachments_to_remote(
+    client: &PeerRpcClient,
+    shared_workspace_id: &str,
+    attachments_dir: &std::path::Path,
+    local_images: &[crate::model::ImageAttachment],
+    local_files: &[crate::model::FilePathAttachment],
+    cached_caps: Option<&RemoteCapabilitiesResponse>,
+) -> Result<
+    (
+        Vec<crate::model::ImageAttachment>,
+        Vec<crate::model::FilePathAttachment>,
+    ),
+    PeerRpcError,
+> {
+    if local_images.is_empty() && local_files.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if local_images.len() > crate::model::MAX_IMAGES_PER_MESSAGE {
+        return Err(PeerRpcError::new(
+            400,
+            "too_many_images",
+            format!(
+                "单条消息最多附加 {} 张图片",
+                crate::model::MAX_IMAGES_PER_MESSAGE
+            ),
+        ));
+    }
+    if local_files.len() > crate::peer::upload::MAX_REMOTE_FILE_ATTACHMENTS_PER_MESSAGE {
+        return Err(PeerRpcError::new(
+            400,
+            "too_many_files",
+            format!(
+                "单条远端消息最多上传 {} 个文件",
+                crate::peer::upload::MAX_REMOTE_FILE_ATTACHMENTS_PER_MESSAGE
+            ),
+        ));
+    }
+
+    let fetched_caps;
+    let caps = match cached_caps {
+        Some(c) => Some(c),
+        None => {
+            fetched_caps = client
+                .get_capabilities(&RemoteGetCapabilitiesParams {
+                    shared_workspace_id: Some(shared_workspace_id.to_string()),
+                    refresh: false,
+                })
+                .await
+                .ok();
+            fetched_caps.as_ref()
+        }
+    };
+    if let Some(c) = caps
+        && !c.features.iter().any(|f| f == FEATURE_ATTACHMENT_UPLOAD_V1)
+    {
+        return Err(PeerRpcError::new(
+            501,
+            "attachment_upload_unsupported",
+            "对端主机版本过旧，不支持跨电脑上传图片或文件附件（缺少 attachment_upload_v1 能力），请升级对端版本",
+        ));
+    }
+
+    let mut uploaded_images = Vec::with_capacity(local_images.len());
+    for img in local_images {
+        let local_path = crate::model::resolve_attachment_path(attachments_dir, &img.rel_path)
+            .map_err(|e| PeerRpcError::new(400, "invalid_attachment", e))?;
+        let path_for_read = local_path.clone();
+        let display_name = img.display_name();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
+            .await
+            .map_err(|err| {
+                PeerRpcError::new(
+                    500,
+                    "attachment_read_failed",
+                    format!("读取本地图片附件任务异常（{display_name}）：{err}"),
+                )
+            })?
+            .map_err(|err| {
+                PeerRpcError::new(
+                    400,
+                    "attachment_read_failed",
+                    format!("读取本地图片附件失败（{display_name}）：{err}"),
+                )
+            })?;
+        if bytes.is_empty() || (bytes.len() as u64) > crate::peer::upload::MAX_REMOTE_UPLOAD_IMAGE_BYTES {
+            return Err(PeerRpcError::new(
+                413,
+                "payload_too_large",
+                format!(
+                    "图片附件 '{}' 体积超出远端上传上限（{}）",
+                    img.display_name(),
+                    crate::model::format_byte_size(
+                        crate::peer::upload::MAX_REMOTE_UPLOAD_IMAGE_BYTES
+                    )
+                ),
+            ));
+        }
+        let actual_sha = crate::model::sha256_hex(&bytes);
+        if !img.sha256.trim().is_empty() && !actual_sha.eq_ignore_ascii_case(img.sha256.trim()) {
+            return Err(PeerRpcError::new(
+                400,
+                "sha256_mismatch",
+                format!("本地图片附件 '{}' 校验失败，内容已变更或损坏", img.display_name()),
+            ));
+        }
+        let commit = upload_single_attachment_chunked(
+            client,
+            shared_workspace_id,
+            RemoteUploadPurpose::Image,
+            img.display_name(),
+            Some(img.mime_type.clone()),
+            &bytes,
+            &actual_sha,
+        )
+        .await?;
+        let host_img = commit.image_attachment.ok_or_else(|| {
+            PeerRpcError::new(
+                502,
+                "invalid_upload_response",
+                "对端上传图片成功但未返回有效图片描述符",
+            )
+        })?;
+        uploaded_images.push(host_img);
+    }
+
+    let mut uploaded_files = Vec::with_capacity(local_files.len());
+    for file in local_files {
+        let local_path_buf = std::path::PathBuf::from(&file.path);
+        let display_name = file.display_name();
+        let path_for_meta = local_path_buf.clone();
+        let display_for_meta = display_name.clone();
+        let (is_dir_disk, meta_len) = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&path_for_meta)?;
+            Ok::<(bool, u64), std::io::Error>((meta.is_dir(), meta.len()))
+        })
+        .await
+        .map_err(|err| {
+            PeerRpcError::new(
+                500,
+                "attachment_read_failed",
+                format!("读取本地文件元信息任务异常（{display_for_meta}）：{err}"),
+            )
+        })?
+        .map_err(|err| {
+            PeerRpcError::new(
+                400,
+                "attachment_read_failed",
+                format!("读取本地文件失败（{display_name}）：{err}"),
+            )
+        })?;
+        if file.is_dir || is_dir_disk {
+            return Err(PeerRpcError::new(
+                400,
+                "directory_upload_unsupported",
+                format!(
+                    "远端会话暂不支持上传文件夹（{display_name}），请仅附加具体文件"
+                ),
+            ));
+        }
+        if meta_len == 0 {
+            return Err(PeerRpcError::new(
+                400,
+                "empty_file",
+                format!("本地文件 '{display_name}' 为空，无法上传到远端"),
+            ));
+        }
+        if meta_len > crate::peer::upload::MAX_REMOTE_UPLOAD_FILE_BYTES {
+            return Err(PeerRpcError::new(
+                413,
+                "payload_too_large",
+                format!(
+                    "文件 '{display_name}' 体积（{}）超出远端单文件上传上限（{}）",
+                    crate::model::format_byte_size(meta_len),
+                    crate::model::format_byte_size(
+                        crate::peer::upload::MAX_REMOTE_UPLOAD_FILE_BYTES
+                    )
+                ),
+            ));
+        }
+        let path_for_read = local_path_buf;
+        let display_for_read = display_name.clone();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
+            .await
+            .map_err(|err| {
+                PeerRpcError::new(
+                    500,
+                    "attachment_read_failed",
+                    format!("读取本地文件任务异常（{display_for_read}）：{err}"),
+                )
+            })?
+            .map_err(|err| {
+                PeerRpcError::new(
+                    400,
+                    "attachment_read_failed",
+                    format!("读取本地文件失败（{display_name}）：{err}"),
+                )
+            })?;
+        if bytes.is_empty() || (bytes.len() as u64) > crate::peer::upload::MAX_REMOTE_UPLOAD_FILE_BYTES {
+            return Err(PeerRpcError::new(
+                413,
+                "payload_too_large",
+                format!(
+                    "文件 '{}' 体积超出远端单文件上传上限（{}）",
+                    file.display_name(),
+                    crate::model::format_byte_size(
+                        crate::peer::upload::MAX_REMOTE_UPLOAD_FILE_BYTES
+                    )
+                ),
+            ));
+        }
+        let actual_sha = crate::model::sha256_hex(&bytes);
+        let commit = upload_single_attachment_chunked(
+            client,
+            shared_workspace_id,
+            RemoteUploadPurpose::File,
+            file.display_name(),
+            None,
+            &bytes,
+            &actual_sha,
+        )
+        .await?;
+        let host_file = commit.file_attachment.ok_or_else(|| {
+            PeerRpcError::new(
+                502,
+                "invalid_upload_response",
+                "对端上传文件成功但未返回有效文件描述符",
+            )
+        })?;
+        uploaded_files.push(host_file);
+    }
+
+    Ok((uploaded_images, uploaded_files))
+}
+
+/// Fetches a remote thread's attachment thumbnail or full-res original bytes via chunked
+/// `read_file_bytes` on `.p4d-thread-attachments/<thread_id>/<rel_path>` with revision locking
+/// and SHA-256 verification (`WO-211A`).
+pub(crate) async fn fetch_remote_thread_attachment_bytes_chunked(
+    client: &PeerRpcClient,
+    shared_workspace_id: &str,
+    virtual_path: &str,
+    thumbnail: bool,
+    expected_sha256: Option<&str>,
+    expected_byte_len: Option<u64>,
+) -> Result<(String, Vec<u8>), PeerRpcError> {
+    let mut offset: u64 = 0;
+    let mut expected_revision: Option<String> = None;
+    let mut total_bytes: Option<u64> = None;
+    let mut server_sha256: Option<String> = None;
+    let mut mime_hint = String::new();
+    let mut out: Vec<u8> = Vec::new();
+
+    loop {
+        let resp = client
+            .read_file_bytes(&RemoteReadFileBytesParams {
+                shared_workspace_id: shared_workspace_id.to_string(),
+                relative_path: virtual_path.to_string(),
+                offset,
+                length: Some(DEFAULT_REMOTE_FILE_CHUNK_BYTES),
+                expected_revision: expected_revision.clone(),
+            })
+            .await?;
+
+        if offset == 0 {
+            if resp.total_bytes == 0 {
+                return Err(PeerRpcError::new(
+                    502,
+                    "empty_attachment",
+                    "远端图片附件内容为空",
+                ));
+            }
+            if resp.total_bytes > MAX_REMOTE_FILE_BYTES_TOTAL {
+                return Err(PeerRpcError::new(
+                    413,
+                    "payload_too_large",
+                    format!(
+                        "远端图片体积（{}）超出读取上限（{}）",
+                        crate::model::format_byte_size(resp.total_bytes),
+                        crate::model::format_byte_size(MAX_REMOTE_FILE_BYTES_TOTAL)
+                    ),
+                ));
+            }
+            expected_revision = Some(resp.revision.clone());
+            total_bytes = Some(resp.total_bytes);
+            server_sha256 = resp.content_sha256.clone();
+            mime_hint = resp.mime_hint.clone();
+            out.reserve(usize::try_from(resp.total_bytes).unwrap_or(0));
+        }
+
+        let chunk = decode_standard_base64_strict(&resp.data_base64)
+            .map_err(|err| PeerRpcError::new(502, "invalid_base64", err))?;
+        if chunk.len() != resp.bytes_read {
+            return Err(PeerRpcError::new(
+                502,
+                "chunk_length_mismatch",
+                "远端图片分片长度校验失败",
+            ));
+        }
+        let target_total = total_bytes.unwrap_or(resp.total_bytes);
+        let next_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > target_total || next_len > MAX_REMOTE_FILE_BYTES_TOTAL {
+            return Err(PeerRpcError::new(
+                502,
+                "chunk_overflow",
+                "远端图片分片累计字节超出声明大小",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+        offset = offset.saturating_add(chunk.len() as u64);
+
+        if resp.eof {
+            break;
+        }
+        if chunk.is_empty() {
+            return Err(PeerRpcError::new(
+                502,
+                "stalled_chunk_read",
+                "远端图片分片读取提前中断",
+            ));
+        }
+    }
+
+    if let Some(expected_total) = total_bytes
+        && (out.len() as u64) != expected_total
+    {
+        return Err(PeerRpcError::new(
+            502,
+            "incomplete_read",
+            format!(
+                "远端图片读取不完整（收到 {} / {} 字节）",
+                out.len(),
+                expected_total
+            ),
+        ));
+    }
+
+    let actual_sha256 = crate::model::sha256_hex(&out);
+    if let Some(ref srv_sha) = server_sha256
+        && !srv_sha.trim().is_empty()
+        && !actual_sha256.eq_ignore_ascii_case(srv_sha.trim())
+    {
+        return Err(PeerRpcError::new(
+            502,
+            "sha256_mismatch",
+            "远端图片 SHA-256 传输完整性校验失败",
+        ));
+    }
+    if !thumbnail {
+        if let Some(exp_len) = expected_byte_len
+            && (out.len() as u64) != exp_len
+        {
+            return Err(PeerRpcError::new(
+                502,
+                "byte_len_mismatch",
+                format!(
+                    "远端原图体积与元数据不一致（实际 {} / 预期 {} 字节）",
+                    out.len(),
+                    exp_len
+                ),
+            ));
+        }
+        if let Some(exp_sha) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+            && !actual_sha256.eq_ignore_ascii_case(exp_sha)
+        {
+            return Err(PeerRpcError::new(
+                502,
+                "sha256_mismatch",
+                "远端原图 SHA-256 校验失败，可能已被篡改或损坏",
+            ));
+        }
+    }
+
+    Ok((mime_hint, out))
+}
+
 pub(crate) fn build_legacy_create_thread_params_with_inlined_references(
     params: &RemoteCreateThreadParams,
 ) -> RemoteCreateThreadParams {
@@ -1764,20 +2411,50 @@ pub(crate) async fn create_remote_thread_with_fallback(
     client: &PeerRpcClient,
     params: &RemoteCreateThreadParams,
     supports_thread_references: Option<bool>,
-) -> Result<RemoteCreateThreadResponse, PeerRpcError> {
-    if !params.references.is_empty() && supports_thread_references == Some(false) {
-        let fallback = build_legacy_create_thread_params_with_inlined_references(params);
-        return client.create_thread(&fallback).await;
+    supports_permission_mode: Option<bool>,
+) -> Result<(RemoteCreateThreadResponse, bool), PeerRpcError> {
+    let mut active = params.clone();
+    let mut permission_mode_degraded = false;
+    if !active.references.is_empty() && supports_thread_references == Some(false) {
+        active = build_legacy_create_thread_params_with_inlined_references(&active);
     }
-    match client.create_thread(params).await {
-        Ok(resp) => Ok(resp),
-        Err(err)
-            if !params.references.is_empty()
-                && is_legacy_unknown_references_field_error(&err) =>
-        {
-            let fallback = build_legacy_create_thread_params_with_inlined_references(params);
-            client.create_thread(&fallback).await
+    if active.permission_mode.is_some() && supports_permission_mode == Some(false) {
+        active.permission_mode = None;
+        permission_mode_degraded = true;
+    }
+
+    for _attempt in 0..3 {
+        match client.create_thread(&active).await {
+            Ok(resp) => return Ok((resp, permission_mode_degraded)),
+            Err(err)
+                if (!active.image_attachments.is_empty() || !active.file_attachments.is_empty())
+                    && is_legacy_unknown_create_attachments_field_error(&err) =>
+            {
+                return Err(PeerRpcError::new(
+                    501,
+                    "create_thread_attachments_unsupported",
+                    "对端主机版本过旧，不支持在新建远端会话时附带图片或文件，请升级对端版本后重试",
+                ));
+            }
+            Err(err)
+                if active.permission_mode.is_some()
+                    && is_legacy_unknown_permission_mode_field_error(&err) =>
+            {
+                active.permission_mode = None;
+                permission_mode_degraded = true;
+            }
+            Err(err)
+                if !active.references.is_empty()
+                    && is_legacy_unknown_references_field_error(&err) =>
+            {
+                active = build_legacy_create_thread_params_with_inlined_references(&active);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
+    Err(PeerRpcError::new(
+        500,
+        "create_thread_fallback_exhausted",
+        "create_thread legacy compatibility retries exhausted",
+    ))
 }

@@ -1358,6 +1358,7 @@ pub struct WorkbenchShell {
     _topbar_memory_poll_task: Option<Task<()>>,
     thread_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
     draft_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
+    remote_thumb_cache: transcript::RemoteThreadThumbCache,
     core_handle: Option<Arc<CoreHandle>>,
     lifecycle_mode_explicit: bool,
     event_seq_guard: EventSeqGuard,
@@ -1543,6 +1544,9 @@ pub struct WorkbenchShell {
     submit_guard: SubmitGuardState,
     submit_guard_timeout_task: Option<Task<()>>,
     queued_messages: ThreadMessageQueueState,
+    pending_remote_queued_sends:
+        BTreeMap<String, std::collections::VecDeque<compose::PendingRemoteQueuedSend>>,
+    next_remote_queued_send_id: u64,
     last_composer_placeholder: &'static str,
     peer_manager_open: bool,
     peer_modal_selection_scope: TextSelectionScopeId,
@@ -2960,6 +2964,7 @@ impl WorkbenchShell {
             _topbar_memory_poll_task: topbar_memory_poll_task,
             thread_thumb_cache: BTreeMap::new(),
             draft_thumb_cache: BTreeMap::new(),
+            remote_thumb_cache: transcript::RemoteThreadThumbCache::new(),
             core_handle,
             lifecycle_mode_explicit: config.lifecycle_mode_explicit,
             event_seq_guard: EventSeqGuard::new(),
@@ -3136,6 +3141,8 @@ impl WorkbenchShell {
             submit_guard: SubmitGuardState::default(),
             submit_guard_timeout_task: None,
             queued_messages: ThreadMessageQueueState::default(),
+            pending_remote_queued_sends: BTreeMap::new(),
+            next_remote_queued_send_id: 0,
             last_composer_placeholder: crate::composer::COMPOSER_PLACEHOLDER_DEFAULT,
             peer_manager_open: false,
             peer_modal_selection_scope: TextSelectionScopeId::new(),
@@ -5124,6 +5131,7 @@ impl WorkbenchShell {
             if let Some(active_draft) = self.store.remote_new_thread_draft.as_mut() {
                 active_draft.harness = harness;
                 active_draft.model_id = next_model;
+                active_draft.permission_mode = None;
             }
             cx.notify();
             return;

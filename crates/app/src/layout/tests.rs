@@ -168,6 +168,7 @@ fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cro
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 2000,
@@ -462,6 +463,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms: ts,
@@ -601,6 +603,13 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 t0,
             )
@@ -613,6 +622,13 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 t0,
             )
@@ -1014,6 +1030,7 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::NeedsAttention,
         updated_label: "刚刚".into(),
         updated_at_ms: 9000,
@@ -1775,6 +1792,7 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Completed,
             updated_label: "2 分钟前".into(),
             updated_at_ms: 9000,
@@ -2235,6 +2253,7 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 0,
@@ -2261,6 +2280,9 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
         },
         1,
     ));
+    // WO-211A (P0-2): Remote threads now accept pasted images into the remote draft
+    // (uploaded via WO-195 chunked Peer RPC on submit).
+    last_error = None;
     let remote_out = compose::ingest_clipboard_item_into_store(
         &png_item,
         false,
@@ -2269,12 +2291,13 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
         &mut last_error,
     );
     assert!(remote_out.handled);
-    assert!(remote_out.draft_payload.is_none());
     assert!(
-        last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image paste must set explicit error: {last_error:?}"
+        remote_out.draft_payload.is_some(),
+        "WO-211A remote image paste must attach into remote draft"
+    );
+    assert!(
+        last_error.is_none(),
+        "WO-211A remote image paste must not error: {last_error:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3215,6 +3238,7 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::NeedsAttention,
             updated_label: "刚刚".into(),
             updated_at_ms: 4000,
@@ -4672,6 +4696,7 @@ fn wo_014_edit_delete_single_steer_and_ctrl_enter_steer_all() {
             references: vec![ref_a, ref_b],
             annotations: vec![],
             images: vec![],
+            files: vec![],
         }
     );
     assert!(queue.is_empty_for(&tid));
@@ -5678,12 +5703,12 @@ fn wo_005_d1_d2_composer_actions_and_geometry_matrix() {
     );
     assert!(!opt_run.can_stop);
 
-    // Remote + draft image blocks sending with explicit reason.
+    // WO-211A (P0-2): Remote + draft image is allowed and routes through WO-195 chunked upload.
     let remote_img = resolve_composer_actions(
         false, true, false, true, false, true, false, false, false, false, false, false, false, 0,
     );
-    assert_eq!(remote_img.primary, ComposerPrimaryAction::Blocked);
-    assert!(!remote_img.can_send_or_queue);
+    assert_eq!(remote_img.primary, ComposerPrimaryAction::Send);
+    assert!(remote_img.can_send_or_queue);
 
     // D2: 1440x860 yields full 6 rows (144 DIP); 640x480 dense stays >= 2 rows (48 DIP).
     let wide_g = compute_composer_geometry(764.0, 24.0, 64.0, 0.0, false);
@@ -5859,6 +5884,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
         OptimisticRollbackPayload {
             temp_thread_id: temp1.clone(),
             saved_workspace_id: ws1.clone(),
+            remote_draft_key: None,
             saved_draft_text: "hello ws1".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -5897,6 +5923,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
         OptimisticRollbackPayload {
             temp_thread_id: temp2.clone(),
             saved_workspace_id: ws1.clone(),
+            remote_draft_key: None,
             saved_draft_text: "from ws1".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -6289,6 +6316,7 @@ fn wo_005_r005_round2_cross_workspace_optimistic_rollback_preserves_draft_on_ret
         OptimisticRollbackPayload {
             temp_thread_id: temp_id.clone(),
             saved_workspace_id: ws_a.clone(),
+            remote_draft_key: None,
             saved_draft_text: "draft from A".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -6418,6 +6446,13 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
                     host_id: "host-1".into(),
                     thread_id: "remote-t1".into(),
                     draft_key: "remote::host-1::remote-t1".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -6489,6 +6524,13 @@ fn wo_005_r005_round3_remote_error_scope_includes_host_and_rejects_mismatched_ta
                     host_id: "host-a".into(),
                     thread_id: "thread-42".into(),
                     draft_key: "remote::host-a::thread-42".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -7118,6 +7160,7 @@ fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_ta
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 100,
@@ -7560,6 +7603,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Running {
             action_summary: "流式输出中".into(),
         },
@@ -7842,7 +7886,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
 
     use crate::composer::{ComposerPrimaryAction, resolve_composer_actions};
     use super::compose::{
-        QueuedMessage, REMOTE_LOCAL_PATH_BLOCKED_MSG, compose_prompt_for_target,
+        QueuedMessage, compose_prompt_for_target,
         ingest_clipboard_item_into_store, ingest_external_paths_into_store,
         merge_queued_messages_for_target,
     };
@@ -7885,6 +7929,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         harness: HarnessKind::Codex,
         model_id: Some("remote-M1".into()),
         thinking_level: Some(ThinkingLevel::Low),
+        permission_mode: None,
         state: ThreadRunState::Running {
             action_summary: "远端执行中".into(),
         },
@@ -7964,6 +8009,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         "rthr-p0-1",
         Some("remote-M2".into()),
         Some(ThinkingLevel::XHigh),
+        None,
     ));
     assert_eq!(
         store.active_selected_model().map(|m| m.id),
@@ -7992,18 +8038,33 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
     assert_eq!(remote_anchors[0].item_id, "u-remote-1");
     assert!(remote_anchors[0].prompt_preview.contains("远端用户首条提示"));
 
-    // 3. P0 security ban: remote direct send, queued send, drag-drop, and clipboard paste
-    //    ALL block controller-local absolute file paths with the exact Chinese notice.
+    // 3. WO-211A (P0-2) security boundary: remote direct/queued sends NEVER concatenate
+    //    controller-local absolute file paths into prompt text (regular files are carried
+    //    out-of-band for WO-195 upload), and remote directories are explicitly rejected!
     let local_abs_path = PathBuf::from(if cfg!(windows) {
         r"C:\Users\secret\project\main.rs"
     } else {
         "/home/secret/project/main.rs"
     });
     let file_att = FilePathAttachment::from_path(&local_abs_path).expect("file path attachment");
+    let dir_att = FilePathAttachment {
+        path: if cfg!(windows) {
+            r"C:\Users\secret\project".into()
+        } else {
+            "/home/secret/project".into()
+        },
+        is_dir: true,
+    };
 
-    let direct_err = compose_prompt_for_target(true, "请检查这个文件", std::slice::from_ref(&file_att))
-        .expect_err("remote direct send with local path must be blocked");
-    assert_eq!(direct_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    let remote_prompt =
+        compose_prompt_for_target(true, "请检查这个文件", std::slice::from_ref(&file_att))
+            .expect("remote direct send with regular file keeps prompt clean");
+    assert_eq!(remote_prompt, "请检查这个文件");
+    assert!(!remote_prompt.contains("secret"));
+    let remote_dir_err =
+        compose_prompt_for_target(true, "请检查目录", std::slice::from_ref(&dir_att))
+            .expect_err("remote direct send with directory must be blocked");
+    assert!(remote_dir_err.contains("文件夹"));
 
     let local_ok = compose_prompt_for_target(false, "请检查这个文件", std::slice::from_ref(&file_att))
         .expect("local direct send still allows local file paths");
@@ -8016,34 +8077,60 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         references: Vec::new(),
         annotations: Vec::new(),
         images: Vec::new(),
-        files: vec![file_att],
+        files: vec![file_att.clone()],
         confirmed_slash: None,
     };
-    let queued_err = merge_queued_messages_for_target(
+    let merged_remote = merge_queued_messages_for_target(
         std::slice::from_ref(&queued_with_file),
         HarnessKind::Codex,
         true,
     )
-    .expect_err("remote queued send with local path must be blocked");
-    assert_eq!(queued_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    .expect("remote queued send with regular file succeeds without local path concat")
+    .expect("merged remote submission present");
+    assert_eq!(merged_remote.content, "排队检查本机文件");
+    assert_eq!(merged_remote.files, vec![file_att]);
+
+    let queued_with_dir = QueuedMessage {
+        id: 2,
+        text: "排队检查目录".into(),
+        inline_tokens: Vec::new(),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        images: Vec::new(),
+        files: vec![dir_att],
+        confirmed_slash: None,
+    };
+    assert!(
+        merge_queued_messages_for_target(
+            std::slice::from_ref(&queued_with_dir),
+            HarnessKind::Codex,
+            true,
+        )
+        .is_err(),
+        "remote queued send with directory must still be blocked"
+    );
 
     let att_dir = std::env::temp_dir().join("wb-wo119c1-noop-att");
+    let _ = std::fs::create_dir_all(&att_dir);
     let mut drop_err = None;
     let drop_outcome = ingest_external_paths_into_store(
-        std::slice::from_ref(&local_abs_path),
+        std::slice::from_ref(&att_dir),
         &mut store,
         &att_dir,
         &mut drop_err,
     );
     assert_eq!(drop_outcome.attached_files, 0);
     assert_eq!(drop_outcome.attached_images, 0);
-    assert_eq!(drop_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+    assert!(
+        drop_err.as_deref().is_some_and(|e| e.contains("文件夹")),
+        "remote directory drop must error: {drop_err:?}"
+    );
     let remote_draft_key = store.active_composer_draft_key();
     assert!(store.draft_files_for(remote_draft_key.as_deref()).is_empty());
 
     let clip = ClipboardItem {
         entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-            vec![local_abs_path.clone()].into(),
+            vec![att_dir.clone()].into(),
         ))],
     };
     let mut paste_err = None;
@@ -8051,7 +8138,11 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         ingest_clipboard_item_into_store(&clip, false, &mut store, &att_dir, &mut paste_err);
     assert!(paste_outcome.handled);
     assert!(paste_outcome.draft_payload.is_none());
-    assert_eq!(paste_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+    assert!(
+        paste_err.as_deref().is_some_and(|e| e.contains("文件夹")),
+        "remote directory paste must error: {paste_err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&att_dir);
 
     // Remote new-thread draft preserves local workspace & local defaults untouched.
     store.start_remote_new_thread_draft(
@@ -8238,6 +8329,7 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
         harness: HarnessKind::Codex,
         model_id: Some("M1".into()),
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Completed,
         updated_label: "刚刚".into(),
         updated_at_ms: 1000,
@@ -8990,6 +9082,7 @@ fn wo173_draft_payload_inline_tokens_roundtrip_and_rollback_restore() {
         OptimisticRollbackPayload {
             temp_thread_id: temp,
             saved_workspace_id: ws1,
+            remote_draft_key: None,
             saved_draft_text: text.into(),
             saved_draft_inline_tokens: vec![valid_tok.clone()],
             saved_draft_references: Vec::new(),
@@ -9082,6 +9175,7 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Completed,
         updated_label: "刚刚".into(),
         updated_at_ms: 1_000,
@@ -10317,7 +10411,7 @@ fn wo189_r1_preview_reopen_resets_write_compact_guard_preview_ctrl_enter_and_esc
 #[test]
 fn wo_194_long_image_drop_and_toast_error_surfacing() {
     use super::compose::{
-        REMOTE_LOCAL_PATH_BLOCKED_MSG, ingest_clipboard_item_into_store,
+        ingest_clipboard_item_into_store,
         ingest_external_paths_into_store,
     };
     use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, ImageFormat};
@@ -10548,6 +10642,7 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 0,
@@ -10574,18 +10669,18 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         },
         1,
     ));
+    // WO-211A (P0-2): Remote image & regular file drops/pastes succeed cleanly,
+    // while remote directory drops/pastes still return explicit errors for toast surfacing.
     let remote_img_drop = ingest_external_paths_into_store(
         std::slice::from_ref(&small_path),
         &mut store,
         &attachments_dir,
         &mut last_error,
     );
+    assert_eq!(remote_img_drop.attached_images, 1);
     assert!(
-        remote_img_drop
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image drop must carry error: {:?}",
+        remote_img_drop.error.is_none(),
+        "WO-211A remote image drop must succeed: {:?}",
         remote_img_drop.error
     );
     let remote_file_drop = ingest_external_paths_into_store(
@@ -10594,9 +10689,21 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         &attachments_dir,
         &mut last_error,
     );
-    assert_eq!(
-        remote_file_drop.error.as_deref(),
-        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    assert_eq!(remote_file_drop.attached_files, 1);
+    assert!(remote_file_drop.error.is_none());
+    let remote_dir_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&attachments_dir),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(
+        remote_dir_drop
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "remote directory drop must carry error: {:?}",
+        remote_dir_drop.error
     );
     let remote_img_paste = ingest_clipboard_item_into_store(
         &ClipboardItem::new_image(&gpui::Image::from_bytes(ImageFormat::Png, small_png)),
@@ -10607,17 +10714,14 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
     );
     assert!(remote_img_paste.handled);
     assert!(
-        remote_img_paste
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image paste must carry error: {:?}",
+        remote_img_paste.error.is_none(),
+        "WO-211A remote image paste must succeed: {:?}",
         remote_img_paste.error
     );
-    let remote_file_paste = ingest_clipboard_item_into_store(
+    let remote_dir_paste = ingest_clipboard_item_into_store(
         &ClipboardItem {
             entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                vec![plain_file].into(),
+                vec![attachments_dir.clone()].into(),
             ))],
         },
         false,
@@ -10625,10 +10729,14 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         &attachments_dir,
         &mut last_error,
     );
-    assert!(remote_file_paste.handled);
-    assert_eq!(
-        remote_file_paste.error.as_deref(),
-        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    assert!(remote_dir_paste.handled);
+    assert!(
+        remote_dir_paste
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "remote directory paste must carry error: {:?}",
+        remote_dir_paste.error
     );
 
     // 9. Verify UI methods in compose.rs unconditionally show an Error Toast from `outcome.error`.
@@ -10670,4 +10778,485 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_remote_draft_permission_mode_isolation_never_mutates_local_prefs() {
+    use workbench_core::model::{
+        CODEX_MODE_ASK, CODEX_MODE_FULL_ACCESS, HarnessKind, ThreadRunState, TranscriptPage,
+        WorkbenchStore,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+
+    let mut store = WorkbenchStore::empty_state();
+    // Seed distinct local new-thread preferences across Codex, Agy, and OpenCode.
+    store
+        .set_codex_new_thread_permission_pref(Some(CODEX_MODE_ASK))
+        .expect("set local codex pref");
+    store
+        .set_agy_new_thread_mode_pref("plan")
+        .expect("set local agy pref");
+    store
+        .set_acp_new_thread_mode_pref(HarnessKind::OpenCode, "plan")
+        .expect("set local opencode pref");
+
+    // 1. Enter remote new-thread draft on Codex -> starts clean (does NOT read local `codex-ask`!).
+    store.start_remote_new_thread_draft(
+        "peer-wo211a".into(),
+        "sws-repo".into(),
+        Some("Remote Repo".into()),
+    );
+    let remote_codex_initial = store
+        .active_codex_permission_view()
+        .expect("remote codex draft view");
+    assert_eq!(remote_codex_initial.thread_id, None);
+    assert_eq!(
+        remote_codex_initial.mode_id, "",
+        "remote draft must NOT inherit local codex_new_thread_permission_pref"
+    );
+
+    // Selecting `codex-full-access` on remote draft NEVER mutates local `codex_new_thread_permission_pref`!
+    store
+        .set_remote_new_thread_permission_mode(CODEX_MODE_FULL_ACCESS)
+        .expect("set remote codex full-access");
+    assert_eq!(
+        store.active_codex_permission_view().unwrap().mode_id,
+        CODEX_MODE_FULL_ACCESS
+    );
+    assert_eq!(
+        store.codex_new_thread_permission_pref.as_deref(),
+        Some(CODEX_MODE_ASK),
+        "local codex_new_thread_permission_pref MUST stay untouched"
+    );
+
+    // 2. Switch remote draft to Agy: `auto` rejected before ACP confirmation, `dangerously-skip-permissions`
+    //    allowed, local `agy_new_thread_mode_pref` stays `"plan"`.
+    {
+        let draft = store.remote_new_thread_draft.as_mut().unwrap();
+        draft.harness = HarnessKind::Agy;
+        draft.permission_mode = None;
+    }
+    assert_eq!(store.active_agy_mode_view().unwrap().mode_id, "default");
+    assert!(
+        store.set_remote_new_thread_permission_mode("auto").is_err(),
+        "remote agy draft must block unconfirmed auto escalation"
+    );
+    store
+        .set_remote_new_thread_permission_mode("dangerously-skip-permissions")
+        .expect("remote agy draft allows skip-permissions");
+    assert_eq!(
+        store.active_agy_mode_view().unwrap().mode_id,
+        "dangerously-skip-permissions"
+    );
+    assert_eq!(store.agy_new_thread_mode_pref.as_deref(), Some("plan"));
+
+    // 3. Switch remote draft to OpenCode: rejects `dangerously-skip-permissions`, allows `plan`,
+    //    and leaves local `acp_new_thread_mode_prefs` untouched.
+    {
+        let draft = store.remote_new_thread_draft.as_mut().unwrap();
+        draft.harness = HarnessKind::OpenCode;
+        draft.permission_mode = None;
+    }
+    assert_eq!(
+        store.active_acp_mode_view(HarnessKind::OpenCode).unwrap().mode_id,
+        "build"
+    );
+    assert!(
+        store
+            .set_remote_new_thread_permission_mode("dangerously-skip-permissions")
+            .is_err()
+    );
+    store
+        .set_remote_new_thread_permission_mode("plan")
+        .expect("set remote opencode plan");
+    assert_eq!(
+        store.active_acp_mode_view(HarnessKind::OpenCode).unwrap().mode_id,
+        "plan"
+    );
+    assert_eq!(
+        store.acp_new_thread_mode_pref(HarnessKind::OpenCode),
+        Some("plan")
+    );
+
+    // 4. Active remote thread views read `summary.permission_mode` and reflect `apply_remote_thread_config_updated`.
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-wo211a".into(),
+        shared_workspace_id: "sws-repo".into(),
+        thread_id: "rthr-perm-1".into(),
+        title: "Remote Codex".into(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.4".into()),
+        thinking_level: None,
+        permission_mode: Some(CODEX_MODE_ASK.into()),
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 100,
+        total_transcript_items: 0,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
+        active_watch_count: 0,
+    };
+    store.apply_remote_thread_opened(
+        "peer-wo211a".into(),
+        remote_summary,
+        TranscriptPage {
+            thread_id: "rthr-perm-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    );
+    let active_view = store
+        .active_codex_permission_view()
+        .expect("active remote codex permission view");
+    assert!(active_view.is_confirmed);
+    assert_eq!(active_view.mode_id, CODEX_MODE_ASK);
+    assert_eq!(
+        active_view.thread_id.as_deref(),
+        Some("remote::peer-wo211a::rthr-perm-1")
+    );
+
+    store.apply_remote_thread_config_updated(
+        "peer-wo211a",
+        "rthr-perm-1",
+        None,
+        None,
+        Some(CODEX_MODE_FULL_ACCESS.into()),
+    );
+    assert_eq!(
+        store.active_codex_permission_view().unwrap().mode_id,
+        CODEX_MODE_FULL_ACCESS
+    );
+    assert_eq!(
+        store.codex_new_thread_permission_pref.as_deref(),
+        Some(CODEX_MODE_ASK),
+        "remote live mode update MUST NEVER pollute local codex pref"
+    );
+}
+
+#[test]
+fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
+    use super::compose::{
+        PendingSubmitKind, SubmitGuardState, apply_optimistic_rollback_scoped,
+        parse_remote_submit_error_scope,
+    };
+    use super::navigation::WorkspaceEmptyDraftCache;
+    use std::time::Instant;
+    use workbench_core::model::{
+        DraftAnnotation, DraftInlineToken, FilePathAttachment, HarnessKind, ImageAttachment,
+        ThreadReference, WorkbenchStore,
+    };
+
+    let mut store = WorkbenchStore::empty_state();
+    let mut empty_drafts = WorkspaceEmptyDraftCache::default();
+    let mut slashes = BTreeMap::new();
+    let mut guard = SubmitGuardState::default();
+
+    store.start_remote_new_thread_draft(
+        "host-wo211a".into(),
+        "sws-alpha".into(),
+        Some("Alpha".into()),
+    );
+    let new_key = store.active_composer_draft_key().expect("remote new key");
+    assert_eq!(new_key, "remote_new::host-wo211a::sws-alpha");
+
+    let tok = DraftInlineToken {
+        start: 0,
+        end: 10,
+        id: "skill:workorder".into(),
+        text: "/workorder".into(),
+        label: "/workorder".into(),
+    };
+    let reference = ThreadReference::local("thr-ref-1", "Ref", HarnessKind::Codex);
+    let ann = DraftAnnotation::new("ann-1", "msg-1", 0..4, "code", "note");
+    let img = ImageAttachment {
+        id: "img-1".into(),
+        rel_path: "img-1.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 100,
+        width: 10,
+        height: 10,
+        sha256: "b".repeat(64),
+        file_name: Some("shot.png".into()),
+    };
+    let file = FilePathAttachment {
+        path: r"C:\tmp\spec.md".into(),
+        is_dir: false,
+    };
+
+    // 1. Snapshot full draft into PendingSubmitKind::RemoteNew, clear draft at 0ms, then fail RPC ->
+    //    rollback restores ALL fields when user has not typed a new draft.
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::RemoteNew {
+                    host_id: "host-wo211a".into(),
+                    shared_workspace_id: "sws-alpha".into(),
+                    draft_key: new_key.clone(),
+                    saved_draft_text: "/skill hello remote".into(),
+                    saved_draft_inline_tokens: vec![tok.clone()],
+                    saved_draft_references: vec![reference.clone()],
+                    saved_draft_annotations: vec![ann.clone()],
+                    saved_draft_images: vec![img.clone()],
+                    saved_draft_files: vec![file.clone()],
+                    saved_confirmed_slash: None,
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    let matched = guard
+        .on_core_error_with_scope("CreateRemoteThread(host-wo211a/sws-alpha)")
+        .expect("CreateRemoteThread error matches RemoteNew guard");
+    let rollback = matched.rollback.expect("RemoteNew must carry rollback payload");
+    let should_sync = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut empty_drafts,
+        &mut slashes,
+        rollback,
+    );
+    assert!(should_sync, "still viewing remote_new draft -> sync UI");
+    let restored = store.draft_payload_for(Some(&new_key));
+    assert_eq!(restored.text, "/skill hello remote");
+    assert_eq!(restored.inline_tokens, vec![tok.clone()]);
+    assert_eq!(restored.references, vec![reference.clone()]);
+    assert_eq!(restored.annotations, vec![ann.clone()]);
+    assert_eq!(restored.images, vec![img.clone()]);
+    assert_eq!(restored.files, vec![file.clone()]);
+
+    // 2. If the user starts typing a brand-new draft while RPC is in flight, rollback on error MUST
+    //    NOT overwrite their new draft!
+    let v = store.draft_version_for(Some(&new_key));
+    let _ = store.clear_draft_if_version_matches(Some(&new_key), v);
+    store.set_draft_text(Some(&new_key), "brand new draft typed in flight".into());
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "host-wo211a".into(),
+                    thread_id: "thr-r1".into(),
+                    draft_key: new_key.clone(),
+                    saved_draft_text: "old failed prompt".into(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    assert_eq!(
+        parse_remote_submit_error_scope("SendRemoteMediaPrompt(host-wo211a/thr-r1)").as_deref(),
+        Some("remote::host-wo211a::thr-r1")
+    );
+    let media_err = guard
+        .on_core_error_with_scope("SendRemoteMediaPrompt(host-wo211a/thr-r1)")
+        .expect("SendRemoteMediaPrompt error matches Remote guard");
+    let did_sync = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut empty_drafts,
+        &mut slashes,
+        media_err.rollback.expect("Remote rollback payload"),
+    );
+    assert!(!did_sync, "must not overwrite newly typed draft");
+    assert_eq!(
+        store.draft_for(Some(&new_key)),
+        "brand new draft typed in flight"
+    );
+}
+
+#[test]
+fn wo211a_remote_attachments_drop_paste_and_no_local_path_concat() {
+    use super::compose::{
+        QueuedMessage, compose_prompt_for_target, ingest_clipboard_item_into_store,
+        ingest_external_paths_into_store, merge_queued_messages_for_target,
+    };
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, ImageFormat};
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+    use workbench_core::model::{FilePathAttachment, HarnessKind, WorkbenchStore};
+
+    let dir = std::env::temp_dir().join(format!("wb-wo211a-att-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let att_dir = dir.join("attachments");
+    let sub_dir = dir.join("folder");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sample_file = dir.join("notes.txt");
+    std::fs::write(&sample_file, b"wo211a remote file content").unwrap();
+
+    let mut png_bytes = Vec::new();
+    RgbaImage::from_pixel(16, 16, Rgba([10, 180, 90, 255]))
+        .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+        .unwrap();
+    let sample_png = dir.join("pic.png");
+    std::fs::write(&sample_png, &png_bytes).unwrap();
+
+    let mut store = WorkbenchStore::empty_state();
+    store.start_remote_new_thread_draft(
+        "peer-wo211a".into(),
+        "sws-1".into(),
+        Some("Repo".into()),
+    );
+    let key = store.active_composer_draft_key();
+    let mut last_error = None;
+
+    // 1. Remote drop accepts image & regular file, and rejects directory cleanly.
+    let drop_res = ingest_external_paths_into_store(
+        &[sample_png.clone(), sample_file.clone(), sub_dir.clone()],
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert_eq!(drop_res.attached_images, 1);
+    assert_eq!(drop_res.attached_files, 1);
+    assert!(
+        drop_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "directory drop on remote must surface clear error: {:?}",
+        drop_res.error
+    );
+    assert_eq!(store.draft_images_for(key.as_deref()).len(), 1);
+    assert_eq!(store.draft_files_for(key.as_deref()).len(), 1);
+
+    // 2. Remote clipboard image paste succeeds without blocking.
+    let paste_img = ingest_clipboard_item_into_store(
+        &ClipboardItem::new_image(&gpui::Image::from_bytes(ImageFormat::Png, png_bytes)),
+        false,
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert!(paste_img.handled);
+    assert!(paste_img.error.is_none());
+
+    // 3. Remote clipboard file paste attaches regular file cleanly (and rejects directory).
+    let file_clip = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![sample_file.clone()].into(),
+        ))],
+    };
+    let paste_file = ingest_clipboard_item_into_store(
+        &file_clip,
+        false,
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert!(paste_file.handled);
+    assert!(paste_file.error.is_none());
+
+    // 4. `compose_prompt_for_target` & `merge_queued_messages_for_target` on remote NEVER
+    //    concatenate controller-local absolute paths into outbound prompt text; instead `files`
+    //    are carried separately for WO-195 upload!
+    let file_att = FilePathAttachment::from_path(&sample_file).unwrap();
+    let composed = compose_prompt_for_target(true, "check file", std::slice::from_ref(&file_att))
+        .expect("remote compose allows regular files without path concat");
+    assert_eq!(composed, "check file");
+    assert!(!composed.contains("notes.txt"));
+
+    let queued = QueuedMessage {
+        id: 1,
+        text: "queued check".into(),
+        inline_tokens: Vec::new(),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        images: Vec::new(),
+        files: vec![file_att.clone()],
+        confirmed_slash: None,
+    };
+    let merged = merge_queued_messages_for_target(&[queued], HarnessKind::Codex, true)
+        .expect("remote queued merge succeeds")
+        .expect("some submission");
+    assert_eq!(merged.content, "queued check");
+    assert_eq!(merged.files, vec![file_att]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_remote_thumb_cache_lru_and_lightbox_remote_payload() {
+    use super::transcript::RemoteThreadThumbCache;
+    use crate::thread::image_lightbox::{ChatImageLightboxPayload, RemoteImageSource};
+    use gpui::{Image, ImageFormat};
+    use workbench_core::model::ImageAttachment;
+
+    let mut cache = RemoteThreadThumbCache::with_capacity(2);
+    let img1 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
+    let img2 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![4, 5, 6]));
+    let img3 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![7, 8, 9]));
+    let id1 = img1.id();
+    let id2 = img2.id();
+    let id3 = img3.id();
+
+    let k1 = ("h1".into(), "t1".into(), "img-1.png".into());
+    let k2 = ("h1".into(), "t1".into(), "img-2.png".into());
+    let k3 = ("h1".into(), "t1".into(), "img-3.png".into());
+
+    cache.insert_loaded(k1.clone(), img1.clone());
+    cache.insert_loaded(k2.clone(), img2);
+    // Touch k1 so k2 becomes LRU.
+    assert!(cache.get_loaded(&k1).is_some());
+    cache.insert_loaded(k3.clone(), img3);
+
+    // k2 evicted; if protected as active lightbox fallback, deferred until lightbox closes!
+    assert!(cache.take_pending_removals(Some(id2)).is_empty());
+    let released = cache.take_pending_removals(None);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id(), id2);
+
+    // Evicting all on host/thread switch releases remaining cached images (id1, id3).
+    cache.evict_all();
+    let mut drained_ids: Vec<u64> = cache
+        .take_pending_removals(None)
+        .into_iter()
+        .map(|i| i.id())
+        .collect();
+    drained_ids.sort_unstable();
+    let mut expected = vec![id1, id3];
+    expected.sort_unstable();
+    assert_eq!(drained_ids, expected);
+
+    // Remote lightbox payload carries remote source + SHA-256 + cached fallback without disk_path.
+    let att = ImageAttachment {
+        id: "img-r1".into(),
+        rel_path: "img-remote.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 4096,
+        width: 800,
+        height: 600,
+        sha256: "c".repeat(64),
+        file_name: Some("remote.png".into()),
+    };
+    let payload = ChatImageLightboxPayload::from_remote_attachment(
+        &att,
+        RemoteImageSource {
+            host_id: "h1".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: "t1".into(),
+            rel_path: "img-remote.png".into(),
+        },
+        Some(img1),
+    );
+    assert!(payload.disk_path.is_none());
+    assert!(payload.remote_source.is_some());
+    assert_eq!(payload.expected_sha256.as_deref(), Some(att.sha256.as_str()));
+    assert_eq!(payload.expected_byte_len, Some(4096));
+    assert!(payload.fallback_image.is_some());
 }

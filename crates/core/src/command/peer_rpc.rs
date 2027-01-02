@@ -726,6 +726,12 @@ impl CoreWorker {
         {
             features.push(FEATURE_CREATION_INTENT_V1.to_string());
         }
+        if (grant.has_capability(PeerCapabilityKind::CreateThread)
+            && grant.has_capability(PeerCapabilityKind::Send))
+            || grant.has_capability(PeerCapabilityKind::ChangeConfig)
+        {
+            features.push(FEATURE_REMOTE_PERMISSION_MODE_V1.to_string());
+        }
         if grant.has_capability(PeerCapabilityKind::ReadFiles) {
             features.push(FEATURE_FILE_BYTES_V1.to_string());
         }
@@ -785,7 +791,7 @@ impl CoreWorker {
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
             return;
         }
-        if let Err(rej) = audit_remote_json_value(&params) {
+        if let Err(rej) = audit_remote_json_value_for_method(method, &params) {
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
                 PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason),
             )));
@@ -1293,7 +1299,7 @@ impl CoreWorker {
         params: serde_json::Value,
         now: i64,
     ) -> PeerRpcControlReply {
-        if let Err(rej) = audit_remote_json_value(&params) {
+        if let Err(rej) = audit_remote_json_value_for_method(method, &params) {
             return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
         }
         let caller_host_id = ctx.caller_host_id.as_str();
@@ -1368,7 +1374,11 @@ impl CoreWorker {
                 {
                     return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
                 }
-                if req.first_prompt.trim().is_empty() && req.annotations.is_empty() {
+                if req.first_prompt.trim().is_empty()
+                    && req.annotations.is_empty()
+                    && req.image_attachments.is_empty()
+                    && req.file_attachments.is_empty()
+                {
                     return PeerRpcControlReply::err(
                         400,
                         "invalid_payload",
@@ -1411,6 +1421,50 @@ impl CoreWorker {
                     );
                 };
 
+                let validated_permission_mode = match req
+                    .permission_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_mode) => {
+                        match validate_remote_permission_mode_for_harness(
+                            req.harness,
+                            raw_mode,
+                            true,
+                        ) {
+                            Ok(mode) => Some(mode),
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    err.status_code,
+                                    err.code,
+                                    err.message,
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
+                let validated_images = match validate_remote_send_image_attachments(
+                    self.db.attachments_dir(),
+                    &req.image_attachments,
+                ) {
+                    Ok(imgs) => imgs,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+                let validated_files = match validate_remote_send_file_attachments(
+                    self.db.attachments_dir(),
+                    &req.file_attachments,
+                ) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+
                 let creation_origin = match req
                     .creation_intent
                     .as_deref()
@@ -1438,20 +1492,24 @@ impl CoreWorker {
                     request_id: String::new(),
                     parent_thread_id: String::new(),
                 };
+                let composed_first_prompt = crate::model::compose_prompt_with_file_paths(
+                    &req.first_prompt,
+                    &validated_files,
+                );
                 let normalized_refs =
                     normalize_incoming_peer_references(req.references, &local_host_id);
                 let harness_prompt =
                     crate::delegation::tools::format_prompt_with_references_and_annotations(
-                        &req.first_prompt,
+                        &composed_first_prompt,
                         &normalized_refs,
                         &req.annotations,
                     );
-                let (created_thread, user_item, created_new_thread) = match self
+                let (mut created_thread, user_item, created_new_thread) = match self
                     .db
                     .submit_prompt_with_creation_meta(
                         &workspace.project_id,
                         None,
-                        &req.first_prompt,
+                        &composed_first_prompt,
                         req.harness,
                         Some(effective_model_id.as_str()),
                         req.thinking_level,
@@ -1459,7 +1517,7 @@ impl CoreWorker {
                         Some(&creation_meta),
                         &normalized_refs,
                         &req.annotations,
-                        &[],
+                        &validated_images,
                         now,
                     ) {
                     Ok(triple) => triple,
@@ -1468,11 +1526,37 @@ impl CoreWorker {
                     }
                 };
 
+                // Persist requested permission/execution mode BEFORE harness launch so Turn 1
+                // starts immediately with the chosen policy (e.g. `codex-full-access` ->
+                // `approvalPolicy=never` & `danger-full-access`, `WO-211A`).
+                if let Some(ref perm_mode) = validated_permission_mode {
+                    if let Err(err) = self.db.update_thread_permission_mode(
+                        &created_thread.id,
+                        Some(perm_mode),
+                        now,
+                    ) {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                    let journal_kind = if req.harness == HarnessKind::Codex {
+                        "codex.permission.set"
+                    } else {
+                        "agy.mode.initial"
+                    };
+                    let _ = self.db.append_journal_event(
+                        Some(&created_thread.id),
+                        journal_kind,
+                        &serde_json::json!({ "mode_id": perm_mode }).to_string(),
+                        now,
+                    );
+                    created_thread.permission_mode = Some(perm_mode.clone());
+                }
+
                 let response_model = created_thread
                     .model_id
                     .clone()
                     .or_else(|| Some(effective_model_id.clone()));
                 let response_thinking = created_thread.thinking_level;
+                let response_permission_mode = created_thread.permission_mode.clone();
                 let user_item_seq = user_item.item_seq;
                 let created_tid = created_thread.id.clone();
 
@@ -1485,7 +1569,7 @@ impl CoreWorker {
                 self.enqueue_and_dispatch_prompt_with_images(
                     created_thread,
                     harness_prompt,
-                    Vec::new(),
+                    validated_images,
                     Some(effective_model_id),
                     response_thinking,
                     None,
@@ -1500,6 +1584,7 @@ impl CoreWorker {
                         harness: req.harness,
                         model_id: response_model,
                         thinking_level: response_thinking,
+                        permission_mode: response_permission_mode,
                         user_item_seq,
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),
@@ -1552,28 +1637,180 @@ impl CoreWorker {
                     meta.model_id.clone()
                 };
                 let target_thinking = req.thinking_level.or(meta.thinking_level);
-                match self.apply_thread_config_update(
-                    &meta.id,
-                    target_model.clone(),
-                    target_thinking,
-                    now,
-                ) {
-                    Ok(ev_opt) => {
-                        if let Some(ev) = ev_opt {
-                            self.emit(ev);
+                let requested_permission_mode = match req
+                    .permission_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_mode) => {
+                        match validate_remote_permission_mode_for_harness(
+                            meta.harness,
+                            raw_mode,
+                            false,
+                        ) {
+                            Ok(mode) => Some(mode),
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    err.status_code,
+                                    err.code,
+                                    err.message,
+                                );
+                            }
                         }
-                        PeerRpcControlReply::ok(
-                            serde_json::to_value(RemoteUpdateThreadConfigResponse {
-                                host_id: local_host_id,
-                                thread_id: meta.id,
-                                model_id: target_model,
-                                thinking_level: target_thinking,
-                            })
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                        )
                     }
-                    Err(err) => PeerRpcControlReply::err(400, "config_update_failed", err),
+                    None => None,
+                };
+
+                if req.model_id.is_some() || req.thinking_level.is_some() {
+                    match self.apply_thread_config_update(
+                        &meta.id,
+                        target_model.clone(),
+                        target_thinking,
+                        now,
+                    ) {
+                        Ok(ev_opt) => {
+                            if let Some(ev) = ev_opt {
+                                self.emit(ev);
+                            }
+                        }
+                        Err(err) => {
+                            return PeerRpcControlReply::err(400, "config_update_failed", err);
+                        }
+                    }
                 }
+
+                let mut effective_permission_mode = meta.permission_mode.clone();
+                if let Some(ref next_mode) = requested_permission_mode {
+                    match meta.harness {
+                        HarnessKind::Codex => {
+                            match self.try_codex_role_for_thread(&meta.id) {
+                                Ok(CodexClientRole::ReadOnlyReview)
+                                    if next_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
+                                {
+                                    return PeerRpcControlReply::err(
+                                        403,
+                                        "permission_denied",
+                                        "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式",
+                                    );
+                                }
+                                Err(reason) => {
+                                    return PeerRpcControlReply::err(
+                                        400,
+                                        "config_update_failed",
+                                        reason,
+                                    );
+                                }
+                                Ok(_) => {}
+                            }
+                            if let Err(err) = self.db.update_thread_permission_mode(
+                                &meta.id,
+                                Some(next_mode),
+                                now,
+                            ) {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                            let _ = self.db.append_journal_event(
+                                Some(&meta.id),
+                                "codex.permission.set",
+                                &serde_json::json!({ "mode_id": next_mode }).to_string(),
+                                now,
+                            );
+                            self.emit(CoreEvent::SessionModeUpdated {
+                                thread_id: meta.id.clone(),
+                                mode_id: next_mode.clone(),
+                            });
+                            if self.active_turns.contains_key(&meta.id) {
+                                self.persist_and_emit_notice(
+                                    &meta.id,
+                                    "codex-permission-next-turn",
+                                    "Codex 权限模式已更新，将于下一条消息生效。".to_string(),
+                                    now,
+                                );
+                            }
+                            effective_permission_mode = Some(next_mode.clone());
+                        }
+                        h if h.is_acp() => {
+                            if self.acp_factory_for(h).is_some() {
+                                let wants_skip = h.is_agy_native()
+                                    && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                                        next_mode,
+                                    );
+                                let res = self
+                                    .ensure_agy_client_for_thread_with_launch_hint(
+                                        &meta.id,
+                                        &meta.workspace_id,
+                                        None,
+                                        wants_skip,
+                                        now,
+                                    )
+                                    .and_then(|ensure| {
+                                        let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
+                                            HarnessError::new(format!(
+                                                "{} ACP 会话进程未就绪",
+                                                h.label()
+                                            ))
+                                        })?;
+                                        client.session_set_mode(&ensure.session_id, next_mode)
+                                    });
+                                if let Err(err) = res {
+                                    return PeerRpcControlReply::err(
+                                        400,
+                                        "config_update_failed",
+                                        err.message,
+                                    );
+                                }
+                                self.touch_agy_activity(&meta.id);
+                            }
+                            self.agy_current_modes
+                                .insert(meta.id.clone(), next_mode.clone());
+                            if let Err(err) = self.db.update_thread_permission_mode(
+                                &meta.id,
+                                Some(next_mode),
+                                now,
+                            ) {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                            let _ = self.db.append_journal_event(
+                                Some(&meta.id),
+                                "agy.mode.set",
+                                &serde_json::json!({ "mode_id": next_mode }).to_string(),
+                                now,
+                            );
+                            self.emit(CoreEvent::SessionModeUpdated {
+                                thread_id: meta.id.clone(),
+                                mode_id: next_mode.clone(),
+                            });
+                            effective_permission_mode = Some(next_mode.clone());
+                        }
+                        other => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                format!("{} 不支持权限或执行模式切换", other.label()),
+                            );
+                        }
+                    }
+                }
+
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteUpdateThreadConfigResponse {
+                        host_id: local_host_id,
+                        thread_id: meta.id,
+                        model_id: target_model,
+                        thinking_level: target_thinking,
+                        permission_mode: effective_permission_mode,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
             }
             METHOD_LIST_THREADS => {
                 let grant = match self.authorize_peer_request(
@@ -5291,6 +5528,107 @@ fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(
             Box::new(PeerRpcControlReply::err(400, "invalid_payload", msg))
         }
     })
+}
+
+/// Validates and canonicalizes a remote `permission_mode` against the target `harness` (`WO-211A`).
+///
+/// - `Codex`: allows ONLY `codex-ask` / `codex-auto` / `codex-full-access` (rejecting bare `"auto"`
+///   and unknown strings).
+/// - `Agy`: allows valid agy modes (`default`, `plan`, `accept-edits`, `dangerously-skip-permissions`,
+///   plus `auto` on existing threads).
+/// - Non-`Agy` ACP (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`): allows valid modes from
+///   `acp_mode_catalog(harness)` and strictly rejects `dangerously-skip-permissions`.
+/// - `Pi`: rejected (`Pi` has no permission/execution mode selector).
+pub(crate) fn validate_remote_permission_mode_for_harness(
+    harness: HarnessKind,
+    raw: &str,
+    is_new_thread: bool,
+) -> Result<String, PeerRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PeerRpcError::new(
+            400,
+            "invalid_payload",
+            "permission_mode must not be empty",
+        ));
+    }
+    match harness {
+        HarnessKind::Codex => {
+            let Some(normalized) = crate::model::normalize_codex_permission_mode(trimmed) else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported Codex permission_mode '{trimmed}'"),
+                ));
+            };
+            if !matches!(
+                normalized.as_str(),
+                crate::model::CODEX_MODE_ASK
+                    | crate::model::CODEX_MODE_AUTO
+                    | crate::model::CODEX_MODE_FULL_ACCESS
+            ) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("Codex permission_mode '{trimmed}' is not permitted via remote RPC"),
+                ));
+            }
+            Ok(normalized)
+        }
+        HarnessKind::Agy => {
+            let normalized = crate::model::AgyModeOption::normalize_mode_id(trimmed);
+            let catalog = crate::model::AgyModeOption::default_catalog();
+            let Some(canonical) = catalog
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case(&normalized))
+                .map(|opt| opt.id.clone())
+            else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported agy permission_mode '{trimmed}'"),
+                ));
+            };
+            if is_new_thread && !crate::model::AgyModeOption::is_safe_initial_mode_id(&canonical) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("agy permission_mode '{canonical}' is not allowed before ACP confirmation on create_thread"),
+                ));
+            }
+            Ok(canonical)
+        }
+        h if h.is_acp() => {
+            if crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!(
+                        "{} does not support agy-exclusive dangerously-skip-permissions mode",
+                        h.label()
+                    ),
+                ));
+            }
+            let catalog = crate::model::acp_mode_catalog(h);
+            let Some(canonical) = catalog
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+                .map(|opt| opt.id.clone())
+            else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported {} permission_mode '{trimmed}'", h.label()),
+                ));
+            };
+            Ok(canonical)
+        }
+        other => Err(PeerRpcError::new(
+            400,
+            "invalid_payload",
+            format!("{} does not support permission_mode", other.label()),
+        )),
+    }
 }
 
 /// Normalizes incoming Peer RPC `ThreadReference` entries from the receiving host's perspective

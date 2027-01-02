@@ -534,6 +534,9 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("personal grant must accept live refreshed Codex model in create_thread");
@@ -549,6 +552,7 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
                 thread_id: created_codex.thread_id.clone(),
                 model_id: Some("gpt-6.3-live-v1".to_string()),
                 thinking_level: Some(ThinkingLevel::Medium),
+                permission_mode: None,
             })
             .await
             .expect("personal grant must accept live model in update_thread_config");
@@ -567,6 +571,9 @@ fn wo206_personal_grant_merges_live_harnesses_models_and_supports_live_refresh()
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("personal grant must accept live OpenCode harness and model");
@@ -660,6 +667,9 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect_err("restricted guest must be denied live model outside grant");
@@ -678,6 +688,9 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect_err("restricted guest must be denied live harness outside grant");
@@ -697,6 +710,9 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("restricted guest can create with allowed model");
@@ -707,6 +723,7 @@ fn wo206_restricted_guest_grant_strictly_blocks_live_harnesses_and_models() {
                 thread_id: created.thread_id,
                 model_id: Some("gpt-6.4-live-secret".to_string()),
                 thinking_level: None,
+                permission_mode: None,
             })
             .await
             .expect_err("restricted guest must be denied update_thread_config to ungranted live model");
@@ -867,6 +884,9 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                     references: Vec::new(),
                     annotations: Vec::new(),
                     creation_intent: None,
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
+                    permission_mode: None,
                 })
                 .await
                 .expect_err("ungranted harness must be blocked in create_thread");
@@ -885,6 +905,7 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                     thread_id: ungranted_tid.clone(),
                     model_id: Some(model.to_string()),
                     thinking_level: None,
+                    permission_mode: None,
                 })
                 .await
                 .expect_err("ungranted harness thread must be blocked in update_thread_config");
@@ -942,6 +963,9 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("allowed Codex harness succeeds");
@@ -951,6 +975,7 @@ fn wo206_allow_all_workspaces_with_restricted_harness_subset_blocks_ungranted_ha
                 thread_id: created_codex.thread_id,
                 model_id: Some("stale-codex-model".to_string()),
                 thinking_level: Some(ThinkingLevel::Low),
+                permission_mode: None,
             })
             .await
             .expect("allowed Codex update_thread_config succeeds");
@@ -1166,6 +1191,9 @@ fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("create_thread with live-refreshed model succeeds");
@@ -1181,6 +1209,9 @@ fn wo206_personal_grant_live_model_and_harness_threads_visible_in_list_and_read_
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".to_string()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("create_thread with live-discovered OpenCode harness succeeds");

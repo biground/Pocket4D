@@ -878,12 +878,23 @@ impl LightboxViewState {
     }
 }
 
-/// Payload used to open [`ChatImageLightbox`] from either a user `ImageAttachment` or an assistant
-/// Markdown local image reference.
+/// Remote thread attachment identity for loading full-resolution original bytes over WO-208 Peer
+/// RPC `read_file_bytes` inside [`ChatImageLightbox`] (`WO-211A`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteImageSource {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub rel_path: String,
+}
+
+/// Payload used to open [`ChatImageLightbox`] from either a user `ImageAttachment` (local or
+/// remote) or an assistant Markdown local image reference.
 #[derive(Clone, Debug)]
 pub struct ChatImageLightboxPayload {
     pub title: String,
     pub disk_path: Option<PathBuf>,
+    pub remote_source: Option<RemoteImageSource>,
     pub expected_sha256: Option<String>,
     pub expected_byte_len: Option<u64>,
     pub known_dimensions: Option<(u32, u32)>,
@@ -900,6 +911,25 @@ impl ChatImageLightboxPayload {
         Self {
             title: attachment.display_name(),
             disk_path,
+            remote_source: None,
+            expected_sha256: Some(attachment.sha256.clone()),
+            expected_byte_len: Some(attachment.byte_len),
+            known_dimensions: (attachment.width > 0 && attachment.height > 0)
+                .then_some((attachment.width, attachment.height)),
+            known_byte_len: Some(attachment.byte_len),
+            fallback_image,
+        }
+    }
+
+    pub fn from_remote_attachment(
+        attachment: &ImageAttachment,
+        remote_source: RemoteImageSource,
+        fallback_image: Option<Arc<Image>>,
+    ) -> Self {
+        Self {
+            title: attachment.display_name(),
+            disk_path: None,
+            remote_source: Some(remote_source),
             expected_sha256: Some(attachment.sha256.clone()),
             expected_byte_len: Some(attachment.byte_len),
             known_dimensions: (attachment.width > 0 && attachment.height > 0)
@@ -919,6 +949,7 @@ impl ChatImageLightboxPayload {
         Self {
             title,
             disk_path: Some(disk_path),
+            remote_source: None,
             expected_sha256: None,
             expected_byte_len: None,
             known_dimensions,
@@ -943,6 +974,7 @@ pub struct ChatImageLightbox {
     state: LightboxViewState,
     title: String,
     disk_path: Option<PathBuf>,
+    remote_source: Option<RemoteImageSource>,
     expected_sha256: Option<String>,
     expected_byte_len: Option<u64>,
     image: Option<Arc<Image>>,
@@ -969,6 +1001,7 @@ impl ChatImageLightbox {
             state: LightboxViewState::default(),
             title: String::new(),
             disk_path: None,
+            remote_source: None,
             expected_sha256: None,
             expected_byte_len: None,
             image: None,
@@ -1025,6 +1058,7 @@ impl ChatImageLightbox {
         self.state.open_fresh();
         self.title = payload.title;
         self.disk_path = payload.disk_path.clone();
+        self.remote_source = payload.remote_source.clone();
         self.expected_sha256 = payload.expected_sha256.clone();
         self.expected_byte_len = payload.expected_byte_len;
         self.image = payload.fallback_image;
@@ -1045,6 +1079,31 @@ impl ChatImageLightbox {
         }
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         window.focus(&focus, cx);
+
+        if let Some(remote) = payload.remote_source {
+            self.loading = true;
+            self.load_task = None;
+            let requested = self.shell.upgrade().is_some_and(|sh| {
+                sh.update(cx, |this, _| {
+                    this.request_remote_thread_attachment_bytes(
+                        remote.host_id,
+                        remote.shared_workspace_id,
+                        remote.thread_id,
+                        remote.rel_path.clone(),
+                        false,
+                        remote.rel_path,
+                        payload.expected_sha256,
+                        payload.expected_byte_len,
+                    )
+                })
+            });
+            if !requested {
+                self.loading = false;
+                self.load_error = Some("远端连接未就绪，无法加载原图".to_string());
+            }
+            cx.notify();
+            return;
+        }
 
         let Some(path) = payload.disk_path else {
             self.loading = false;
@@ -1105,6 +1164,7 @@ impl ChatImageLightbox {
         self.copied_recently = false;
         self.raw_bytes = None;
         self.disk_path = None;
+        self.remote_source = None;
         self.expected_sha256 = None;
         self.expected_byte_len = None;
         self.drag = None;
@@ -1117,6 +1177,79 @@ impl ChatImageLightbox {
         }
         self.owns_image_asset = false;
         flush_deferred_local_thumb_removals(None, cx);
+        cx.notify();
+    }
+
+    /// Receives asynchronously fetched full-resolution remote attachment bytes, verifies SHA-256
+    /// & dimensions off-thread, swaps in the full-res GPUI texture, and unlocks right-click
+    /// "复制图片" & `Ctrl+C` clipboard copy (`WO-211A`).
+    pub fn on_remote_image_bytes_loaded(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        rel_path: &str,
+        bytes: Option<Vec<u8>>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.open {
+            return;
+        }
+        let matches = self.remote_source.as_ref().is_some_and(|src| {
+            src.host_id == host_id && src.thread_id == thread_id && src.rel_path == rel_path
+        });
+        if !matches {
+            return;
+        }
+        let Some(raw) = bytes.filter(|b| !b.is_empty()) else {
+            self.loading = false;
+            self.load_task = None;
+            self.load_error = Some(error.unwrap_or_else(|| "加载远端原图失败".to_string()));
+            self.state.dismiss_context_menu();
+            cx.notify();
+            return;
+        };
+
+        let expected_sha256 = self.expected_sha256.clone();
+        let expected_byte_len = self.expected_byte_len;
+        let expected_source = self.remote_source.clone();
+        let decode_task = cx.background_spawn(async move {
+            load_full_image_from_bytes_blocking(raw, expected_sha256.as_deref(), expected_byte_len)
+        });
+        self.load_task = Some(cx.spawn(async move |weak, cx| {
+            let outcome = decode_task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !view.state.open || view.remote_source != expected_source {
+                    return;
+                }
+                view.loading = false;
+                view.load_task = None;
+                match outcome {
+                    Ok(loaded) => {
+                        let loaded_id = loaded.image.id();
+                        let prev_owned = view.owns_image_asset;
+                        if let Some(old) = view.image.replace(loaded.image)
+                            && prev_owned
+                            && old.id() != loaded_id
+                            && !local_thumb_cache_contains_image_id(old.id())
+                        {
+                            old.remove_asset(cx);
+                        }
+                        view.owns_image_asset = true;
+                        view.raw_bytes = Some(loaded.raw_bytes);
+                        view.dimensions = Some((loaded.width, loaded.height));
+                        view.byte_len = Some(loaded.byte_len);
+                        view.load_error = None;
+                        flush_deferred_local_thumb_removals(view.active_image_id(), cx);
+                    }
+                    Err(err) => {
+                        view.load_error = Some(err);
+                        view.state.dismiss_context_menu();
+                    }
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -1289,13 +1422,33 @@ fn read_validated_image_file_blocking(
     Ok((bytes, size))
 }
 
-fn load_full_image_blocking(
-    path: &Path,
+fn load_full_image_from_bytes_blocking(
+    bytes: Vec<u8>,
     expected_sha256: Option<&str>,
     expected_byte_len: Option<u64>,
 ) -> Result<LoadedFullImage, String> {
-    let (bytes, size) =
-        read_validated_image_file_blocking(path, expected_sha256, expected_byte_len)?;
+    let size = bytes.len() as u64;
+    let max_cap = if expected_sha256.is_some() {
+        MAX_IMAGE_ATTACHMENT_BYTES as u64
+    } else {
+        MAX_LOCAL_MARKDOWN_IMAGE_BYTES
+    };
+    if size == 0 || size > max_cap {
+        return Err(format!(
+            "图片体积超出预览上限（{}）",
+            format_byte_size(size)
+        ));
+    }
+    if let Some(exp_len) = expected_byte_len
+        && size != exp_len
+    {
+        return Err("原图体积与元数据不一致或校验失败".to_string());
+    }
+    if let Some(exp_sha) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+        && !sha256_hex(&bytes).eq_ignore_ascii_case(exp_sha)
+    {
+        return Err("原图 SHA-256 校验未通过".to_string());
+    }
     let detected = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|_| "无法识别图片格式".to_string())?
@@ -1335,6 +1488,16 @@ fn load_full_image_blocking(
         height,
         byte_len: size,
     })
+}
+
+fn load_full_image_blocking(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    expected_byte_len: Option<u64>,
+) -> Result<LoadedFullImage, String> {
+    let (bytes, _size) =
+        read_validated_image_file_blocking(path, expected_sha256, expected_byte_len)?;
+    load_full_image_from_bytes_blocking(bytes, expected_sha256, expected_byte_len)
 }
 
 impl gpui::Render for ChatImageLightbox {
