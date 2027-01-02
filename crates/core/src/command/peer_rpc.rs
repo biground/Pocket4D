@@ -1705,18 +1705,24 @@ impl CoreWorker {
                     }
                 }
 
-                // P1-R2-02 + P1-R3-01 (WO-211A): Execute fallible live ACP `session/set_mode` BEFORE
-                // mutating model/thinking in SQLite or emitting `ThreadConfigUpdated` / `SessionModeUpdated`.
-                // If this mode switch cold-resumed or restarted the ACP client and `session/set_mode`
-                // (or a subsequent step) fails, tear down the temporary client immediately and restore
-                // `agy_current_modes` so rejected requests leave ZERO client/memory/DB/event drift.
+                // P1-R2-02 + P1-R3-01 + P1-R4-01/02/03 (WO-211A): Execute fallible live ACP
+                // `session/set_mode` BEFORE mutating model/thinking in SQLite or emitting
+                // `ThreadConfigUpdated` / `SessionModeUpdated`. Pass the final requested
+                // `explicit_target_model` when probing so cross-family requests launch directly in
+                // the target model family, and keep ALL irreversible ensure side effects + retained
+                // `deferred_events` inside `deferred_commit` until every step succeeds.
                 struct AcpModeSwitchGuard {
                     session_id: String,
                     prev_live_mode: Option<String>,
                     prev_agy_current_mode: Option<String>,
                     spawned_new_client: bool,
-                    cold_resumed: bool,
+                    deferred_commit: Option<DeferredAgyEnsureCommit>,
                 }
+                let explicit_target_model = req
+                    .model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 if let Some(ref next_mode) = requested_permission_mode
                     && meta.harness.is_acp()
@@ -1732,6 +1738,7 @@ impl CoreWorker {
                     let ensure = match self.ensure_agy_client_for_remote_mode_switch(
                         &meta.id,
                         &meta.workspace_id,
+                        explicit_target_model,
                         None,
                         wants_skip,
                         now,
@@ -1765,6 +1772,8 @@ impl CoreWorker {
                         .and_then(|client| client.session_set_mode(&ensure.session_id, next_mode));
                     if let Err(err) = set_mode_res {
                         if ensure.spawned_new_client {
+                            // Tears down temporary client, cancels any pending server requests
+                            // (PermissionRequested/ElicitationRequested), and drops deferred_commit.
                             self.shutdown_agy_client_for_permission_restart(&meta.id);
                         }
                         match prev_agy_current_mode {
@@ -1786,7 +1795,7 @@ impl CoreWorker {
                         prev_live_mode,
                         prev_agy_current_mode,
                         spawned_new_client: ensure.spawned_new_client,
-                        cold_resumed: ensure.cold_resumed,
+                        deferred_commit: ensure.deferred_commit,
                     });
                 }
 
@@ -1829,6 +1838,8 @@ impl CoreWorker {
                 let mut effective_permission_mode = meta.permission_mode.clone();
                 let mut pending_mode_event: Option<CoreEvent> = None;
                 let mut emit_codex_next_turn_notice = false;
+                let mut deferred_agy_events_to_replay: Vec<AgyEvent> = Vec::new();
+                let mut committed_deferred_agy_ensure = false;
                 if let Some(ref next_mode) = requested_permission_mode {
                     match meta.harness {
                         HarnessKind::Codex => {
@@ -1902,33 +1913,25 @@ impl CoreWorker {
                                     err.to_string(),
                                 );
                             }
-                            if let Some(guard) = acp_mode_guard.as_ref()
+                            if let Some(mut guard) = acp_mode_guard.take()
                                 && guard.spawned_new_client
+                                && let Some(deferred_commit) = guard.deferred_commit.take()
+                                && let Some(events) = self.commit_deferred_agy_ensure(
+                                    &meta.id,
+                                    deferred_commit,
+                                    config_db_updated,
+                                    now,
+                                )
                             {
-                                if meta.native_session_id.as_deref()
-                                    != Some(guard.session_id.as_str())
-                                {
-                                    let _ = self.db.update_thread_native_session(
-                                        &meta.id,
-                                        Some(&guard.session_id),
-                                        now,
-                                    );
-                                    self.emit(CoreEvent::NativeSessionUpdated {
-                                        thread_id: meta.id.clone(),
-                                        native_session_id: Some(guard.session_id.clone()),
-                                    });
-                                }
-                                if h.is_agy_native() {
-                                    self.init_agy_background(
-                                        &meta.id,
-                                        &guard.session_id,
-                                        guard.cold_resumed,
-                                    );
-                                }
+                                committed_deferred_agy_ensure = true;
+                                deferred_agy_events_to_replay = events;
                             }
-                            self.touch_agy_activity(&meta.id);
-                            self.agy_current_modes
-                                .insert(meta.id.clone(), next_mode.clone());
+                            self.agy_pending_mode_restore.remove(&meta.id);
+                            if self.agy_clients.contains_key(&meta.id) {
+                                self.touch_agy_activity(&meta.id);
+                                self.agy_current_modes
+                                    .insert(meta.id.clone(), next_mode.clone());
+                            }
                             let _ = self.db.append_journal_event(
                                 Some(&meta.id),
                                 "agy.mode.set",
@@ -1957,6 +1960,14 @@ impl CoreWorker {
                 if let Some(ev) = pending_mode_event {
                     self.emit(ev);
                 }
+                if !deferred_agy_events_to_replay.is_empty() {
+                    for ev in deferred_agy_events_to_replay {
+                        self.handle_agy_event(meta.id.clone(), ev);
+                    }
+                }
+                if committed_deferred_agy_ensure {
+                    self.sample_and_emit_memory();
+                }
                 if emit_codex_next_turn_notice {
                     self.persist_and_emit_notice(
                         &meta.id,
@@ -1966,12 +1977,24 @@ impl CoreWorker {
                     );
                 }
 
+                let (response_model, response_thinking) =
+                    if committed_deferred_agy_ensure
+                        && !config_db_updated
+                        && target_model.is_none()
+                        && target_thinking.is_none()
+                        && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
+                    {
+                        (refreshed.model_id, refreshed.thinking_level)
+                    } else {
+                        (target_model, target_thinking)
+                    };
+
                 PeerRpcControlReply::ok(
                     serde_json::to_value(RemoteUpdateThreadConfigResponse {
                         host_id: local_host_id,
                         thread_id: meta.id,
-                        model_id: target_model,
-                        thinking_level: target_thinking,
+                        model_id: response_model,
+                        thinking_level: response_thinking,
                         permission_mode: effective_permission_mode,
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),

@@ -230,6 +230,48 @@ impl CoreWorker {
                     self.agy_clients.contains_key(&thread_id),
                 ))
             }
+            #[cfg(test)]
+            ControlRequest::InspectAgySessionId { thread_id } => Ok(
+                ControlResponse::AgyOptionalString(self.agy_session_ids.get(&thread_id).cloned()),
+            ),
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingModeRestore { thread_id } => Ok(
+                ControlResponse::AgyOptionalString(
+                    self.agy_pending_mode_restore.get(&thread_id).cloned(),
+                ),
+            ),
+            #[cfg(test)]
+            ControlRequest::SetAgyPendingModeRestoreTest { thread_id, mode_id } => {
+                match mode_id {
+                    Some(mode) => {
+                        self.agy_pending_mode_restore.insert(thread_id.clone(), mode);
+                    }
+                    None => {
+                        self.agy_pending_mode_restore.remove(&thread_id);
+                    }
+                }
+                Ok(ControlResponse::AgyOptionalString(
+                    self.agy_pending_mode_restore.get(&thread_id).cloned(),
+                ))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingInteractionCount { thread_id } => {
+                let count = self
+                    .pending_agy_interactions
+                    .values()
+                    .filter(|p| p.local_thread_id == thread_id)
+                    .count();
+                Ok(ControlResponse::AgyPendingInteractionCount(count))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyLiveOpenedModelFamily { thread_id } => {
+                let family = self
+                    .agy_clients
+                    .get(&thread_id)
+                    .and_then(|c| c.opened_model_family())
+                    .map(|f| f.code().to_string());
+                Ok(ControlResponse::AgyOptionalString(family))
+            }
         };
         let _ = reply_tx.send(response);
     }

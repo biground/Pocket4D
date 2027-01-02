@@ -2838,6 +2838,8 @@ pub fn render_composer_card(
                         ))
                     })
                     .when(show_remote_recoveries, |shelf| {
+                        #[cfg(test)]
+                        record_test_remote_recovery_placement(props.placement);
                         shelf.child(render_remote_draft_recovery_shelf(
                             theme,
                             &queue_state.remote_recoveries,
@@ -4679,6 +4681,51 @@ fn render_annotation_shelf(
         })
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TestRemoteRecoveryRenderProbe {
+    pub(crate) last_placement: Option<ComposerPlacement>,
+    pub(crate) button_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
+}
+
+#[cfg(test)]
+static TEST_REMOTE_RECOVERY_PROBE: std::sync::OnceLock<
+    std::sync::Mutex<TestRemoteRecoveryRenderProbe>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn reset_test_remote_recovery_probe() {
+    let lock = TEST_REMOTE_RECOVERY_PROBE
+        .get_or_init(|| std::sync::Mutex::new(TestRemoteRecoveryRenderProbe::default()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.last_placement = None;
+    guard.button_bounds.clear();
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_test_remote_recovery_probe() -> TestRemoteRecoveryRenderProbe {
+    let lock = TEST_REMOTE_RECOVERY_PROBE
+        .get_or_init(|| std::sync::Mutex::new(TestRemoteRecoveryRenderProbe::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+fn record_test_remote_recovery_placement(placement: ComposerPlacement) {
+    let lock = TEST_REMOTE_RECOVERY_PROBE
+        .get_or_init(|| std::sync::Mutex::new(TestRemoteRecoveryRenderProbe::default()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).last_placement = Some(placement);
+}
+
+#[cfg(test)]
+fn record_test_remote_recovery_button_bounds(id: String, bounds: gpui::Bounds<gpui::Pixels>) {
+    let lock = TEST_REMOTE_RECOVERY_PROBE
+        .get_or_init(|| std::sync::Mutex::new(TestRemoteRecoveryRenderProbe::default()));
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .button_bounds
+        .insert(id, bounds);
+}
+
 fn render_remote_draft_recovery_shelf(
     theme: &GpuiTheme,
     items: &[RemoteDraftRecoveryPreview],
@@ -4805,13 +4852,32 @@ fn render_remote_draft_recovery_shelf(
                                     )
                                 }),
                         )
-                        .child(
-                            div()
+                        .child({
+                            let mut actions_row = div()
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(px(4.));
+                            #[cfg(test)]
+                            {
+                                actions_row =
+                                    actions_row.on_children_prepainted(move |bounds, _, _| {
+                                        if let Some(restore_bounds) = bounds.first().copied() {
+                                            record_test_remote_recovery_button_bounds(
+                                                format!("btn-restore-remote-recovery-{idx}"),
+                                                restore_bounds,
+                                            );
+                                        }
+                                        if let Some(dismiss_bounds) = bounds.get(1).copied() {
+                                            record_test_remote_recovery_button_bounds(
+                                                format!("btn-dismiss-remote-recovery-{idx}"),
+                                                dismiss_bounds,
+                                            );
+                                        }
+                                    });
+                            }
+                            actions_row
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
@@ -4855,8 +4921,8 @@ fn render_remote_draft_recovery_shelf(
                                             );
                                         }))
                                         .child("忽略"),
-                                ),
-                        )
+                                )
+                        })
                 })),
         )
 }

@@ -223,6 +223,32 @@ pub enum ControlRequest {
     ShutdownAgyClientForColdResumeTest {
         thread_id: String,
     },
+    /// Test-only read of `CoreRuntime::agy_session_ids` (`P1-R4-03`).
+    #[cfg(test)]
+    InspectAgySessionId {
+        thread_id: String,
+    },
+    /// Test-only read of `CoreRuntime::agy_pending_mode_restore` (`P1-R4-02`).
+    #[cfg(test)]
+    InspectAgyPendingModeRestore {
+        thread_id: String,
+    },
+    /// Test-only seed of `CoreRuntime::agy_pending_mode_restore` (`P1-R4-02`).
+    #[cfg(test)]
+    SetAgyPendingModeRestoreTest {
+        thread_id: String,
+        mode_id: Option<String>,
+    },
+    /// Test-only count of `CoreRuntime::pending_agy_interactions` for `thread_id` (`P1-R4-01`).
+    #[cfg(test)]
+    InspectAgyPendingInteractionCount {
+        thread_id: String,
+    },
+    /// Test-only read of the live ACP client's `opened_model_family` code (`P1-R4-03`).
+    #[cfg(test)]
+    InspectAgyLiveOpenedModelFamily {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -303,6 +329,10 @@ pub enum ControlResponse {
     AgyCurrentMode(Option<String>),
     #[cfg(test)]
     AgyHasLiveClient(bool),
+    #[cfg(test)]
+    AgyOptionalString(Option<String>),
+    #[cfg(test)]
+    AgyPendingInteractionCount(usize),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

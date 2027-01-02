@@ -516,7 +516,11 @@ fn set_peer_grant(host: &Wo211aPeerNode, peer_id: &str, caps: PeerCapabilities) 
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".to_string()]);
     allowed_models.insert(
         HarnessKind::Agy,
-        vec!["gemini-3-pro".to_string(), "gemini-3-flash".to_string()],
+        vec![
+            "gemini-3-pro".to_string(),
+            "gemini-3-flash".to_string(),
+            "claude-sonnet-4-5".to_string(),
+        ],
     );
     allowed_models.insert(HarnessKind::OpenCode, vec!["deepseek-r1".to_string()]);
     allowed_models.insert(HarnessKind::QwenCode, vec!["qwen-coder".to_string()]);
@@ -2244,5 +2248,1146 @@ fn wo211a_p0_02_p1_01_core_submission_id_events_and_failure_correlation() {
 
     client_node.handle.shutdown_sync();
     server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Debug, Default)]
+struct R4AcpMockLog {
+    set_modes: Vec<(String, String)>,
+    closed_sessions: Vec<String>,
+    server_request_replies: Vec<(i64, serde_json::Value)>,
+}
+
+fn make_r4_acp_factory(
+    log: Arc<Mutex<R4AcpMockLog>>,
+    rejected_modes: Arc<Mutex<std::collections::HashSet<String>>>,
+    emit_load_bidir_requests: bool,
+) -> AgyClientFactory {
+    let session_seq = Arc::new(AtomicU64::new(1));
+    let msg_seq = Arc::new(AtomicU64::new(1));
+    Arc::new(move |req: &AgySessionLaunchRequest| {
+        let log = Arc::clone(&log);
+        let rej_modes = Arc::clone(&rejected_modes);
+        let sess_seq = Arc::clone(&session_seq);
+        let m_seq = Arc::clone(&msg_seq);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r4 agy c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r4 agy s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut active_sid = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                // Capture client replies to mock server-initiated requests (id without method).
+                if msg.get("method").is_none()
+                    && let Some(reply_id) = msg.get("id").and_then(|v| v.as_i64())
+                {
+                    log.lock()
+                        .unwrap()
+                        .server_request_replies
+                        .push((reply_id, msg.clone()));
+                    line.clear();
+                    continue;
+                }
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r4-mock-agy", "version": "1.7.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let n = sess_seq.fetch_add(1, Ordering::SeqCst);
+                        active_sid = format!("agy-r4-sess-{n}");
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": active_sid,
+                                    "models": {
+                                        "currentModelId": "gemini-3-pro",
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                            { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" },
+                                            { "id": "auto", "name": "Auto" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                    "session/load" => {
+                        active_sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or("agy-r4-loaded")
+                            .to_string();
+                        if emit_load_bidir_requests {
+                            // Emit real bidirectional requests + unsupported server request
+                            // BEFORE returning the `session/load` JSON-RPC response!
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 701,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": active_sid,
+                                        "toolCall": {
+                                            "toolCallId": "call-r4-701",
+                                            "name": "run_command",
+                                            "kind": "execute",
+                                            "args": { "CommandLine": "echo r4-perm" }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 702,
+                                    "method": "elicitation/create",
+                                    "params": {
+                                        "sessionId": active_sid,
+                                        "mode": "form",
+                                        "message": "R4 Elicitation Prompt",
+                                        "requestedSchema": {
+                                            "type": "object",
+                                            "title": "R4Choice",
+                                            "properties": {
+                                                "branch": { "type": "string", "title": "Branch" }
+                                            }
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 703,
+                                    "method": "vendor/unsupported_bidir",
+                                    "params": { "sessionId": active_sid }
+                                }),
+                            );
+                        }
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "models": {
+                                        "currentModelId": "gemini-3-pro",
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" },
+                                            { "id": "auto", "name": "Auto" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_mode" => {
+                        let sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or(&active_sid)
+                            .to_string();
+                        let mode_id = params["modeId"].as_str().unwrap_or("").to_string();
+                        let should_reject = rej_modes.lock().unwrap().contains(&mode_id);
+                        log.lock().unwrap().set_modes.push((sid, mode_id.clone()));
+                        if let Some(id_val) = id {
+                            if should_reject {
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id_val,
+                                        "error": {
+                                            "code": -32001,
+                                            "message": format!("mock ACP rejected mode '{mode_id}'")
+                                        }
+                                    }),
+                                );
+                            } else {
+                                send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            }
+                        }
+                    }
+                    "session/close" => {
+                        let sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or(&active_sid)
+                            .to_string();
+                        log.lock().unwrap().closed_sessions.push(sid);
+                        if let Some(id_val) = id {
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                        }
+                    }
+                    "session/prompt" => {
+                        let sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or(&active_sid)
+                            .to_string();
+                        let mid = format!("agy-r4-msg-{}", m_seq.fetch_add(1, Ordering::SeqCst));
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": sid,
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "messageId": mid,
+                                        "content": { "type": "text", "text": "agy r4 ok" }
+                                    }
+                                }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "stopReason": "end_turn", "messageId": mid }
+                            }),
+                        );
+                    }
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    })
+}
+
+fn query_journal_event_types(db: &WorkbenchDb, thread_id: &str) -> Vec<String> {
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT event_type FROM event_journal WHERE thread_id = ?1 ORDER BY rowid ASC")
+        .expect("prepare journal query");
+    stmt.query_map([thread_id], |row| row.get::<_, String>(0))
+        .expect("query journal")
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+fn query_native_epoch(db: &WorkbenchDb, thread_id: &str) -> i64 {
+    db.conn()
+        .query_row(
+            "SELECT native_epoch FROM thread_context_states WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+}
+
+#[test]
+fn wo211a_p1_r4_01_acp_cold_resume_replays_deferred_interactions_and_cancels_on_reject() {
+    let dir = wo211a_temp_dir("p1-r4-01-deferred-events");
+    let log = Arc::new(Mutex::new(R4AcpMockLog::default()));
+    let rejected_modes = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    rejected_modes.lock().unwrap().insert("auto".to_string());
+    let agy_factory = make_r4_acp_factory(Arc::clone(&log), Arc::clone(&rejected_modes), true);
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r4-01", None, Some(agy_factory));
+    let client = spawn_peer_node(&dir, "cli-r4-01", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r4-01"), "sws-r4-01");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Create thread + run turn 1 so it has a bound `native_session_id`.
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                first_prompt: "seed native session".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some("default".into()),
+            })
+            .await
+            .expect("create agy thread");
+        created.thread_id
+    });
+    // Wait for Turn 1 completion, then tear down live client so next mode switch cold-resumes via `session/load`.
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    server.handle.test_shutdown_agy_client_for_cold_resume(&tid);
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+    log.lock().unwrap().server_request_replies.clear();
+
+    // Part A: Cold-resume `session/load` emits PermissionRequested(701) + ElicitationRequested(702)
+    // + unsupported bidir(703), then `session/set_mode("auto")` is REJECTED!
+    // MUST cancel pending server requests (701 & 702), tear down temporary client, and leak ZERO
+    // interactions / catalog / mode events / server_request.rejected journal entries!
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let journal_before_reject = query_journal_event_types(&db, &tid);
+
+    let reject_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("rejected cold-resume mode switch must fail")
+    });
+    assert_eq!(reject_err.status_code, 400);
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    assert_eq!(
+        server.handle.test_agy_pending_interaction_count(&tid),
+        0,
+        "P1-R4-01: rejected cold-resume must not register pending interactions"
+    );
+    // Allow mock reader thread a tiny moment to observe cancel replies written before shutdown.
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cancel_deadline {
+        let replies = log.lock().unwrap().server_request_replies.clone();
+        if replies.iter().any(|(id, _)| *id == 701) && replies.iter().any(|(id, _)| *id == 702) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let replies = log.lock().unwrap().server_request_replies.clone();
+        assert!(
+            replies.iter().any(|(id, _)| *id == 701),
+            "P1-R4-01: failed temporary client must cancel pending PermissionRequested(701): {replies:?}"
+        );
+        assert!(
+            replies.iter().any(|(id, _)| *id == 702),
+            "P1-R4-01: failed temporary client must cancel pending ElicitationRequested(702): {replies:?}"
+        );
+    }
+    let mut leaked_events = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(100)) {
+        match &seq.event {
+            CoreEvent::InteractionRequested { .. }
+            | CoreEvent::AgyModesLoaded { .. }
+            | CoreEvent::ModelsLoaded { .. }
+            | CoreEvent::SessionModeUpdated { .. }
+            | CoreEvent::NativeSessionUpdated { .. } => {
+                leaked_events.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        leaked_events.is_empty(),
+        "P1-R4-01: rejected cold-resume must emit ZERO interaction/catalog/mode/session events: {leaked_events:?}"
+    );
+    assert_eq!(
+        query_journal_event_types(&db, &tid),
+        journal_before_reject,
+        "P1-R4-01: rejected cold-resume must leave journal untouched"
+    );
+
+    // Part B: Now cold-resume with VALID `session/set_mode("plan")`!
+    // MUST replay preserved PermissionRequested(701) -> ElicitationRequested(702) ->
+    // ServerRequestRejected(703) in exact original arrival order, PLUS emit AgyModesLoaded & ModelsLoaded!
+    let ok_resp = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect("valid cold-resume mode switch must succeed")
+    });
+    assert_eq!(ok_resp.permission_mode.as_deref(), Some("plan"));
+
+    let mut saw_models = false;
+    let mut saw_modes = false;
+    let mut saw_mode_updated = false;
+    let mut interaction_kinds: Vec<&'static str> = Vec::new();
+    let collect_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < collect_deadline && (interaction_kinds.len() < 2 || !saw_models || !saw_modes || !saw_mode_updated) {
+        if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+            match seq.event {
+                CoreEvent::ModelsLoaded { harness: HarnessKind::Agy, .. } => saw_models = true,
+                CoreEvent::AgyModesLoaded { .. } => saw_modes = true,
+                CoreEvent::SessionModeUpdated { thread_id, mode_id }
+                    if thread_id == tid && mode_id == "plan" =>
+                {
+                    saw_mode_updated = true;
+                }
+                CoreEvent::InteractionRequested { updated_thread, item }
+                    if updated_thread.id == tid =>
+                {
+                    if let TranscriptItem::Interaction { card, .. } = item.item {
+                        match card.payload {
+                            crate::model::InteractionPayload::Approval(_) => {
+                                interaction_kinds.push("permission");
+                            }
+                            crate::model::InteractionPayload::Question(_) => {
+                                interaction_kinds.push("elicitation");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_models, "P1-R4-01: deferred ModelsLoaded catalog must be emitted on success");
+    assert!(saw_modes, "P1-R4-01: deferred AgyModesLoaded must be emitted on success");
+    assert!(saw_mode_updated, "P1-R4-01: SessionModeUpdated('plan') must be emitted on success");
+    assert_eq!(
+        interaction_kinds,
+        vec!["permission", "elicitation"],
+        "P1-R4-01: PermissionRequested and ElicitationRequested from session/load must be replayed in exact arrival order"
+    );
+    assert_eq!(
+        server.handle.test_agy_pending_interaction_count(&tid),
+        2,
+        "P1-R4-01: both replayed bidirectional interactions must be registered in pending_agy_interactions"
+    );
+    let journal_after_ok = query_journal_event_types(&db, &tid);
+    assert!(
+        journal_after_ok
+            .iter()
+            .any(|t| t == "agy.server_request.rejected"),
+        "P1-R4-01: deferred ServerRequestRejected must be processed on success: {journal_after_ok:?}"
+    );
+    assert!(
+        journal_after_ok.iter().any(|t| t == "agy.session.bound"),
+        "P1-R4-01: deferred agy.session.bound journal must be written on success: {journal_after_ok:?}"
+    );
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r4_02_acp_mode_probe_defers_family_reset_permission_restart_and_pending_mode_restore()
+{
+    let dir = wo211a_temp_dir("p1-r4-02-defer-all-side-effects");
+    let log = Arc::new(Mutex::new(R4AcpMockLog::default()));
+    let rejected_modes = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    rejected_modes.lock().unwrap().insert("auto".to_string());
+    let agy_factory = make_r4_acp_factory(Arc::clone(&log), Arc::clone(&rejected_modes), false);
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r4-02", None, Some(agy_factory));
+    let client = spawn_peer_node(&dir, "cli-r4-02", None);
+    mutually_pair(&server, &client);
+    let (ws_proj_id, sws_id) = open_shared_workspace(&server, &dir.join("ws-r4-02"), "sws-r4-02");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Seed a Gemini Agy thread with a live bound native_session_id `S0`.
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                first_prompt: "seed gemini session".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect("create gemini thread");
+        created.thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let orig_meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .expect("thread meta");
+    let orig_sid = orig_meta
+        .native_session_id
+        .clone()
+        .expect("bound native_session_id S0");
+    let orig_epoch = query_native_epoch(&db, &tid);
+    let orig_journal = query_journal_event_types(&db, &tid);
+
+    // (A) HOT cross-family switch (live Gemini S0 -> Claude + rejected "auto"):
+    //     MUST NOT reset native_session_id, advance native_epoch, write model_family_reset
+    //     journal, consume agy_pending_mode_restore, or emit NativeSessionUpdated!
+    assert!(server.handle.test_has_live_agy_client(&tid));
+    server
+        .handle
+        .test_set_agy_pending_mode_restore(&tid, Some("plan".into()));
+    let hot_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("claude-sonnet-4-5".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("hot cross-family rejected mode must fail")
+    });
+    assert_eq!(hot_err.status_code, 400);
+    let meta_after_hot = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meta_after_hot.native_session_id.as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R4-02(hot): native_session_id must NOT be cleared on reject"
+    );
+    assert_eq!(meta_after_hot.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta_after_hot.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        query_native_epoch(&db, &tid),
+        orig_epoch,
+        "P1-R4-02(hot): native_epoch must NOT advance on reject"
+    );
+    assert_eq!(
+        query_journal_event_types(&db, &tid),
+        orig_journal,
+        "P1-R4-02(hot): event_journal must have ZERO drift on reject"
+    );
+    assert_eq!(
+        server.handle.test_agy_pending_mode_restore(&tid).as_deref(),
+        Some("plan"),
+        "P1-R4-02(hot): agy_pending_mode_restore must NOT be consumed on reject"
+    );
+    let mut drift_hot = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+        match &seq.event {
+            CoreEvent::NativeSessionUpdated { thread_id, .. }
+            | CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+                if thread_id == &tid =>
+            {
+                drift_hot.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        drift_hot.is_empty(),
+        "P1-R4-02(hot): ZERO drift events allowed on reject: {drift_hot:?}"
+    );
+
+    // (B) COLD cross-family switch (no live client, DB still bound to Gemini S0 -> Claude + rejected "auto"):
+    //     MUST NOT reset native_session_id, advance native_epoch, write journal, or emit events!
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    let cold_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("claude-sonnet-4-5".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("cold cross-family rejected mode must fail")
+    });
+    assert_eq!(cold_err.status_code, 400);
+    let meta_after_cold = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meta_after_cold.native_session_id.as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R4-02(cold): native_session_id must NOT be cleared on reject"
+    );
+    assert_eq!(
+        query_native_epoch(&db, &tid),
+        orig_epoch,
+        "P1-R4-02(cold): native_epoch must NOT advance on reject"
+    );
+    assert_eq!(
+        query_journal_event_types(&db, &tid),
+        orig_journal,
+        "P1-R4-02(cold): event_journal must have ZERO drift on reject"
+    );
+    assert_eq!(
+        server.handle.test_agy_pending_mode_restore(&tid).as_deref(),
+        Some("plan"),
+        "P1-R4-02(cold): agy_pending_mode_restore must NOT be consumed on reject"
+    );
+    let mut drift_cold = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+        match &seq.event {
+            CoreEvent::NativeSessionUpdated { thread_id, .. }
+            | CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+                if thread_id == &tid =>
+            {
+                drift_cold.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        drift_cold.is_empty(),
+        "P1-R4-02(cold): ZERO drift events allowed on reject: {drift_cold:?}"
+    );
+
+    // (C) HOT permission-restart (live client in dangerously-skip-permissions -> rejected "auto"):
+    //     MUST NOT append `agy.session.permission_restart` journal before `session/set_mode` succeeds!
+    rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .await
+        .expect("switch into skip-permissions must succeed");
+    });
+    assert!(server.handle.test_has_live_agy_client(&tid));
+    while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+    let journal_before_perm_restart = query_journal_event_types(&db, &tid);
+    let epoch_before_perm_restart = query_native_epoch(&db, &tid);
+
+    let perm_restart_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("permission-restart rejected mode must fail")
+    });
+    assert_eq!(perm_restart_err.status_code, 400);
+    assert_eq!(
+        query_journal_event_types(&db, &tid),
+        journal_before_perm_restart,
+        "P1-R4-02(perm-restart): must NOT write agy.session.permission_restart journal on reject"
+    );
+    assert_eq!(
+        query_native_epoch(&db, &tid),
+        epoch_before_perm_restart
+    );
+
+    // (D) Bare cold thread (`permission_mode = None`) with seeded `agy_pending_mode_restore = Some("plan")`:
+    //     rejected `session/set_mode("auto")` MUST NOT consume `agy_pending_mode_restore`, MUST NOT
+    //     call `session/set_mode("plan")`, and MUST NOT emit `SessionModeUpdated`!
+    server
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_proj_id,
+            title: "R4 Pending Restore Thread".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let bare_tid = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread: t, .. } if t.title == "R4 Pending Restore Thread" => {
+            Some(t.id)
+        }
+        _ => None,
+    });
+    server
+        .handle
+        .test_set_agy_pending_mode_restore(&bare_tid, Some("plan".into()));
+    while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+    let set_modes_before_bare = log.lock().unwrap().set_modes.len();
+
+    let bare_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: bare_tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("bare thread with pending_mode_restore must reject 'auto'")
+    });
+    assert_eq!(bare_err.status_code, 400);
+    assert_eq!(
+        server
+            .handle
+            .test_agy_pending_mode_restore(&bare_tid)
+            .as_deref(),
+        Some("plan"),
+        "P1-R4-02(pending-restore): agy_pending_mode_restore MUST NOT be consumed on reject"
+    );
+    let new_set_modes = log.lock().unwrap().set_modes[set_modes_before_bare..].to_vec();
+    assert!(
+        !new_set_modes.iter().any(|(_, m)| m == "plan"),
+        "P1-R4-02(pending-restore): must NOT send premature session/set_mode('plan') during probe: {new_set_modes:?}"
+    );
+    let mut bare_drift = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+        if let CoreEvent::SessionModeUpdated { thread_id, .. }
+        | CoreEvent::NativeSessionUpdated { thread_id, .. } = &seq.event
+            && thread_id == &bare_tid
+        {
+            bare_drift.push(format!("{:?}", seq.event));
+        }
+    }
+    assert!(
+        bare_drift.is_empty(),
+        "P1-R4-02(pending-restore): ZERO mode/session events on reject: {bare_drift:?}"
+    );
+
+    // (E) Now run a SUCCEEDING cold cross-family switch on `tid` (Gemini S0 -> Claude + "plan"):
+    //     deferred model_family_reset MUST now commit (epoch advances by +1, journal records
+    //     `agy.session.model_family_reset` & `agy.session.bound`, native_session_id switches to new sid)!
+    let ok_cross = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("claude-sonnet-4-5".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect("succeeding cross-family switch must commit")
+    });
+    assert_eq!(ok_cross.model_id.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(ok_cross.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        query_native_epoch(&db, &tid),
+        epoch_before_perm_restart + 1,
+        "P1-R4-02(commit): succeeding cross-family switch must advance native_epoch by 1"
+    );
+    let final_meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        final_meta.native_session_id.as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R4-02(commit): succeeding cross-family switch must bind the new Claude session"
+    );
+    assert_eq!(
+        final_meta.native_session_id,
+        server.handle.test_agy_session_id(&tid)
+    );
+    let final_journal = query_journal_event_types(&db, &tid);
+    assert!(
+        final_journal
+            .iter()
+            .any(|t| t == "agy.session.model_family_reset"),
+        "P1-R4-02(commit): agy.session.model_family_reset must be logged after commit: {final_journal:?}"
+    );
+    assert_eq!(
+        server.handle.test_agy_pending_mode_restore(&tid),
+        None,
+        "P1-R4-02(commit): agy_pending_mode_restore must be cleared after commit"
+    );
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r4_03_cross_family_combined_update_never_rebinds_closed_old_family_session() {
+    let dir = wo211a_temp_dir("p1-r4-03-cross-family-rebind");
+    let log = Arc::new(Mutex::new(R4AcpMockLog::default()));
+    let rejected_modes = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let agy_factory = make_r4_acp_factory(Arc::clone(&log), Arc::clone(&rejected_modes), false);
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r4-03", None, Some(agy_factory));
+    let client = spawn_peer_node(&dir, "cli-r4-03", None);
+    mutually_pair(&server, &client);
+    let (ws_proj_id, sws_id) = open_shared_workspace(&server, &dir.join("ws-r4-03"), "sws-r4-03");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    // Create a Gemini Agy thread with `native_session_id: None` and no live client.
+    server
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_proj_id,
+            title: "R4 Unbound Gemini Thread".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let tid = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread: t, .. } if t.title == "R4 Unbound Gemini Thread" => {
+            Some(t.id)
+        }
+        _ => None,
+    });
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Send combined cross-family `{ model_id: "claude-sonnet-4-5", permission_mode: "plan" }`!
+    let resp = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("claude-sonnet-4-5".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect("combined cross-family update must succeed")
+    });
+    assert_eq!(resp.model_id.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(resp.permission_mode.as_deref(), Some("plan"));
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .expect("thread meta");
+    let live_sid = server
+        .handle
+        .test_agy_session_id(&tid)
+        .expect("live ACP session id must be active");
+    assert!(
+        server.handle.test_has_live_agy_client(&tid),
+        "P1-R4-03: live Claude-family ACP client must remain alive"
+    );
+    assert_eq!(
+        server
+            .handle
+            .test_agy_live_opened_model_family(&tid)
+            .as_deref(),
+        Some("claude"),
+        "P1-R4-03: probed ACP session must launch directly in final target model family ('claude')"
+    );
+    assert_eq!(
+        meta.native_session_id.as_deref(),
+        Some(live_sid.as_str()),
+        "P1-R4-03: DB native_session_id must point to the LIVE Claude-family session"
+    );
+    let closed_sessions = log.lock().unwrap().closed_sessions.clone();
+    assert!(
+        !closed_sessions.contains(&live_sid),
+        "P1-R4-03: DB MUST NEVER be bound to an already-closed session id: closed={closed_sessions:?}, bound={live_sid}"
+    );
+    assert!(
+        closed_sessions.is_empty(),
+        "P1-R4-03: launching directly in target model family must not spawn & close a throwaway Gemini session: {closed_sessions:?}"
+    );
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p2_r4_01_pi_image_encode_failure_settles_staged_receipt() {
+    let dir = wo211a_temp_dir("p2-r4-01-pi-staged-receipt");
+    let ws_dir = dir.join("ws-pi");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let db_path = dir.join("pi-r4-01.sqlite");
+
+    // Seed workspace, Pi thread, active pinned fact (so `prepare_final_wire_payload_and_stage_receipt`
+    // genuinely stages a `fact_delivery_receipts` row!), and a valid image attachment on disk so
+    // `dispatch.rs` preflight passes, then tamper the file during Pi mock `get_state` (TOCTOU right
+    // before `prepare_final_wire_payload_and_stage_receipt` -> `encode_validated_images_base64`).
+    let (ws_id, tid, tampered_img, img_disk_path) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open pi db");
+        let now = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&ws_dir.to_string_lossy(), now)
+            .expect("open project");
+        let thr = db
+            .create_thread(
+                &ws.id,
+                "Pi Staged Receipt Thread",
+                HarnessKind::Pi,
+                Some("openai/gpt-5.3-codex"),
+                Some(ThinkingLevel::Medium),
+                None,
+                now,
+            )
+            .expect("create pi thread");
+        let _fact = db
+            .add_pinned_fact(
+                crate::context::FactScopeKind::Project,
+                None,
+                Some(&ws.id),
+                crate::context::FactKind::TaskConstraint,
+                "Pinned fact ensuring staged delivery receipt",
+                None,
+                None,
+                now,
+            )
+            .expect("add pinned context fact");
+        let png = make_test_png(8, 8, [10, 20, 30, 255]);
+        let att_dir = attachments_dir_for_db_path(&db_path);
+        let img = ingest_image_bytes(&att_dir, &png, Some("image/png"), Some("tampered.png"), now)
+            .expect("ingest png");
+        let disk_path = att_dir.join(&img.rel_path);
+        (ws.id, thr.id, img, disk_path)
+    };
+
+    // Mock Pi factory with a vision-capable model (`openai/gpt-5.3-codex`).
+    // Corrupts `img_disk_path` on `get_state` so `dispatch.rs` preflight succeeds and the failure
+    // hits `encode_validated_images_base64` AFTER `prepare_final_wire_payload_and_stage_receipt`!
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let tamper_path = img_disk_path.clone();
+        let (c2s_read, c2s_write) = std::io::pipe().expect("pi c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("pi s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let cmd = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if cmd == "get_state" {
+                    let _ = std::fs::write(&tamper_path, b"corrupted-bytes-not-matching-sha");
+                }
+                let resp = match cmd {
+                    "get_state" => json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": true,
+                        "data": {
+                            "sessionId": "pi-r4-sess-1",
+                            "model": { "provider": "openai", "id": "gpt-5.3-codex" },
+                            "thinkingLevel": "medium",
+                            "isStreaming": false
+                        }
+                    }),
+                    "get_available_models" => json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_available_models",
+                        "success": true,
+                        "data": {
+                            "models": [
+                                {
+                                    "provider": "openai",
+                                    "id": "gpt-5.3-codex",
+                                    "name": "GPT 5.3 Codex",
+                                    "reasoning": true,
+                                    "input": ["text", "image"]
+                                }
+                            ]
+                        }
+                    }),
+                    "get_commands" => json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_commands",
+                        "success": true,
+                        "data": { "commands": [] }
+                    }),
+                    _ => json!({
+                        "type": "response",
+                        "id": id,
+                        "command": cmd,
+                        "success": true,
+                        "data": {}
+                    }),
+                };
+                let _ = writeln!(s2c_write, "{resp}");
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        cfg,
+        None,
+        Some(pi_factory),
+        None,
+    );
+
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(tid.clone()),
+            content: "analyze tampered image".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            origin: SubmitOrigin::User {
+                draft_key: tid.clone(),
+                draft_version: 1,
+            },
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![tampered_img],
+        })
+        .unwrap();
+
+    let err_msg = recv_matching(&handle, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::Error { operation, message } if operation == "PiSubmitPrompt" => Some(message),
+        _ => None,
+    });
+    assert!(
+        !err_msg.is_empty(),
+        "expected PiSubmitPrompt error on tampered image"
+    );
+
+    handle.shutdown_sync();
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen pi db");
+    let total_receipts: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM fact_delivery_receipts WHERE thread_id = ?1",
+            [&tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let staged_receipts: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM fact_delivery_receipts WHERE thread_id = ?1 AND state = 'staged'",
+            [&tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let failed_receipts: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM fact_delivery_receipts WHERE thread_id = ?1 AND state = 'failed'",
+            [&tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        total_receipts >= 1,
+        "P2-R4-01: precondition failed — expected at least 1 staged fact_delivery_receipt row"
+    );
+    assert_eq!(
+        staged_receipts, 0,
+        "P2-R4-01: zero unsettled 'staged' receipts may remain in SQLite when Pi image encoding fails"
+    );
+    assert!(
+        failed_receipts >= 1,
+        "P2-R4-01: staged receipt must be explicitly settled to 'failed' before returning error"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11371,6 +11371,10 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
         let options = gpui::WindowOptions {
             show: false,
             focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
             ..Default::default()
         };
         let thumb_png = thumb_png.clone();
@@ -12878,7 +12882,480 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                         assert_eq!(shelf_5[0].recovery_id, keep_other_id);
                         this.remote_draft_recoveries.clear();
                         this.contextual_error = None;
+                    });
+                });
 
+                // 4f. P2-R4-02: Real GPUI rendered control click test on `btn-restore-remote-recovery-*`
+                //     and `btn-dismiss-remote-recovery-*` across BOTH `CenteredEmpty` (new remote page)
+                //     and `BottomDock` (existing opened remote thread), clicking non-first entries and
+                //     verifying bidirectional lossless attachment swaps!
+                //     Note: `WindowsWindow::resize()` runs `SetWindowPos` asynchronously, so trigger it
+                //     first and wait briefly for the hidden window's `viewport_size` to become 1280x800.
+                let _ = cx.update(|window, _| {
+                    window.resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+                });
+                let resize_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < resize_deadline {
+                    let sized = cx
+                        .update(|window, cx| {
+                            window.bounds_changed(cx);
+                            window.viewport_size().width > gpui::px(600.)
+                                && window.viewport_size().height > gpui::px(400.)
+                        })
+                        .unwrap_or(false);
+                    if sized {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(15))
+                        .await;
+                }
+                let step2b_res = cx.update(|window, cx| {
+                    use crate::composer::{
+                        ComposerPlacement, reset_test_remote_recovery_probe,
+                        snapshot_test_remote_recovery_probe,
+                    };
+                    use gpui::{
+                        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+                        PlatformInput, Pixels, Point,
+                    };
+
+                    let click_at = |window: &mut gpui::Window, cx: &mut gpui::App, pos: Point<Pixels>| {
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: pos,
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                position: pos,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                position: pos,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                    };
+
+                    let att_r4_a1 = att_async.clone();
+                    let att_r4_b = att2_async.clone();
+                    let file_r4_a1 = FilePathAttachment {
+                        path: "crates/app/src/r4_a1.rs".into(),
+                        is_dir: false,
+                    };
+                    let file_r4_a2 = FilePathAttachment {
+                        path: "crates/app/src/r4_a2.rs".into(),
+                        is_dir: false,
+                    };
+                    let file_r4_b = FilePathAttachment {
+                        path: "crates/app/src/r4_b.rs".into(),
+                        is_dir: false,
+                    };
+                    let new_key_r4 = WorkbenchStore::remote_new_thread_draft_key(
+                        "host-gpui-1",
+                        "sws-gpui-1",
+                    );
+                    let remote_key_r4 =
+                        WorkbenchStore::remote_draft_key("host-gpui-1", "rthr-gpui-1");
+
+                    assert!(
+                        window.viewport_size().width > gpui::px(600.)
+                            && window.viewport_size().height > gpui::px(400.),
+                        "expected initialized viewport size, got {:?}",
+                        window.viewport_size()
+                    );
+
+                    // --- Placement A: CenteredEmpty (remote new-thread page) ---
+                    shell_for_async.update(cx, |this, cx| {
+                        let mut refresh = false;
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        for (sid, txt, imgs, files) in [
+                            (
+                                "rcreate-click-r4-a1",
+                                "click centered A1",
+                                vec![att_r4_a1.clone()],
+                                vec![file_r4_a1.clone()],
+                            ),
+                            (
+                                "rcreate-click-r4-a2",
+                                "click centered A2",
+                                Vec::new(),
+                                vec![file_r4_a2.clone()],
+                            ),
+                        ] {
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::RemoteNew {
+                                            host_id: "host-gpui-1".into(),
+                                            shared_workspace_id: "sws-gpui-1".into(),
+                                            draft_key: new_key_r4.clone(),
+                                            submission_id: sid.into(),
+                                            saved_draft_text: txt.into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: imgs,
+                                            saved_draft_files: files,
+                                            saved_confirmed_slash: None,
+                                        },
+                                        Instant::now(),
+                                    )
+                                    .is_some()
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadCreateFailed {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    submission_id: sid.into(),
+                                    message: format!("failed {sid}"),
+                                    is_transport_error: false,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.dismiss_contextual_error(cx);
+                        let mut b_payload = this.store.draft_payload_for(Some(&new_key_r4));
+                        b_payload.text = "click centered draft B".into();
+                        b_payload.images = vec![att_r4_b.clone()];
+                        b_payload.files = vec![file_r4_b.clone()];
+                        b_payload.version = b_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key_r4), Some(b_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("click centered draft B", window, cx);
+                        });
+                        cx.notify();
+                    });
+
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_1 = snapshot_test_remote_recovery_probe();
+                    assert_eq!(
+                        probe_empty_1.last_placement,
+                        Some(ComposerPlacement::CenteredEmpty),
+                        "P2-R4-02: new remote draft page must render recovery shelf in CenteredEmpty"
+                    );
+                    let shelf_empty_1 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_1.len(), 2);
+                    let a1_idx_empty = shelf_empty_1
+                        .iter()
+                        .position(|r| r.summary.contains("click centered A1"))
+                        .expect("A1 must appear in CenteredEmpty recovery shelf");
+                    assert_ne!(
+                        a1_idx_empty, 0,
+                        "P2-R4-02: A1 must be a non-first item (idx={a1_idx_empty}) to exercise non-first click"
+                    );
+                    let a1_btn_bounds = *probe_empty_1
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{a1_idx_empty}"))
+                        .expect("btn-restore-remote-recovery-{a1_idx_empty} must be painted");
+                    assert!(
+                        a1_btn_bounds.size.width > gpui::px(0.)
+                            && a1_btn_bounds.size.height > gpui::px(0.),
+                        "restore button must have non-zero painted bounds: {a1_btn_bounds:?}"
+                    );
+                    click_at(window, cx, a1_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&new_key_r4)),
+                            "click centered A1",
+                            "P2-R4-02: real click on non-first CenteredEmpty restore button must restore A1"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&new_key_r4)),
+                            &[att_r4_a1.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&new_key_r4)),
+                            &[file_r4_a1.clone()]
+                        );
+                    }
+
+                    // Redraw CenteredEmpty -> click B's restore button -> bidirectional lossless swap!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_2 = snapshot_test_remote_recovery_probe();
+                    let shelf_empty_2 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_2.len(), 2);
+                    let b_idx_empty = shelf_empty_2
+                        .iter()
+                        .position(|r| r.summary.contains("click centered draft B"))
+                        .expect("stashed draft B must appear in CenteredEmpty shelf");
+                    let b_btn_bounds = *probe_empty_2
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{b_idx_empty}"))
+                        .expect("btn-restore-remote-recovery for B must be painted");
+                    click_at(window, cx, b_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&new_key_r4)),
+                            "click centered draft B",
+                            "P2-R4-02: bidirectional click must swap back draft B in CenteredEmpty"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&new_key_r4)),
+                            &[att_r4_b.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&new_key_r4)),
+                            &[file_r4_b.clone()]
+                        );
+                    }
+
+                    // Redraw CenteredEmpty -> click non-first dismiss button (`btn-dismiss-remote-recovery-1`)!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_3 = snapshot_test_remote_recovery_probe();
+                    let shelf_empty_3 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_3.len(), 2);
+                    let keep_empty_id = shelf_empty_3[0].recovery_id.clone();
+                    let dismiss_empty_bounds = *probe_empty_3
+                        .button_bounds
+                        .get("btn-dismiss-remote-recovery-1")
+                        .expect("btn-dismiss-remote-recovery-1 must be painted in CenteredEmpty");
+                    click_at(window, cx, dismiss_empty_bounds.center());
+                    let shelf_empty_after_dismiss = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_after_dismiss.len(), 1);
+                    assert_eq!(
+                        shelf_empty_after_dismiss[0].recovery_id, keep_empty_id,
+                        "P2-R4-02: clicking btn-dismiss-remote-recovery-1 must dismiss only row 1"
+                    );
+
+                    // --- Placement B: BottomDock (existing opened remote thread) ---
+                    shell_for_async.update(cx, |this, cx| {
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            8,
+                        );
+                        // On existing remote threads (`remote::*`, BottomDock), unconfirmed send
+                        // timeouts stash manual-only recovery entries (P0-R2-01 / P0-R3-01) so
+                        // the composer recovery shelf renders in BottomDock!
+                        this.queued_messages.take_all(&remote_key_r4);
+                        this.store.set_draft_text(Some(&remote_key_r4), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+                        let expired_at = Instant::now()
+                            .checked_sub(
+                                super::compose::SUBMIT_GUARD_TIMEOUT + Duration::from_secs(2),
+                            )
+                            .unwrap_or_else(Instant::now);
+                        for (sid, txt, imgs, files) in [
+                            (
+                                "rsend-click-r4-s1",
+                                "click dock S1",
+                                vec![att_r4_a1.clone()],
+                                vec![file_r4_a1.clone()],
+                            ),
+                            (
+                                "rsend-click-r4-s2",
+                                "click dock S2",
+                                Vec::new(),
+                                vec![file_r4_a2.clone()],
+                            ),
+                        ] {
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::Remote {
+                                            host_id: "host-gpui-1".into(),
+                                            thread_id: "rthr-gpui-1".into(),
+                                            draft_key: remote_key_r4.clone(),
+                                            submission_id: sid.into(),
+                                            saved_draft_text: txt.into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: imgs,
+                                            saved_draft_files: files,
+                                            saved_confirmed_slash: None,
+                                        },
+                                        expired_at,
+                                    )
+                                    .is_some()
+                            );
+                            this.submit_composer(window, cx);
+                        }
+                        this.dismiss_contextual_error(cx);
+                        let mut d_payload = this.store.draft_payload_for(Some(&remote_key_r4));
+                        d_payload.text = "click dock current draft D".into();
+                        d_payload.images = vec![att_r4_b.clone()];
+                        d_payload.files = vec![file_r4_b.clone()];
+                        d_payload.version = d_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&remote_key_r4), Some(d_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("click dock current draft D", window, cx);
+                        });
+                        cx.notify();
+                    });
+
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_1 = snapshot_test_remote_recovery_probe();
+                    assert_eq!(
+                        probe_dock_1.last_placement,
+                        Some(ComposerPlacement::BottomDock),
+                        "P2-R4-02: existing remote thread must render recovery shelf in BottomDock"
+                    );
+                    let shelf_dock_1 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_1.len(), 2);
+                    let s1_idx_dock = shelf_dock_1
+                        .iter()
+                        .position(|r| r.summary.contains("click dock S1"))
+                        .expect("S1 must appear in BottomDock recovery shelf");
+                    assert_ne!(
+                        s1_idx_dock, 0,
+                        "P2-R4-02: S1 must be a non-first item (idx={s1_idx_dock}) in BottomDock"
+                    );
+                    let s1_btn_bounds = *probe_dock_1
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{s1_idx_dock}"))
+                        .expect("btn-restore-remote-recovery-{s1_idx_dock} must be painted in BottomDock");
+                    click_at(window, cx, s1_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&remote_key_r4)),
+                            "click dock S1",
+                            "P2-R4-02: real click on non-first BottomDock restore button must restore S1"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&remote_key_r4)),
+                            &[att_r4_a1.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&remote_key_r4)),
+                            &[file_r4_a1.clone()]
+                        );
+                    }
+
+                    // Redraw BottomDock -> click D's restore button -> bidirectional lossless swap!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_2 = snapshot_test_remote_recovery_probe();
+                    let shelf_dock_2 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_2.len(), 2);
+                    let d_idx_dock = shelf_dock_2
+                        .iter()
+                        .position(|r| r.summary.contains("click dock current draft D"))
+                        .expect("stashed draft D must appear in BottomDock shelf");
+                    let d_btn_bounds = *probe_dock_2
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{d_idx_dock}"))
+                        .expect("btn-restore-remote-recovery for D must be painted in BottomDock");
+                    click_at(window, cx, d_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&remote_key_r4)),
+                            "click dock current draft D",
+                            "P2-R4-02: bidirectional click must swap back draft D in BottomDock"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&remote_key_r4)),
+                            &[att_r4_b.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&remote_key_r4)),
+                            &[file_r4_b.clone()]
+                        );
+                    }
+
+                    // Redraw BottomDock -> click non-first dismiss button (`btn-dismiss-remote-recovery-1`)!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_3 = snapshot_test_remote_recovery_probe();
+                    let shelf_dock_3 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_3.len(), 2);
+                    let keep_dock_id = shelf_dock_3[0].recovery_id.clone();
+                    let dismiss_dock_bounds = *probe_dock_3
+                        .button_bounds
+                        .get("btn-dismiss-remote-recovery-1")
+                        .expect("btn-dismiss-remote-recovery-1 must be painted in BottomDock");
+                    click_at(window, cx, dismiss_dock_bounds.center());
+                    let shelf_dock_after_dismiss = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_after_dismiss.len(), 1);
+                    assert_eq!(
+                        shelf_dock_after_dismiss[0].recovery_id, keep_dock_id,
+                        "P2-R4-02: clicking btn-dismiss-remote-recovery-1 must dismiss only row 1 in BottomDock"
+                    );
+
+                    shell_for_async.update(cx, |this, _| {
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                    });
+                });
+
+                let step3_res = cx.update(|window, cx| {
+                    shell_for_async.update(cx, |this, cx| {
                         // 5. P2-02: Shut down CoreHandle so `try_dispatch_core_command` fails synchronously:
                         //    - `ensure_thread_thumbnail` MUST NOT get stuck in `Loading`;
                         //    - `select_agy_session_mode` MUST NOT get stuck in `pending_agy_mode_switch`;
@@ -12932,7 +13409,11 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                         }
                     });
                 });
-                let _ = done_tx_async.send(step2_res.map_err(|e| format!("{e:?}")));
+                let final_res = step2_res
+                    .and(step2b_res)
+                    .and(step3_res)
+                    .map_err(|e| format!("{e:?}"));
+                let _ = done_tx_async.send(final_res);
                 let _ = cx.update(|_, cx| cx.quit());
             })
             .detach();

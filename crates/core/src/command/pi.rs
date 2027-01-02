@@ -911,22 +911,41 @@ impl CoreWorker {
                     now,
                 )
                 .map_err(|reason| (HarnessError::new(reason), false))?;
-            // P2-R3-01 (WO-211A): Merge recovered + current images first and perform a single
-            // disk read + SHA-256 verification + Base64 encode pass instead of reading twice.
+            // P2-R3-01 + P2-R4-01 (WO-211A): Merge recovered + current images first and perform a
+            // single disk read + SHA-256 verification + Base64 encode pass instead of reading twice.
+            // If image capability check or Base64 encoding fails after staging a receipt, settle
+            // `prepared_wire.staged_receipt` before returning so SQLite never leaks a `staged` row.
             let merged_images = merge_recovered_images(prepared_wire.recovered_images, images);
             let final_pi_images: Vec<PiImageContent> = if merged_images.is_empty() {
                 Vec::new()
             } else {
-                validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
-                    .map_err(|err| (err, false))?;
-                encode_validated_images_base64(self.db.attachments_dir(), &merged_images)
-                    .map_err(|err| (err, false))?
-                    .into_iter()
-                    .map(|(mime_type, data_base64)| PiImageContent {
-                        mime_type,
-                        data_base64,
-                    })
-                    .collect()
+                if let Err(err) =
+                    validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                {
+                    self.settle_staged_receipt_before_dispatch(
+                        &thread.id,
+                        prepared_wire.staged_receipt.as_ref(),
+                        now,
+                    );
+                    return Err((err, false));
+                }
+                match encode_validated_images_base64(self.db.attachments_dir(), &merged_images) {
+                    Ok(encoded) => encoded
+                        .into_iter()
+                        .map(|(mime_type, data_base64)| PiImageContent {
+                            mime_type,
+                            data_base64,
+                        })
+                        .collect(),
+                    Err(err) => {
+                        self.settle_staged_receipt_before_dispatch(
+                            &thread.id,
+                            prepared_wire.staged_receipt.as_ref(),
+                            now,
+                        );
+                        return Err((err, false));
+                    }
+                }
             };
             self.mark_receipt_dispatched_before_wire(
                 &thread.id,

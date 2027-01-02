@@ -783,6 +783,81 @@ impl CoreHandle {
         }
     }
 
+    /// Reads `CoreRuntime::agy_session_ids` for `thread_id` (`P1-R4-03`).
+    #[cfg(test)]
+    pub fn test_agy_session_id(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgySessionId {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(sid)) => sid,
+            other => panic!("unexpected InspectAgySessionId response: {other:?}"),
+        }
+    }
+
+    /// Reads `CoreRuntime::agy_pending_mode_restore` for `thread_id` (`P1-R4-02`).
+    #[cfg(test)]
+    pub fn test_agy_pending_mode_restore(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingModeRestore {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(mode)) => mode,
+            other => panic!("unexpected InspectAgyPendingModeRestore response: {other:?}"),
+        }
+    }
+
+    /// Seeds or clears `CoreRuntime::agy_pending_mode_restore` for `thread_id` (`P1-R4-02`).
+    #[cfg(test)]
+    pub fn test_set_agy_pending_mode_restore(
+        &self,
+        thread_id: &str,
+        mode_id: Option<String>,
+    ) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::SetAgyPendingModeRestoreTest {
+                thread_id: thread_id.to_string(),
+                mode_id,
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(mode)) => mode,
+            other => panic!("unexpected SetAgyPendingModeRestoreTest response: {other:?}"),
+        }
+    }
+
+    /// Returns the number of live `pending_agy_interactions` for `thread_id` (`P1-R4-01`).
+    #[cfg(test)]
+    pub fn test_agy_pending_interaction_count(&self, thread_id: &str) -> usize {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingInteractionCount {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyPendingInteractionCount(count)) => count,
+            other => panic!("unexpected InspectAgyPendingInteractionCount response: {other:?}"),
+        }
+    }
+
+    /// Returns the live ACP client's `opened_model_family` code (`P1-R4-03`).
+    #[cfg(test)]
+    pub fn test_agy_live_opened_model_family(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyLiveOpenedModelFamily {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(family)) => family,
+            other => panic!("unexpected InspectAgyLiveOpenedModelFamily response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(
@@ -1590,12 +1665,42 @@ struct AgyReclaimTeardownOutcome {
     auto_triggered: bool,
 }
 
-struct AgyEnsureOutcome {
+struct DeferredAgyModelFamilyReset {
+    previous_family: AgyModelFamily,
+    next_family: AgyModelFamily,
+    previous_model: Option<String>,
+    next_model: Option<String>,
+    previous_native_sid: Option<String>,
+}
+
+struct DeferredAgyPermissionRestart {
+    native_session_id: String,
+    previous_skip_permissions: bool,
+    require_skip_permissions: bool,
+}
+
+struct DeferredAgyEnsureCommit {
+    harness: HarnessKind,
+    is_agy_native: bool,
     session_id: String,
     cold_resumed: bool,
     resume_latency_ms: Option<u64>,
+    config_options: Vec<AgyConfigOption>,
+    available_models: Vec<AgyAvailableModel>,
+    current_model_id: Option<String>,
+    available_modes: Vec<crate::model::AgyModeOption>,
+    saved_config_was_empty: bool,
+    deferred_model_family_reset: Option<DeferredAgyModelFamilyReset>,
+    deferred_permission_restart: Option<DeferredAgyPermissionRestart>,
+    deferred_events: Vec<AgyEvent>,
+}
+
+struct AgyEnsureOutcome {
+    session_id: String,
+    cold_resumed: bool,
     reset_for_model_family: bool,
     spawned_new_client: bool,
+    deferred_commit: Option<DeferredAgyEnsureCommit>,
 }
 
 struct CodexPreparedThread {
