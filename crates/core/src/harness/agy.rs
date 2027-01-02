@@ -1787,6 +1787,7 @@ impl Drop for ActiveSessionLoadGuard<'_> {
 /// RAII guard that suppresses either asynchronous ACP `session/update(config_option_update)`
 /// OR `session/update(current_mode_update)` notifications while a matching synchronous config
 /// or mode update is in flight (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`, `P1-R8-03`).
+#[derive(Debug)]
 pub struct AgyConfigUpdateSuppressionGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -2820,6 +2821,18 @@ impl AgyClient {
             Duration::from_secs(2),
         )?;
         Ok(())
+    }
+
+    /// Returns `true` when [`Self::session_set_mode`] for `mode_id` will actually dispatch a live
+    /// ACP RPC (`session/set_mode` or its non-Agy `session/set_config_option` fallback), and
+    /// `false` for no-op / rejected paths such as the Agy `--dangerously-skip-permissions`
+    /// launch-arg mode when the adapter does not advertise a native skip mode ID (`P1-R17-01`).
+    pub fn will_send_rpc_for_session_set_mode(&self, mode_id: &str) -> bool {
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+            self.harness.is_agy_native() && self.resolve_native_skip_permissions_mode_id().is_some()
+        } else {
+            true
+        }
     }
 
     /// Switches the active ACP session mode (`session/set_mode`).
@@ -9856,5 +9869,99 @@ mod tests {
 
         client.shutdown(Duration::from_secs(2)).expect("shutdown");
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn will_send_rpc_for_session_set_mode_skips_launch_arg_skip_mode() {
+        let spawn_mock_for_modes = |harness: HarnessKind, available_modes: Value| {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+            let server_thread = thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut line = String::new();
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                        line.clear();
+                        continue;
+                    };
+                    if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                        let id = msg["id"].clone();
+                        let sid = msg["params"]["sessionId"]
+                            .as_str()
+                            .unwrap_or("sess-r17-01")
+                            .to_string();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": available_modes,
+                                }
+                            }
+                        });
+                        writeln!(s2c_write, "{resp}").unwrap();
+                        s2c_write.flush().unwrap();
+                    }
+                    line.clear();
+                }
+            });
+            let client = AgyClient::from_io_for_harness(harness, s2c_read, c2s_write);
+            let _ = client
+                .session_load("sess-r17-01", "D:\\ws", &[])
+                .expect("session/load");
+            (client, server_thread)
+        };
+
+        // Agy without native skip mode advertised -> launch-arg skip mode sends ZERO RPCs.
+        let (mut agy_no_native_skip, t1) = spawn_mock_for_modes(
+            HarnessKind::Agy,
+            json!([
+                { "id": "default", "name": "Default" },
+                { "id": "plan", "name": "Plan" }
+            ]),
+        );
+        assert!(
+            !agy_no_native_skip
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert!(agy_no_native_skip.will_send_rpc_for_session_set_mode("default"));
+        assert!(agy_no_native_skip.will_send_rpc_for_session_set_mode("plan"));
+        agy_no_native_skip.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t1.join();
+
+        // Agy advertising native skip mode -> will dispatch a real `session/set_mode` RPC.
+        let (mut agy_native_skip, t2) = spawn_mock_for_modes(
+            HarnessKind::Agy,
+            json!([
+                { "id": "default", "name": "Default" },
+                { "id": "plan", "name": "Plan" },
+                { "id": "dangerously_skip_permissions", "name": "Dangerously Skip Permissions" }
+            ]),
+        );
+        assert!(
+            agy_native_skip
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        agy_native_skip.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t2.join();
+
+        // Non-Agy ACP (OpenCode): rejects skip mode locally (0 RPCs), sends RPCs for normal modes.
+        let (mut opencode, t3) = spawn_mock_for_modes(
+            HarnessKind::OpenCode,
+            json!([
+                { "id": "build", "name": "Build" },
+                { "id": "plan", "name": "Plan" }
+            ]),
+        );
+        assert!(
+            !opencode
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert!(opencode.will_send_rpc_for_session_set_mode("build"));
+        assert!(opencode.will_send_rpc_for_session_set_mode("plan"));
+        opencode.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t3.join();
     }
 }

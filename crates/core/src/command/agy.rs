@@ -1155,7 +1155,7 @@ impl CoreWorker {
         self.agy_available_models.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_current_modes.remove(local_tid);
-        self.take_agy_pending_recycle_and_record_mode_restore(local_tid, unix_epoch_ms());
+        self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
         self.agy_lifecycles.remove(local_tid);
         if let Some(mut client) = self.agy_clients.remove(local_tid) {
             let _ = client.cancel_all_pending_server_requests();
@@ -1216,7 +1216,7 @@ impl CoreWorker {
                 || this.has_active_agy_background_activity(local_tid, now)
         };
         if !self.agy_clients.contains_key(local_tid) {
-            self.take_agy_pending_recycle_and_record_mode_restore(local_tid, now);
+            self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
             return false;
         }
         if is_busy(self) {
@@ -1246,7 +1246,7 @@ impl CoreWorker {
         }
 
         if !self.agy_clients.contains_key(local_tid) {
-            self.take_agy_pending_recycle_and_record_mode_restore(local_tid, now);
+            self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
             return false;
         }
         if is_busy(self) {
@@ -1303,79 +1303,90 @@ impl CoreWorker {
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_lifecycles.remove(local_tid);
-        self.take_agy_pending_recycle_and_record_mode_restore(local_tid, now);
+        self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
         self.agy_clients.remove(local_tid);
         true
     }
 
-    /// Records the pre-captured committed SQLite execution mode snapshot (falling back to the
-    /// harness default mode ONLY when the snapshot is `None`/blank) in `agy_pending_mode_restore`
-    /// without re-querying SQLite (`P1-R14-03`, `P1-R15-03`, `P1-R16-03`).
-    pub(super) fn record_agy_pending_mode_restore(
-        &mut self,
-        local_tid: &str,
-        committed_mode: Option<&str>,
-        harness_hint: Option<HarnessKind>,
-        now: i64,
-    ) {
-        let target_mode = committed_mode
+    /// Returns the concrete default interaction mode for an ACP harness
+    /// (`OpenCode -> "build"`, `Kilo -> "code"`, `Cline -> "act"`, `Agy/QwenCode/Omp -> "default"`),
+    /// falling back to [`crate::model::AGY_MODE_DEFAULT`] (`P1-R17-03`).
+    pub(super) fn default_mode_for_acp_harness(harness: HarnessKind) -> &'static str {
+        crate::harness::acp_profile::AcpHarnessProfile::for_harness(harness)
+            .and_then(|p| p.default_interaction_mode)
+            .unwrap_or(crate::model::AGY_MODE_DEFAULT)
+    }
+
+    /// Resolves a thread's authoritative committed permission mode into a concrete non-empty mode
+    /// string using its known `harness` (`meta.harness`) whenever SQLite `permission_mode` is
+    /// `None`/blank (`P1-R17-03`).
+    pub(super) fn resolve_committed_acp_mode(
+        harness: HarnessKind,
+        permission_mode: Option<&str>,
+    ) -> String {
+        permission_mode
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| {
-                let harness =
-                    harness_hint.unwrap_or_else(|| self.acp_harness_for_thread(local_tid, now));
-                crate::harness::acp_profile::AcpHarnessProfile::for_harness(harness)
-                    .and_then(|p| p.default_interaction_mode)
-                    .unwrap_or(crate::model::AGY_MODE_DEFAULT)
-                    .to_string()
-            });
-        self.agy_pending_mode_restore
-            .insert(local_tid.to_string(), target_mode);
+            .unwrap_or_else(|| Self::default_mode_for_acp_harness(harness).to_string())
+    }
+
+    /// Records the pre-resolved concrete committed execution mode snapshot in
+    /// `agy_pending_mode_restore` without ever querying SQLite or re-inferring the harness
+    /// (`P1-R14-03`, `P1-R15-03`, `P1-R16-03`, `P1-R17-03`).
+    pub(super) fn record_agy_pending_mode_restore(
+        &mut self,
+        local_tid: &str,
+        committed_mode: &str,
+    ) {
+        let trimmed = committed_mode.trim();
+        if !trimmed.is_empty() {
+            self.agy_pending_mode_restore
+                .insert(local_tid.to_string(), trimmed.to_string());
+        }
     }
 
     /// Removes `local_tid` from `agy_pending_recycle_threads` and, when the evicted client had
     /// `isolate_mode_updates == true` (meaning a rejected/409 or unrecycled request dispatched
-    /// `session/set_mode` against the preserved `native_session_id`), records its captured
-    /// `committed_mode` snapshot (never silently downgrading a SQLite read error to `"default"`
-    /// via `.ok()`) in `agy_pending_mode_restore` so the next cold resume explicitly switches the
-    /// native session back (`P1-R14-03`, `P1-R16-03`).
-    pub(super) fn take_agy_pending_recycle_and_record_mode_restore(
-        &mut self,
-        local_tid: &str,
-        now: i64,
-    ) {
+    /// `session/set_mode` against the preserved `native_session_id`), records its pre-resolved
+    /// concrete `committed_mode` snapshot directly in `agy_pending_mode_restore` without querying
+    /// SQLite or looking up `agy_clients` (`P1-R14-03`, `P1-R16-03`, `P1-R17-03`).
+    pub(super) fn take_agy_pending_recycle_and_record_mode_restore(&mut self, local_tid: &str) {
         if let Some(state) = self.agy_pending_recycle_threads.remove(local_tid)
             && state.isolate_mode_updates
+            && let Some(committed_mode) = state.committed_mode
         {
-            let harness_hint = self.agy_clients.get(local_tid).map(AgyClient::harness);
-            self.record_agy_pending_mode_restore(
-                local_tid,
-                state.committed_mode.as_deref(),
-                harness_hint,
-                now,
-            );
+            self.record_agy_pending_mode_restore(local_tid, &committed_mode);
         }
     }
 
-    /// Marks `local_tid` as pending recycle, merging `isolate_mode_updates` with `|=` so a
-    /// prior mode-mutation isolation requirement is never downgraded by subsequent merges
-    /// (`P1-R13-04`).
+    /// Marks `local_tid` as pending recycle for config-only isolation (`isolate_mode_updates ==
+    /// false`), preserving any existing mode-isolation flag and `committed_mode` snapshot
+    /// (`P1-R13-04`, `P1-R17-03`).
     pub(super) fn mark_agy_pending_recycle(
         &mut self,
         local_tid: &str,
         isolate_mode_updates: bool,
     ) {
-        self.mark_agy_pending_recycle_with_committed_mode(local_tid, isolate_mode_updates, None);
+        debug_assert!(
+            !isolate_mode_updates,
+            "isolate_mode_updates=true requires a pre-resolved concrete committed_mode via mark_agy_pending_recycle_with_committed_mode"
+        );
+        let state = self
+            .agy_pending_recycle_threads
+            .entry(local_tid.to_string())
+            .or_default();
+        state.isolate_mode_updates |= isolate_mode_updates;
     }
 
-    /// Marks `local_tid` as pending recycle while preserving the pre-captured SQLite
-    /// `committed_mode` snapshot whenever `isolate_mode_updates == true` (`P1-R13-04`, `P1-R16-03`).
+    /// Marks `local_tid` as pending recycle while preserving the pre-resolved concrete
+    /// `committed_mode` snapshot whenever `isolate_mode_updates == true` (`P1-R13-04`,
+    /// `P1-R16-03`, `P1-R17-03`).
     pub(super) fn mark_agy_pending_recycle_with_committed_mode(
         &mut self,
         local_tid: &str,
         isolate_mode_updates: bool,
-        committed_mode: Option<String>,
+        committed_mode: String,
     ) {
         let state = self
             .agy_pending_recycle_threads
@@ -1383,9 +1394,10 @@ impl CoreWorker {
             .or_default();
         state.isolate_mode_updates |= isolate_mode_updates;
         if isolate_mode_updates {
-            state.committed_mode = committed_mode
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty());
+            let trimmed = committed_mode.trim();
+            if !trimmed.is_empty() {
+                state.committed_mode = Some(trimmed.to_string());
+            }
         }
     }
 
@@ -1409,7 +1421,7 @@ impl CoreWorker {
             return false;
         };
         if !self.agy_clients.contains_key(local_tid) {
-            self.take_agy_pending_recycle_and_record_mode_restore(local_tid, now);
+            self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
             return false;
         }
         if self.has_active_agy_background_activity(local_tid, now) {
@@ -2052,18 +2064,23 @@ impl CoreWorker {
                     .is_some_and(|m| m.eq_ignore_ascii_case(&target_mode));
                 let is_skip_target = is_agy_native
                     && AgyModeOption::is_dangerously_skip_permissions_mode_id(&target_mode);
-                let restore_res: Result<(), HarnessError> = if is_skip_target
-                    || !formal_reported_matches_target
-                {
+                let formal_reported_is_default_or_skip = formal_response_current_mode
+                    .as_deref()
+                    .is_some_and(|m| {
+                        m.eq_ignore_ascii_case(default_mode_id)
+                            || AgyModeOption::is_dangerously_skip_permissions_mode_id(m)
+                    });
+                let will_send_restore_rpc = if is_skip_target {
+                    !formal_reported_is_default_or_skip
+                        || client.will_send_rpc_for_session_set_mode(&target_mode)
+                } else {
+                    !formal_reported_matches_target
+                        && client.will_send_rpc_for_session_set_mode(&target_mode)
+                };
+                let restore_res: Result<(), HarnessError> = if will_send_restore_rpc {
                     let _mode_suppress_guard = client.suppress_mode_updates();
                     deferred_events.extend(client.drain_queued_events_excluding_mode_updates());
                     let res = if is_skip_target {
-                        let formal_reported_is_default_or_skip = formal_response_current_mode
-                            .as_deref()
-                            .is_some_and(|m| {
-                                m.eq_ignore_ascii_case(default_mode_id)
-                                    || AgyModeOption::is_dangerously_skip_permissions_mode_id(m)
-                            });
                         if !formal_reported_is_default_or_skip {
                             client
                                 .session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT)
@@ -2090,6 +2107,17 @@ impl CoreWorker {
                             .extend(client.drain_queued_events_excluding_mode_updates());
                     }
                     res
+                } else if is_skip_target {
+                    // P1-R17-01 (Path B): Agy launch-arg skip-permissions mode when the adapter
+                    // does not advertise a native skip mode ID and `session/load` already reported
+                    // default/skip sends ZERO RPCs — never activate `_mode_suppress_guard` or
+                    // drain/discard queued independent `ModeUpdate` notifications.
+                    client
+                        .session_set_mode(
+                            &sid,
+                            crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS,
+                        )
+                        .map(|_| ())
                 } else {
                     Ok(())
                 };
@@ -2743,7 +2771,7 @@ impl CoreWorker {
         let harness = self.acp_harness_for_thread(local_tid, unix_epoch_ms());
         let is_agy_native = harness.is_agy_native();
         let harness_label = harness.label();
-        let mut _suppress_guard: Option<AgyConfigUpdateSuppressionGuard> = None;
+        let mut suppress_guard: Option<AgyConfigUpdateSuppressionGuard> = None;
         let prev_mode = self.agy_current_modes.get(local_tid).cloned();
         let prev_opts = self.agy_config_options.get(local_tid).cloned();
         let prev_avail = self.agy_available_models.get(local_tid).cloned();
@@ -2810,7 +2838,7 @@ impl CoreWorker {
                                     "agy ACP 会话进程未就绪，无法切换模型",
                                 ));
                             };
-                            _suppress_guard
+                            suppress_guard
                                 .get_or_insert_with(|| client.suppress_config_option_updates());
                             live_config_rpc_count += 1;
                             let updated =
@@ -2888,7 +2916,7 @@ impl CoreWorker {
                                         "agy ACP 会话进程未就绪，无法切换模型",
                                     ));
                                 };
-                                _suppress_guard
+                                suppress_guard
                                     .get_or_insert_with(|| client.suppress_config_option_updates());
                                 live_config_rpc_count += 1;
                                 let updated =
@@ -2969,7 +2997,7 @@ impl CoreWorker {
                                 "agy ACP 会话进程未就绪，无法切换思考档位",
                             ));
                         };
-                        _suppress_guard
+                        suppress_guard
                             .get_or_insert_with(|| client.suppress_config_option_updates());
                         live_config_rpc_count += 1;
                         let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
@@ -3079,6 +3107,7 @@ impl CoreWorker {
                 outcome.updated_current_model.as_deref(),
             );
         }
+        outcome.config_update_suppress_guard = suppress_guard;
         Ok(outcome)
     }
 
@@ -3448,7 +3477,7 @@ impl CoreWorker {
                 ));
             }
 
-            let override_outcome = self
+            let mut override_outcome = self
                 .apply_agy_config_overrides(
                     &thread.id,
                     &sid,
@@ -3500,6 +3529,7 @@ impl CoreWorker {
                     ));
                 }
             }
+            drop(override_outcome.config_update_suppress_guard.take());
 
             if !first_cold_resumed {
                 let _ = self.db.bind_thread_frozen_prefix(
@@ -4043,7 +4073,7 @@ impl CoreWorker {
         self.agy_available_models.remove(&local_tid);
         self.agy_prompt_image_support.remove(&local_tid);
         self.agy_current_modes.remove(&local_tid);
-        self.take_agy_pending_recycle_and_record_mode_restore(&local_tid, now);
+        self.take_agy_pending_recycle_and_record_mode_restore(&local_tid);
         self.agy_aborted_prompt_ids.remove(&local_tid);
         self.agy_last_activity_at.remove(&local_tid);
         self.agy_auto_reclaim_blocked_kinds.remove(&local_tid);

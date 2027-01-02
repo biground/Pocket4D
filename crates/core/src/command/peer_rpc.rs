@@ -1604,7 +1604,7 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, _ws) = match self.authorize_peer_thread(
+                let (mut meta, _ws) = match self.authorize_peer_thread(
                     &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
@@ -1613,7 +1613,7 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
-                let target_model = if let Some(ref raw_model) = req.model_id {
+                let mut target_model = if let Some(ref raw_model) = req.model_id {
                     let trimmed = raw_model.trim();
                     if trimmed.is_empty() {
                         return PeerRpcControlReply::err(
@@ -1637,7 +1637,7 @@ impl CoreWorker {
                 } else {
                     meta.model_id.clone()
                 };
-                let target_thinking = req.thinking_level.or(meta.thinking_level);
+                let mut target_thinking = req.thinking_level.or(meta.thinking_level);
                 let requested_permission_mode = match req
                     .permission_mode
                     .as_deref()
@@ -1766,11 +1766,16 @@ impl CoreWorker {
                             },
                         );
                     }
-                    // P1-R12-01 / P1-R12-02 / P1-R12-03: If the thread had a dirty/deferred-config
-                    // client pending recycle from a prior background-keepalive event, recycle it
-                    // cleanly now that the session is idle before applying a new remote update.
+                    // P1-R12-01 / P1-R12-02 / P1-R12-03 / P1-R17-02: If the thread had a
+                    // dirty/deferred-config client pending recycle from a prior
+                    // background-keepalive event, recycle it cleanly now that the session is idle
+                    // before applying a new remote update. Whenever pre-request recycling actually
+                    // ran (or cleared the pending-recycle client, potentially consuming independent
+                    // `ModeUpdate` events into SQLite), re-read authoritative `meta` from SQLite
+                    // BEFORE capturing `prev_committed_mode` or sending any mutating RPC; abort
+                    // with 500 on DB read error instead of continuing with a stale snapshot.
                     if self.agy_pending_recycle_threads.contains_key(&meta.id) {
-                        self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+                        let recycled = self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
                         if self.agy_pending_recycle_threads.contains_key(&meta.id)
                             && self.agy_clients.contains_key(&meta.id)
                         {
@@ -1783,9 +1788,39 @@ impl CoreWorker {
                                 ),
                             );
                         }
+                        if recycled || !self.agy_pending_recycle_threads.contains_key(&meta.id) {
+                            meta = match self.db.get_thread_metadata(&meta.id, now) {
+                                Ok(Some(fresh)) => fresh,
+                                Ok(None) => {
+                                    return PeerRpcControlReply::err(
+                                        404,
+                                        "thread_not_found",
+                                        format!("thread '{}' not found", meta.id),
+                                    );
+                                }
+                                Err(err) => {
+                                    return PeerRpcControlReply::err(
+                                        500,
+                                        "store_error",
+                                        err.to_string(),
+                                    );
+                                }
+                            };
+                            if req.model_id.is_none() {
+                                target_model = meta.model_id.clone();
+                            }
+                            target_thinking = req.thinking_level.or(meta.thinking_level);
+                        }
                     }
                 }
-                let prev_committed_mode = meta.permission_mode.clone();
+                // P1-R17-03: Resolve the authoritative committed execution mode into a concrete
+                // string using `meta.harness` right at request entry (`OpenCode -> "build"`,
+                // `Kilo -> "code"`, `Cline -> "act"`, `Agy -> "default"` when unset) so later
+                // teardown/disconnect/reclaim paths NEVER query SQLite or re-infer harness kind.
+                let prev_committed_mode = Self::resolve_committed_acp_mode(
+                    meta.harness,
+                    meta.permission_mode.as_deref(),
+                );
                 let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
                 let prev_agy_config_options = self.agy_config_options.get(&meta.id).cloned();
                 let prev_agy_available_models = self.agy_available_models.get(&meta.id).cloned();
@@ -1813,18 +1848,13 @@ impl CoreWorker {
                             || this.has_queued_agy_events(&meta.id));
                     if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
                         this.shutdown_agy_client_for_permission_restart(&meta.id);
-                        // P1-R15-03 / P1-R16-03: Whenever `session/set_mode` mutated the preserved
-                        // native session (reused client OR cold-resumed persisted SID) and this
-                        // update failed without committing, record the pre-request committed mode
-                        // snapshot directly in `agy_pending_mode_restore` without re-querying
-                        // SQLite.
+                        // P1-R15-03 / P1-R16-03 / P1-R17-03: Whenever `session/set_mode` mutated
+                        // the preserved native session (reused client OR cold-resumed persisted
+                        // SID) and this update failed without committing, record the pre-resolved
+                        // concrete committed mode snapshot directly in `agy_pending_mode_restore`
+                        // without re-querying SQLite or re-inferring harness.
                         if mutated_live_mode && (!spawned_new_client || cold_resumed_client) {
-                            this.record_agy_pending_mode_restore(
-                                &meta.id,
-                                prev_committed_mode.as_deref(),
-                                Some(meta.harness),
-                                now,
-                            );
+                            this.record_agy_pending_mode_restore(&meta.id, &prev_committed_mode);
                         }
                     } else if mutated_live_client && keep_reused_client_for_bg {
                         this.mark_agy_pending_recycle_with_committed_mode(
@@ -1844,23 +1874,14 @@ impl CoreWorker {
                     );
                 };
 
-                // P1-R8-03 (WO-211A): Suppress ONLY the notification class corresponding to the
-                // live ACP mutation(s) this request will actually dispatch so unrelated genuine
-                // external notifications (e.g. `current_mode_update` during a thinking-only edit
-                // or `config_option_update` during a mode-only edit) are never dropped.
+                // P1-R8-03 / P1-R17-01 (WO-211A): Suppress ONLY when a real mutating ACP RPC is
+                // about to be dispatched — mode suppression lazily right before a live
+                // `session/set_mode` RPC, and config suppression lazily inside
+                // `apply_agy_config_overrides_with_options` (returned in
+                // `AgyConfigOverrideOutcome::config_update_suppress_guard` and held here until
+                // commit/post-commit cleanup completes). Zero modifying RPCs activate zero guards.
                 let mut _acp_config_update_suppress_guards: Vec<AgyConfigUpdateSuppressionGuard> =
                     Vec::new();
-                if meta.harness.is_acp()
-                    && let Some(client) = self.agy_clients.get(&meta.id)
-                {
-                    if requested_permission_mode.is_some() {
-                        _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
-                    }
-                    if will_update_config {
-                        _acp_config_update_suppress_guards
-                            .push(client.suppress_config_option_updates());
-                    }
-                }
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 let mut sent_live_acp_mutation = false;
                 let mut sent_live_acp_mode_mutation = false;
@@ -1945,21 +1966,21 @@ impl CoreWorker {
                                 ),
                             );
                         }
-                        if let Some(client) = self.agy_clients.get(&meta.id) {
-                            _acp_config_update_suppress_guards
-                                .push(client.suppress_mode_updates());
-                            if will_update_config {
-                                _acp_config_update_suppress_guards
-                                    .push(client.suppress_config_option_updates());
-                            }
-                        }
                     }
-                    // P1-R10-01 / P1-R11-01: Execute deferred `session_set_mode(default)` for
-                    // skip-permissions cold-resume ONLY AFTER the pre-mutation 409 guard passes
-                    // and suppression guards are active. Any failure MUST roll back immediately
-                    // instead of swallowing the error and proceeding to commit.
+                    // P1-R10-01 / P1-R11-01 / P1-R17-01: Execute deferred `session_set_mode(default)`
+                    // for skip-permissions cold-resume ONLY AFTER the pre-mutation 409 guard passes,
+                    // activating `suppress_mode_updates()` lazily ONLY when an actual RPC will be
+                    // dispatched. Any failure MUST roll back immediately.
+                    let mut mode_suppress_guard_active = false;
                     if ensure.needs_reset_to_default_for_skip {
-                        if self.agy_clients.contains_key(&meta.id) {
+                        if let Some(client) = self.agy_clients.get(&meta.id) {
+                            if client.will_send_rpc_for_session_set_mode(
+                                crate::model::AGY_MODE_DEFAULT,
+                            ) {
+                                _acp_config_update_suppress_guards
+                                    .push(client.suppress_mode_updates());
+                                mode_suppress_guard_active = true;
+                            }
                             sent_live_acp_mutation = true;
                             sent_live_acp_mode_mutation = true;
                         }
@@ -2000,7 +2021,12 @@ impl CoreWorker {
                             }
                         }
                     }
-                    if self.agy_clients.contains_key(&meta.id) {
+                    if let Some(client) = self.agy_clients.get(&meta.id) {
+                        if !mode_suppress_guard_active
+                            && client.will_send_rpc_for_session_set_mode(next_mode)
+                        {
+                            _acp_config_update_suppress_guards.push(client.suppress_mode_updates());
+                        }
                         sent_live_acp_mutation = true;
                         sent_live_acp_mode_mutation = true;
                     }
@@ -2080,6 +2106,11 @@ impl CoreWorker {
                         now,
                     ) {
                         Ok(mut outcome) => {
+                            if let Some(guard) =
+                                outcome.agy_override.config_update_suppress_guard.take()
+                            {
+                                _acp_config_update_suppress_guards.push(guard);
+                            }
                             pending_config_event = outcome.event;
                             sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
                             total_config_rpc_count += outcome.agy_override.live_config_rpc_count;
@@ -2236,9 +2267,7 @@ impl CoreWorker {
                             } else if sent_live_acp_mode_mutation {
                                 self.record_agy_pending_mode_restore(
                                     &meta.id,
-                                    prev_committed_mode.as_deref(),
-                                    Some(meta.harness),
-                                    now,
+                                    &prev_committed_mode,
                                 );
                             }
                             rollback_acp_on_failure(self, false, false, false, false);
@@ -2430,14 +2459,18 @@ impl CoreWorker {
                         now,
                     );
                     if !recycled_idle_client && self.agy_clients.contains_key(&meta.id) {
-                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03: Always mark pending recycle
-                        // if post-commit recycle returned `false` on a still-live client, storing
-                        // the newly committed mode snapshot so late notifications never overwrite
-                        // committed SQLite state.
+                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03 / P1-R17-03: Always mark
+                        // pending recycle if post-commit recycle returned `false` on a still-live
+                        // client, storing the newly committed concrete mode snapshot so late
+                        // notifications never overwrite committed SQLite state.
+                        let committed_mode_after = Self::resolve_committed_acp_mode(
+                            meta.harness,
+                            effective_permission_mode.as_deref(),
+                        );
                         self.mark_agy_pending_recycle_with_committed_mode(
                             &meta.id,
                             sent_live_acp_mode_mutation,
-                            effective_permission_mode.clone(),
+                            committed_mode_after,
                         );
                     }
                     if requested_permission_mode.is_none()

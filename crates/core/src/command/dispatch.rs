@@ -837,19 +837,9 @@ impl CoreWorker {
         if will_update_config && self.agy_pending_recycle_threads.contains_key(thread_id) {
             self.try_recycle_pending_agy_client_if_idle(thread_id, now);
         }
-        let will_skip_live_acp = self.should_skip_local_live_acp_config_update(
-            thread_id,
-            model_id.as_deref(),
-            thinking_level,
-            now,
-        );
-        let _suppress_config_guard = (will_update_config && !will_skip_live_acp)
-            .then(|| {
-                self.agy_clients
-                    .get(thread_id)
-                    .map(AgyClient::suppress_config_option_updates)
-            })
-            .flatten();
+        // P1-R17-01: Keep the lazily created `config_update_suppress_guard` returned inside
+        // `outcome.agy_override` alive through SQLite commit and post-commit recycle; zero
+        // modifying config RPCs activate zero suppression guards.
         let outcome = self.apply_thread_config_update_with_options(
             thread_id,
             model_id.clone(),
@@ -860,6 +850,7 @@ impl CoreWorker {
             },
             now,
         )?;
+        let _suppress_config_guard = outcome.agy_override.config_update_suppress_guard;
         // P1-R10-05: Keep local multi-step ACP config updates in parity with remote
         // `METHOD_UPDATE_THREAD_CONFIG`: after SQLite write succeeds, drain queued independent
         // events (preserving `current_mode_update`) and gracefully recycle an idle ACP client

@@ -1826,9 +1826,10 @@ pub(super) struct AgyPendingRecycleState {
     /// (`P1-R13-04`). Pure model/thinking updates leave this `false` so independent external
     /// `ModeUpdate` notifications still apply normally.
     pub isolate_mode_updates: bool,
-    /// Snapshot of the committed SQLite `permission_mode` captured before the request (or after a
-    /// committed update) when `isolate_mode_updates` is set (`P1-R16-03`). `None` means SQLite was
-    /// explicitly confirmed unset before the request.
+    /// Pre-resolved concrete committed execution mode snapshot (e.g. `"build"` for OpenCode,
+    /// `"code"` for Kilo, `"act"` for Cline, `"default"` for Agy when SQLite `permission_mode`
+    /// was unset) captured at request time from authoritative `meta.harness` +
+    /// `meta.permission_mode` whenever `isolate_mode_updates` is set (`P1-R16-03`, `P1-R17-03`).
     pub committed_mode: Option<String>,
 }
 
@@ -1859,7 +1860,7 @@ pub(super) struct AgyConfigOverrideOptions {
     pub is_fresh_spawned_client: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct AgyConfigOverrideOutcome {
     /// Latest non-empty `configOptions` returned by ACP during this override pass.
     pub updated_config_options: Option<Vec<AgyConfigOption>>,
@@ -1876,6 +1877,11 @@ pub(super) struct AgyConfigOverrideOutcome {
     /// recycle the idle ACP client after SQLite commit so late step-1 intermediate notifications
     /// can never arrive post-commit (`P1-R8-02`, `P1-R9`).
     pub sent_multi_step_config_rpcs: bool,
+    /// Lazily created `config_option_update` suppression guard activated ONLY right before the
+    /// first real `session/set_config_option` RPC; returned to callers so suppression stays active
+    /// through SQLite commit and post-commit cleanup while remaining `None` on 0-RPC passes
+    /// (`P1-R17-01`).
+    pub config_update_suppress_guard: Option<AgyConfigUpdateSuppressionGuard>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
