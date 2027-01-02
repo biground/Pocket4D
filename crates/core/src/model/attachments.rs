@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::imageops::FilterType;
 use image::{ImageFormat as RasterFormat, ImageReader};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context as Sha256Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 /// Single image file size cap (`8 MiB`).
@@ -243,11 +243,36 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// Computes lowercase hex SHA-256 and exact byte length for a file on disk using streaming I/O
+/// (fixed 64 KiB buffer, avoiding full-file heap reads).
+pub fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest_val = ctx.finish();
+    let mut hex = String::with_capacity(digest_val.as_ref().len() * 2);
+    for b in digest_val.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((hex, total))
+}
+
 /// Computes lowercase hex SHA-256 for a file on disk.
 pub fn sha256_hex_file(path: &Path) -> Result<String, String> {
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("读取本地图片附件失败（{}）：{err}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    sha256_file_streaming(path)
+        .map(|(hex, _)| hex)
+        .map_err(|err| format!("读取本地图片附件失败（{}）：{err}", path.display()))
 }
 
 /// Rejects empty, absolute, drive-prefixed, or parent-traversing relative paths.
@@ -689,19 +714,18 @@ pub fn validate_image_attachments_batch(
                     format_byte_size(att.byte_len)
                 ));
             }
-            let raw_bytes = std::fs::read(&abs).map_err(|err| {
+            let (actual_sha, read_len) = sha256_file_streaming(&abs).map_err(|err| {
                 format!(
                     "读取本地图片附件失败（{}）：{err}",
                     att.display_name()
                 )
             })?;
-            if raw_bytes.len() as u64 != att.byte_len {
+            if read_len != att.byte_len {
                 return Err(format!(
                     "本地图片附件 '{}' 校验期间文件大小发生变化",
                     att.display_name()
                 ));
             }
-            let actual_sha = sha256_hex(&raw_bytes);
             if !actual_sha.eq_ignore_ascii_case(att.sha256.trim()) {
                 return Err(format!(
                     "本地图片附件 '{}' 内容 SHA-256 与描述符不匹配，文件可能已被篡改",

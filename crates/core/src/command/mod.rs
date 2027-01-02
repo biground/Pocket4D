@@ -741,6 +741,20 @@ impl CoreHandle {
         self.peer_shared.remote_view_cached_items()
     }
 
+    /// Directly reads `CoreRuntime::agy_current_modes` on the worker thread for unit tests (`WO-211A`).
+    #[cfg(test)]
+    pub fn test_agy_current_mode(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyCurrentMode {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyCurrentMode(mode)) => mode,
+            other => panic!("unexpected InspectAgyCurrentMode response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(

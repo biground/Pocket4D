@@ -130,13 +130,15 @@ fn spawn_peer_node_with_factories(
     }
 }
 
-fn make_capturing_agy_factory(
+fn make_capturing_agy_factory_with_rejected_modes(
     captured_set_modes: Arc<Mutex<Vec<(String, String)>>>,
+    rejected_modes: Arc<Mutex<std::collections::HashSet<String>>>,
 ) -> AgyClientFactory {
     let session_seq = Arc::new(AtomicU64::new(1));
     let msg_seq = Arc::new(AtomicU64::new(1));
     Arc::new(move |_req: &AgySessionLaunchRequest| {
         let cap_modes = Arc::clone(&captured_set_modes);
+        let rej_modes = Arc::clone(&rejected_modes);
         let sess_seq = Arc::clone(&session_seq);
         let m_seq = Arc::clone(&msg_seq);
         let (c2s_read, c2s_write) = std::io::pipe().expect("agy c2s pipe");
@@ -194,7 +196,8 @@ fn make_capturing_agy_factory(
                                     "models": {
                                         "currentModelId": "gemini-3-pro",
                                         "availableModels": [
-                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" }
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
                                         ]
                                     },
                                     "modes": {
@@ -238,9 +241,24 @@ fn make_capturing_agy_factory(
                             .unwrap_or(&active_sid)
                             .to_string();
                         let mode_id = params["modeId"].as_str().unwrap_or("").to_string();
-                        cap_modes.lock().unwrap().push((sid, mode_id));
+                        let should_reject = rej_modes.lock().unwrap().contains(&mode_id);
+                        cap_modes.lock().unwrap().push((sid, mode_id.clone()));
                         if let Some(id_val) = id {
-                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            if should_reject {
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id_val,
+                                        "error": {
+                                            "code": -32001,
+                                            "message": format!("mock ACP rejected mode '{mode_id}'")
+                                        }
+                                    }),
+                                );
+                            } else {
+                                send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            }
                         }
                     }
                     "session/prompt" => {
@@ -491,7 +509,10 @@ fn open_shared_workspace(host: &Wo211aPeerNode, ws_path: &Path, sws_id: &str) ->
 fn set_peer_grant(host: &Wo211aPeerNode, peer_id: &str, caps: PeerCapabilities) {
     let mut allowed_models = BTreeMap::new();
     allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".to_string()]);
-    allowed_models.insert(HarnessKind::Agy, vec!["gemini-3-pro".to_string()]);
+    allowed_models.insert(
+        HarnessKind::Agy,
+        vec!["gemini-3-pro".to_string(), "gemini-3-flash".to_string()],
+    );
     allowed_models.insert(HarnessKind::OpenCode, vec!["deepseek-r1".to_string()]);
     allowed_models.insert(HarnessKind::QwenCode, vec!["qwen-coder".to_string()]);
     let draft = PeerGrantDraft {
@@ -1290,10 +1311,24 @@ fn wo211a_p1_05_update_thread_config_acp_disabled_fails_and_enabled_mock_calls_s
     client_disabled.handle.shutdown_sync();
     server_disabled.handle.shutdown_sync();
 
-    // 2. Enabled capturing ACP mock: update_thread_config MUST invoke `session/set_mode`, persist SQLite,
-    //    and emit `SessionModeUpdated`; invalid modes MUST be rejected without invoking `session/set_mode`.
+    // 2. Enabled capturing ACP mock:
+    //    (a) Valid `session/set_mode` ("plan") succeeds, persists SQLite, updates `agy_current_modes`,
+    //        and emits `SessionModeUpdated`;
+    //    (b) Invalid mode is rejected before calling `session/set_mode`;
+    //    (c) P1-R2-02: Real ACP JSON-RPC rejection on a valid mode ("auto") inside a COMBINED
+    //        `{ model_id, thinking_level, permission_mode }` request MUST fail atomically:
+    //        - ACP mock genuinely received `session/set_mode("auto")` and returned JSON-RPC error;
+    //        - RPC returns error;
+    //        - DB `model_id`, `thinking_level`, and `permission_mode` are ALL untouched;
+    //        - In-memory `agy_current_modes` remains `"plan"` (untouched);
+    //        - ZERO `ThreadConfigUpdated` or `SessionModeUpdated` events are emitted!
     let captured_set_modes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let agy_factory = make_capturing_agy_factory(Arc::clone(&captured_set_modes));
+    let rejected_modes = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    rejected_modes.lock().unwrap().insert("auto".to_string());
+    let agy_factory = make_capturing_agy_factory_with_rejected_modes(
+        Arc::clone(&captured_set_modes),
+        Arc::clone(&rejected_modes),
+    );
     let server_enabled =
         spawn_peer_node_with_factories(&dir, "srv-enabled", None, Some(agy_factory));
     let client_enabled = spawn_peer_node(&dir, "cli-enabled", None);
@@ -1313,7 +1348,7 @@ fn wo211a_p1_05_update_thread_config_acp_disabled_fails_and_enabled_mock_calls_s
                 shared_workspace_id: sws_enabled.clone(),
                 harness: HarnessKind::Agy,
                 model_id: Some("gemini-3-pro".into()),
-                thinking_level: None,
+                thinking_level: Some(ThinkingLevel::Medium),
                 first_prompt: "agy enabled check".into(),
                 client_op_id: None,
                 references: Vec::new(),
@@ -1375,13 +1410,109 @@ fn wo211a_p1_05_update_thread_config_acp_disabled_fails_and_enabled_mock_calls_s
         }
         _ => None,
     });
+    // Drain any prior events before running the P1-R2-02 atomic rejection test.
+    while server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(60))
+        .is_some()
+    {}
+    assert_eq!(
+        server_enabled
+            .handle
+            .test_agy_current_mode(&enabled_tid)
+            .as_deref(),
+        Some("plan"),
+        "precondition: in-memory agy_current_modes must be 'plan'"
+    );
+
+    // P1-R2-02: Combined `{ model_id, thinking_level, permission_mode: "auto" }` where ACP mock
+    // genuinely receives `session/set_mode("auto")` and rejects it with a JSON-RPC error.
+    let reject_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_enabled, &server_enabled).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_enabled.clone()),
+            thread_id: enabled_tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("ACP JSON-RPC rejection on valid mode 'auto' MUST fail combined config update")
+    });
+    assert_eq!(reject_err.status_code, 400);
+    assert_eq!(reject_err.code, "config_update_failed");
+    assert!(
+        reject_err.message.contains("mock ACP rejected mode 'auto'"),
+        "expected ACP rejection detail in error message, got: {}",
+        reject_err.message
+    );
+    assert!(
+        captured_set_modes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, mode)| mode == "auto"),
+        "ACP mock MUST have actually received session/set_mode('auto'): {:?}",
+        captured_set_modes.lock().unwrap()
+    );
+
+    // Assert ZERO spurious `ThreadConfigUpdated` or `SessionModeUpdated` events were emitted.
+    let mut spurious_events = Vec::new();
+    while let Some(seq) = server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(120))
+    {
+        match &seq.event {
+            CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+                if thread_id == &enabled_tid =>
+            {
+                spurious_events.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        spurious_events.is_empty(),
+        "P1-R2-02: rejected combined config request MUST NOT emit ThreadConfigUpdated/SessionModeUpdated, got: {spurious_events:?}"
+    );
+
+    // Assert SQLite model_id, thinking_level, AND permission_mode are ALL untouched!
     let db_enabled = WorkbenchDb::open(&server_enabled.db_path).expect("open enabled db");
+    let meta_after_reject = db_enabled
+        .get_thread_metadata(&enabled_tid, unix_epoch_ms())
+        .unwrap()
+        .expect("thread metadata must exist");
+    assert_eq!(
+        meta_after_reject.model_id.as_deref(),
+        Some("gemini-3-pro"),
+        "P1-R2-02: DB model_id must remain untouched when ACP rejects session/set_mode"
+    );
+    assert_eq!(
+        meta_after_reject.thinking_level,
+        Some(ThinkingLevel::Medium),
+        "P1-R2-02: DB thinking_level must remain untouched when ACP rejects session/set_mode"
+    );
+    assert_eq!(
+        meta_after_reject.permission_mode.as_deref(),
+        Some("plan"),
+        "P1-R2-02: DB permission_mode must remain 'plan' when ACP rejects session/set_mode"
+    );
     assert_eq!(
         db_enabled
             .get_thread_permission_mode(&enabled_tid)
             .unwrap()
             .as_deref(),
         Some("plan")
+    );
+    // Assert in-memory `agy_current_modes` was NOT mutated to "auto" or cleared!
+    assert_eq!(
+        server_enabled
+            .handle
+            .test_agy_current_mode(&enabled_tid)
+            .as_deref(),
+        Some("plan"),
+        "P1-R2-02: in-memory agy_current_modes must remain 'plan' after ACP rejection"
     );
 
     client_enabled.handle.shutdown_sync();

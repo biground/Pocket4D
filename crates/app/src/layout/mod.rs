@@ -1549,8 +1549,13 @@ pub struct WorkbenchShell {
     next_remote_queued_send_id: u64,
     /// Recently created remote thread waiting for its initial `RemoteThreadOpened` stream (`WO-211A`).
     pending_created_remote_thread_open: Option<(String, String, String)>,
-    /// Failed remote new-thread drafts stashed when user already began typing a newer draft (`WO-211A`).
-    failed_remote_new_draft_recovery: BTreeMap<String, compose::OptimisticRollbackPayload>,
+    /// Manual-only recovery records for remote submissions (timed-out unconfirmed remote sends or
+    /// creates, failed remote new-thread drafts when the composer was busy, and live drafts
+    /// losslessly swapped out during recovery). Indexed strictly by unique `recovery_id` (original
+    /// `submission_id` for remote submissions) so multiple failures NEVER overwrite each other
+    /// and unrelated sends/successes NEVER delete another submission's record (`WO-211A`).
+    remote_draft_recoveries: BTreeMap<String, compose::StashedRemoteDraftRecovery>,
+    next_remote_recovery_seq: u64,
     last_composer_placeholder: &'static str,
     peer_manager_open: bool,
     peer_modal_selection_scope: TextSelectionScopeId,
@@ -3148,7 +3153,8 @@ impl WorkbenchShell {
             pending_remote_queued_sends: BTreeMap::new(),
             next_remote_queued_send_id: 0,
             pending_created_remote_thread_open: None,
-            failed_remote_new_draft_recovery: BTreeMap::new(),
+            remote_draft_recoveries: BTreeMap::new(),
+            next_remote_recovery_seq: 0,
             last_composer_placeholder: crate::composer::COMPOSER_PLACEHOLDER_DEFAULT,
             peer_manager_open: false,
             peer_modal_selection_scope: TextSelectionScopeId::new(),
@@ -4550,8 +4556,16 @@ impl WorkbenchShell {
                     cx,
                 );
             }
-            Some(crate::theme::ContextualRetryKind::RestoreFailedRemoteNewDraft(draft_key)) => {
-                let _ = self.restore_failed_remote_new_draft(&draft_key, window, cx);
+            Some(crate::theme::ContextualRetryKind::RestoreRemoteDraftRecovery {
+                ref recovery_id,
+                ..
+            }) => {
+                if matches!(
+                    self.restore_remote_draft_recovery(recovery_id, window, cx),
+                    compose::RestoreRemoteDraftResult::BlockedByImeComposing
+                ) {
+                    self.contextual_error = Some(err);
+                }
             }
             None => {}
         }

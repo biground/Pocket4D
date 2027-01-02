@@ -470,6 +470,42 @@ impl CoreWorker {
         request_next_prompts: bool,
         now: i64,
     ) -> bool {
+        self.handle_submit_prompt_inner_with_image_verification(
+            op,
+            workspace_id,
+            thread_id,
+            content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            references,
+            annotations,
+            images,
+            request_next_prompts,
+            false,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_submit_prompt_inner_with_image_verification(
+        &mut self,
+        op: &str,
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<crate::model::DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        request_next_prompts: bool,
+        images_already_verified_on_disk: bool,
+        now: i64,
+    ) -> bool {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
@@ -507,13 +543,19 @@ impl CoreWorker {
             return false;
         }
 
-        // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
-        // images (reject missing files, over-limit payloads, or known non-vision models upfront).
+        // V3-14 + P2-R2-01 (WO-211A): Pre-flight validation when image attachments are present —
+        // NEVER silently drop images (reject missing files, over-limit payloads, or known non-vision
+        // models upfront). When the caller (Peer RPC `validate_remote_send_image_attachments`) has
+        // already verified on-disk path jail + byte_len + streaming SHA-256 in this same turn,
+        // skip the duplicate disk read while keeping all metadata & vision checks intact.
         if !images.is_empty() {
-            if let Err(reason) = crate::model::validate_image_attachments_batch(
-                &images,
-                Some(self.db.attachments_dir()),
-            ) {
+            let image_root = if images_already_verified_on_disk {
+                None
+            } else {
+                Some(self.db.attachments_dir())
+            };
+            if let Err(reason) = crate::model::validate_image_attachments_batch(&images, image_root)
+            {
                 self.emit(CoreEvent::Error {
                     operation: op.to_string(),
                     message: reason,

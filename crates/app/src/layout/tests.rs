@@ -11287,9 +11287,10 @@ fn wo211a_remote_thumb_cache_lru_and_lightbox_remote_payload() {
 /// - P1-01: `RemoteThreadCreated` unlocks `RemoteNew` guard independently of `RemoteThreadOpened`;
 ///   unrelated `RemoteThreadOpened` in the same workspace does NOT steal the guard, and a later
 ///   `OpenRemoteThread` failure NEVER rolls back Turn 1 (offers `ReopenRemoteThread` retry).
-/// - P1-02: Failed remote direct & new-thread submits protect newly typed drafts WITHOUT losing
-///   the failed original payload (re-queuing existing thread sends, stashing remote-new drafts
-///   with one-click `RestoreFailedRemoteNewDraft` recovery + truthful `preserved_note`).
+/// - P1-02 / P0-R2-01 / P0-R2-02 / P1-R2-01: Failed & timed-out remote direct/new-thread submits
+///   protect newly typed drafts WITHOUT losing any original payload (manual-only timeout recovery
+///   auto-revoked on late success, multi-slot lossless `RestoreRemoteDraftRecovery` swap with IME
+///   guard, and non-zero unique queue IDs across repeated `send_all_queued` failures).
 #[test]
 fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
     use super::compose::{PendingRemoteQueuedSend, PendingSubmitKind, QueuedMessage};
@@ -11938,18 +11939,43 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                             })
                         );
 
-                        // P1-02 (RemoteNew failure while user already typed a newer draft):
-                        // protects newer draft, stashes failed draft, and retry restores it cleanly!
+                        // P1-02 + P0-R2-02 (RemoteNew failure recovery — ALL 3 draft-loss paths):
+                        // (A) Clicking retry while composer holds draft B or IME composition NEVER
+                        //     silently overwrites B: IME blocks cleanly, non-IME swaps B into
+                        //     recoverable storage so A and B (with attachments!) both round-trip;
+                        // (B) Sending & succeeding on an unrelated submission C NEVER deletes A;
+                        // (C) Consecutive failures A1 & A2 in the same workspace NEVER overwrite
+                        //     each other because storage is keyed strictly by unique submission_id!
+                        let failed_file_a = FilePathAttachment {
+                            path: r"C:\tmp\failed-report-a.md".into(),
+                            is_dir: false,
+                        };
+                        let failed_file_a2 = FilePathAttachment {
+                            path: r"C:\tmp\failed-report-a2.md".into(),
+                            is_dir: false,
+                        };
+                        let draft_file_b = FilePathAttachment {
+                            path: r"C:\tmp\draft-b-spec.pdf".into(),
+                            is_dir: false,
+                        };
                         this.store.start_remote_new_thread_draft(
                             "host-gpui-1".into(),
                             "sws-gpui-1".into(),
                             Some("WS1".into()),
                         );
                         this.store
-                            .set_draft_text(Some(&new_key), "newer remote-new draft".into());
+                            .set_draft_text(Some(&new_key), "newer remote-new draft B".into());
+                        let mut draft_b_payload = this.store.draft_payload_for(Some(&new_key));
+                        draft_b_payload.text = "newer remote-new draft B".into();
+                        draft_b_payload.images = vec![att2_async.clone()];
+                        draft_b_payload.files = vec![draft_file_b.clone()];
+                        draft_b_payload.version = draft_b_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key), Some(draft_b_payload));
                         this.composer_textarea.update(cx, |ta, cx| {
-                            ta.set_value("newer remote-new draft", window, cx);
+                            ta.set_value("newer remote-new draft B", window, cx);
                         });
+                        // Failure #1 (`rcreate-p102-a1`) while draft B is in composer:
                         assert!(
                             this.submit_guard
                                 .try_begin(
@@ -11957,13 +11983,13 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                         host_id: "host-gpui-1".into(),
                                         shared_workspace_id: "sws-gpui-1".into(),
                                         draft_key: new_key.clone(),
-                                        submission_id: "rcreate-p102-2".into(),
-                                        saved_draft_text: "stashed failed create prompt".into(),
+                                        submission_id: "rcreate-p102-a1".into(),
+                                        saved_draft_text: "stashed failed create prompt A1".into(),
                                         saved_draft_inline_tokens: Vec::new(),
                                         saved_draft_references: Vec::new(),
                                         saved_draft_annotations: Vec::new(),
-                                        saved_draft_images: Vec::new(),
-                                        saved_draft_files: vec![failed_file.clone()],
+                                        saved_draft_images: vec![att_async.clone()],
+                                        saved_draft_files: vec![failed_file_a.clone()],
                                         saved_confirmed_slash: None,
                                     },
                                     Instant::now(),
@@ -11974,27 +12000,555 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                             CoreEvent::RemoteThreadCreateFailed {
                                 host_id: "host-gpui-1".into(),
                                 shared_workspace_id: "sws-gpui-1".into(),
-                                submission_id: "rcreate-p102-2".into(),
-                                message: "legacy host unsupported".into(),
+                                submission_id: "rcreate-p102-a1".into(),
+                                message: "legacy host unsupported A1".into(),
                                 is_transport_error: false,
                             },
                             &mut refresh,
                             window,
                             cx,
                         );
-                        assert_eq!(this.store.draft_for(Some(&new_key)), "newer remote-new draft");
+                        // Path C: Consecutive failure #2 (`rcreate-p102-a2`) in SAME workspace MUST
+                        // NOT overwrite `rcreate-p102-a1`!
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p102-a2".into(),
+                                        saved_draft_text: "stashed failed create prompt A2".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: vec![failed_file_a2.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreateFailed {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                submission_id: "rcreate-p102-a2".into(),
+                                message: "legacy host unsupported A2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1")
+                                && this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path C: consecutive failures in same workspace must coexist by submission_id"
+                        );
+                        assert_eq!(this.store.draft_for(Some(&new_key)), "newer remote-new draft B");
                         assert_eq!(
                             this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
-                            Some(ContextualRetryKind::RestoreFailedRemoteNewDraft(new_key.clone()))
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            })
                         );
+
+                        // Path B: Unrelated submission `rcreate-unrelated-ok` succeeds in the SAME
+                        // workspace -> MUST NOT delete `rcreate-p102-a1` or `rcreate-p102-a2` and
+                        // MUST preserve the recovery banner!
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-unrelated-ok".into(),
+                                        saved_draft_text: "unrelated create".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-unrelated-created".into(),
+                                submission_id: "rcreate-unrelated-ok".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1")
+                                && this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path B: unrelated RemoteThreadCreated must NEVER delete failed recovery records"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            }),
+                            "P0-R2-02 Path B: unrelated RemoteThreadCreated must preserve active recovery banner"
+                        );
+
+                        // Path A (IME guard): When composer is in active IME composition, clicking
+                        // retry MUST block cleanly without overwriting B or losing A2/banner!
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                                ta,
+                                None,
+                                "zhong",
+                                None,
+                                window,
+                                cx,
+                            );
+                            assert!(ta.is_composing());
+                        });
+                        this.retry_contextual_error(window, cx);
+                        assert!(
+                            this.composer_textarea.read(cx).is_composing(),
+                            "P0-R2-02 Path A: IME composition must not be interrupted by retry"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path A: IME-blocked retry must keep recovery record intact"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            }),
+                            "P0-R2-02 Path A: IME-blocked retry must keep banner intact"
+                        );
+                        // Finish IME composition back to clean draft B before lossless swap test.
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("newer remote-new draft B", window, cx);
+                            assert!(!ta.is_composing());
+                        });
+
+                        // Path A (lossless swap): Clicking retry restores A2 AND stashes B (with B's
+                        // image + file attachments!) under a fresh recovery ID pointed to by banner.
                         this.retry_contextual_error(window, cx);
                         assert_eq!(
                             this.store.draft_for(Some(&new_key)),
-                            "stashed failed create prompt"
+                            "stashed failed create prompt A2"
                         );
                         assert_eq!(
                             this.store.draft_files_for(Some(&new_key)),
-                            &[failed_file]
+                            &[failed_file_a2.clone()]
+                        );
+                        let swapped_b_id = match this
+                            .contextual_error
+                            .as_ref()
+                            .and_then(|e| e.retry_kind.clone())
+                        {
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id,
+                                draft_key,
+                            }) => {
+                                assert_eq!(draft_key, new_key);
+                                recovery_id
+                            }
+                            other => panic!(
+                                "P0-R2-02 Path A: banner must point to swapped-out draft B, got {other:?}"
+                            ),
+                        };
+                        assert!(
+                            this.remote_draft_recoveries.contains_key(&swapped_b_id),
+                            "swapped-out draft B must exist in remote_draft_recoveries"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1"),
+                            "earlier failure A1 must still remain intact after swapping A2 <-> B"
+                        );
+
+                        // Clicking retry again swaps back to B WITH ALL of B's attachments intact!
+                        this.retry_contextual_error(window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "newer remote-new draft B"
+                        );
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att2_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[draft_file_b.clone()]
+                        );
+
+                        // And A1 (with A1's image + file attachments!) can ALSO be restored cleanly!
+                        let res_a1 = this.restore_remote_draft_recovery("rcreate-p102-a1", window, cx);
+                        assert_eq!(
+                            res_a1,
+                            super::compose::RestoreRemoteDraftResult::Restored {
+                                swapped_live_draft: true,
+                            }
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "stashed failed create prompt A1"
+                        );
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file_a.clone()]
+                        );
+                        // Clear remaining recoveries before next section.
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+
+                        // 4b. P0-R2-01: Slow upload -> 30s submit_guard timeout -> user types new
+                        //     draft -> late RemotePromptSubmitted with original submission_id ->
+                        //     remote turn completes -> MUST NOT auto-resend AND recovery record
+                        //     MUST be auto-revoked!
+                        let mut running_remote_summary = remote_summary.clone();
+                        running_remote_summary.state = ThreadRunState::Running {
+                            action_summary: "remote turn running".into(),
+                        };
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            running_remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            4,
+                        );
+                        this.queued_messages.take_all(&remote_key);
+                        this.pending_remote_queued_sends.clear();
+                        this.store.set_draft_text(Some(&remote_key), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+                        // Step 1: Slow upload starts (`rsend-slow-timeout-1`).
+                        let slow_guard_id = this
+                            .submit_guard
+                            .try_begin(
+                                PendingSubmitKind::Remote {
+                                    host_id: "host-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    draft_key: remote_key.clone(),
+                                    submission_id: "rsend-slow-timeout-1".into(),
+                                    saved_draft_text: "slow uploaded message A".into(),
+                                    saved_draft_inline_tokens: Vec::new(),
+                                    saved_draft_references: Vec::new(),
+                                    saved_draft_annotations: Vec::new(),
+                                    saved_draft_images: vec![att_async.clone()],
+                                    saved_draft_files: vec![failed_file.clone()],
+                                    saved_confirmed_slash: None,
+                                },
+                                Instant::now(),
+                            )
+                            .expect("begin slow upload guard");
+                        // Step 2: 30s `submit_guard` timeout fires while upload is still in flight!
+                        this.handle_submit_guard_timeout(slow_guard_id, window, cx);
+                        assert!(
+                            !this.submit_guard.is_submitting(),
+                            "30s timeout must unlock submit_guard"
+                        );
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "P0-R2-01: unconfirmed timeout MUST NEVER enter auto-dequeue queued_messages"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rsend-slow-timeout-1"),
+                            "P0-R2-01: timed-out submission must be stashed as manual-only recovery keyed by submission_id"
+                        );
+                        assert_eq!(
+                            this.remote_draft_recoveries
+                                .get("rsend-slow-timeout-1")
+                                .map(|r| r.reason),
+                            Some(super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout)
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rsend-slow-timeout-1".into(),
+                                draft_key: remote_key.clone(),
+                            })
+                        );
+                        // Step 3: User starts typing a new draft B after timeout unlocked composer.
+                        this.store
+                            .set_draft_text(Some(&remote_key), "fresh user draft after timeout".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("fresh user draft after timeout", window, cx);
+                        });
+                        // Step 4 (35s): Late `RemotePromptSubmitted` arrives with original `submission_id`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                draft_version: 1,
+                                submission_id: "rsend-slow-timeout-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            !this.remote_draft_recoveries.contains_key("rsend-slow-timeout-1"),
+                            "P0-R2-01: late RemotePromptSubmitted MUST auto-revoke timed-out recovery record"
+                        );
+                        assert!(
+                            this.contextual_error.is_none(),
+                            "P0-R2-01: timeout banner must clear once late success revokes recovery"
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "fresh user draft after timeout",
+                            "late success must leave user's new draft untouched"
+                        );
+                        // Step 5 (40s): Remote turn finishes (`Running` -> `Completed`)!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadUpdated {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                update: workbench_core::peer::RemoteThreadViewUpdate::ThreadStateUpdated {
+                                    state: ThreadRunState::Completed,
+                                    turn_metrics: workbench_core::model::TurnMetrics::default(),
+                                    active_watch_count: 0,
+                                },
+                                latest_seq: Some(2),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "P0-R2-01: queue must remain empty after turn completes"
+                        );
+                        assert!(
+                            this.pending_remote_queued_sends.is_empty(),
+                            "P0-R2-01: turn completion MUST NOT auto-resend the timed-out submission"
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "fresh user draft after timeout"
+                        );
+
+                        // Also verify late `RemoteThreadCreated` auto-revokes a timed-out `RemoteNew` recovery!
+                        let slow_create_guard = this
+                            .submit_guard
+                            .try_begin(
+                                PendingSubmitKind::RemoteNew {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    draft_key: new_key.clone(),
+                                    submission_id: "rcreate-slow-timeout-1".into(),
+                                    saved_draft_text: "slow create first prompt".into(),
+                                    saved_draft_inline_tokens: Vec::new(),
+                                    saved_draft_references: Vec::new(),
+                                    saved_draft_annotations: Vec::new(),
+                                    saved_draft_images: Vec::new(),
+                                    saved_draft_files: Vec::new(),
+                                    saved_confirmed_slash: None,
+                                },
+                                Instant::now(),
+                            )
+                            .expect("begin slow create guard");
+                        this.handle_submit_guard_timeout(slow_create_guard, window, cx);
+                        assert!(
+                            this.remote_draft_recoveries
+                                .contains_key("rcreate-slow-timeout-1")
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-slow-created-1".into(),
+                                submission_id: "rcreate-slow-timeout-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            !this.remote_draft_recoveries
+                                .contains_key("rcreate-slow-timeout-1"),
+                            "P0-R2-01: late RemoteThreadCreated MUST auto-revoke timed-out RemoteNew recovery"
+                        );
+
+                        // 4c. P1-R2-01: Two consecutive `send_all_queued` failures on a remote
+                        //     thread MUST allocate unique non-zero queue IDs (NEVER id: 0) so
+                        //     editing, deleting, and single-item steering by ID each target the
+                        //     exact message!
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            running_remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            5,
+                        );
+                        this.queued_messages.take_all(&remote_key);
+                        this.pending_remote_queued_sends.clear();
+                        let q0 = this
+                            .queued_messages
+                            .enqueue(
+                                &remote_key,
+                                "initial-queued-0".into(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                            )
+                            .expect("enqueue initial q0");
+                        assert!(q0.id > 0);
+
+                        // Failure round 1 of `send_all_queued` with composer draft 1:
+                        this.store
+                            .set_draft_text(Some(&remote_key), "send-all-draft-1".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("send-all-draft-1", window, cx);
+                        });
+                        this.send_all_queued(window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let sid_fail_1 = this
+                            .pending_remote_queued_sends
+                            .keys()
+                            .next()
+                            .cloned()
+                            .expect("pending send_all 1");
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: sid_fail_1,
+                                message: "network fail 1".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+
+                        // Failure round 2 of `send_all_queued` with composer draft 2:
+                        this.store
+                            .set_draft_text(Some(&remote_key), "send-all-draft-2".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("send-all-draft-2", window, cx);
+                        });
+                        this.send_all_queued(window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let sid_fail_2 = this
+                            .pending_remote_queued_sends
+                            .keys()
+                            .next()
+                            .cloned()
+                            .expect("pending send_all 2");
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: sid_fail_2,
+                                message: "network fail 2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+
+                        // Inspect all 3 restored items: ALL IDs must be > 0 and pairwise distinct!
+                        let restored_items: Vec<(u64, String)> = this
+                            .queued_messages
+                            .items_for(&remote_key)
+                            .into_iter()
+                            .map(|m| (m.id, m.text.clone()))
+                            .collect();
+                        assert_eq!(
+                            restored_items.len(),
+                            3,
+                            "expected q0 + draft1 + draft2 restored, got {restored_items:?}"
+                        );
+                        assert_eq!(restored_items[0].1, "initial-queued-0");
+                        assert_eq!(restored_items[1].1, "send-all-draft-1");
+                        assert_eq!(restored_items[2].1, "send-all-draft-2");
+                        let unique_ids: std::collections::BTreeSet<u64> =
+                            restored_items.iter().map(|(id, _)| *id).collect();
+                        assert_eq!(
+                            unique_ids.len(),
+                            3,
+                            "P1-R2-01: all restored queue IDs must be strictly unique: {restored_items:?}"
+                        );
+                        assert!(
+                            unique_ids.iter().all(|id| *id > 0),
+                            "P1-R2-01: queue IDs must NEVER be 0: {restored_items:?}"
+                        );
+
+                        let id_q0 = restored_items[0].0;
+                        let id_draft1 = restored_items[1].0;
+                        let id_draft2 = restored_items[2].0;
+
+                        // 1) Edit by ID targeting the THIRD item (`send-all-draft-2`):
+                        this.edit_queued_message(id_draft2, window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "send-all-draft-2",
+                            "edit_queued_message must restore exact item by ID"
+                        );
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 2);
+                        // Clear composer so subsequent queue ops stay clean.
+                        this.store.set_draft_text(Some(&remote_key), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+
+                        // 2) Single-item steer by ID targeting the SECOND item (`send-all-draft-1`):
+                        this.steer_queued_message(id_draft1, window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let steered_batch = this
+                            .pending_remote_queued_sends
+                            .values()
+                            .next()
+                            .expect("steered batch");
+                        assert_eq!(steered_batch.items.len(), 1);
+                        assert_eq!(steered_batch.items[0].id, id_draft1);
+                        assert_eq!(steered_batch.items[0].text, "send-all-draft-1");
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 1);
+                        assert_eq!(this.queued_messages.items_for(&remote_key)[0].id, id_q0);
+                        this.pending_remote_queued_sends.clear();
+
+                        // 3) Delete by ID targeting `id_q0`:
+                        this.delete_queued_message(id_q0, window, cx);
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "delete_queued_message must remove the exact item by ID"
                         );
 
                         // 5. P2-02: Shut down CoreHandle so `try_dispatch_core_command` fails synchronously:

@@ -3042,8 +3042,13 @@ pub enum ContextualRetryKind {
         shared_workspace_id: String,
         thread_id: String,
     },
-    /// Restores a stashed failed remote new-thread draft after user typed a newer draft (`WO-211A`).
-    RestoreFailedRemoteNewDraft(String),
+    /// Restores a stashed remote draft (failed remote new-thread draft, timed-out unconfirmed
+    /// remote submission, or a live composer draft losslessly swapped out during recovery)
+    /// strictly by its unique `recovery_id` (`WO-211A`, P0-R2-01 / P0-R2-02).
+    RestoreRemoteDraftRecovery {
+        recovery_id: String,
+        draft_key: String,
+    },
 }
 
 /// Persistent in-place error banner that is NEVER overwritten by ordinary copy/success toasts (`005` / F3).

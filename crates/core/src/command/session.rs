@@ -215,6 +215,10 @@ impl CoreWorker {
             ControlRequest::McpBridgeCall(action) => Ok(ControlResponse::McpBridgeResult(
                 self.handle_mcp_bridge_action(action, now),
             )),
+            #[cfg(test)]
+            ControlRequest::InspectAgyCurrentMode { thread_id } => Ok(
+                ControlResponse::AgyCurrentMode(self.agy_current_modes.get(&thread_id).cloned()),
+            ),
         };
         let _ = reply_tx.send(response);
     }

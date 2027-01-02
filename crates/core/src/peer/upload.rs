@@ -28,8 +28,8 @@ use super::rpc::RemoteUploadPurpose;
 use super::scoped_fs::decode_standard_base64_strict;
 use crate::model::{
     FilePathAttachment, ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE,
-    format_byte_size, ingest_image_bytes, validate_image_attachments_batch,
-    validate_relative_attachment_path,
+    format_byte_size, ingest_image_bytes, sha256_file_streaming as model_sha256_file_streaming,
+    validate_image_attachments_batch, validate_relative_attachment_path,
 };
 
 #[cfg(windows)]
@@ -64,32 +64,13 @@ struct RemoteFileUploadReceipt {
 }
 
 fn sha256_file_streaming(path: &Path) -> Result<(String, u64), RemoteUploadError> {
-    use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|_| {
+    model_sha256_file_streaming(path).map_err(|_| {
         RemoteUploadError::new(
             500,
             "fs_io_error",
-            "failed to open attachment file for integrity verification",
+            "failed to read attachment file for integrity verification",
         )
-    })?;
-    let mut ctx = Sha256Context::new(&SHA256);
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf).map_err(|_| {
-            RemoteUploadError::new(
-                500,
-                "fs_io_error",
-                "failed to read attachment file for integrity verification",
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        ctx.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    Ok((encode_lower_hex(ctx.finish().as_ref()), total))
+    })
 }
 /// Maximum number of concurrent in-flight upload sessions per caller peer.
 pub const MAX_ACTIVE_UPLOADS_PER_CALLER: usize = 8;
@@ -651,6 +632,14 @@ impl RemoteUploadStore {
                 let final_name = format!("{}-{}", session.upload_id, session.safe_file_name);
                 let target_path = uploads_dir.join(&final_name);
 
+                // P2-R2-02 (WO-211A): Protect the committed file under `remote-uploads/` until
+                // its `.receipts/<final_name>.json` receipt has been durably written; any failure
+                // while creating `.receipts/` or writing the receipt cleans up `target_path` too.
+                let mut committed_cleanup = StagingCleanupGuard {
+                    path: target_path.clone(),
+                    armed: false,
+                };
+
                 // Atomic move inside the same parent directory (`remote-uploads/.staging` -> `remote-uploads/`).
                 if fs::rename(&session.staging_path, &target_path).is_err() {
                     fs::copy(&session.staging_path, &target_path).map_err(|_| {
@@ -660,9 +649,11 @@ impl RemoteUploadStore {
                             "failed to commit uploaded file into remote-uploads",
                         )
                     })?;
-                    // Leave cleanup armed to delete `.part`.
+                    // Leave `cleanup` armed to delete `.part`, and arm `committed_cleanup` for `target_path`.
+                    committed_cleanup.armed = true;
                 } else {
                     cleanup.armed = false;
+                    committed_cleanup.armed = true;
                 }
 
                 // Write persisted upload receipt for send-time integrity & workspace verification (`WO-211A`).
@@ -690,12 +681,14 @@ impl RemoteUploadStore {
                 })?;
                 let receipt_path = receipts_dir.join(format!("{final_name}.json"));
                 fs::write(&receipt_path, &receipt_bytes).map_err(|_| {
+                    let _ = fs::remove_file(&receipt_path);
                     RemoteUploadError::new(
                         500,
                         "fs_io_error",
                         "failed to persist remote upload receipt",
                     )
                 })?;
+                committed_cleanup.armed = false;
 
                 let file_att = FilePathAttachment {
                     path: target_path.to_string_lossy().into_owned(),
@@ -796,12 +789,23 @@ pub fn validate_remote_send_image_attachments(
             ));
         }
 
-        // P1-03 (WO-211A): Verify on-disk image byte length & real SHA-256 strictly match descriptor.
+        // P1-03 + P2-R2-01 (WO-211A): Verify on-disk image byte length & real SHA-256 strictly
+        // match descriptor in a single streaming pass (avoiding duplicate full-file reads).
         if meta.len() != img.byte_len {
             return Err(RemoteUploadError::new(
                 422,
                 "integrity_mismatch",
                 "referenced image attachment byte_len does not match file on disk",
+            ));
+        }
+        if img.byte_len == 0 || img.byte_len > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
+            return Err(RemoteUploadError::new(
+                400,
+                "invalid_payload",
+                format!(
+                    "referenced image attachment '{}' byte_len out of allowed bounds",
+                    img.display_name()
+                ),
             ));
         }
         let expected_sha = normalize_sha256_hex(&img.sha256).map_err(|_| {
@@ -828,7 +832,9 @@ pub fn validate_remote_send_image_attachments(
         }
     }
 
-    validate_image_attachments_batch(images, Some(attachments_dir))
+    // Metadata/count/MIME/dimensions/total-size validation only (`None`) because every file's
+    // path jail, regular-file check, byte_len, and streaming SHA-256 were already verified above.
+    validate_image_attachments_batch(images, None)
         .map_err(|reason| RemoteUploadError::new(400, "invalid_payload", reason))?;
 
     Ok(images.to_vec())
@@ -1383,6 +1389,117 @@ mod tests {
             .expect_err("forged image traversal must be rejected");
         assert_eq!(img_err.status_code, 403);
         assert_eq!(img_err.code, "path_traversal_forbidden");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo211a_p2_r2_02_file_upload_receipt_failure_cleans_up_committed_file() {
+        let dir = make_temp_attachments_dir("p2-r2-02-receipt-fail");
+        let uploads_dir = dir.join(REMOTE_UPLOADS_SUBDIR);
+        let staging_dir = uploads_dir.join(REMOTE_UPLOAD_STAGING_SUBDIR);
+        let mut store = RemoteUploadStore::new();
+
+        // Case A: `.receipts` blocked by a regular file so `create_dir_all(&receipts_dir)` fails
+        // AFTER `fs::rename` already moved the file into `remote-uploads/`.
+        let payload_a = b"receipt-dir-fail-payload".to_vec();
+        let sha_a = sha256_hex(&payload_a);
+        let (upload_id_a, safe_name_a) = store
+            .begin(
+                &dir,
+                "wb-peer-1",
+                "sws-1",
+                RemoteUploadPurpose::File,
+                "report-a.txt",
+                Some("text/plain".into()),
+                payload_a.len() as u64,
+                1_750_000_002_000,
+            )
+            .expect("begin upload a");
+        store
+            .append_chunk(
+                "wb-peer-1",
+                "sws-1",
+                &upload_id_a,
+                0,
+                &STANDARD.encode(&payload_a),
+                1_750_000_002_010,
+            )
+            .expect("append chunk a");
+        let receipts_blocker = uploads_dir.join(REMOTE_UPLOAD_RECEIPTS_SUBDIR);
+        fs::write(&receipts_blocker, b"not-a-directory").unwrap();
+
+        let err_a = store
+            .commit(
+                &dir,
+                "wb-peer-1",
+                "sws-1",
+                &upload_id_a,
+                &sha_a,
+                1_750_000_002_020,
+            )
+            .expect_err("commit must fail when receipts dir cannot be created");
+        assert_eq!(err_a.status_code, 500);
+        assert_eq!(err_a.code, "fs_io_error");
+        let final_a = uploads_dir.join(format!("{upload_id_a}-{safe_name_a}"));
+        let staged_a = staging_dir.join(format!("{upload_id_a}.part"));
+        assert!(
+            !final_a.exists(),
+            "committed file must be cleaned up when `.receipts` dir creation fails"
+        );
+        assert!(!staged_a.exists(), "staging file must not linger");
+
+        // Case B: `.receipts/<final_name>.json` blocked by a directory so `fs::write(&receipt_path)`
+        // fails AFTER `fs::rename` already moved the file into `remote-uploads/`.
+        fs::remove_file(&receipts_blocker).unwrap();
+        let payload_b = b"receipt-write-fail-payload".to_vec();
+        let sha_b = sha256_hex(&payload_b);
+        let (upload_id_b, safe_name_b) = store
+            .begin(
+                &dir,
+                "wb-peer-1",
+                "sws-1",
+                RemoteUploadPurpose::File,
+                "report-b.txt",
+                Some("text/plain".into()),
+                payload_b.len() as u64,
+                1_750_000_002_100,
+            )
+            .expect("begin upload b");
+        store
+            .append_chunk(
+                "wb-peer-1",
+                "sws-1",
+                &upload_id_b,
+                0,
+                &STANDARD.encode(&payload_b),
+                1_750_000_002_110,
+            )
+            .expect("append chunk b");
+        let receipt_path_blocker = uploads_dir
+            .join(REMOTE_UPLOAD_RECEIPTS_SUBDIR)
+            .join(format!("{upload_id_b}-{safe_name_b}.json"));
+        fs::create_dir_all(&receipt_path_blocker).unwrap();
+
+        let err_b = store
+            .commit(
+                &dir,
+                "wb-peer-1",
+                "sws-1",
+                &upload_id_b,
+                &sha_b,
+                1_750_000_002_120,
+            )
+            .expect_err("commit must fail when receipt file write fails");
+        assert_eq!(err_b.status_code, 500);
+        assert_eq!(err_b.code, "fs_io_error");
+        let final_b = uploads_dir.join(format!("{upload_id_b}-{safe_name_b}"));
+        let staged_b = staging_dir.join(format!("{upload_id_b}.part"));
+        assert!(
+            !final_b.exists(),
+            "committed file must be cleaned up when receipt write fails"
+        );
+        assert!(!staged_b.exists(), "staging file must not linger");
 
         let _ = fs::remove_dir_all(&dir);
     }

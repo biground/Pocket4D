@@ -208,6 +208,11 @@ pub enum ControlRequest {
     },
     /// Internal request dispatched from the external MCP Streamable HTTP gateway (`WO-137A`).
     McpBridgeCall(crate::mcp_bridge::McpBridgeAction),
+    /// Test-only direct read of in-memory `CoreRuntime::agy_current_modes` (`WO-211A`, P1-R2-02).
+    #[cfg(test)]
+    InspectAgyCurrentMode {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -284,6 +289,8 @@ pub enum ControlResponse {
     HasActivePeerInvite(bool),
     PeerInviteRedeemed(PeerInviteRedeemResponse),
     McpBridgeResult(crate::mcp_bridge::McpBridgeActionReply),
+    #[cfg(test)]
+    AgyCurrentMode(Option<String>),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

@@ -1705,6 +1705,56 @@ impl CoreWorker {
                     }
                 }
 
+                // P1-R2-02 (WO-211A): Execute fallible live ACP `session/set_mode` BEFORE mutating
+                // model/thinking in SQLite or emitting `ThreadConfigUpdated` / `SessionModeUpdated`,
+                // guaranteeing atomic failure with zero partial DB/memory/event side effects.
+                let mut acp_mode_rollback: Option<(String, Option<String>)> = None;
+                if let Some(ref next_mode) = requested_permission_mode
+                    && meta.harness.is_acp()
+                {
+                    let prev_live_mode = self
+                        .agy_current_modes
+                        .get(&meta.id)
+                        .cloned()
+                        .or_else(|| meta.permission_mode.clone());
+                    let wants_skip = meta.harness.is_agy_native()
+                        && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                            next_mode,
+                        );
+                    let res = self
+                        .ensure_agy_client_for_thread_with_launch_hint(
+                            &meta.id,
+                            &meta.workspace_id,
+                            None,
+                            wants_skip,
+                            now,
+                        )
+                        .and_then(|ensure| {
+                            let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
+                                HarnessError::new(format!(
+                                    "{} ACP 会话进程未就绪",
+                                    meta.harness.label()
+                                ))
+                            })?;
+                            client.session_set_mode(&ensure.session_id, next_mode)?;
+                            Ok(ensure.session_id)
+                        });
+                    match res {
+                        Ok(session_id) => {
+                            acp_mode_rollback = Some((session_id, prev_live_mode));
+                        }
+                        Err(err) => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "config_update_failed",
+                                err.message,
+                            );
+                        }
+                    }
+                }
+
+                let mut pending_config_event: Option<CoreEvent> = None;
+                let mut config_db_updated = false;
                 if req.model_id.is_some() || req.thinking_level.is_some() {
                     match self.apply_thread_config_update(
                         &meta.id,
@@ -1713,17 +1763,23 @@ impl CoreWorker {
                         now,
                     ) {
                         Ok(ev_opt) => {
-                            if let Some(ev) = ev_opt {
-                                self.emit(ev);
-                            }
+                            pending_config_event = ev_opt;
+                            config_db_updated = true;
                         }
                         Err(err) => {
+                            if let Some((ref sid, Some(ref prev_mode))) = acp_mode_rollback
+                                && let Some(client) = self.agy_clients.get(&meta.id)
+                            {
+                                let _ = client.session_set_mode(sid, prev_mode);
+                            }
                             return PeerRpcControlReply::err(400, "config_update_failed", err);
                         }
                     }
                 }
 
                 let mut effective_permission_mode = meta.permission_mode.clone();
+                let mut pending_mode_event: Option<CoreEvent> = None;
+                let mut emit_codex_next_turn_notice = false;
                 if let Some(ref next_mode) = requested_permission_mode {
                     match meta.harness {
                         HarnessKind::Codex => {
@@ -1732,6 +1788,14 @@ impl CoreWorker {
                                 Some(next_mode),
                                 now,
                             ) {
+                                if config_db_updated {
+                                    let _ = self.db.update_thread_config(
+                                        &meta.id,
+                                        meta.model_id.as_deref(),
+                                        meta.thinking_level,
+                                        now,
+                                    );
+                                }
                                 return PeerRpcControlReply::err(
                                     500,
                                     "store_error",
@@ -1744,70 +1808,48 @@ impl CoreWorker {
                                 &serde_json::json!({ "mode_id": next_mode }).to_string(),
                                 now,
                             );
-                            self.emit(CoreEvent::SessionModeUpdated {
+                            pending_mode_event = Some(CoreEvent::SessionModeUpdated {
                                 thread_id: meta.id.clone(),
                                 mode_id: next_mode.clone(),
                             });
-                            if self.active_turns.contains_key(&meta.id) {
-                                self.persist_and_emit_notice(
-                                    &meta.id,
-                                    "codex-permission-next-turn",
-                                    "Codex 权限模式已更新，将于下一条消息生效。".to_string(),
-                                    now,
-                                );
-                            }
+                            emit_codex_next_turn_notice = self.active_turns.contains_key(&meta.id);
                             effective_permission_mode = Some(next_mode.clone());
                         }
                         h if h.is_acp() => {
-                            let wants_skip = h.is_agy_native()
-                                && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
-                                    next_mode,
-                                );
-                            let res = self
-                                .ensure_agy_client_for_thread_with_launch_hint(
-                                    &meta.id,
-                                    &meta.workspace_id,
-                                    None,
-                                    wants_skip,
-                                    now,
-                                )
-                                .and_then(|ensure| {
-                                    let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
-                                        HarnessError::new(format!(
-                                            "{} ACP 会话进程未就绪",
-                                            h.label()
-                                        ))
-                                    })?;
-                                    client.session_set_mode(&ensure.session_id, next_mode)
-                                });
-                            if let Err(err) = res {
-                                return PeerRpcControlReply::err(
-                                    400,
-                                    "config_update_failed",
-                                    err.message,
-                                );
-                            }
-                            self.touch_agy_activity(&meta.id);
-                            self.agy_current_modes
-                                .insert(meta.id.clone(), next_mode.clone());
                             if let Err(err) = self.db.update_thread_permission_mode(
                                 &meta.id,
                                 Some(next_mode),
                                 now,
                             ) {
+                                if config_db_updated {
+                                    let _ = self.db.update_thread_config(
+                                        &meta.id,
+                                        meta.model_id.as_deref(),
+                                        meta.thinking_level,
+                                        now,
+                                    );
+                                }
+                                if let Some((ref sid, Some(ref prev_mode))) = acp_mode_rollback
+                                    && let Some(client) = self.agy_clients.get(&meta.id)
+                                {
+                                    let _ = client.session_set_mode(sid, prev_mode);
+                                }
                                 return PeerRpcControlReply::err(
                                     500,
                                     "store_error",
                                     err.to_string(),
                                 );
                             }
+                            self.touch_agy_activity(&meta.id);
+                            self.agy_current_modes
+                                .insert(meta.id.clone(), next_mode.clone());
                             let _ = self.db.append_journal_event(
                                 Some(&meta.id),
                                 "agy.mode.set",
                                 &serde_json::json!({ "mode_id": next_mode }).to_string(),
                                 now,
                             );
-                            self.emit(CoreEvent::SessionModeUpdated {
+                            pending_mode_event = Some(CoreEvent::SessionModeUpdated {
                                 thread_id: meta.id.clone(),
                                 mode_id: next_mode.clone(),
                             });
@@ -1821,6 +1863,21 @@ impl CoreWorker {
                             );
                         }
                     }
+                }
+
+                if let Some(ev) = pending_config_event {
+                    self.emit(ev);
+                }
+                if let Some(ev) = pending_mode_event {
+                    self.emit(ev);
+                }
+                if emit_codex_next_turn_notice {
+                    self.persist_and_emit_notice(
+                        &meta.id,
+                        "codex-permission-next-turn",
+                        "Codex 权限模式已更新，将于下一条消息生效。".to_string(),
+                        now,
+                    );
                 }
 
                 PeerRpcControlReply::ok(
@@ -3245,7 +3302,7 @@ impl CoreWorker {
                     parent_thread_id: caller_principal,
                 };
                 let submitted = if !validated_images.is_empty() {
-                    self.handle_submit_prompt_inner(
+                    self.handle_submit_prompt_inner_with_image_verification(
                         "SubmitMediaPrompt",
                         meta.workspace_id.clone(),
                         Some(meta.id.clone()),
@@ -3258,6 +3315,7 @@ impl CoreWorker {
                         req.annotations,
                         validated_images,
                         false,
+                        true,
                         now,
                     )
                 } else if req.annotations.is_empty() {

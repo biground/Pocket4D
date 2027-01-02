@@ -1588,6 +1588,7 @@ impl WorkbenchShell {
                 self.remote_sync.mark_finished(&host_id);
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.queued_messages.clear_remote_host(&host_id);
+                self.clear_remote_draft_recoveries_for_host(&host_id);
                 self.predictions.clear_remote_host(&host_id);
                 let prefix = format!("remote:{host_id}:");
                 crate::theme::clear_unread_prefix_preference(&prefix, cx);
@@ -2452,16 +2453,24 @@ impl WorkbenchShell {
             } => {
                 let remote_scope =
                     super::compose::remote_contextual_error_scope(&host_id, &thread_id);
-                // P0-02 (WO-211A): Correlate queued vs direct submissions strictly by unique
-                // `submission_id` — NEVER guess via `pop_front()` or conflate direct & queued sends.
+                // P0-02 + P0-R2-01 (WO-211A): Correlate queued vs direct submissions strictly by
+                // unique `submission_id`; when a late receipt arrives for a previously timed-out
+                // direct submission, automatically revoke ONLY its manual-only recovery record.
                 if self
                     .pending_remote_queued_sends
                     .remove(&submission_id)
                     .is_none()
-                    && self.submit_guard.on_remote_prompt_submitted(&submission_id)
                 {
-                    self.clear_submit_guard_timeout();
-                    self.clear_contextual_error_if_scope_matches(&remote_scope);
+                    if self.submit_guard.on_remote_prompt_submitted(&submission_id) {
+                        self.clear_submit_guard_timeout();
+                        self.clear_contextual_error_if_scope_matches_preserving_recoveries(
+                            &remote_scope,
+                        );
+                    } else if let Some(revoked) =
+                        self.revoke_remote_recovery_by_submission_id(&submission_id)
+                    {
+                        self.on_remote_recovery_revoked(&revoked);
+                    }
                 }
                 self.sync_composer_placeholder(window, cx);
                 true
@@ -2496,7 +2505,12 @@ impl WorkbenchShell {
                 } else if let Some(matched) = self.submit_guard.on_remote_prompt_failed(&submission_id) {
                     self.clear_submit_guard_timeout();
                     let outcome = if let Some(payload) = matched.rollback {
-                        self.rollback_optimistic_new_thread_ui(payload, window, cx)
+                        self.rollback_optimistic_new_thread_ui_with_submission_id(
+                            payload,
+                            matched.submission_id,
+                            window,
+                            cx,
+                        )
                     } else {
                         super::compose::OptimisticRollbackOutcome::NotApplied
                     };
@@ -2507,7 +2521,10 @@ impl WorkbenchShell {
                         super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
                             format!("远端消息发送失败，已保留新草稿并将失败消息退回待发队列：{message}")
                         }
-                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. } => {
+                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. }
+                        | super::compose::OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+                            ..
+                        } => {
                             format!("远端消息发送失败，已暂存原草稿供恢复：{message}")
                         }
                         super::compose::OptimisticRollbackOutcome::NotApplied => {
@@ -2538,6 +2555,16 @@ impl WorkbenchShell {
                         window,
                         cx,
                     );
+                } else if self.promote_timed_out_remote_recovery_to_failed(
+                    &submission_id,
+                    format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                    message.clone(),
+                ) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("此前超时的远端消息发送失败，原草稿已保留（点击提示条重试可恢复）：{message}"),
+                        cx,
+                    );
                 } else {
                     self.show_toast(
                         crate::theme::ToastTone::Error,
@@ -2553,22 +2580,27 @@ impl WorkbenchShell {
                 thread_id,
                 submission_id,
             } => {
-                // P1-01 (WO-211A): Release the create submit guard strictly by `submission_id` as
-                // soon as `create_thread` succeeds on the remote host, before opening the live view.
+                let create_scope = super::compose::remote_new_contextual_error_scope(
+                    &host_id,
+                    &shared_workspace_id,
+                );
+                // P1-01 + P0-R2-01 + P0-R2-02 (WO-211A):
+                // - Release active create guard strictly by `submission_id`;
+                // - Automatically revoke ONLY a timed-out recovery matching this `submission_id`;
+                // - NEVER delete unrelated failed recovery records in the same workspace!
                 if self
                     .submit_guard
                     .on_remote_thread_created(&submission_id)
                     .is_some()
                 {
                     self.clear_submit_guard_timeout();
-                    let create_scope = super::compose::remote_new_contextual_error_scope(
-                        &host_id,
-                        &shared_workspace_id,
+                    self.clear_contextual_error_if_scope_matches_preserving_recoveries(
+                        &create_scope,
                     );
-                    self.clear_contextual_error_if_scope_matches(&create_scope);
-                    self.failed_remote_new_draft_recovery.remove(
-                        &WorkbenchStore::remote_new_thread_draft_key(&host_id, &shared_workspace_id),
-                    );
+                } else if let Some(revoked) =
+                    self.revoke_remote_recovery_by_submission_id(&submission_id)
+                {
+                    self.on_remote_recovery_revoked(&revoked);
                 }
                 self.pending_created_remote_thread_open =
                     Some((host_id.clone(), shared_workspace_id, thread_id));
@@ -2596,7 +2628,12 @@ impl WorkbenchShell {
                 {
                     self.clear_submit_guard_timeout();
                     let outcome = if let Some(payload) = matched.rollback {
-                        self.rollback_optimistic_new_thread_ui(payload, window, cx)
+                        self.rollback_optimistic_new_thread_ui_with_submission_id(
+                            payload,
+                            matched.submission_id,
+                            window,
+                            cx,
+                        )
                     } else {
                         super::compose::OptimisticRollbackOutcome::NotApplied
                     };
@@ -2604,8 +2641,11 @@ impl WorkbenchShell {
                         super::compose::OptimisticRollbackOutcome::RestoredToDraft => {
                             format!("新建远端会话失败，草稿与附件已恢复：{message}")
                         }
-                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. } => {
-                            format!("新建远端会话失败，已保留新草稿并暂存原草稿（点击提示条重试可恢复）：{message}")
+                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. }
+                        | super::compose::OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+                            ..
+                        } => {
+                            format!("新建远端会话失败，已保留新草稿并暂存原草稿（点击提示条重试可无损切换恢复）：{message}")
                         }
                         super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
                             format!("新建远端会话失败，原消息已退回队列：{message}")
@@ -2621,6 +2661,16 @@ impl WorkbenchShell {
                         outcome,
                     );
                     self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
+                } else if self.promote_timed_out_remote_recovery_to_failed(
+                    &submission_id,
+                    format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
+                    message.clone(),
+                ) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("此前超时的新建远端会话失败，原草稿已保留（点击提示条重试可恢复）：{message}"),
+                        cx,
+                    );
                 } else {
                     self.show_toast(
                         crate::theme::ToastTone::Error,
