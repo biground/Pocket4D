@@ -844,18 +844,6 @@ impl CoreWorker {
                 validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
                     .map_err(|err| (err, false))?;
             }
-            let pi_images: Vec<PiImageContent> = if images.is_empty() {
-                Vec::new()
-            } else {
-                encode_validated_images_base64(self.db.attachments_dir(), &images)
-                    .map_err(|err| (err, false))?
-                    .into_iter()
-                    .map(|(mime_type, data_base64)| PiImageContent {
-                        mime_type,
-                        data_base64,
-                    })
-                    .collect()
-            };
 
             let client = self
                 .pi_clients
@@ -923,13 +911,15 @@ impl CoreWorker {
                     now,
                 )
                 .map_err(|reason| (HarnessError::new(reason), false))?;
-            let final_pi_images = if let Some(rec_imgs) = prepared_wire.recovered_images {
-                let merged = merge_recovered_images(Some(rec_imgs), images);
-                if !merged.is_empty() {
-                    validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
-                        .map_err(|err| (err, false))?;
-                }
-                encode_validated_images_base64(self.db.attachments_dir(), &merged)
+            // P2-R3-01 (WO-211A): Merge recovered + current images first and perform a single
+            // disk read + SHA-256 verification + Base64 encode pass instead of reading twice.
+            let merged_images = merge_recovered_images(prepared_wire.recovered_images, images);
+            let final_pi_images: Vec<PiImageContent> = if merged_images.is_empty() {
+                Vec::new()
+            } else {
+                validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                    .map_err(|err| (err, false))?;
+                encode_validated_images_base64(self.db.attachments_dir(), &merged_images)
                     .map_err(|err| (err, false))?
                     .into_iter()
                     .map(|(mime_type, data_base64)| PiImageContent {
@@ -937,8 +927,6 @@ impl CoreWorker {
                         data_base64,
                     })
                     .collect()
-            } else {
-                pi_images
             };
             self.mark_receipt_dispatched_before_wire(
                 &thread.id,

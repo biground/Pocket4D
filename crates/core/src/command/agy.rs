@@ -1012,6 +1012,7 @@ impl CoreWorker {
             target_model_id,
             submitted_at,
             None,
+            false,
             now,
         )
     }
@@ -1030,11 +1031,35 @@ impl CoreWorker {
             None,
             submitted_at,
             Some(force_skip_permissions),
+            false,
             now,
         )
     }
 
-    fn shutdown_agy_client_for_permission_restart(&mut self, local_tid: &str) {
+    /// Ensures a live ACP client specifically for remote `update_thread_config` mode switching
+    /// (`P1-R3-01`): defers default model/thinking persistence, `native_session_id` DB binding,
+    /// `agy_current_modes` updates, and lifecycle/catalog events until `session/set_mode` succeeds
+    /// so a rejected mode switch leaves zero state drift.
+    pub(super) fn ensure_agy_client_for_remote_mode_switch(
+        &mut self,
+        local_tid: &str,
+        workspace_id: &str,
+        submitted_at: Option<Instant>,
+        force_skip_permissions: bool,
+        now: i64,
+    ) -> Result<AgyEnsureOutcome, HarnessError> {
+        self.ensure_agy_client_for_thread_inner(
+            local_tid,
+            workspace_id,
+            None,
+            submitted_at,
+            Some(force_skip_permissions),
+            true,
+            now,
+        )
+    }
+
+    pub(super) fn shutdown_agy_client_for_permission_restart(&mut self, local_tid: &str) {
         let harness = self
             .agy_clients
             .get(local_tid)
@@ -1063,6 +1088,7 @@ impl CoreWorker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_agy_client_for_thread_inner(
         &mut self,
         local_tid: &str,
@@ -1070,6 +1096,7 @@ impl CoreWorker {
         target_model_override: Option<&str>,
         submitted_at: Option<Instant>,
         skip_permissions_override: Option<bool>,
+        mode_probe_defer_side_effects: bool,
         now: i64,
     ) -> Result<AgyEnsureOutcome, HarnessError> {
         if self
@@ -1149,6 +1176,7 @@ impl CoreWorker {
                     cold_resumed: false,
                     resume_latency_ms: None,
                     reset_for_model_family: false,
+                    spawned_new_client: false,
                 });
             }
             // Never kill an active turn or pending user interaction mid-flight; once the thread
@@ -1165,6 +1193,7 @@ impl CoreWorker {
                     cold_resumed: false,
                     resume_latency_ms: None,
                     reset_for_model_family: false,
+                    spawned_new_client: false,
                 });
             }
             if self.acp_factory_for(harness).is_none() {
@@ -1370,40 +1399,47 @@ impl CoreWorker {
             None
         };
 
-        let _ = self
-            .db
-            .update_thread_native_session(local_tid, Some(&sid), now);
-        let _ = self.db.append_journal_event(
-            Some(local_tid),
-            "agy.session.bound",
-            &serde_json::json!({
-                "native_session_id": sid,
-                "cold_resumed": is_cold_resume,
-                "resume_latency_ms": resume_latency_ms,
-            })
-            .to_string(),
-            now,
-        );
-        self.emit(CoreEvent::NativeSessionUpdated {
-            thread_id: local_tid.to_string(),
-            native_session_id: Some(sid.clone()),
-        });
+        if !mode_probe_defer_side_effects {
+            let _ = self
+                .db
+                .update_thread_native_session(local_tid, Some(&sid), now);
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "agy.session.bound",
+                &serde_json::json!({
+                    "native_session_id": sid,
+                    "cold_resumed": is_cold_resume,
+                    "resume_latency_ms": resume_latency_ms,
+                })
+                .to_string(),
+                now,
+            );
+            self.emit(CoreEvent::NativeSessionUpdated {
+                thread_id: local_tid.to_string(),
+                native_session_id: Some(sid.clone()),
+            });
+        }
 
-        let (current_model, current_thinking) = self.emit_acp_catalog(
-            harness,
-            &open_res.config_options,
-            &open_res.available_models,
-            open_res.current_model_id.as_deref(),
-        );
+        let (current_model, current_thinking) = if mode_probe_defer_side_effects {
+            (open_res.current_model_id.clone(), None)
+        } else {
+            self.emit_acp_catalog(
+                harness,
+                &open_res.config_options,
+                &open_res.available_models,
+                open_res.current_model_id.as_deref(),
+            )
+        };
         if is_agy_native {
             let effective_opened_model = target_model_id
                 .as_deref()
                 .or(current_model.as_deref());
             client.set_opened_model_family(agy_model_family_for_model(effective_opened_model));
         }
-        if saved_meta
-            .as_ref()
-            .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
+        if !mode_probe_defer_side_effects
+            && saved_meta
+                .as_ref()
+                .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
         {
             self.sync_agy_thread_config_from_options(
                 local_tid,
@@ -1413,7 +1449,8 @@ impl CoreWorker {
             );
         }
 
-        if is_agy_native
+        if !mode_probe_defer_side_effects
+            && is_agy_native
             && let Some(ref modes) = open_res.modes
             && !modes.available_modes.is_empty()
         {
@@ -1469,7 +1506,9 @@ impl CoreWorker {
                 {
                     let _ = client.session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT);
                 }
-            } else if let Some(confirmed) = reported_mode {
+            } else if !mode_probe_defer_side_effects
+                && let Some(confirmed) = reported_mode
+            {
                 self.agy_current_modes
                     .insert(local_tid.to_string(), confirmed);
             }
@@ -1647,36 +1686,39 @@ impl CoreWorker {
         );
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
 
-        if is_agy_native {
-            self.init_agy_background(local_tid, &sid, is_cold_resume);
-        }
+        if !mode_probe_defer_side_effects {
+            if is_agy_native {
+                self.init_agy_background(local_tid, &sid, is_cold_resume);
+            }
 
-        if let Some(latency_ms) = resume_latency_ms {
-            self.last_agy_resume_latency_ms = Some(latency_ms);
-            self.last_agy_resumed_session_id = Some(sid.clone());
-            self.emit_acp_reclaim_report(
-                harness,
-                Some(local_tid),
-                ReclaimPhase::Idle,
-                Vec::new(),
-                format!("已通过 session/load 冷续 {harness_label} 原会话 {sid}（耗时 {latency_ms} ms）"),
-                false,
-            );
-        }
+            if let Some(latency_ms) = resume_latency_ms {
+                self.last_agy_resume_latency_ms = Some(latency_ms);
+                self.last_agy_resumed_session_id = Some(sid.clone());
+                self.emit_acp_reclaim_report(
+                    harness,
+                    Some(local_tid),
+                    ReclaimPhase::Idle,
+                    Vec::new(),
+                    format!("已通过 session/load 冷续 {harness_label} 原会话 {sid}（耗时 {latency_ms} ms）"),
+                    false,
+                );
+            }
 
-        // Process preserved control/metadata/interaction events that arrived during `session/load`
-        // (and any post-load events already queued) in exact arrival order now that the client
-        // and session state are registered.
-        for ev in deferred_events {
-            self.handle_agy_event(local_tid.to_string(), ev);
-        }
+            // Process preserved control/metadata/interaction events that arrived during `session/load`
+            // (and any post-load events already queued) in exact arrival order now that the client
+            // and session state are registered.
+            for ev in deferred_events {
+                self.handle_agy_event(local_tid.to_string(), ev);
+            }
 
-        self.sample_and_emit_memory();
+            self.sample_and_emit_memory();
+        }
         Ok(AgyEnsureOutcome {
             session_id: sid,
             cold_resumed: is_cold_resume,
             resume_latency_ms,
             reset_for_model_family,
+            spawned_new_client: true,
         })
     }
 
@@ -2024,6 +2066,7 @@ impl CoreWorker {
                 cold_resumed,
                 resume_latency_ms: _,
                 reset_for_model_family,
+                spawned_new_client: _,
             } = self
                 .ensure_agy_client_for_thread(
                     &thread.id,

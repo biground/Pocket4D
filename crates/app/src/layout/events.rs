@@ -1987,7 +1987,9 @@ impl WorkbenchShell {
                     if let Some((h, sw, _)) = self.pending_created_remote_thread_open.take() {
                         let create_scope =
                             super::compose::remote_new_contextual_error_scope(&h, &sw);
-                        self.clear_contextual_error_if_scope_matches(&create_scope);
+                        self.clear_contextual_error_if_scope_matches_preserving_recoveries(
+                            &create_scope,
+                        );
                     }
                 }
                 let focus_id = self

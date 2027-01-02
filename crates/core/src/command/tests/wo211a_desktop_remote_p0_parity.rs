@@ -136,11 +136,12 @@ fn make_capturing_agy_factory_with_rejected_modes(
 ) -> AgyClientFactory {
     let session_seq = Arc::new(AtomicU64::new(1));
     let msg_seq = Arc::new(AtomicU64::new(1));
-    Arc::new(move |_req: &AgySessionLaunchRequest| {
+    Arc::new(move |req: &AgySessionLaunchRequest| {
         let cap_modes = Arc::clone(&captured_set_modes);
         let rej_modes = Arc::clone(&rejected_modes);
         let sess_seq = Arc::clone(&session_seq);
         let m_seq = Arc::clone(&msg_seq);
+        let launched_skip = req.require_skip_permissions;
         let (c2s_read, c2s_write) = std::io::pipe().expect("agy c2s pipe");
         let (s2c_read, s2c_write) = std::io::pipe().expect("agy s2c pipe");
         thread::spawn(move || {
@@ -300,7 +301,11 @@ fn make_capturing_agy_factory_with_rejected_modes(
                 line.clear();
             }
         });
-        Ok(AgyClient::from_io(s2c_read, c2s_write))
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
     })
 }
 
@@ -1333,7 +1338,7 @@ fn wo211a_p1_05_update_thread_config_acp_disabled_fails_and_enabled_mock_calls_s
         spawn_peer_node_with_factories(&dir, "srv-enabled", None, Some(agy_factory));
     let client_enabled = spawn_peer_node(&dir, "cli-enabled", None);
     mutually_pair(&server_enabled, &client_enabled);
-    let (_, sws_enabled) =
+    let (ws_enabled_proj_id, sws_enabled) =
         open_shared_workspace(&server_enabled, &dir.join("ws-enabled"), "sws-enabled");
     set_peer_grant(
         &server_enabled,
@@ -1513,6 +1518,262 @@ fn wo211a_p1_05_update_thread_config_acp_disabled_fails_and_enabled_mock_calls_s
             .as_deref(),
         Some("plan"),
         "P1-R2-02: in-memory agy_current_modes must remain 'plan' after ACP rejection"
+    );
+
+    // P1-R3-01 (Part A): Tear down the live ACP client (simulating idle reclaim) so the next
+    // `update_thread_config` triggers a real cold-resume (`session/load`) followed by ACP
+    // rejecting `session/set_mode("auto")` -> MUST tear down the temporary cold-resumed client
+    // and leave ZERO drift in client map, `agy_current_modes`, SQLite, or emitted events!
+    server_enabled
+        .handle
+        .test_shutdown_agy_client_for_cold_resume(&enabled_tid);
+    assert!(!server_enabled.handle.test_has_live_agy_client(&enabled_tid));
+    assert_eq!(
+        server_enabled.handle.test_agy_current_mode(&enabled_tid),
+        None
+    );
+    while server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(60))
+        .is_some()
+    {}
+
+    let set_modes_before_cold = captured_set_modes.lock().unwrap().len();
+    let cold_reject_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_enabled, &server_enabled).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_enabled.clone()),
+            thread_id: enabled_tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("cold-resumed ACP rejection on 'auto' must fail")
+    });
+    assert_eq!(cold_reject_err.status_code, 400);
+    assert_eq!(cold_reject_err.code, "config_update_failed");
+    assert!(
+        captured_set_modes.lock().unwrap().len() > set_modes_before_cold,
+        "P1-R3-01: cold-resume must have genuinely reached session/set_mode('auto')"
+    );
+    assert!(
+        !server_enabled.handle.test_has_live_agy_client(&enabled_tid),
+        "P1-R3-01: temporary cold-resumed ACP client MUST be torn down when session/set_mode fails"
+    );
+    assert_eq!(
+        server_enabled.handle.test_agy_current_mode(&enabled_tid),
+        None,
+        "P1-R3-01: in-memory agy_current_modes must remain None (no drift) after cold-resume rejection"
+    );
+    let mut cold_spurious_events = Vec::new();
+    while let Some(seq) = server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(120))
+    {
+        match &seq.event {
+            CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+            | CoreEvent::NativeSessionUpdated { thread_id, .. }
+                if thread_id == &enabled_tid =>
+            {
+                cold_spurious_events.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        cold_spurious_events.is_empty(),
+        "P1-R3-01: cold-resume rejection must emit ZERO config/mode/native-session events, got: {cold_spurious_events:?}"
+    );
+    let meta_after_cold = db_enabled
+        .get_thread_metadata(&enabled_tid, unix_epoch_ms())
+        .unwrap()
+        .expect("thread metadata after cold reject");
+    assert_eq!(meta_after_cold.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta_after_cold.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(meta_after_cold.permission_mode.as_deref(), Some("plan"));
+
+    // P1-R3-01 (Part B): Cold ACP thread with `native_session_id: None, thinking_level: None`
+    // — rejected `session/set_mode("auto")` MUST tear down the newly spawned client and MUST NOT
+    // persist a temporary `native_session_id` or alter DB config/mode or emit drift events!
+    server_enabled
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_enabled_proj_id,
+            title: "Cold Empty-Config Agy Thread".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let cold_bare_tid = recv_matching(&server_enabled.handle, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::ThreadCreated { thread: t, .. }
+                if t.title == "Cold Empty-Config Agy Thread" =>
+            {
+                Some(t.id)
+            }
+            _ => None,
+        }
+    });
+    assert!(!server_enabled.handle.test_has_live_agy_client(&cold_bare_tid));
+    assert_eq!(
+        server_enabled.handle.test_agy_current_mode(&cold_bare_tid),
+        None
+    );
+    while server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(60))
+        .is_some()
+    {}
+
+    let bare_reject_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_enabled, &server_enabled).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_enabled.clone()),
+            thread_id: cold_bare_tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("bare cold ACP thread must reject 'auto'")
+    });
+    assert_eq!(bare_reject_err.status_code, 400);
+    assert_eq!(bare_reject_err.code, "config_update_failed");
+    assert!(
+        !server_enabled.handle.test_has_live_agy_client(&cold_bare_tid),
+        "P1-R3-01: bare cold client must be torn down on reject"
+    );
+    assert_eq!(
+        server_enabled.handle.test_agy_current_mode(&cold_bare_tid),
+        None,
+        "P1-R3-01: bare cold agy_current_modes must remain None on reject"
+    );
+    let mut bare_spurious = Vec::new();
+    while let Some(seq) = server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(120))
+    {
+        match &seq.event {
+            CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+            | CoreEvent::NativeSessionUpdated { thread_id, .. }
+                if thread_id == &cold_bare_tid =>
+            {
+                bare_spurious.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        bare_spurious.is_empty(),
+        "P1-R3-01: bare cold rejection must emit ZERO drift events, got: {bare_spurious:?}"
+    );
+    let bare_meta = db_enabled
+        .get_thread_metadata(&cold_bare_tid, unix_epoch_ms())
+        .unwrap()
+        .expect("bare thread metadata");
+    assert_eq!(
+        bare_meta.model_id.as_deref(),
+        Some("gemini-3-pro"),
+        "P1-R3-01: DB model_id must remain untouched on rejected mode switch"
+    );
+    assert_eq!(bare_meta.thinking_level, None);
+    assert_eq!(
+        bare_meta.native_session_id, None,
+        "P1-R3-01: temporary native_session_id MUST NOT be persisted to SQLite on rejected mode switch"
+    );
+    assert_eq!(bare_meta.permission_mode, None);
+
+    // P1-R3-01 (Part C): Live ACP thread in `dangerously-skip-permissions` (`skip_permissions=true`)
+    // attempts permission-restart switch to `"auto"` (`skip_permissions=false`) which triggers a
+    // real client restart and then ACP rejects `session/set_mode("auto")` -> temporary restarted
+    // client MUST be torn down and `agy_current_modes` MUST be restored to
+    // `Some("dangerously-skip-permissions")` with ZERO DB/event drift!
+    let _ = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_enabled, &server_enabled).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_enabled.clone()),
+            thread_id: enabled_tid.clone(),
+            model_id: None,
+            thinking_level: None,
+            permission_mode: Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .await
+        .expect("switch live ACP client to dangerously-skip-permissions")
+    });
+    assert!(server_enabled.handle.test_has_live_agy_client(&enabled_tid));
+    assert_eq!(
+        server_enabled
+            .handle
+            .test_agy_current_mode(&enabled_tid)
+            .as_deref(),
+        Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+    while server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(60))
+        .is_some()
+    {}
+
+    let restart_reject_err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client_enabled, &server_enabled).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_enabled.clone()),
+            thread_id: enabled_tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("auto".into()),
+        })
+        .await
+        .expect_err("permission-restart ACP rejection on 'auto' must fail")
+    });
+    assert_eq!(restart_reject_err.status_code, 400);
+    assert_eq!(restart_reject_err.code, "config_update_failed");
+    assert!(
+        !server_enabled.handle.test_has_live_agy_client(&enabled_tid),
+        "P1-R3-01: temporary restarted client must be torn down on reject"
+    );
+    assert_eq!(
+        server_enabled
+            .handle
+            .test_agy_current_mode(&enabled_tid)
+            .as_deref(),
+        Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS),
+        "P1-R3-01: in-memory agy_current_modes must be restored after permission-restart rejection"
+    );
+    let mut restart_spurious = Vec::new();
+    while let Some(seq) = server_enabled
+        .handle
+        .recv_event_timeout(Duration::from_millis(120))
+    {
+        match &seq.event {
+            CoreEvent::ThreadConfigUpdated { thread_id, .. }
+            | CoreEvent::SessionModeUpdated { thread_id, .. }
+            | CoreEvent::NativeSessionUpdated { thread_id, .. }
+                if thread_id == &enabled_tid =>
+            {
+                restart_spurious.push(format!("{:?}", seq.event));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        restart_spurious.is_empty(),
+        "P1-R3-01: permission-restart rejection must emit ZERO drift events, got: {restart_spurious:?}"
+    );
+    let meta_after_restart = db_enabled
+        .get_thread_metadata(&enabled_tid, unix_epoch_ms())
+        .unwrap()
+        .expect("thread metadata after restart reject");
+    assert_eq!(meta_after_restart.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta_after_restart.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(
+        meta_after_restart.permission_mode.as_deref(),
+        Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
     );
 
     client_enabled.handle.shutdown_sync();

@@ -1113,6 +1113,16 @@ pub fn build_dock_cap_presentation(
     }
 }
 
+/// Compact UI preview of a manual-only stashed remote draft recovery entry (`WO-211A`, P0-R3-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDraftRecoveryPreview {
+    pub recovery_id: String,
+    pub badge: &'static str,
+    pub summary: String,
+    pub image_count: usize,
+    pub file_count: usize,
+}
+
 /// Per-render GPUI global snapshot of the active thread's queued messages (`WO-014`).
 ///
 /// Populated in `WorkbenchShell::render` before rendering `render_thread_sheet` so
@@ -1121,6 +1131,7 @@ pub fn build_dock_cap_presentation(
 pub struct ComposerQueuedMessagesState {
     pub is_running: bool,
     pub items: Vec<QueuedMessagePreview>,
+    pub remote_recoveries: Vec<RemoteDraftRecoveryPreview>,
     pub stale: Vec<String>,
     pub target: String,
     pub permission: Option<String>,
@@ -2491,7 +2502,9 @@ pub fn render_composer_card(
     });
     let show_queued_drawer = !is_empty_placement && !queue_state.items.is_empty();
     let show_inline_annotations = !is_empty_placement && !noted_annotations.is_empty();
-    let has_dock_shelf = execution_plan.is_some() || show_inline_annotations;
+    let show_remote_recoveries = !queue_state.remote_recoveries.is_empty();
+    let has_dock_shelf =
+        execution_plan.is_some() || show_inline_annotations || show_remote_recoveries;
     let motion_snap = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
         .cloned()
@@ -2821,6 +2834,13 @@ pub fn render_composer_card(
                             &noted_annotations,
                             &queue_state.stale,
                             annotation_shelf_collapsed,
+                            cx,
+                        ))
+                    })
+                    .when(show_remote_recoveries, |shelf| {
+                        shelf.child(render_remote_draft_recovery_shelf(
+                            theme,
+                            &queue_state.remote_recoveries,
                             cx,
                         ))
                     }),
@@ -4657,6 +4677,188 @@ fn render_annotation_shelf(
                     })),
             )
         })
+}
+
+fn render_remote_draft_recovery_shelf(
+    theme: &GpuiTheme,
+    items: &[RemoteDraftRecoveryPreview],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let count = items.len();
+    div()
+        .id("composer-remote-recovery-shelf")
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .px(px(10.))
+        .py(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child(format!(
+                            "待恢复远端草稿（{count}）· 点击“恢复”可无损切换（当前草稿也会自动暂存）"
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("composer-remote-recovery-list")
+                .w_full()
+                .max_h(px(136.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .children(items.iter().enumerate().map(|(idx, item)| {
+                    let restore_id = item.recovery_id.clone();
+                    let dismiss_id = item.recovery_id.clone();
+                    let badge = item.badge;
+                    let summary = item.summary.clone();
+                    let image_count = item.image_count;
+                    let file_count = item.file_count;
+
+                    div()
+                        .id(SharedString::from(format!(
+                            "composer-remote-recovery-row-{idx}"
+                        )))
+                        .w_full()
+                        .min_h(px(30.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.active)
+                                        .flex_shrink_0()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text)
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(summary),
+                                )
+                                .when(image_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.floating)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex_shrink_0()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{image_count} 图")),
+                                    )
+                                })
+                                .when(file_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.floating)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex_shrink_0()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{file_count} 文件")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-restore-remote-recovery-{idx}"
+                                        )))
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.restore_remote_draft_recovery_entry(
+                                                restore_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("恢复"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-dismiss-remote-recovery-{idx}"
+                                        )))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(theme.r_chip)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dismiss_remote_draft_recovery_entry(
+                                                dismiss_id.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("忽略"),
+                                ),
+                        )
+                })),
+        )
 }
 
 fn render_queued_messages_tray(

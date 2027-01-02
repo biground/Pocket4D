@@ -213,6 +213,16 @@ pub enum ControlRequest {
     InspectAgyCurrentMode {
         thread_id: String,
     },
+    /// Test-only direct check of whether `CoreRuntime::agy_clients` has a live client (`P1-R3-01`).
+    #[cfg(test)]
+    InspectAgyHasLiveClient {
+        thread_id: String,
+    },
+    /// Test-only clean teardown of an idle live ACP client to simulate cold-resume (`P1-R3-01`).
+    #[cfg(test)]
+    ShutdownAgyClientForColdResumeTest {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -291,6 +301,8 @@ pub enum ControlResponse {
     McpBridgeResult(crate::mcp_bridge::McpBridgeActionReply),
     #[cfg(test)]
     AgyCurrentMode(Option<String>),
+    #[cfg(test)]
+    AgyHasLiveClient(bool),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

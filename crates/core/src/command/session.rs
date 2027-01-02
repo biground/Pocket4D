@@ -219,6 +219,17 @@ impl CoreWorker {
             ControlRequest::InspectAgyCurrentMode { thread_id } => Ok(
                 ControlResponse::AgyCurrentMode(self.agy_current_modes.get(&thread_id).cloned()),
             ),
+            #[cfg(test)]
+            ControlRequest::InspectAgyHasLiveClient { thread_id } => Ok(
+                ControlResponse::AgyHasLiveClient(self.agy_clients.contains_key(&thread_id)),
+            ),
+            #[cfg(test)]
+            ControlRequest::ShutdownAgyClientForColdResumeTest { thread_id } => {
+                self.shutdown_agy_client_for_permission_restart(&thread_id);
+                Ok(ControlResponse::AgyHasLiveClient(
+                    self.agy_clients.contains_key(&thread_id),
+                ))
+            }
         };
         let _ = reply_tx.send(response);
     }

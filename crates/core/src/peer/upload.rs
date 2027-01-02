@@ -736,6 +736,15 @@ pub fn validate_remote_send_image_attachments(
     })?;
 
     for img in images {
+        // P1-R3-02 (WO-211A): Reject non-canonical leading/trailing whitespace so validation,
+        // SQLite persistence, and downstream file reads strictly agree on the exact `rel_path`.
+        if img.rel_path != img.rel_path.trim() {
+            return Err(RemoteUploadError::new(
+                403,
+                "path_traversal_forbidden",
+                "image attachment rel_path must not contain leading or trailing whitespace",
+            ));
+        }
         validate_relative_attachment_path(&img.rel_path).map_err(|_| {
             RemoteUploadError::new(
                 403,
@@ -745,7 +754,7 @@ pub fn validate_remote_send_image_attachments(
         })?;
         // Remote image attachments must address a direct ingested file in `attachments_dir` root
         // (e.g. `img-<sha24>.png`), never `remote-uploads/`, `thumbs/`, or nested paths.
-        let rel = Path::new(img.rel_path.trim());
+        let rel = Path::new(&img.rel_path);
         let mut comps = rel.components();
         match (comps.next(), comps.next()) {
             (Some(Component::Normal(_)), None) => {}
@@ -1389,6 +1398,33 @@ mod tests {
             .expect_err("forged image traversal must be rejected");
         assert_eq!(img_err.status_code, 403);
         assert_eq!(img_err.code, "path_traversal_forbidden");
+
+        // P1-R3-02: Valid ingested image with non-canonical leading/trailing whitespace in
+        // `rel_path` MUST be rejected instead of passing via `.trim()` and persisting un-trimmed.
+        let valid_png = make_test_png(16, 16, [40, 120, 200, 255]);
+        let ingested = ingest_image_bytes(
+            &dir,
+            &valid_png,
+            Some("image/png"),
+            Some("clean.png"),
+            1_750_000_001_500,
+        )
+        .expect("ingest clean png");
+        assert!(
+            validate_remote_send_image_attachments(&dir, std::slice::from_ref(&ingested)).is_ok()
+        );
+        for non_canonical in [
+            format!(" {}", ingested.rel_path),
+            format!("{} ", ingested.rel_path),
+            format!("\t{}\n", ingested.rel_path),
+        ] {
+            let mut padded = ingested.clone();
+            padded.rel_path = non_canonical;
+            let ws_err = validate_remote_send_image_attachments(&dir, &[padded])
+                .expect_err("non-canonical whitespace rel_path must be rejected");
+            assert_eq!(ws_err.status_code, 403);
+            assert_eq!(ws_err.code, "path_traversal_forbidden");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

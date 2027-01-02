@@ -1705,52 +1705,89 @@ impl CoreWorker {
                     }
                 }
 
-                // P1-R2-02 (WO-211A): Execute fallible live ACP `session/set_mode` BEFORE mutating
-                // model/thinking in SQLite or emitting `ThreadConfigUpdated` / `SessionModeUpdated`,
-                // guaranteeing atomic failure with zero partial DB/memory/event side effects.
-                let mut acp_mode_rollback: Option<(String, Option<String>)> = None;
+                // P1-R2-02 + P1-R3-01 (WO-211A): Execute fallible live ACP `session/set_mode` BEFORE
+                // mutating model/thinking in SQLite or emitting `ThreadConfigUpdated` / `SessionModeUpdated`.
+                // If this mode switch cold-resumed or restarted the ACP client and `session/set_mode`
+                // (or a subsequent step) fails, tear down the temporary client immediately and restore
+                // `agy_current_modes` so rejected requests leave ZERO client/memory/DB/event drift.
+                struct AcpModeSwitchGuard {
+                    session_id: String,
+                    prev_live_mode: Option<String>,
+                    prev_agy_current_mode: Option<String>,
+                    spawned_new_client: bool,
+                    cold_resumed: bool,
+                }
+                let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 if let Some(ref next_mode) = requested_permission_mode
                     && meta.harness.is_acp()
                 {
-                    let prev_live_mode = self
-                        .agy_current_modes
-                        .get(&meta.id)
-                        .cloned()
+                    let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
+                    let prev_live_mode = prev_agy_current_mode
+                        .clone()
                         .or_else(|| meta.permission_mode.clone());
                     let wants_skip = meta.harness.is_agy_native()
                         && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
                             next_mode,
                         );
-                    let res = self
-                        .ensure_agy_client_for_thread_with_launch_hint(
-                            &meta.id,
-                            &meta.workspace_id,
-                            None,
-                            wants_skip,
-                            now,
-                        )
-                        .and_then(|ensure| {
-                            let client = self.agy_clients.get(&meta.id).ok_or_else(|| {
-                                HarnessError::new(format!(
-                                    "{} ACP 会话进程未就绪",
-                                    meta.harness.label()
-                                ))
-                            })?;
-                            client.session_set_mode(&ensure.session_id, next_mode)?;
-                            Ok(ensure.session_id)
-                        });
-                    match res {
-                        Ok(session_id) => {
-                            acp_mode_rollback = Some((session_id, prev_live_mode));
-                        }
+                    let ensure = match self.ensure_agy_client_for_remote_mode_switch(
+                        &meta.id,
+                        &meta.workspace_id,
+                        None,
+                        wants_skip,
+                        now,
+                    ) {
+                        Ok(ensure) => ensure,
                         Err(err) => {
+                            match prev_agy_current_mode {
+                                Some(prev) => {
+                                    self.agy_current_modes.insert(meta.id.clone(), prev);
+                                }
+                                None => {
+                                    self.agy_current_modes.remove(&meta.id);
+                                }
+                            }
                             return PeerRpcControlReply::err(
                                 400,
                                 "config_update_failed",
                                 err.message,
                             );
                         }
+                    };
+                    let set_mode_res = self
+                        .agy_clients
+                        .get(&meta.id)
+                        .ok_or_else(|| {
+                            HarnessError::new(format!(
+                                "{} ACP 会话进程未就绪",
+                                meta.harness.label()
+                            ))
+                        })
+                        .and_then(|client| client.session_set_mode(&ensure.session_id, next_mode));
+                    if let Err(err) = set_mode_res {
+                        if ensure.spawned_new_client {
+                            self.shutdown_agy_client_for_permission_restart(&meta.id);
+                        }
+                        match prev_agy_current_mode {
+                            Some(prev) => {
+                                self.agy_current_modes.insert(meta.id.clone(), prev);
+                            }
+                            None => {
+                                self.agy_current_modes.remove(&meta.id);
+                            }
+                        }
+                        return PeerRpcControlReply::err(
+                            400,
+                            "config_update_failed",
+                            err.message,
+                        );
                     }
+                    acp_mode_guard = Some(AcpModeSwitchGuard {
+                        session_id: ensure.session_id,
+                        prev_live_mode,
+                        prev_agy_current_mode,
+                        spawned_new_client: ensure.spawned_new_client,
+                        cold_resumed: ensure.cold_resumed,
+                    });
                 }
 
                 let mut pending_config_event: Option<CoreEvent> = None;
@@ -1767,10 +1804,22 @@ impl CoreWorker {
                             config_db_updated = true;
                         }
                         Err(err) => {
-                            if let Some((ref sid, Some(ref prev_mode))) = acp_mode_rollback
-                                && let Some(client) = self.agy_clients.get(&meta.id)
-                            {
-                                let _ = client.session_set_mode(sid, prev_mode);
+                            if let Some(guard) = acp_mode_guard.take() {
+                                if guard.spawned_new_client {
+                                    self.shutdown_agy_client_for_permission_restart(&meta.id);
+                                } else if let Some(ref prev_mode) = guard.prev_live_mode
+                                    && let Some(client) = self.agy_clients.get(&meta.id)
+                                {
+                                    let _ = client.session_set_mode(&guard.session_id, prev_mode);
+                                }
+                                match guard.prev_agy_current_mode {
+                                    Some(prev) => {
+                                        self.agy_current_modes.insert(meta.id.clone(), prev);
+                                    }
+                                    None => {
+                                        self.agy_current_modes.remove(&meta.id);
+                                    }
+                                }
                             }
                             return PeerRpcControlReply::err(400, "config_update_failed", err);
                         }
@@ -1829,16 +1878,53 @@ impl CoreWorker {
                                         now,
                                     );
                                 }
-                                if let Some((ref sid, Some(ref prev_mode))) = acp_mode_rollback
-                                    && let Some(client) = self.agy_clients.get(&meta.id)
-                                {
-                                    let _ = client.session_set_mode(sid, prev_mode);
+                                if let Some(guard) = acp_mode_guard.take() {
+                                    if guard.spawned_new_client {
+                                        self.shutdown_agy_client_for_permission_restart(&meta.id);
+                                    } else if let Some(ref prev_mode) = guard.prev_live_mode
+                                        && let Some(client) = self.agy_clients.get(&meta.id)
+                                    {
+                                        let _ =
+                                            client.session_set_mode(&guard.session_id, prev_mode);
+                                    }
+                                    match guard.prev_agy_current_mode {
+                                        Some(prev) => {
+                                            self.agy_current_modes.insert(meta.id.clone(), prev);
+                                        }
+                                        None => {
+                                            self.agy_current_modes.remove(&meta.id);
+                                        }
+                                    }
                                 }
                                 return PeerRpcControlReply::err(
                                     500,
                                     "store_error",
                                     err.to_string(),
                                 );
+                            }
+                            if let Some(guard) = acp_mode_guard.as_ref()
+                                && guard.spawned_new_client
+                            {
+                                if meta.native_session_id.as_deref()
+                                    != Some(guard.session_id.as_str())
+                                {
+                                    let _ = self.db.update_thread_native_session(
+                                        &meta.id,
+                                        Some(&guard.session_id),
+                                        now,
+                                    );
+                                    self.emit(CoreEvent::NativeSessionUpdated {
+                                        thread_id: meta.id.clone(),
+                                        native_session_id: Some(guard.session_id.clone()),
+                                    });
+                                }
+                                if h.is_agy_native() {
+                                    self.init_agy_background(
+                                        &meta.id,
+                                        &guard.session_id,
+                                        guard.cold_resumed,
+                                    );
+                                }
                             }
                             self.touch_agy_activity(&meta.id);
                             self.agy_current_modes

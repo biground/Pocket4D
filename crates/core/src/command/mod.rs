@@ -755,6 +755,34 @@ impl CoreHandle {
         }
     }
 
+    /// Directly checks whether `CoreRuntime::agy_clients` holds a live ACP client for `thread_id`.
+    #[cfg(test)]
+    pub fn test_has_live_agy_client(&self, thread_id: &str) -> bool {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyHasLiveClient {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyHasLiveClient(live)) => live,
+            other => panic!("unexpected InspectAgyHasLiveClient response: {other:?}"),
+        }
+    }
+
+    /// Tears down a live ACP client on the worker thread without modifying SQLite (`P1-R3-01`).
+    #[cfg(test)]
+    pub fn test_shutdown_agy_client_for_cold_resume(&self, thread_id: &str) {
+        match self.control.call(
+            crate::control::ControlRequest::ShutdownAgyClientForColdResumeTest {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyHasLiveClient(false)) => {}
+            other => panic!("unexpected ShutdownAgyClientForColdResumeTest response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(
@@ -1567,6 +1595,7 @@ struct AgyEnsureOutcome {
     cold_resumed: bool,
     resume_latency_ms: Option<u64>,
     reset_for_model_family: bool,
+    spawned_new_client: bool,
 }
 
 struct CodexPreparedThread {
@@ -2583,16 +2612,13 @@ fn encode_validated_images_base64(
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    let abs_paths = validate_image_attachments_batch(images, Some(attachments_dir))
-        .map_err(HarnessError::new)?;
+    // P2-R3-01 (WO-211A): Single disk read + size/SHA-256 verification + Base64 encoding on the
+    // exact verified in-memory byte buffer (no second `fs::read` and no TOCTOU gap).
+    let validated =
+        crate::model::read_and_validate_image_attachments_batch(images, attachments_dir)
+            .map_err(HarnessError::new)?;
     let mut encoded = Vec::with_capacity(images.len());
-    for (att, abs_path) in images.iter().zip(abs_paths.iter()) {
-        let bytes = std::fs::read(abs_path).map_err(|err| {
-            HarnessError::new(format!(
-                "读取本地图片附件失败（{}）：{err}",
-                att.display_name()
-            ))
-        })?;
+    for (att, (_abs_path, bytes)) in images.iter().zip(validated.into_iter()) {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         encoded.push((att.mime_type.clone(), b64));
     }

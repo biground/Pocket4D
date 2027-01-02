@@ -35,9 +35,9 @@ use crate::composer::slash::{
     strip_slash_trigger_for_chip,
 };
 use crate::composer::{
-    ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu, UsagePopoverKind,
-    ComposerQueuedMessagesState, QueuedMessagePreview, build_composer_placeholder,
-    format_queued_message_preview,
+    ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu,
+    ComposerQueuedMessagesState, QueuedMessagePreview, RemoteDraftRecoveryPreview,
+    UsagePopoverKind, build_composer_placeholder, format_queued_message_preview,
 };
 use crate::thread::annotations::{blocked_diff_target, has_stale_annotations};
 
@@ -1883,11 +1883,8 @@ impl WorkbenchShell {
 
     /// Handles an expired `submit_guard` timeout (`SUBMIT_GUARD_TIMEOUT`).
     ///
-    /// P0-R2-01 (WO-211A): Strictly separates unconfirmed timeouts from confirmed failures.
-    /// Timed-out remote submissions may still be uploading/executing in the background, so they
-    /// NEVER enter the auto-dequeue `queued_messages` queue and NEVER overwrite the composer;
-    /// instead they are stashed as manual-only recovery records keyed by their original
-    /// `submission_id` and automatically revoked if a late success receipt arrives.
+    /// P0-R2-01 + P0-R3-01 (WO-211A): Both the async 30s timeout timer and `send_or_queue()`'s
+    /// synchronous expiration safety net share [`Self::handle_expired_submit_guard`].
     pub(super) fn handle_submit_guard_timeout(
         &mut self,
         guard_id: u64,
@@ -1897,6 +1894,22 @@ impl WorkbenchShell {
         let Some(expired) = self.submit_guard.clear_if_id(guard_id) else {
             return;
         };
+        self.handle_expired_submit_guard(expired, window, cx);
+    }
+
+    /// Unified timeout handler shared by `arm_submit_guard_timeout` and `send_or_queue()`.
+    ///
+    /// Strictly separates unconfirmed timeouts from confirmed failures: timed-out remote
+    /// submissions may still be uploading/executing in the background, so they NEVER enter the
+    /// auto-dequeue `queued_messages` queue and NEVER overwrite the composer; instead they are
+    /// stashed as manual-only recovery records keyed by their original `submission_id` and
+    /// automatically revoked if a late success receipt arrives.
+    pub(super) fn handle_expired_submit_guard(
+        &mut self,
+        expired: PendingSubmitGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.submit_guard_timeout_task = None;
         let origin_scope = expired.kind.origin_scope();
         let timeout_op = match &expired.kind {
@@ -2126,6 +2139,83 @@ impl WorkbenchShell {
             !entry.draft_key.starts_with(&remote_prefix)
                 && !entry.draft_key.starts_with(&remote_new_prefix)
         });
+    }
+
+    /// Builds newest-first UI previews of all manual-only stashed remote draft recoveries
+    /// belonging to the currently active composer `draft_key` (`WO-211A`, P0-R3-02).
+    pub fn active_remote_draft_recovery_previews(&self) -> Vec<RemoteDraftRecoveryPreview> {
+        let Some(active_key) = self.store.active_composer_draft_key() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<&StashedRemoteDraftRecovery> = self
+            .remote_draft_recoveries
+            .values()
+            .filter(|entry| entry.draft_key == active_key)
+            .collect();
+        entries.sort_by(|a, b| b.seq.cmp(&a.seq));
+        entries
+            .into_iter()
+            .map(|entry| {
+                let badge = match entry.reason {
+                    RemoteDraftRecoveryReason::ConfirmedFailure => "发送失败",
+                    RemoteDraftRecoveryReason::UnconfirmedTimeout => "超时待确认",
+                    RemoteDraftRecoveryReason::SwappedComposerDraft => "已暂存草稿",
+                };
+                let image_count = entry.payload.saved_draft_images.len();
+                let file_count = entry.payload.saved_draft_files.len();
+                let mut summary = format_queued_message_preview(
+                    &entry.payload.saved_draft_text,
+                    entry.payload.saved_confirmed_slash.as_ref(),
+                    image_count,
+                    entry.payload.saved_draft_references.len(),
+                    entry.payload.saved_draft_annotations.len(),
+                );
+                if entry.payload.saved_draft_text.trim().is_empty()
+                    && entry.payload.saved_confirmed_slash.is_none()
+                    && image_count == 0
+                    && entry.payload.saved_draft_references.is_empty()
+                    && entry.payload.saved_draft_annotations.is_empty()
+                    && file_count > 0
+                {
+                    summary = format!("{file_count} 个文件附件");
+                }
+                RemoteDraftRecoveryPreview {
+                    recovery_id: entry.recovery_id.clone(),
+                    badge,
+                    summary,
+                    image_count,
+                    file_count,
+                }
+            })
+            .collect()
+    }
+
+    /// Public UI action invoked from the composer recovery shelf to losslessly restore any
+    /// stashed remote draft by its unique `recovery_id` (`WO-211A`, P0-R3-02).
+    pub fn restore_remote_draft_recovery_entry(
+        &mut self,
+        recovery_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let res = self.restore_remote_draft_recovery(&recovery_id, window, cx);
+        cx.notify();
+        matches!(res, RestoreRemoteDraftResult::Restored { .. })
+    }
+
+    /// Public UI action invoked from the composer recovery shelf to explicitly dismiss a single
+    /// stashed remote draft entry (`WO-211A`, P0-R3-02).
+    pub fn dismiss_remote_draft_recovery_entry(
+        &mut self,
+        recovery_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(removed) = self.remote_draft_recoveries.remove(&recovery_id) else {
+            return false;
+        };
+        self.on_remote_recovery_revoked(&removed);
+        cx.notify();
+        true
     }
 
     pub(super) fn rollback_optimistic_new_thread_ui(
@@ -4795,15 +4885,13 @@ impl WorkbenchShell {
             return;
         }
         // Safety net: clear any stale lock that exceeded `SUBMIT_GUARD_TIMEOUT` even before the
-        // background timeout timer fires.
+        // background timeout timer fires — routed through the exact same `handle_expired_submit_guard`
+        // handler so remote timeouts NEVER fall back into the auto-dequeue queue (`P0-R3-01`).
         if let Some(expired) = self
             .submit_guard
             .expire_if_timed_out(Instant::now(), SUBMIT_GUARD_TIMEOUT)
         {
-            self.submit_guard_timeout_task = None;
-            if let Some(rollback) = expired.kind.into_rollback_payload() {
-                self.rollback_optimistic_new_thread_ui(rollback, window, cx);
-            }
+            self.handle_expired_submit_guard(expired, window, cx);
         }
         // Re-entrancy guard: block rapid button clicks and repeated Enter presses while an
         // in-flight submission (new thread, follow-up, or remote prompt) is awaiting receipt.
@@ -5666,9 +5754,11 @@ impl WorkbenchShell {
             None
         };
         let actions = self.compute_composer_actions(None);
+        let remote_recoveries = self.active_remote_draft_recovery_previews();
         ComposerQueuedMessagesState {
             is_running,
             items,
+            remote_recoveries,
             stale,
             target,
             permission: self

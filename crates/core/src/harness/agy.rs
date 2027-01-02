@@ -1869,6 +1869,26 @@ impl AgyClient {
         Self::from_streams(harness, None, reader, writer, None::<std::io::Empty>, false)
     }
 
+    #[cfg(test)]
+    pub fn from_io_with_skip_permissions<R, W>(
+        reader: R,
+        writer: W,
+        launched_with_skip_permissions: bool,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::from_streams(
+            HarnessKind::Agy,
+            None,
+            reader,
+            writer,
+            None::<std::io::Empty>,
+            launched_with_skip_permissions,
+        )
+    }
+
     fn from_streams<R, W, E>(
         harness: HarnessKind,
         process: Option<ManagedProcessTree>,

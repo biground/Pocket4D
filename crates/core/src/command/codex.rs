@@ -410,6 +410,7 @@ impl CoreWorker {
                 return;
             }
         };
+        let mut prevalidated_local_images: Vec<String> = Vec::new();
         if !images.is_empty() {
             if let Err(err) = validate_codex_model_supports_images(
                 &self.codex_catalog,
@@ -432,24 +433,28 @@ impl CoreWorker {
                 }
                 return;
             }
-            if let Err(err) = resolve_validated_local_image_paths(self.db.attachments_dir(), &images)
-            {
-                if has_active_turn {
-                    self.handle_codex_steer_error(thread, err, now);
-                } else {
-                    self.handle_codex_dispatch_error(
-                        thread,
-                        content,
-                        &images,
-                        effective_model,
-                        effective_thinking,
-                        thread.native_session_id.clone(),
-                        false,
-                        err,
-                        now,
-                    );
+            match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
+                Ok(paths) => {
+                    prevalidated_local_images = paths;
                 }
-                return;
+                Err(err) => {
+                    if has_active_turn {
+                        self.handle_codex_steer_error(thread, err, now);
+                    } else {
+                        self.handle_codex_dispatch_error(
+                            thread,
+                            content,
+                            &images,
+                            effective_model,
+                            effective_thinking,
+                            thread.native_session_id.clone(),
+                            false,
+                            err,
+                            now,
+                        );
+                    }
+                    return;
+                }
             }
         }
 
@@ -500,14 +505,9 @@ impl CoreWorker {
                 );
                 return;
             }
-            let local_images =
-                match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
-                    Ok(paths) => paths,
-                    Err(err) => {
-                        self.handle_codex_steer_error(thread, err, now);
-                        return;
-                    }
-                };
+            // P2-R3-01 (WO-211A): Reuse the validated local image paths from the synchronous
+            // preflight check above instead of re-reading and re-hashing every file a second time.
+            let local_images = prevalidated_local_images;
             let input_items = match build_codex_turn_input_items(content, &local_images) {
                 Ok(items) => items,
                 Err(err) => {
