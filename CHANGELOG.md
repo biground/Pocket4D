@@ -2,6 +2,16 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/Pocket4D/releases)
 
+## [v0.3.1] - 2027-01-03
+
+| 简体中文 | English |
+| --- | --- |
+| **远端 `@thread` 会话引用对齐、Android 顶栏截断与更新器 0% 卡死修复（WO-210）** — 补齐远端会话 `@thread` 跨会话引用的全链路能力对齐；修复 Android 聊天顶部栏副标题文本裁切问题；Android 应用内更新器改为显式 `Connection: close` + `Accept-Encoding: identity` 并补充失败重试策略，彻底修复部分网络环境下更新下载卡在 0% 的问题。 | **Remote `@thread` references parity, Android top bar & updater 0% stuck fix (WO-210)** — Brought remote `@thread` cross-session references to full parity; fixed subtitle clipping in Android's chat top bar; hardened Android's in-app updater with `Connection: close`, `Accept-Encoding: identity`, and retry logic to fix downloads stalling at 0%. |
+| **桌面端远端会话 P0 核心体验全量对齐（WO-211A）** — 桌面端远端会话全面追平本地体验：发送消息 0ms 乐观秒清输入框并在超时未确认时落入手动 `UnconfirmedTimeout` 恢复托盘避免丢字；支持跨主机图片与文件分块上传（含拖拽与剪贴板粘贴）；支持桌面远端内联图片缩略图、全屏灯箱与右键一键复制图片；支持远端 Codex 与 ACP 引擎新建会话及会话中途在线切换权限与执行模式。 | **Desktop remote P0 full parity (WO-211A)** — Brought Desktop remote sessions to P0 local parity: 0ms optimistic composer clear with a manual `UnconfirmedTimeout` recovery shelf; cross-host chunked image/file upload via drag-and-drop and clipboard paste; inline thumbnails, full-size lightbox, and right-click copy image in Desktop remote views; and Codex & ACP permission/execution mode selection on create and live mid-thread switching. |
+| **桌面端远端会话 P1 全量对齐与生产崩溃修复（WO-211B）** — 桌面远端补齐上下文保留提案（Context Retention Proposals）审批、顶部置顶输出胶囊（Pinned Output Capsule）含跨历史自动补拉跳转、实时引擎/模型目录刷新、显式远端 Steer 纠偏（完整处理 409/504 恢复）、远端新会话草稿隔离与远端 `@file` 补全；根治 Windows 生产环境两类 Minidump 崩溃（`WorkbenchShell` 双重借用与 `ListState` `RefCell` 借用冲突），新增 `p4d-crash.log` 崩溃黑匣子日志，并消除切换会话时误闪的 `Load Earlier` 横幅。 | **Desktop remote P1 full parity & production crash fixes (WO-211B)** — Completed Desktop remote P1 parity with remote Context Retention Proposals, remote Pinned Output Capsule with auto-paging history jump, live catalog refresh, explicit remote steer with 409/504 recovery handling, remote new-thread draft isolation, and remote `@file` completion. Fixed both Windows production minidump crashes (`WorkbenchShell` double-lease and `ListState` `RefCell` borrow conflict), added `p4d-crash.log` crash black-box logging, and suppressed the misleading `Load Earlier` banner while switching threads. |
+
+[v0.3.1]: https://github.com/biground/Pocket4D/releases/tag/v0.3.1
+
 ## [v0.3.0] - 2027-01-01
 
 | 简体中文 | English |

@@ -13,10 +13,10 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.3.0"><img alt="Latest Release · v0.3.0" src="https://img.shields.io/badge/Release-v0.3.0-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.3.0/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/tree/v0.3.0/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/Pocket4D/blob/v0.3.0/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/releases/tag/v0.3.1"><img alt="Latest Release · v0.3.1" src="https://img.shields.io/badge/Release-v0.3.1-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.3.1/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/tree/v0.3.1/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/Pocket4D/blob/v0.3.1/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
   <a href="./LICENSE"><img alt="License · MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0F766E?style=flat-square"></a>
 </p>
 
