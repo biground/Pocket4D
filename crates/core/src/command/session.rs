@@ -298,7 +298,7 @@ impl CoreWorker {
             #[cfg(test)]
             ControlRequest::InspectAgyPendingRecycle { thread_id } => Ok(
                 ControlResponse::AgyPendingRecycle(
-                    self.agy_pending_recycle_threads.contains(&thread_id),
+                    self.agy_pending_recycle_threads.contains_key(&thread_id),
                 ),
             ),
         };

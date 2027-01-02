@@ -1282,8 +1282,24 @@ impl CoreWorker {
         true
     }
 
+    /// Marks `local_tid` as pending recycle, merging `isolate_mode_updates` with `|=` so a
+    /// prior mode-mutation isolation requirement is never downgraded by subsequent merges
+    /// (`P1-R13-04`).
+    pub(super) fn mark_agy_pending_recycle(
+        &mut self,
+        local_tid: &str,
+        isolate_mode_updates: bool,
+    ) {
+        let state = self
+            .agy_pending_recycle_threads
+            .entry(local_tid.to_string())
+            .or_default();
+        state.isolate_mode_updates |= isolate_mode_updates;
+    }
+
     /// Attempts to safely recycle a thread marked in `agy_pending_recycle_threads` once its
-    /// background activity and foreground turns are idle (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    /// background activity and foreground turns are idle (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`,
+    /// `P1-R13-04`).
     ///
     /// If a deferred local cross-family model switch was persisted to SQLite while background work
     /// kept the old-family client alive, also finalizes the cross-family native session reset once
@@ -1293,9 +1309,9 @@ impl CoreWorker {
         local_tid: &str,
         now: i64,
     ) -> bool {
-        if !self.agy_pending_recycle_threads.contains(local_tid) {
+        let Some(pending_state) = self.agy_pending_recycle_threads.get(local_tid).copied() else {
             return false;
-        }
+        };
         if !self.agy_clients.contains_key(local_tid) {
             self.agy_pending_recycle_threads.remove(local_tid);
             return false;
@@ -1339,8 +1355,11 @@ impl CoreWorker {
                 None
             }
         };
-        let recycled =
-            self.recycle_idle_agy_client_preserving_committed_config(local_tid, false, now);
+        let recycled = self.recycle_idle_agy_client_preserving_committed_config(
+            local_tid,
+            pending_state.isolate_mode_updates,
+            now,
+        );
         if recycled {
             if let Some((prev_family, next_family, prev_model, next_model, prev_sid)) =
                 deferred_cross_family
@@ -1387,7 +1406,7 @@ impl CoreWorker {
         let available_models: Vec<&str> = model_opt
             .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
             .unwrap_or_default();
-        let client_pending_recycle = self.agy_pending_recycle_threads.contains(local_tid);
+        let client_pending_recycle = self.agy_pending_recycle_threads.contains_key(local_tid);
         if !available_models.is_empty() {
             let Some((cfg_id, target_val)) =
                 resolve_agy_model_config_target(&current_opts, trimmed_mid)
@@ -2428,7 +2447,7 @@ impl CoreWorker {
             .and_then(AgyClient::opened_model_family);
         let mut outcome = AgyConfigOverrideOutcome::default();
         let mut live_config_rpc_count = 0usize;
-        let client_pending_recycle = self.agy_pending_recycle_threads.contains(local_tid);
+        let client_pending_recycle = self.agy_pending_recycle_threads.contains_key(local_tid);
 
         let apply_res: Result<(), HarnessError> = (|| {
             if let Some(mid) = desired_model {
@@ -2685,25 +2704,25 @@ impl CoreWorker {
         outcome.sent_live_mutation_rpc = sent_live_mutation_rpc;
         outcome.sent_multi_step_config_rpcs = live_config_rpc_count >= 2;
         if let Err(err) = apply_res {
-            // P1-R7-03 / P1-R7-04 / P1-R12-02: Whenever a live mutating RPC was dispatched to a
-            // reused ACP client and ANY subsequent confirmation/override step fails:
-            // - If active background activity appeared on a reused client (`!is_fresh_spawned_client`),
-            //   NEVER tear down the client or clear its background trackers / wake observers — mark
-            //   the thread in `agy_pending_recycle_threads` and restore the pre-call memory snapshot.
+            // P1-R7-03 / P1-R7-04 / P1-R12-02 / P1-R13-03: Whenever a live mutating RPC was
+            // dispatched to a reused ACP client and ANY subsequent confirmation/override step fails:
+            // - If active background activity OR unconsumed queued ACP events exist on a reused
+            //   client (`!is_fresh_spawned_client`), NEVER tear down the client or clear its
+            //   background trackers / wake observers — mark the thread in
+            //   `agy_pending_recycle_threads` and restore the pre-call memory snapshot.
             // - Otherwise tear down the client directly instead of issuing compensating RPCs.
             if options.teardown_on_live_rpc_failure && sent_live_mutation_rpc {
                 if !options.is_fresh_spawned_client
                     && self.agy_clients.contains_key(local_tid)
-                    && self.has_active_agy_background_activity(local_tid, unix_epoch_ms())
+                    && (self.has_active_agy_background_activity(local_tid, unix_epoch_ms())
+                        || self.has_queued_agy_events(local_tid))
                 {
-                    self.agy_pending_recycle_threads
-                        .insert(local_tid.to_string());
+                    self.mark_agy_pending_recycle(local_tid, false);
                 } else {
                     self.shutdown_agy_client_for_permission_restart(local_tid);
                 }
             } else if sent_live_mutation_rpc && self.agy_clients.contains_key(local_tid) {
-                self.agy_pending_recycle_threads
-                    .insert(local_tid.to_string());
+                self.mark_agy_pending_recycle(local_tid, false);
             }
             self.restore_agy_memory_snapshot(
                 local_tid,
@@ -2828,7 +2847,7 @@ impl CoreWorker {
         // P1-R12-01 / P1-R12-02 / P1-R12-03: Ignore asynchronous `ConfigUpdate` notifications
         // emitted by a dirty/pending-recycle ACP client kept alive for background activity so
         // rejected or stale configs never overwrite SQLite or publish a dirty catalog.
-        if self.agy_pending_recycle_threads.contains(local_tid) {
+        if self.agy_pending_recycle_threads.contains_key(local_tid) {
             return;
         }
         self.sync_agy_client_reported_fields_from_config(
@@ -3025,7 +3044,7 @@ impl CoreWorker {
             // this thread marked pending recycle and background activity is now idle, recycle the
             // dirty/stale client first so `ensure_agy_client_for_thread` cleanly cold-resumes (or
             // resets cross-family) for the committed SQLite config.
-            let had_pending_recycle = self.agy_pending_recycle_threads.contains(&thread.id);
+            let had_pending_recycle = self.agy_pending_recycle_threads.contains_key(&thread.id);
             if had_pending_recycle {
                 self.try_recycle_pending_agy_client_if_idle(&thread.id, now);
             }
@@ -3063,7 +3082,7 @@ impl CoreWorker {
             // `already_selected` or send unisolatable live config mutations — reject cleanly until
             // background work finishes (cross-family switches are already caught inside
             // `ensure_agy_client_for_thread` above).
-            if self.agy_pending_recycle_threads.contains(&thread.id)
+            if self.agy_pending_recycle_threads.contains_key(&thread.id)
                 && self.agy_clients.contains_key(&thread.id)
             {
                 return Err((
@@ -3113,10 +3132,11 @@ impl CoreWorker {
                 )
                 .map_err(|err| (err, false))?;
 
-            // P1-R12-01(b) / P1-R12-03(Path A): When aligning a cold-resumed / pending-recycle
-            // session with SQLite dispatched multi-step `model` + `thought_level` RPCs, recycle
-            // the idle process BEFORE `session/prompt` and cold-resume a clean process so delayed
-            // step-1 intermediate `config_option_update` notifications can never regress SQLite.
+            // P1-R12-01(b) / P1-R12-03(Path A) / P1-R13-01 / P1-R13-02(Path A): When aligning a
+            // cold-resumed / pending-recycle session with SQLite dispatched multi-step `model` +
+            // `thought_level` RPCs, recycle the idle process BEFORE `session/prompt` and
+            // cold-resume a clean process so delayed step-1 intermediate `config_option_update`
+            // notifications can never regress SQLite.
             if override_outcome.sent_multi_step_config_rpcs
                 && (first_cold_resumed || had_pending_recycle)
             {
@@ -3136,8 +3156,94 @@ impl CoreWorker {
                         .map_err(|err| (err, false))?;
                     sid = re_ensured.session_id;
                     self.sample_and_emit_memory();
-                } else if self.agy_clients.contains_key(&thread.id) {
-                    self.agy_pending_recycle_threads.insert(thread.id.clone());
+
+                    // P1-R13-01: When the second cold-resume explicitly reports `config_options`
+                    // or `current_model` (preserving empty-catalog compatibility when both are
+                    // omitted), verify that its active model and thought_level match the committed
+                    // SQLite target; abort before `session/prompt` on explicit conflict.
+                    let re_opts = self
+                        .agy_config_options
+                        .get(&thread.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let re_avail = self
+                        .agy_available_models
+                        .get(&thread.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let re_reported_model = self
+                        .agy_clients
+                        .get(&thread.id)
+                        .and_then(AgyClient::acp_reported_model);
+                    if !re_opts.is_empty() || re_reported_model.is_some() {
+                        let (_, _, actual_model, actual_thinking) = project_acp_config_options(
+                            thread.harness,
+                            re_opts,
+                            re_avail,
+                            re_reported_model.as_deref(),
+                        );
+                        if let Some(target_mid) = effective_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && let Some(ref actual_mid) = actual_model
+                        {
+                            let expected_mid = resolve_agy_model_config_target(re_opts, target_mid)
+                                .map(|(_, v)| v);
+                            let model_matches = actual_mid == target_mid
+                                || expected_mid.as_deref() == Some(actual_mid.as_str());
+                            if !model_matches {
+                                return Err((
+                                    HarnessError::new(format!(
+                                        "{harness_label} 多步配置调整回收后重新冷恢复的会话实际模型 '{actual_mid}' 与目标模型 '{target_mid}' 不一致，已中止发送"
+                                    )),
+                                    false,
+                                ));
+                            }
+                        }
+                        if let Some(target_lvl) = effective_thinking
+                            && let Some(actual_raw) = re_opts
+                                .iter()
+                                .find(|o| {
+                                    o.id == "thought_level"
+                                        || o.category.as_deref() == Some("thought_level")
+                                })
+                                .map(|o| o.current_value.trim())
+                                .filter(|s| !s.is_empty())
+                        {
+                            let expected_thought =
+                                resolve_agy_thought_level_target(re_opts, target_lvl)
+                                    .map(|(_, v)| v);
+                            let thought_matches = actual_thinking == Some(target_lvl)
+                                || expected_thought
+                                    .as_deref()
+                                    .is_some_and(|exp| actual_raw.eq_ignore_ascii_case(exp));
+                            if !thought_matches {
+                                let actual_display =
+                                    actual_thinking.map(ThinkingLevel::code).unwrap_or(actual_raw);
+                                return Err((
+                                    HarnessError::new(format!(
+                                        "{harness_label} 多步配置调整回收后重新冷恢复的会话实际思考档位 '{actual_display}' 与目标档位 '{}' 不一致，已中止发送",
+                                        target_lvl.code(),
+                                    )),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    // P1-R13-02 (Path A): If recycling after pre-send multi-step config adjustment
+                    // fails, mark pending recycle when the client is still alive and abort BEFORE
+                    // cancelling expected wakes or calling `session/prompt`.
+                    if self.agy_clients.contains_key(&thread.id) {
+                        self.mark_agy_pending_recycle(&thread.id, false);
+                    }
+                    return Err((
+                        HarnessError::new(format!(
+                            "{harness_label} 发送前多步配置调整后的会话暂无法安全回收，已中止发送，请等待后台任务或待处理交互结束后重试"
+                        )),
+                        false,
+                    ));
                 }
             }
 
@@ -4985,6 +5091,16 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::ModeUpdate { current_mode_id } => {
+                    // P1-R13-04: Ignore late `ModeUpdate` notifications from a pending-recycle
+                    // client that dispatched `session/set_mode` so a rolled-back/stale mode never
+                    // mutates memory, SQLite, journal, or emits `SessionModeUpdated`.
+                    if self
+                        .agy_pending_recycle_threads
+                        .get(&local_tid)
+                        .is_some_and(|state| state.isolate_mode_updates)
+                    {
+                        return;
+                    }
                     let normalized = AgyModeOption::normalize_mode_id(&current_mode_id);
                     if !normalized.is_empty() {
                         if let Some(client) = self.agy_clients.get(&local_tid) {
@@ -6031,7 +6147,7 @@ impl CoreWorker {
         if !self.agy_pending_recycle_threads.is_empty() {
             let mut pending_tids: Vec<String> = self
                 .agy_pending_recycle_threads
-                .iter()
+                .keys()
                 .cloned()
                 .collect();
             pending_tids.sort();

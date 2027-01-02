@@ -1769,9 +1769,9 @@ impl CoreWorker {
                     // P1-R12-01 / P1-R12-02 / P1-R12-03: If the thread had a dirty/deferred-config
                     // client pending recycle from a prior background-keepalive event, recycle it
                     // cleanly now that the session is idle before applying a new remote update.
-                    if self.agy_pending_recycle_threads.contains(&meta.id) {
+                    if self.agy_pending_recycle_threads.contains_key(&meta.id) {
                         self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
-                        if self.agy_pending_recycle_threads.contains(&meta.id)
+                        if self.agy_pending_recycle_threads.contains_key(&meta.id)
                             && self.agy_clients.contains_key(&meta.id)
                         {
                             return PeerRpcControlReply::err(
@@ -1801,27 +1801,29 @@ impl CoreWorker {
                     .get(&meta.id)
                     .and_then(AgyClient::opened_model_family);
 
-                let rollback_acp_on_failure =
-                    |this: &mut Self, spawned_new_client: bool, mutated_live_client: bool| {
-                        let keep_reused_client_for_bg = !spawned_new_client
-                            && this.agy_clients.contains_key(&meta.id)
-                            && this.has_active_agy_background_activity(&meta.id, now);
-                        if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg)
-                        {
-                            this.shutdown_agy_client_for_permission_restart(&meta.id);
-                        } else if mutated_live_client && keep_reused_client_for_bg {
-                            this.agy_pending_recycle_threads.insert(meta.id.clone());
-                        }
-                        this.restore_agy_memory_snapshot(
-                            &meta.id,
-                            prev_agy_current_mode.clone(),
-                            prev_agy_config_options.clone(),
-                            prev_agy_available_models.clone(),
-                            prev_agy_reported_model.as_deref(),
-                            prev_agy_reported_mode.as_deref(),
-                            prev_agy_opened_family,
-                        );
-                    };
+                let rollback_acp_on_failure = |this: &mut Self,
+                                               spawned_new_client: bool,
+                                               mutated_live_client: bool,
+                                               mutated_live_mode: bool| {
+                    let keep_reused_client_for_bg = !spawned_new_client
+                        && this.agy_clients.contains_key(&meta.id)
+                        && (this.has_active_agy_background_activity(&meta.id, now)
+                            || this.has_queued_agy_events(&meta.id));
+                    if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
+                        this.shutdown_agy_client_for_permission_restart(&meta.id);
+                    } else if mutated_live_client && keep_reused_client_for_bg {
+                        this.mark_agy_pending_recycle(&meta.id, mutated_live_mode);
+                    }
+                    this.restore_agy_memory_snapshot(
+                        &meta.id,
+                        prev_agy_current_mode.clone(),
+                        prev_agy_config_options.clone(),
+                        prev_agy_available_models.clone(),
+                        prev_agy_reported_model.as_deref(),
+                        prev_agy_reported_mode.as_deref(),
+                        prev_agy_opened_family,
+                    );
+                };
 
                 // P1-R8-03 (WO-211A): Suppress ONLY the notification class corresponding to the
                 // live ACP mutation(s) this request will actually dispatch so unrelated genuine
@@ -1842,6 +1844,7 @@ impl CoreWorker {
                 }
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 let mut sent_live_acp_mutation = false;
+                let mut sent_live_acp_mode_mutation = false;
                 let mut total_config_rpc_count = 0usize;
                 if let Some(ref next_mode) = requested_permission_mode
                     && meta.harness.is_acp()
@@ -1865,7 +1868,7 @@ impl CoreWorker {
                     ) {
                         Ok(ensure) => ensure,
                         Err(err) => {
-                            rollback_acp_on_failure(self, false, false);
+                            rollback_acp_on_failure(self, false, false, false);
                             return PeerRpcControlReply::err(
                                 400,
                                 "config_update_failed",
@@ -1907,7 +1910,7 @@ impl CoreWorker {
                                     ensure.cold_resumed,
                                 ));
                         if has_cold_resume_bidir && requests_multi_step_config {
-                            rollback_acp_on_failure(self, ensure.spawned_new_client, false);
+                            rollback_acp_on_failure(self, ensure.spawned_new_client, false, false);
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -1933,6 +1936,7 @@ impl CoreWorker {
                     if ensure.needs_reset_to_default_for_skip {
                         if self.agy_clients.contains_key(&meta.id) {
                             sent_live_acp_mutation = true;
+                            sent_live_acp_mode_mutation = true;
                         }
                         let reset_res = self
                             .agy_clients
@@ -1960,6 +1964,7 @@ impl CoreWorker {
                                     self,
                                     ensure.spawned_new_client,
                                     sent_live_acp_mutation,
+                                    sent_live_acp_mode_mutation,
                                 );
                                 return PeerRpcControlReply::err(
                                     400,
@@ -1971,6 +1976,7 @@ impl CoreWorker {
                     }
                     if self.agy_clients.contains_key(&meta.id) {
                         sent_live_acp_mutation = true;
+                        sent_live_acp_mode_mutation = true;
                     }
                     let set_mode_res = self
                         .agy_clients
@@ -1989,6 +1995,7 @@ impl CoreWorker {
                                 self,
                                 ensure.spawned_new_client,
                                 sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
                             );
                             return PeerRpcControlReply::err(
                                 400,
@@ -2077,7 +2084,12 @@ impl CoreWorker {
                         Err(err) => {
                             let spawned_new =
                                 acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                            );
                             return PeerRpcControlReply::err(400, "config_update_failed", err);
                         }
                     }
@@ -2093,7 +2105,12 @@ impl CoreWorker {
                         let Some(commit) = guard.deferred_commit.as_ref() else {
                             let spawned_new =
                                 acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                            );
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -2106,7 +2123,12 @@ impl CoreWorker {
                         if !self.deferred_agy_ensure_is_live(&meta.id, commit) {
                             let spawned_new =
                                 acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                            );
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -2153,21 +2175,32 @@ impl CoreWorker {
                     if has_pending_bidir || has_active_background {
                         let spawned_new =
                             acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                        // P1-R11-02 / P1-R12-01: When active background work appeared mid-flight
-                        // on an existing REUSED client (`!spawned_new`), NEVER tear down the
-                        // client or clear its background trackers / wake observers — mark the
-                        // dirty client in `agy_pending_recycle_threads` (if any live mutation RPC
-                        // was dispatched), restore in-memory snapshots (SQLite is untouched), and
-                        // return 409. Tear down only if this request spawned a fresh temp client
-                        // (`spawned_new == true`) or when rejecting solely due to pending
-                        // bidirectional interactions without active background activity.
-                        if !spawned_new && has_active_background {
+                        let has_queued_events = self.has_queued_agy_events(&meta.id);
+                        // P1-R11-02 / P1-R12-01 / P1-R13-03 / P1-R13-04: When active background
+                        // work or unconsumed queued ACP events exist on an existing REUSED client
+                        // (`!spawned_new`), NEVER tear down the client or clear its background
+                        // trackers / wake observers — mark the dirty client in
+                        // `agy_pending_recycle_threads` (carrying `isolate_mode_updates` when
+                        // `session/set_mode` was dispatched), restore in-memory snapshots (SQLite
+                        // is untouched), and return 409. Tear down only if this request spawned a
+                        // fresh temp client (`spawned_new == true`) or when rejecting solely due
+                        // to pending bidirectional interactions without active background activity
+                        // or queued ACP events.
+                        if !spawned_new && (has_active_background || has_queued_events) {
                             if sent_live_acp_mutation && self.agy_clients.contains_key(&meta.id) {
-                                self.agy_pending_recycle_threads.insert(meta.id.clone());
+                                self.mark_agy_pending_recycle(
+                                    &meta.id,
+                                    sent_live_acp_mode_mutation,
+                                );
                             }
-                            rollback_acp_on_failure(self, false, false);
+                            rollback_acp_on_failure(self, false, false, false);
                         } else {
-                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                            );
                         }
                         return PeerRpcControlReply::err(
                             409,
@@ -2205,7 +2238,12 @@ impl CoreWorker {
                 ) {
                     let spawned_new =
                         acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                    rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                    rollback_acp_on_failure(
+                        self,
+                        spawned_new,
+                        sent_live_acp_mutation,
+                        sent_live_acp_mode_mutation,
+                    );
                     return PeerRpcControlReply::err(500, "store_error", err.to_string());
                 }
 
@@ -2340,6 +2378,12 @@ impl CoreWorker {
                         requested_permission_mode.is_some(),
                         now,
                     );
+                    if !recycled_idle_client && self.agy_clients.contains_key(&meta.id) {
+                        // P1-R13-02 (Path B) / P1-R13-04: Always mark pending recycle if post-commit
+                        // recycle returned `false` on a still-live client so late step-1/mode
+                        // notifications never overwrite committed SQLite state.
+                        self.mark_agy_pending_recycle(&meta.id, sent_live_acp_mode_mutation);
+                    }
                     if requested_permission_mode.is_none()
                         && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
                     {
@@ -3765,9 +3809,9 @@ impl CoreWorker {
                 // client is pending recycle, recycle it if background activity is now idle; if
                 // background activity is still running, reject with 409 rather than sending on a
                 // dirty client with diverged in-process config.
-                if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains(&meta.id) {
+                if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains_key(&meta.id) {
                     self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
-                    if self.agy_pending_recycle_threads.contains(&meta.id)
+                    if self.agy_pending_recycle_threads.contains_key(&meta.id)
                         && self.agy_clients.contains_key(&meta.id)
                     {
                         return PeerRpcControlReply::err(

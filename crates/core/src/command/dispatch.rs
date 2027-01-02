@@ -834,7 +834,7 @@ impl CoreWorker {
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
         let will_update_config = model_id.is_some() || thinking_level.is_some();
-        if will_update_config && self.agy_pending_recycle_threads.contains(thread_id) {
+        if will_update_config && self.agy_pending_recycle_threads.contains_key(thread_id) {
             self.try_recycle_pending_agy_client_if_idle(thread_id, now);
         }
         let will_skip_live_acp = self.should_skip_local_live_acp_config_update(
@@ -869,6 +869,10 @@ impl CoreWorker {
         if outcome.event.is_some() && outcome.agy_override.sent_multi_step_config_rpcs {
             if self.recycle_idle_agy_client_preserving_committed_config(thread_id, false, now) {
                 self.sample_and_emit_memory();
+            } else if self.agy_clients.contains_key(thread_id) {
+                // P1-R13-02 (Path B): Always mark pending recycle when post-commit recycle returns
+                // `false` on a still-live client so late step-1 notifications never overwrite SQLite.
+                self.mark_agy_pending_recycle(thread_id, false);
             }
         } else if outcome.event.is_some()
             && !self.agy_clients.contains_key(thread_id)
@@ -1144,8 +1148,7 @@ impl CoreWorker {
                         if skipped_local_live_acp_with_live_client
                             && self.agy_clients.contains_key(thread_id)
                         {
-                            self.agy_pending_recycle_threads
-                                .insert(thread_id.to_string());
+                            self.mark_agy_pending_recycle(thread_id, false);
                         }
                         Ok(ApplyThreadConfigOutcome {
                             event: if updated {
@@ -1167,18 +1170,17 @@ impl CoreWorker {
                         {
                             if !options.agy_overrides.is_fresh_spawned_client
                                 && self.agy_clients.contains_key(thread_id)
-                                && self.has_active_agy_background_activity(thread_id, now)
+                                && (self.has_active_agy_background_activity(thread_id, now)
+                                    || self.has_queued_agy_events(thread_id))
                             {
-                                self.agy_pending_recycle_threads
-                                    .insert(thread_id.to_string());
+                                self.mark_agy_pending_recycle(thread_id, false);
                             } else {
                                 self.shutdown_agy_client_for_permission_restart(thread_id);
                             }
                         } else if agy_override.sent_live_mutation_rpc
                             && self.agy_clients.contains_key(thread_id)
                         {
-                            self.agy_pending_recycle_threads
-                                .insert(thread_id.to_string());
+                            self.mark_agy_pending_recycle(thread_id, false);
                         }
                         self.restore_agy_memory_snapshot(
                             thread_id,

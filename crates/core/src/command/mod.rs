@@ -1817,6 +1817,17 @@ struct AgyEnsureOutcome {
     deferred_commit: Option<DeferredAgyEnsureCommit>,
 }
 
+/// Per-thread pending-recycle isolation flags for ACP clients kept alive while background work
+/// or queued ACP events drain (`P1-R12-01..03`, `P1-R13-04`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AgyPendingRecycleState {
+    /// Set when a rolled-back or post-commit unrecycled request dispatched `session/set_mode`, so
+    /// late `ModeUpdate` notifications from the surviving client are ignored until idle recycle
+    /// (`P1-R13-04`). Pure model/thinking updates leave this `false` so independent external
+    /// `ModeUpdate` notifications still apply normally.
+    pub isolate_mode_updates: bool,
+}
+
 /// Controls catalog deferral, strict model-switch verification, and live-RPC failure teardown
 /// inside [`CoreWorker::apply_agy_config_overrides_with_options`] (`P1-R5-01`, `P1-R5-02`,
 /// `P1-R7-03`, `P1-R7-04`).
@@ -2341,12 +2352,13 @@ struct CoreWorker {
     agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,
     agy_pending_mode_restore: HashMap<String, String>,
-    /// ACP threads whose live client was kept alive for background activity while its in-process
-    /// config may diverge from SQLite (e.g. 409 keepalive after live mutation, live-RPC failure
-    /// keepalive, or local deferred SQLite-only config update). Late `ConfigUpdate` notifications
-    /// from these clients are ignored, and the client must be cleanly recycled once idle before
-    /// being reused (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
-    agy_pending_recycle_threads: HashSet<String>,
+    /// ACP threads whose live client was kept alive for background activity or queued events while
+    /// its in-process config may diverge from SQLite (e.g. 409 keepalive after live mutation,
+    /// live-RPC failure keepalive, post-commit recycle failure, or local deferred SQLite-only
+    /// config update). Late `ConfigUpdate` notifications (and `ModeUpdate` when
+    /// `isolate_mode_updates == true`) from these clients are ignored, and the client must be
+    /// cleanly recycled once idle before being reused (`P1-R12-01..03`, `P1-R13-02..04`).
+    agy_pending_recycle_threads: HashMap<String, AgyPendingRecycleState>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
     agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,

@@ -829,7 +829,7 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
-        agy_pending_recycle_threads: HashSet::new(),
+        agy_pending_recycle_threads: HashMap::new(),
         active_agy_turns: HashMap::from([(
             child.id.clone(),
             ActiveAgyTurn {
