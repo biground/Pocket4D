@@ -810,8 +810,22 @@ impl WorkbenchShell {
         if self.diagram_lightbox.read(cx).is_open() {
             self.diagram_lightbox.update(cx, |lb, cx| lb.close(cx));
         }
-        self.chat_image_lightbox
-            .update(cx, |lb, cx| lb.open_image(payload, window, cx));
+        let remote_dispatch = payload.remote_source.as_ref().map(|remote| {
+            self.request_remote_thread_attachment_bytes(
+                remote.host_id.clone(),
+                remote.shared_workspace_id.clone(),
+                remote.thread_id.clone(),
+                remote.rel_path.clone(),
+                false,
+                remote.rel_path.clone(),
+                payload.expected_sha256.clone(),
+                payload.expected_byte_len,
+            )
+        });
+        self.chat_image_lightbox.update(cx, |lb, cx| {
+            lb.open_image_with_remote_dispatch(payload, remote_dispatch, window, cx)
+        });
+        self.flush_remote_thumb_removals(cx);
         cx.notify();
     }
 
@@ -825,6 +839,7 @@ impl WorkbenchShell {
             restored |= self
                 .chat_image_lightbox
                 .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+            self.flush_remote_thumb_removals(cx);
         }
         if self.diagram_lightbox.read(cx).is_open() {
             restored |= self
@@ -5303,8 +5318,8 @@ impl Render for WorkbenchShell {
                                     .items_center()
                                     .text_size(theme.fonts.meta())
                                     .text_color(theme.text)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.retry_contextual_error(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.retry_contextual_error(window, cx);
                                     }))
                                     .child("重试"),
                             )

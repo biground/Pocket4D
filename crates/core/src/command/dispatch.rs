@@ -470,6 +470,42 @@ impl CoreWorker {
         request_next_prompts: bool,
         now: i64,
     ) -> bool {
+        self.handle_submit_prompt_inner_with_image_verification(
+            op,
+            workspace_id,
+            thread_id,
+            content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            references,
+            annotations,
+            images,
+            request_next_prompts,
+            false,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_submit_prompt_inner_with_image_verification(
+        &mut self,
+        op: &str,
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<crate::model::DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        request_next_prompts: bool,
+        images_already_verified_on_disk: bool,
+        now: i64,
+    ) -> bool {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
@@ -507,13 +543,19 @@ impl CoreWorker {
             return false;
         }
 
-        // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
-        // images (reject missing files, over-limit payloads, or known non-vision models upfront).
+        // V3-14 + P2-R2-01 (WO-211A): Pre-flight validation when image attachments are present —
+        // NEVER silently drop images (reject missing files, over-limit payloads, or known non-vision
+        // models upfront). When the caller (Peer RPC `validate_remote_send_image_attachments`) has
+        // already verified on-disk path jail + byte_len + streaming SHA-256 in this same turn,
+        // skip the duplicate disk read while keeping all metadata & vision checks intact.
         if !images.is_empty() {
-            if let Err(reason) = crate::model::validate_image_attachments_batch(
-                &images,
-                Some(self.db.attachments_dir()),
-            ) {
+            let image_root = if images_already_verified_on_disk {
+                None
+            } else {
+                Some(self.db.attachments_dir())
+            };
+            if let Err(reason) = crate::model::validate_image_attachments_batch(&images, image_root)
+            {
                 self.emit(CoreEvent::Error {
                     operation: op.to_string(),
                     message: reason,
@@ -743,6 +785,45 @@ impl CoreWorker {
         }
     }
 
+    fn should_skip_local_live_acp_config_update(
+        &self,
+        thread_id: &str,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) -> bool {
+        if self.has_active_agy_background_activity(thread_id, now) {
+            return true;
+        }
+        let has_recycle_blocker = self
+            .agy_clients
+            .get(thread_id)
+            .is_some_and(|c| c.pending_server_request_count() > 0)
+            || self
+                .agy_aborted_prompt_ids
+                .get(thread_id)
+                .is_some_and(|ids| !ids.is_empty())
+            || self
+                .agy_lifecycles
+                .get(thread_id)
+                .is_some_and(|q| q.queued_prompt_count() > 0)
+            || self
+                .agy_inflight_tools_by_wire_id
+                .get(thread_id)
+                .is_some_and(|tools| !tools.is_empty());
+        if !has_recycle_blocker {
+            return false;
+        }
+        (model_id.is_some() && thinking_level.is_some())
+            || self.would_send_multi_step_agy_config_rpcs(
+                thread_id,
+                model_id,
+                thinking_level,
+                false,
+                false,
+            )
+    }
+
     /// Applies per-thread `model_id` / `thinking_level` updates to an individual thread row (and
     /// idle live Pi/Agy session if attached) without ever mutating global local harness defaults.
     pub(super) fn apply_thread_config_update(
@@ -752,7 +833,95 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
+        let will_update_config = model_id.is_some() || thinking_level.is_some();
+        if will_update_config && self.agy_pending_recycle_threads.contains_key(thread_id) {
+            self.try_recycle_pending_agy_client_if_idle(thread_id, now);
+        }
+        // P1-R17-01 / P1-R18-02: Keep the lazily created `config_update_suppress_guard` returned
+        // inside `outcome.agy_override` alive through SQLite commit and post-commit recycle; zero
+        // modifying config RPCs activate zero suppression guards. Replay any independent
+        // non-`ConfigUpdate` events drained when lazily creating the guard in FIFO order.
+        let mut drained_agy_events: Vec<AgyEvent> = Vec::new();
+        let outcome = match self.apply_thread_config_update_with_options(
+            thread_id,
+            model_id.clone(),
+            thinking_level,
+            ApplyThreadConfigOptions {
+                skip_live_acp_when_unrecyclable: true,
+                ..ApplyThreadConfigOptions::default()
+            },
+            &mut drained_agy_events,
+            now,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if self.agy_clients.contains_key(thread_id) {
+                    for ev in drained_agy_events {
+                        self.handle_agy_event(thread_id.to_string(), ev);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let _suppress_config_guard = outcome.agy_override.config_update_suppress_guard;
+        for ev in drained_agy_events {
+            self.handle_agy_event(thread_id.to_string(), ev);
+        }
+        // P1-R10-05: Keep local multi-step ACP config updates in parity with remote
+        // `METHOD_UPDATE_THREAD_CONFIG`: after SQLite write succeeds, drain queued independent
+        // events (preserving `current_mode_update`) and gracefully recycle an idle ACP client
+        // while keeping `native_session_id` and committed config/catalog intact. Clients with an
+        // active foreground turn, pending interaction, or confirmed background activity are never
+        // recycled.
+        if outcome.event.is_some() && outcome.agy_override.sent_multi_step_config_rpcs {
+            if self.recycle_idle_agy_client_preserving_committed_config(thread_id, false, now) {
+                self.sample_and_emit_memory();
+            } else if self.agy_clients.contains_key(thread_id) {
+                // P1-R13-02 (Path B): Always mark pending recycle when post-commit recycle returns
+                // `false` on a still-live client so late step-1 notifications never overwrite SQLite.
+                self.mark_agy_pending_recycle(thread_id, false);
+            }
+        } else if outcome.event.is_some()
+            && !self.agy_clients.contains_key(thread_id)
+            && will_update_config
+        {
+            self.sync_cached_agy_config_options_after_offline_commit(
+                thread_id,
+                model_id.as_deref(),
+                thinking_level,
+            );
+        }
+        Ok(outcome.event)
+    }
+
+    pub(super) fn apply_thread_config_update_with_options(
+        &mut self,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        options: ApplyThreadConfigOptions,
+        drained_agy_events: &mut Vec<AgyEvent>,
+        now: i64,
+    ) -> Result<ApplyThreadConfigOutcome, String> {
         let existing_meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
+        let prev_agy_current_mode = self.agy_current_modes.get(thread_id).cloned();
+        let prev_agy_config_options = self.agy_config_options.get(thread_id).cloned();
+        let prev_agy_available_models = self.agy_available_models.get(thread_id).cloned();
+        let prev_agy_reported_model = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::acp_reported_model);
+        let prev_agy_reported_mode = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::acp_reported_mode);
+        let prev_agy_opened_family = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::opened_model_family);
+        let mut agy_override = AgyConfigOverrideOutcome::default();
+        let mut deferred_model_family_reset: Option<DeferredAgyModelFamilyReset> = None;
+        let mut skipped_local_live_acp_with_live_client = false;
         let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
@@ -797,98 +966,245 @@ impl CoreWorker {
                 .pending_agy_interactions
                 .values()
                 .any(|p| p.local_thread_id == thread_id);
-            if is_acp_thread
-                && !self.active_agy_turns.contains_key(thread_id)
-                && !has_pending_agy_interaction
-            {
-                let next_model = model_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let saved_model = existing_meta
-                    .as_ref()
-                    .and_then(|m| m.model_id.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(sid) = self.agy_session_ids.get(thread_id).cloned() {
-                    let prev_family = self
-                        .live_agy_session_family(thread_id, saved_model)
-                        .unwrap_or_else(|| {
-                            let live_model = self.live_agy_current_model(thread_id);
-                            agy_model_family_for_model(live_model.as_deref().or(saved_model))
-                        });
-                    let crosses_family = is_agy_native
-                        && next_model.is_some_and(|next| {
-                            agy_model_family_for_model(Some(next)) != prev_family
-                        });
-                    if crosses_family {
-                        if let Some(next_mid) = next_model {
-                            self.validate_agy_model_against_live_catalog(thread_id, next_mid)
+            let has_active_agy_foreground =
+                self.active_agy_turns.contains_key(thread_id) || has_pending_agy_interaction;
+            let skip_live_acp_for_local_unrecyclable = options.skip_live_acp_when_unrecyclable
+                && self.should_skip_local_live_acp_config_update(
+                    thread_id,
+                    model_id.as_deref(),
+                    thinking_level,
+                    now,
+                );
+            if is_acp_thread {
+                if has_active_agy_foreground {
+                    // P1-R6-01 (Path A): Under strict model confirmation, NEVER silently skip ACP
+                    // model switching when a turn or user interaction is active and return false
+                    // success.
+                    if options.agy_overrides.require_confirmed_model_switch
+                        && model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        return Err(format!(
+                            "{} 当前会话正在运行回合或存在待处理用户交互，无法立即确认切换模型",
+                            self.acp_harness_for_thread(thread_id, now).label()
+                        ));
+                    }
+                } else if skip_live_acp_for_local_unrecyclable {
+                    // P1-R11-04 / P1-R12-03: Local config updates while background activity (or
+                    // another recycle blocker on a multi-step update) is active skip live ACP
+                    // RPCs and client teardown just like active foreground turns — persist to
+                    // SQLite only so background work stays alive and no unisolatable intermediate
+                    // notifications are emitted, and mark the live client for safe recycle once
+                    // idle so the next prompt cleanly applies the committed SQLite config.
+                    if (model_id.is_some() || thinking_level.is_some())
+                        && self.agy_clients.contains_key(thread_id)
+                    {
+                        skipped_local_live_acp_with_live_client = true;
+                    }
+                } else {
+                    let next_model = model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let saved_model = existing_meta
+                        .as_ref()
+                        .and_then(|m| m.model_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(sid) = self.agy_session_ids.get(thread_id).cloned() {
+                        let prev_family = self
+                            .live_agy_session_family(thread_id, saved_model)
+                            .unwrap_or_else(|| {
+                                let live_model = self.live_agy_current_model(thread_id);
+                                agy_model_family_for_model(live_model.as_deref().or(saved_model))
+                            });
+                        // P1-R5-01: When the session was freshly opened via `session/new` for the
+                        // target model family in the current remote combined update, switch it
+                        // in-place via ACP RPC rather than destroying the freshly provisioned session.
+                        let crosses_family = !options.acp_fresh_session_for_target_family
+                            && is_agy_native
+                            && next_model.is_some_and(|next| {
+                                agy_model_family_for_model(Some(next)) != prev_family
+                            });
+                        if crosses_family {
+                            // P1-R6-03 / P1-R7-05: Never run immediate side-effecting
+                            // `reset_agy_native_session_for_model_family_switch` during deferred
+                            // remote updates. When `defer_model_family_reset` is enabled (omitted
+                            // `permission_mode`), validate against the live catalog and return the
+                            // reset payload so the caller commits config + reset in ONE SQLite
+                            // `IMMEDIATE` transaction before shutting down the old client.
+                            if options.forbid_immediate_family_reset {
+                                if options.defer_model_family_reset
+                                    && let Some(next_mid) = next_model
+                                {
+                                    self.validate_agy_model_against_live_catalog(
+                                        thread_id, next_mid,
+                                    )
+                                    .map_err(|err| err.to_string())?;
+                                    let prev_model = self
+                                        .live_agy_current_model(thread_id)
+                                        .or_else(|| saved_model.map(str::to_string));
+                                    let next_family = agy_model_family_for_model(Some(next_mid));
+                                    deferred_model_family_reset =
+                                        Some(DeferredAgyModelFamilyReset {
+                                            previous_family: prev_family,
+                                            next_family,
+                                            previous_model: prev_model,
+                                            next_model: Some(next_mid.to_string()),
+                                            previous_native_sid: Some(sid),
+                                        });
+                                } else {
+                                    return Err(format!(
+                                        "{} ACP 会话实际模型族（{}）与目标模型 '{}' 冲突，已中止更新以保持原会话状态",
+                                        self.acp_harness_for_thread(thread_id, now).label(),
+                                        prev_family.code(),
+                                        next_model.unwrap_or("unknown"),
+                                    ));
+                                }
+                            } else if let Some(next_mid) = next_model {
+                                self.validate_agy_model_against_live_catalog(thread_id, next_mid)
+                                    .map_err(|err| err.to_string())?;
+                                let prev_model = self
+                                    .live_agy_current_model(thread_id)
+                                    .or_else(|| saved_model.map(str::to_string));
+                                let next_family = agy_model_family_for_model(Some(next_mid));
+                                self.reset_agy_native_session_for_model_family_switch(
+                                    thread_id,
+                                    prev_family,
+                                    next_family,
+                                    prev_model.as_deref(),
+                                    Some(next_mid),
+                                    Some(sid.as_str()),
+                                    now,
+                                );
+                            }
+                        } else {
+                            agy_override = self
+                                .apply_agy_config_overrides_with_options(
+                                    thread_id,
+                                    &sid,
+                                    model_id.as_deref(),
+                                    thinking_level,
+                                    options.agy_overrides,
+                                    drained_agy_events,
+                                )
                                 .map_err(|err| err.to_string())?;
-                            let prev_model = self
-                                .live_agy_current_model(thread_id)
-                                .or_else(|| saved_model.map(str::to_string));
-                            let next_family = agy_model_family_for_model(Some(next_mid));
+                            self.touch_agy_activity(thread_id);
+                        }
+                    } else if is_agy_native
+                        && let Some(persisted_sid) = existing_meta
+                            .as_ref()
+                            .and_then(|m| m.native_session_id.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && agy_model_switch_crosses_family(saved_model, next_model)
+                    {
+                        let prev_family = agy_model_family_for_model(saved_model);
+                        let next_family = agy_model_family_for_model(next_model);
+                        if options.forbid_immediate_family_reset {
+                            if options.defer_model_family_reset {
+                                deferred_model_family_reset = Some(DeferredAgyModelFamilyReset {
+                                    previous_family: prev_family,
+                                    next_family,
+                                    previous_model: saved_model.map(str::to_string),
+                                    next_model: next_model.map(str::to_string),
+                                    previous_native_sid: Some(persisted_sid.to_string()),
+                                });
+                            } else {
+                                return Err(format!(
+                                    "{} ACP 持久化会话模型族与目标模型 '{}' 冲突，禁止在延迟提交前直接重置原生会话",
+                                    self.acp_harness_for_thread(thread_id, now).label(),
+                                    next_model.unwrap_or("unknown"),
+                                ));
+                            }
+                        } else {
                             self.reset_agy_native_session_for_model_family_switch(
                                 thread_id,
                                 prev_family,
                                 next_family,
-                                prev_model.as_deref(),
-                                Some(next_mid),
-                                Some(sid.as_str()),
+                                saved_model,
+                                next_model,
+                                Some(persisted_sid),
                                 now,
                             );
                         }
-                    } else {
-                        self.apply_agy_config_overrides(
-                            thread_id,
-                            &sid,
-                            model_id.as_deref(),
-                            thinking_level,
-                        )
-                        .map_err(|err| err.to_string())?;
-                        self.touch_agy_activity(thread_id);
                     }
-                } else if is_agy_native
-                    && let Some(persisted_sid) = existing_meta
-                        .as_ref()
-                        .and_then(|m| m.native_session_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    && agy_model_switch_crosses_family(saved_model, next_model)
-                {
-                    let prev_family = agy_model_family_for_model(saved_model);
-                    let next_family = agy_model_family_for_model(next_model);
-                    self.reset_agy_native_session_for_model_family_switch(
-                        thread_id,
-                        prev_family,
-                        next_family,
-                        saved_model,
-                        next_model,
-                        Some(persisted_sid),
-                        now,
-                    );
                 }
             }
             Ok(())
         })();
         config_events.replay(self, thread_id);
         match live_result {
-            Ok(()) => self
-                .db
-                .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
-                .map(|updated| {
-                    if updated {
-                        Some(CoreEvent::ThreadConfigUpdated {
+            Ok(()) => {
+                if options.defer_db_write {
+                    return Ok(ApplyThreadConfigOutcome {
+                        event: Some(CoreEvent::ThreadConfigUpdated {
                             thread_id: thread_id.to_string(),
                             model_id,
                             thinking_level,
+                        }),
+                        agy_override,
+                        deferred_model_family_reset,
+                    });
+                }
+                match self
+                    .db
+                    .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
+                {
+                    Ok(updated) => {
+                        if skipped_local_live_acp_with_live_client
+                            && self.agy_clients.contains_key(thread_id)
+                        {
+                            self.mark_agy_pending_recycle(thread_id, false);
+                        }
+                        Ok(ApplyThreadConfigOutcome {
+                            event: if updated {
+                                Some(CoreEvent::ThreadConfigUpdated {
+                                    thread_id: thread_id.to_string(),
+                                    model_id,
+                                    thinking_level,
+                                })
+                            } else {
+                                None
+                            },
+                            agy_override,
+                            deferred_model_family_reset,
                         })
-                    } else {
-                        None
                     }
-                })
-                .map_err(|e| e.to_string()),
+                    Err(err) => {
+                        if options.agy_overrides.teardown_on_live_rpc_failure
+                            && agy_override.sent_live_mutation_rpc
+                        {
+                            if !options.agy_overrides.is_fresh_spawned_client
+                                && self.agy_clients.contains_key(thread_id)
+                                && (self.has_active_agy_background_activity(thread_id, now)
+                                    || self.has_queued_agy_events(thread_id)
+                                    || !drained_agy_events.is_empty())
+                            {
+                                self.mark_agy_pending_recycle(thread_id, false);
+                            } else {
+                                self.shutdown_agy_client_for_permission_restart(thread_id);
+                            }
+                        } else if agy_override.sent_live_mutation_rpc
+                            && self.agy_clients.contains_key(thread_id)
+                        {
+                            self.mark_agy_pending_recycle(thread_id, false);
+                        }
+                        self.restore_agy_memory_snapshot(
+                            thread_id,
+                            prev_agy_current_mode,
+                            prev_agy_config_options,
+                            prev_agy_available_models,
+                            prev_agy_reported_model.as_deref(),
+                            prev_agy_reported_mode.as_deref(),
+                            prev_agy_opened_family,
+                        );
+                        Err(err.to_string())
+                    }
+                }
+            }
             Err(err) => Err(err),
         }
     }
@@ -1488,7 +1804,7 @@ impl CoreWorker {
                         client.session_set_mode(&ensure.session_id, &normalized_mode)
                     });
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.touch_agy_activity(&thread.id);
                         self.agy_current_modes
                             .insert(thread.id.clone(), normalized_mode.clone());
@@ -2726,9 +3042,13 @@ impl CoreWorker {
                 harness,
                 model_id,
                 thinking_level,
+                permission_mode,
                 first_prompt,
                 references,
                 annotations,
+                images,
+                files,
+                submission_id,
             } => {
                 self.dispatch_create_remote_thread(
                     &host_id,
@@ -2736,9 +3056,13 @@ impl CoreWorker {
                     harness,
                     model_id,
                     thinking_level,
+                    permission_mode,
                     first_prompt,
                     references,
                     annotations,
+                    images,
+                    files,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2759,6 +3083,7 @@ impl CoreWorker {
                 shared_workspace_id,
                 model_id,
                 thinking_level,
+                permission_mode,
             } => {
                 self.dispatch_update_remote_thread_config(
                     &host_id,
@@ -2766,6 +3091,29 @@ impl CoreWorker {
                     shared_workspace_id,
                     model_id,
                     thinking_level,
+                    permission_mode,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteThreadAttachmentBytes {
+                host_id,
+                shared_workspace_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                request_rel_path,
+                expected_sha256,
+                expected_byte_len,
+            } => {
+                self.dispatch_load_remote_thread_attachment_bytes(
+                    &host_id,
+                    &shared_workspace_id,
+                    &thread_id,
+                    attachment_rel_path,
+                    thumbnail,
+                    request_rel_path,
+                    expected_sha256,
+                    expected_byte_len,
                 );
                 Ok(None)
             }
@@ -2831,20 +3179,8 @@ impl CoreWorker {
                 references,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
-                let has_persisted_images = self
-                    .db
-                    .list_draft_attachments(&draft_key)
-                    .map(|imgs| !imgs.is_empty())
-                    .unwrap_or(false);
-                if has_persisted_images {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -2852,8 +3188,11 @@ impl CoreWorker {
                     content,
                     references,
                     Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2866,20 +3205,8 @@ impl CoreWorker {
                 annotations,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
-                let has_persisted_images = self
-                    .db
-                    .list_draft_attachments(&draft_key)
-                    .map(|imgs| !imgs.is_empty())
-                    .unwrap_or(false);
-                if has_persisted_images {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -2887,8 +3214,11 @@ impl CoreWorker {
                     content,
                     references,
                     annotations,
+                    Vec::new(),
+                    Vec::new(),
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }
@@ -2900,17 +3230,11 @@ impl CoreWorker {
                 references,
                 annotations,
                 images,
+                files,
                 draft_key,
                 draft_version,
+                submission_id,
             } => {
-                if !images.is_empty() {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                            .to_string(),
-                    });
-                    return;
-                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -2918,8 +3242,11 @@ impl CoreWorker {
                     content,
                     references,
                     annotations,
+                    images,
+                    files,
                     draft_key,
                     draft_version,
+                    submission_id,
                 );
                 Ok(None)
             }

@@ -115,6 +115,7 @@ pub const FEATURE_LIVE_CATALOG_REFRESH_V1: &str = "live_catalog_refresh_v1";
 pub const FEATURE_CONTEXT_PROPOSALS_V1: &str = "context_proposals_v1";
 pub const FEATURE_PINNED_OUTPUTS_V1: &str = "pinned_outputs_v1";
 pub const FEATURE_THREAD_REFERENCES_V1: &str = "thread_references_v1";
+pub const FEATURE_REMOTE_PERMISSION_MODE_V1: &str = "remote_permission_mode_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -440,6 +441,8 @@ pub struct RemoteThreadSummary {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     pub state: ThreadRunState,
     pub updated_label: String,
     pub updated_at_ms: i64,
@@ -484,6 +487,7 @@ impl RemoteThreadSummary {
             harness: summary.harness,
             model_id: summary.model_id.clone(),
             thinking_level: summary.thinking_level,
+            permission_mode: summary.permission_mode.clone(),
             state: summary.state.clone(),
             updated_label: summary.updated_label.clone(),
             updated_at_ms: summary.updated_at_ms,
@@ -565,6 +569,23 @@ pub struct RemoteCreateThreadParams {
     /// Omitted on the wire when `None` to remain 100% compatible with legacy hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_intent: Option<String>,
+    /// Validated host-ingested image attachments stored under host `attachments_dir` (`WO-211A`).
+    /// Omitted on the wire when empty for strict compatibility with legacy hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_attachments: Vec<ImageAttachment>,
+    /// Validated host-uploaded file attachments confined strictly inside `<attachments_dir>/remote-uploads/` (`WO-211A`).
+    /// Omitted on the wire when empty for strict compatibility with legacy hosts using `deny_unknown_fields`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_remote_file_attachments",
+        deserialize_with = "deserialize_remote_file_attachments"
+    )]
+    pub file_attachments: Vec<FilePathAttachment>,
+    /// Optional requested permission / ACP execution mode applied before Turn 1 launch (`WO-211A`).
+    /// Omitted on the wire when `None` for strict compatibility with legacy hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// Response returned after creating an ordinary remote thread and submitting its first message (`WO-119C-1`).
@@ -578,6 +599,8 @@ pub struct RemoteCreateThreadResponse {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     pub user_item_seq: i64,
 }
 
@@ -592,9 +615,13 @@ pub struct RemoteUpdateThreadConfigParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub thinking_level: Option<ThinkingLevel>,
+    /// Optional updated permission / ACP execution mode (`WO-211A`).
+    /// Omitted on the wire when `None` for strict compatibility with legacy hosts using `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
-/// Response returned after updating a remote thread's effective model/thinking config (`WO-119C-1`).
+/// Response returned after updating a remote thread's effective model/thinking/permission config (`WO-119C-1`, `WO-211A`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteUpdateThreadConfigResponse {
     pub host_id: String,
@@ -603,6 +630,8 @@ pub struct RemoteUpdateThreadConfigResponse {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 const fn default_true() -> bool {

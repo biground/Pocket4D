@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -512,8 +512,8 @@ pub struct AgySessionOpenResult {
     pub available_models: Vec<AgyAvailableModel>,
     pub modes: Option<AgyModesState>,
     pub config_options: Vec<AgyConfigOption>,
-    /// Non-replay control/metadata/interaction events concurrently consumed during `session/load`
-    /// (plus any post-load events already queued when the response arrived), in exact FIFO order.
+    /// Non-replay control/metadata/interaction events concurrently consumed strictly before the
+    /// formal `session/load` JSON-RPC response arrived, in exact FIFO order (`P1-R15-01`).
     pub retained_events: Vec<AgyEvent>,
     pub raw: Value,
 }
@@ -1763,8 +1763,11 @@ impl AgyEvent {
     }
 }
 
+type ActiveSessionLoadEvents = Arc<Mutex<Option<(i64, Sender<AgyEvent>)>>>;
+
 struct ActiveSessionLoadGuard<'a> {
     slot: &'a AtomicI64,
+    events_slot: &'a ActiveSessionLoadEvents,
     rpc_id: i64,
 }
 
@@ -1773,7 +1776,33 @@ impl Drop for ActiveSessionLoadGuard<'_> {
         let _ = self
             .slot
             .compare_exchange(self.rpc_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+        if let Ok(mut guard) = self.events_slot.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == self.rpc_id)
+        {
+            *guard = None;
+        }
     }
+}
+
+/// RAII guard that suppresses either asynchronous ACP `session/update(config_option_update)`
+/// OR `session/update(current_mode_update)` notifications while a matching synchronous config
+/// or mode update is in flight (`P1-R6-02`, `P1-R7-01`, `P1-R7-02`, `P1-R8-03`).
+#[derive(Debug)]
+pub struct AgyConfigUpdateSuppressionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for AgyConfigUpdateSuppressionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Result of [`AgyClient::session_set_mode`], reporting whether a non-Agy ACP adapter fell back
+/// to `session/set_config_option("mode", ...)` (`P1-R10-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgySetModeOutcome {
+    pub used_config_option_fallback: bool,
 }
 
 struct PendingAgyServerRequestSlot {
@@ -1812,12 +1841,33 @@ pub struct AgyClient {
     /// Latest session mode ID reported by ACP (`session/new`, `session/load`, `session/set_mode`,
     /// or `session/update` mode/config updates), used to guard full-access auto-approval against `plan`.
     acp_reported_mode: Arc<Mutex<Option<String>>>,
+    /// Latest active model ID reported by ACP (`session/new`, `session/load`,
+    /// `session/set_config_option`, or `session/update` config updates).
+    acp_reported_model: Arc<Mutex<Option<String>>>,
     /// Model family bound to this client's opened ACP session (`WO-175`).
     opened_model_family: Arc<Mutex<Option<AgyModelFamily>>>,
     /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
     active_session_load_rpc_id: Arc<AtomicI64>,
+    /// Dedicated pre-response event sender active strictly while `session/load` is in flight
+    /// (`P1-R15-01`): routes pre-response non-replay events into `retained_events` and drops
+    /// strictly before waking the RPC waiter so post-response events stay in `event_rx`.
+    active_session_load_events: ActiveSessionLoadEvents,
+    /// Scoped suppression counter for asynchronous `session/update(config_option_update)`
+    /// notifications during synchronous `session/set_config_option` updates (`P1-R6-02`,
+    /// `P1-R7-01`, `P1-R8-03`).
+    suppress_config_updates: Arc<AtomicUsize>,
+    /// Scoped suppression counter for asynchronous `session/update(current_mode_update)`
+    /// notifications during synchronous `session/set_mode` updates (`P1-R7-02`, `P1-R8-03`).
+    suppress_mode_updates: Arc<AtomicUsize>,
+    #[cfg(test)]
+    suppress_config_activation_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    suppress_mode_activation_count: Arc<AtomicUsize>,
+    /// Set by [`AgyClient::shutdown_and_join_reader`] so the reader loop does not synthesize a
+    /// spurious `TransportClosed` event when an idle client is intentionally recycled (`P1-R11-03`).
+    suppress_transport_closed: Arc<std::sync::atomic::AtomicBool>,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -1869,6 +1919,26 @@ impl AgyClient {
         Self::from_streams(harness, None, reader, writer, None::<std::io::Empty>, false)
     }
 
+    #[cfg(test)]
+    pub fn from_io_with_skip_permissions<R, W>(
+        reader: R,
+        writer: W,
+        launched_with_skip_permissions: bool,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::from_streams(
+            HarnessKind::Agy,
+            None,
+            reader,
+            writer,
+            None::<std::io::Empty>,
+            launched_with_skip_permissions,
+        )
+    }
+
     fn from_streams<R, W, E>(
         harness: HarnessKind,
         process: Option<ManagedProcessTree>,
@@ -1891,6 +1961,10 @@ impl AgyClient {
         let in_flight_prompts: InFlightPromptMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
         let active_session_load_rpc_id = Arc::new(AtomicI64::new(0));
+        let active_session_load_events: ActiveSessionLoadEvents = Arc::new(Mutex::new(None));
+        let suppress_config_updates = Arc::new(AtomicUsize::new(0));
+        let suppress_mode_updates = Arc::new(AtomicUsize::new(0));
+        let suppress_transport_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1945,6 +2019,10 @@ impl AgyClient {
         let reader_in_flight = Arc::clone(&in_flight_prompts);
         let reader_pending_srv = Arc::clone(&pending_server_requests);
         let reader_active_load_id = Arc::clone(&active_session_load_rpc_id);
+        let reader_active_load_events = Arc::clone(&active_session_load_events);
+        let reader_suppress_config_updates = Arc::clone(&suppress_config_updates);
+        let reader_suppress_mode_updates = Arc::clone(&suppress_mode_updates);
+        let reader_suppress_transport_closed = Arc::clone(&suppress_transport_closed);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -1956,6 +2034,10 @@ impl AgyClient {
                     reader_in_flight,
                     reader_pending_srv,
                     reader_active_load_id,
+                    reader_active_load_events,
+                    reader_suppress_config_updates,
+                    reader_suppress_mode_updates,
+                    reader_suppress_transport_closed,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -1983,8 +2065,17 @@ impl AgyClient {
             launched_with_skip_permissions,
             acp_available_mode_ids: Arc::new(Mutex::new(Vec::new())),
             acp_reported_mode: Arc::new(Mutex::new(None)),
+            acp_reported_model: Arc::new(Mutex::new(None)),
             opened_model_family: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
+            active_session_load_events,
+            suppress_config_updates,
+            suppress_mode_updates,
+            #[cfg(test)]
+            suppress_config_activation_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            suppress_mode_activation_count: Arc::new(AtomicUsize::new(0)),
+            suppress_transport_closed,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -2032,6 +2123,25 @@ impl AgyClient {
         }
     }
 
+    /// Returns the latest active model ID reported by ACP (`session/new`, `session/load`,
+    /// `session/set_config_option`, or `session/update` config updates).
+    pub fn acp_reported_model(&self) -> Option<String> {
+        self.acp_reported_model
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Updates the cached ACP-reported active model ID.
+    pub fn set_acp_reported_model(&self, model_id: Option<&str>) {
+        if let Ok(mut guard) = self.acp_reported_model.lock() {
+            *guard = model_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
     /// Returns the [`AgyModelFamily`] bound to this client's opened ACP session (`WO-175`).
     pub fn opened_model_family(&self) -> Option<AgyModelFamily> {
         self.opened_model_family
@@ -2045,6 +2155,83 @@ impl AgyClient {
         if let Ok(mut guard) = self.opened_model_family.lock() {
             *guard = Some(family);
         }
+    }
+
+    /// Restores or clears the recorded [`AgyModelFamily`] (used when rolling back a reused client).
+    pub fn restore_opened_model_family(&self, family: Option<AgyModelFamily>) {
+        if let Ok(mut guard) = self.opened_model_family.lock() {
+            *guard = family;
+        }
+    }
+
+    /// Suppresses ONLY asynchronous `session/update(config_option_update)` notifications on this
+    /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R6-02`,
+    /// `P1-R7-01`, `P1-R8-03`). Independent `current_mode_update` notifications are NOT dropped.
+    pub fn suppress_config_option_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        #[cfg(test)]
+        self.suppress_config_activation_count
+            .fetch_add(1, Ordering::AcqRel);
+        self.suppress_config_updates.fetch_add(1, Ordering::AcqRel);
+        AgyConfigUpdateSuppressionGuard {
+            counter: Arc::clone(&self.suppress_config_updates),
+        }
+    }
+
+    /// Suppresses ONLY asynchronous `session/update(current_mode_update)` notifications on this
+    /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R7-02`,
+    /// `P1-R8-03`). Independent `config_option_update` notifications are NOT dropped.
+    pub fn suppress_mode_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        #[cfg(test)]
+        self.suppress_mode_activation_count
+            .fetch_add(1, Ordering::AcqRel);
+        self.suppress_mode_updates.fetch_add(1, Ordering::AcqRel);
+        AgyConfigUpdateSuppressionGuard {
+            counter: Arc::clone(&self.suppress_mode_updates),
+        }
+    }
+
+    /// Non-blockingly drains events already queued in `event_rx`, discarding stale `ModeUpdate`
+    /// notifications while preserving every non-`ModeUpdate` event in FIFO order (`P1-R16-01`).
+    pub fn drain_queued_events_excluding_mode_updates(&self) -> Vec<AgyEvent> {
+        let mut kept = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            if !matches!(
+                ev,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ModeUpdate { .. },
+                    ..
+                }
+            ) {
+                kept.push(ev);
+            }
+        }
+        kept
+    }
+
+    /// Non-blockingly drains events already queued in `event_rx`, discarding stale `ConfigUpdate`
+    /// notifications while preserving every non-`ConfigUpdate` event in FIFO order (`P1-R18-02`).
+    pub fn drain_queued_events_excluding_config_updates(&self) -> Vec<AgyEvent> {
+        let mut kept = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            if !matches!(
+                ev,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ConfigUpdate { .. },
+                    ..
+                }
+            ) {
+                kept.push(ev);
+            }
+        }
+        kept
+    }
+
+    #[cfg(test)]
+    pub fn test_suppression_activation_handles(&self) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        (
+            Arc::clone(&self.suppress_config_activation_count),
+            Arc::clone(&self.suppress_mode_activation_count),
+        )
     }
 
     fn record_acp_open_state(&self, parsed: &AgySessionOpenResult) {
@@ -2063,6 +2250,9 @@ impl AgyClient {
             .filter(|s| !s.is_empty());
         if let Some(mode) = mode_from_modes.or(mode_from_config) {
             self.set_acp_reported_mode(Some(mode));
+        }
+        if let Some(ref model) = parsed.current_model_id {
+            self.set_acp_reported_model(Some(model));
         }
     }
 
@@ -2148,6 +2338,16 @@ impl AgyClient {
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_with_id(id, method, params, timeout)
+    }
+
+    fn request_with_id(
+        &self,
+        id: i64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
         let (resp_tx, resp_rx) = flume::bounded(1);
         {
             let mut map = self
@@ -2460,9 +2660,19 @@ impl AgyClient {
             map.insert(id, resp_tx);
         }
 
+        let (load_event_tx, load_event_rx) =
+            flume::bounded::<AgyEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        {
+            let mut slot = self
+                .active_session_load_events
+                .lock()
+                .map_err(|_| HarnessError::new("agy active session load events lock poisoned"))?;
+            *slot = Some((id, load_event_tx));
+        }
         self.active_session_load_rpc_id.store(id, Ordering::Release);
         let _load_guard = ActiveSessionLoadGuard {
             slot: &self.active_session_load_rpc_id,
+            events_slot: &self.active_session_load_events,
             rpc_id: id,
         };
 
@@ -2513,7 +2723,7 @@ impl AgyClient {
             let remaining = deadline.saturating_duration_since(now);
             match flume::Selector::new()
                 .recv(&resp_rx, LoadWaitItem::Response)
-                .recv(&self.event_rx, |res| LoadWaitItem::Event(res.map(Box::new)))
+                .recv(&load_event_rx, |res| LoadWaitItem::Event(res.map(Box::new)))
                 .wait_timeout(remaining)
             {
                 Ok(LoadWaitItem::Response(Ok(res))) => break res,
@@ -2523,9 +2733,18 @@ impl AgyClient {
                         retained_events.push(*ev);
                     }
                 }
-                Ok(LoadWaitItem::Event(Err(_))) => match resp_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(LoadWaitItem::Event(Err(_))) => match resp_rx.recv_timeout(remaining) {
                     Ok(res) => break res,
-                    Err(_) => return Err(disconnect_err()),
+                    Err(flume::RecvTimeoutError::Timeout) => {
+                        if let Ok(mut map) = self.pending_rpc.lock() {
+                            map.remove(&id);
+                        }
+                        return Err(HarnessError::new(format!(
+                            "agy ACP 请求 'session/load' (id={id}) 超时（{}ms）",
+                            timeout.as_millis()
+                        )));
+                    }
+                    Err(flume::RecvTimeoutError::Disconnected) => return Err(disconnect_err()),
                 },
                 Err(flume::select::SelectError::Timeout) => {
                     if let Ok(mut map) = self.pending_rpc.lock() {
@@ -2540,10 +2759,14 @@ impl AgyClient {
         };
 
         let value = response_result?;
-        // Flush any events already queued in FIFO order (all pre-response historical replay
-        // frames were already filtered out in the reader thread before `resp_tx` was sent).
-        while let Ok(ev) = self.event_rx.try_recv() {
-            retained_events.push(ev);
+        // P1-R15-01: Flush ONLY pre-response events buffered on `load_event_rx` strictly before
+        // the formal `session/load` JSON-RPC response arrived (the reader thread already dropped
+        // `load_event_tx` before waking `resp_tx`). Post-response notifications stay untouched in
+        // `self.event_rx` and are processed as normal real-time events.
+        while let Ok(ev) = load_event_rx.try_recv() {
+            if !ev.is_session_load_replay_frame() {
+                retained_events.push(ev);
+            }
         }
         Ok((value, retained_events))
     }
@@ -2618,12 +2841,28 @@ impl AgyClient {
         Ok(())
     }
 
+    /// Returns `true` when [`Self::session_set_mode`] for `mode_id` will actually dispatch a live
+    /// ACP RPC (`session/set_mode` or its non-Agy `session/set_config_option` fallback), and
+    /// `false` for no-op / rejected paths such as the Agy `--dangerously-skip-permissions`
+    /// launch-arg mode when the adapter does not advertise a native skip mode ID (`P1-R17-01`).
+    pub fn will_send_rpc_for_session_set_mode(&self, mode_id: &str) -> bool {
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+            self.harness.is_agy_native() && self.resolve_native_skip_permissions_mode_id().is_some()
+        } else {
+            true
+        }
+    }
+
     /// Switches the active ACP session mode (`session/set_mode`).
     ///
     /// When `mode_id` selects the local `--dangerously-skip-permissions` launch mode (`WO-002`)
     /// and the running ACP server does not advertise that mode ID in `availableModes`, skips
     /// sending a `session/set_mode` RPC so ACP does not reject it with `-32602`.
-    pub fn session_set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HarnessError> {
+    pub fn session_set_mode(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<AgySetModeOutcome, HarnessError> {
         let effective_mode = if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
             if !self.harness.is_agy_native() {
                 return Err(HarnessError::new(format!(
@@ -2637,7 +2876,9 @@ impl AgyClient {
                 if self.writer_tx.is_none() {
                     return Err(HarnessError::new("agy ACP 客户端已关闭"));
                 }
-                return Ok(());
+                return Ok(AgySetModeOutcome {
+                    used_config_option_fallback: false,
+                });
             }
         } else {
             mode_id.trim().to_string()
@@ -2650,17 +2891,36 @@ impl AgyClient {
             }),
             DEFAULT_RPC_TIMEOUT,
         );
+        let mut used_config_option_fallback = false;
         if let Err(err) = rpc_res {
             if !self.harness.is_agy_native()
                 && matches!(err.rpc_code, Some(JSONRPC_METHOD_NOT_FOUND | -32602))
             {
-                let _ = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+                let updated = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+                used_config_option_fallback = true;
+                if let Some(mode_opt) = updated
+                    .iter()
+                    .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+                    && !mode_opt.current_value.trim().is_empty()
+                    && !mode_opt
+                        .current_value
+                        .trim()
+                        .eq_ignore_ascii_case(&effective_mode)
+                {
+                    return Err(HarnessError::new(format!(
+                        "{} ACP 未确认将模式切换到 '{effective_mode}'（实际当前模式：'{}'）",
+                        self.harness.label(),
+                        mode_opt.current_value.trim()
+                    )));
+                }
             } else {
                 return Err(err);
             }
         }
         self.set_acp_reported_mode(Some(&effective_mode));
-        Ok(())
+        Ok(AgySetModeOutcome {
+            used_config_option_fallback,
+        })
     }
 
     /// Updates an ACP session configuration option (`session/set_config_option`) and returns
@@ -2687,6 +2947,13 @@ impl AgyClient {
             && !mode_opt.current_value.trim().is_empty()
         {
             self.set_acp_reported_mode(Some(&mode_opt.current_value));
+        }
+        if let Some(model_opt) = updated
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("model") || opt.id == "model")
+            && !model_opt.current_value.trim().is_empty()
+        {
+            self.set_acp_reported_model(Some(&model_opt.current_value));
         }
         Ok(updated)
     }
@@ -2742,7 +3009,30 @@ impl AgyClient {
     /// Windows Job Object termination if needed, verifies zero surviving PIDs, and joins all
     /// stdio threads without risking writer join deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
-        drop(self.stop_reader.take());
+        let (_, res) = self.shutdown_inner(timeout, false);
+        res
+    }
+
+    /// Gracefully shuts down the client, joins the reader thread completely so zero new frames
+    /// can ever be pushed into `event_rx`, suppresses shutdown-induced `TransportClosed` emission,
+    /// and returns every remaining buffered event in strict FIFO order (`P1-R11-03`).
+    pub fn shutdown_and_join_reader(
+        &mut self,
+        timeout: Duration,
+    ) -> (Vec<AgyEvent>, Result<(), HarnessError>) {
+        self.suppress_transport_closed
+            .store(true, Ordering::Release);
+        self.shutdown_inner(timeout, true)
+    }
+
+    fn shutdown_inner(
+        &mut self,
+        timeout: Duration,
+        drain_reader_events: bool,
+    ) -> (Vec<AgyEvent>, Result<(), HarnessError>) {
+        if !drain_reader_events {
+            drop(self.stop_reader.take());
+        }
         let _ = self.cancel_all_pending_server_requests();
         if let Some(tx) = self.writer_tx.take() {
             let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
@@ -2781,17 +3071,53 @@ impl AgyClient {
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.reader_thread.take() {
+        let mut drained = Vec::new();
+        if drain_reader_events {
+            // Drain continuously while waiting for the reader thread to exit so a burst of
+            // last-window frames can never fill the bounded channel and stall the reader thread.
+            let reader_deadline = Instant::now() + timeout;
+            loop {
+                while let Ok(ev) = self.event_rx.try_recv() {
+                    drained.push(ev);
+                }
+                if self
+                    .reader_thread
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+                {
+                    break;
+                }
+                if Instant::now() >= reader_deadline {
+                    drop(self.stop_reader.take());
+                    break;
+                }
+                match self.event_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(ev) => drained.push(ev),
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if let Some(handle) = self.reader_thread.take() {
+                let _ = handle.join();
+            }
+            // Reader thread is now 100% exited and `event_tx` is dropped; drain every remaining
+            // buffered event in FIFO order.
+            while let Ok(ev) = self.event_rx.try_recv() {
+                drained.push(ev);
+            }
+            drop(self.stop_reader.take());
+        } else if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
 
-        match proc_err {
+        let res = match proc_err {
             Some(err) => Err(err),
             None => Ok(()),
-        }
+        };
+        (drained, res)
     }
 }
 
@@ -2983,6 +3309,10 @@ fn run_reader_loop<R: Read>(
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
     active_session_load_rpc_id: Arc<AtomicI64>,
+    active_session_load_events: ActiveSessionLoadEvents,
+    suppress_config_updates: Arc<AtomicUsize>,
+    suppress_mode_updates: Arc<AtomicUsize>,
+    suppress_transport_closed: Arc<std::sync::atomic::AtomicBool>,
     writer_tx: Sender<WriterCommand>,
     event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -3011,6 +3341,9 @@ fn run_reader_loop<R: Read>(
                     &in_flight_prompts,
                     &pending_server_requests,
                     &active_session_load_rpc_id,
+                    &active_session_load_events,
+                    &suppress_config_updates,
+                    &suppress_mode_updates,
                     &writer_tx,
                     &event_tx,
                     normalize_opencode_raw_output,
@@ -3021,6 +3354,9 @@ fn run_reader_loop<R: Read>(
     };
 
     active_session_load_rpc_id.store(0, Ordering::Release);
+    if let Ok(mut slot) = active_session_load_events.lock() {
+        *slot = None;
+    }
     if let Ok(mut map) = pending_rpc.lock() {
         map.clear();
     }
@@ -3030,14 +3366,16 @@ fn run_reader_loop<R: Read>(
     if let Ok(mut map) = pending_server_requests.lock() {
         map.clear();
     }
-    let recent_stderr = stderr_lines
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default();
-    event_tx.send(AgyEvent::TransportClosed {
-        reason: close_reason,
-        recent_stderr,
-    });
+    if !suppress_transport_closed.load(Ordering::Acquire) {
+        let recent_stderr = stderr_lines
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        event_tx.send(AgyEvent::TransportClosed {
+            reason: close_reason,
+            recent_stderr,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3047,12 +3385,33 @@ fn handle_inbound_frame(
     in_flight_prompts: &InFlightPromptMap,
     pending_server_requests: &PendingServerRequestMap,
     active_session_load_rpc_id: &AtomicI64,
+    active_session_load_events: &ActiveSessionLoadEvents,
+    suppress_config_updates: &AtomicUsize,
+    suppress_mode_updates: &AtomicUsize,
     writer_tx: &Sender<WriterCommand>,
     event_tx: &super::ReaderEvents<AgyEvent>,
     normalize_opencode_raw_output: bool,
 ) {
     let Some(obj) = value.as_object() else {
         return;
+    };
+    let send_event = |ev: AgyEvent| {
+        if active_session_load_rpc_id.load(Ordering::Acquire) != 0 {
+            let load_tx = active_session_load_events
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+            if let Some(tx) = load_tx {
+                match tx.send(ev) {
+                    Ok(()) => return,
+                    Err(flume::SendError(ev)) => {
+                        event_tx.send(ev);
+                        return;
+                    }
+                }
+            }
+        }
+        event_tx.send(ev);
     };
     let has_method = obj.get("method").and_then(Value::as_str);
     let has_id = obj.get("id").filter(|id| !id.is_null());
@@ -3064,14 +3423,17 @@ fn handle_inbound_frame(
     {
         let rpc_result = parse_rpc_response_result(obj);
 
-        // Clear the session/load replay gate strictly before waking the RPC waiter so all
-        // subsequent live frames on stdout pass through without race conditions.
-        let _ = active_session_load_rpc_id.compare_exchange(
-            id_num,
-            0,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        // Clear the session/load replay gate and detach the pre-response event channel strictly
+        // BEFORE waking the RPC waiter so all subsequent live frames on stdout route directly to
+        // `event_tx` and can never fold into `retained_events` (`P1-R15-01`).
+        if active_session_load_rpc_id
+            .compare_exchange(id_num, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && let Ok(mut slot) = active_session_load_events.lock()
+            && slot.as_ref().is_some_and(|(load_id, _)| *load_id == id_num)
+        {
+            *slot = None;
+        }
 
         // Synchronous control request response
         let sync_waiter = pending_rpc.lock().ok().and_then(|mut map| map.remove(&id_num));
@@ -3113,7 +3475,7 @@ fn handle_inbound_frame(
                     error: Some(err),
                 },
             };
-            event_tx.send(event);
+            send_event(event);
         }
         return;
     }
@@ -3139,7 +3501,7 @@ fn handle_inbound_frame(
                         },
                     );
                 }
-                event_tx.send(AgyEvent::PermissionRequested(Box::new(req)));
+                send_event(AgyEvent::PermissionRequested(Box::new(req)));
             }
             "elicitation/create" => {
                 let req = parse_elicitation_request(raw_id, params);
@@ -3153,7 +3515,7 @@ fn handle_inbound_frame(
                         },
                     );
                 }
-                event_tx.send(AgyEvent::ElicitationRequested(Box::new(req)));
+                send_event(AgyEvent::ElicitationRequested(Box::new(req)));
             }
             other => {
                 let reason = format!("未知或暂未支持的 agy ACP 双向请求方法 '{other}'");
@@ -3165,7 +3527,7 @@ fn handle_inbound_frame(
                 if let Ok(line) = encode_server_request_reply(raw_id, reply) {
                     let _ = writer_tx.send_timeout(WriterCommand::Line(line), Duration::from_secs(2));
                 }
-                event_tx.send(AgyEvent::ServerRequestRejected {
+                send_event(AgyEvent::ServerRequestRejected {
                     request_id: raw_id.clone(),
                     session_id: str_field(params, "sessionId"),
                     method: other.to_string(),
@@ -3188,7 +3550,20 @@ fn handle_inbound_frame(
             {
                 return;
             }
-            event_tx.send(AgyEvent::SessionUpdate { session_id, update });
+            match update {
+                AgySessionUpdate::ConfigUpdate { .. }
+                    if suppress_config_updates.load(Ordering::Acquire) > 0 =>
+                {
+                    return;
+                }
+                AgySessionUpdate::ModeUpdate { .. }
+                    if suppress_mode_updates.load(Ordering::Acquire) > 0 =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            send_event(AgyEvent::SessionUpdate { session_id, update });
         }
     }
 }
@@ -7795,9 +8170,13 @@ mod tests {
             Some("magpie/group/deepseek-flash")
         );
         // Falls back from -32601 `session/set_mode` to `session/set_config_option("mode", "plan")`.
-        client
+        let mode_outcome = client
             .session_set_mode(&opened.session_id, "plan")
             .expect("mode fallback");
+        assert!(
+            mode_outcome.used_config_option_fallback,
+            "OpenCode -32601 fallback must report used_config_option_fallback=true"
+        );
         let req_id = client
             .session_prompt_async(&opened.session_id, "ping")
             .expect("prompt");
@@ -9248,5 +9627,476 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn wo211a_p1_r15_01_session_load_separates_pre_and_post_response_config_updates() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r15-01 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r15-01 s2c pipe");
+
+        let make_opts = |m: &str, t: &str| {
+            json!([
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": m,
+                    "options": [
+                        { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                        { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thought Level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": t,
+                    "options": [
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ])
+        };
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_read);
+            let mut writer = s2c_write;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "session/load" {
+                    let sid = v
+                        .get("params")
+                        .and_then(|p| p.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("sess-r15-01")
+                        .to_string();
+                    // Write pre-response historical ConfigUpdate, formal session/load response
+                    // (Pro + Medium), AND immediately following post-response live ConfigUpdate
+                    // (Flash + High) + ModeUpdate (plan) in a SINGLE burst before flushing!
+                    let burst = [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": make_opts("gemini-3-flash", "medium")
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "models": {
+                                    "currentModelId": "gemini-3-pro",
+                                    "availableModels": [
+                                        { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                        { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                    ]
+                                },
+                                "modes": { "currentModeId": "default", "availableModes": [] },
+                                "configOptions": make_opts("gemini-3-pro", "medium")
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": make_opts("gemini-3-flash", "high")
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": "plan"
+                                }
+                            }
+                        }),
+                    ];
+                    for msg in burst {
+                        writeln!(writer, "{msg}").unwrap();
+                    }
+                    writer.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let loaded = client
+            .session_load("sess-r15-01", "D:\\ws", &[])
+            .expect("session/load must succeed");
+
+        assert_eq!(loaded.current_model_id.as_deref(), Some("gemini-3-pro"));
+        // Pre-response bucket (`retained_events`) MUST contain ONLY the pre-response stale
+        // `ConfigUpdate(Flash + Medium)` and ZERO post-response live updates (`Flash + High`
+        // or `ModeUpdate(plan)`).
+        assert_eq!(
+            loaded.retained_events.len(),
+            1,
+            "retained_events must contain strictly the 1 pre-response notification: {:?}",
+            loaded.retained_events
+        );
+        assert!(matches!(
+            &loaded.retained_events[0],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ConfigUpdate { config_options },
+                ..
+            } if config_options.iter().any(|o| o.id == "model" && o.current_value == "gemini-3-flash")
+                && config_options.iter().any(|o| o.id == "thought_level" && o.current_value == "medium")
+        ));
+
+        // Post-response live `ConfigUpdate(Flash + High)` and `ModeUpdate(plan)` MUST remain on
+        // the normal live `event_receiver()` channel in FIFO order!
+        let ev1 = client
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post-response live ConfigUpdate must arrive on normal event channel");
+        assert!(matches!(
+            ev1,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ConfigUpdate { ref config_options },
+                ..
+            } if config_options.iter().any(|o| o.id == "model" && o.current_value == "gemini-3-flash")
+                && config_options.iter().any(|o| o.id == "thought_level" && o.current_value == "high")
+        ));
+        let ev2 = client
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post-response live ModeUpdate must arrive on normal event channel");
+        assert!(matches!(
+            ev2,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ModeUpdate { ref current_mode_id },
+                ..
+            } if current_mode_id == "plan"
+        ));
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn drain_queued_events_excluding_mode_updates_drops_only_mode_updates() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let server_thread = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                    let id = msg["id"].clone();
+                    let sid = msg["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("sess-r16-01")
+                        .to_string();
+                    let burst = [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": { "currentModeId": "plan" }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": "plan"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "title": "Preserved Non-Mode Event"
+                                }
+                            }
+                        }),
+                    ];
+                    for frame in burst {
+                        writeln!(s2c_write, "{frame}").unwrap();
+                    }
+                    s2c_write.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let _ = client
+            .session_load("sess-r16-01", "D:\\ws", &[])
+            .expect("session/load must succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.event_receiver().len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.event_receiver().len(), 2);
+
+        let kept = client.drain_queued_events_excluding_mode_updates();
+        assert_eq!(kept.len(), 1, "only non-ModeUpdate event must be kept: {kept:?}");
+        assert!(matches!(
+            &kept[0],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::SessionInfo { title: Some(t) },
+                ..
+            } if t == "Preserved Non-Mode Event"
+        ));
+        assert!(client.event_receiver().is_empty());
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn drain_queued_events_excluding_config_updates_drops_only_config_updates() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let server_thread = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                    let id = msg["id"].clone();
+                    let sid = msg["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("sess-r18-02")
+                        .to_string();
+                    let burst = [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": { "currentModeId": "default" }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": [{
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "type": "select",
+                                        "currentValue": "gemini-3-pro",
+                                        "options": [
+                                            { "value": "gemini-3-pro", "name": "Gemini 3 Pro" }
+                                        ]
+                                    }]
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": "plan"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "title": "Preserved FIFO Title"
+                                }
+                            }
+                        }),
+                    ];
+                    for frame in burst {
+                        writeln!(s2c_write, "{frame}").unwrap();
+                    }
+                    s2c_write.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let _ = client
+            .session_load("sess-r18-02", "D:\\ws", &[])
+            .expect("session/load must succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.event_receiver().len() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.event_receiver().len(), 3);
+
+        let kept = client.drain_queued_events_excluding_config_updates();
+        assert_eq!(
+            kept.len(),
+            2,
+            "stale ConfigUpdate must be dropped while ModeUpdate + SessionInfo stay in FIFO order: {kept:?}"
+        );
+        assert!(matches!(
+            &kept[0],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ModeUpdate { current_mode_id },
+                ..
+            } if current_mode_id == "plan"
+        ));
+        assert!(matches!(
+            &kept[1],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::SessionInfo { title: Some(t) },
+                ..
+            } if t == "Preserved FIFO Title"
+        ));
+        assert!(client.event_receiver().is_empty());
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn will_send_rpc_for_session_set_mode_skips_launch_arg_skip_mode() {
+        let spawn_mock_for_modes = |harness: HarnessKind, available_modes: Value| {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+            let server_thread = thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut line = String::new();
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                        line.clear();
+                        continue;
+                    };
+                    if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                        let id = msg["id"].clone();
+                        let sid = msg["params"]["sessionId"]
+                            .as_str()
+                            .unwrap_or("sess-r17-01")
+                            .to_string();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": available_modes,
+                                }
+                            }
+                        });
+                        writeln!(s2c_write, "{resp}").unwrap();
+                        s2c_write.flush().unwrap();
+                    }
+                    line.clear();
+                }
+            });
+            let client = AgyClient::from_io_for_harness(harness, s2c_read, c2s_write);
+            let _ = client
+                .session_load("sess-r17-01", "D:\\ws", &[])
+                .expect("session/load");
+            (client, server_thread)
+        };
+
+        // Agy without native skip mode advertised -> launch-arg skip mode sends ZERO RPCs.
+        let (mut agy_no_native_skip, t1) = spawn_mock_for_modes(
+            HarnessKind::Agy,
+            json!([
+                { "id": "default", "name": "Default" },
+                { "id": "plan", "name": "Plan" }
+            ]),
+        );
+        assert!(
+            !agy_no_native_skip
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert!(agy_no_native_skip.will_send_rpc_for_session_set_mode("default"));
+        assert!(agy_no_native_skip.will_send_rpc_for_session_set_mode("plan"));
+        agy_no_native_skip.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t1.join();
+
+        // Agy advertising native skip mode -> will dispatch a real `session/set_mode` RPC.
+        let (mut agy_native_skip, t2) = spawn_mock_for_modes(
+            HarnessKind::Agy,
+            json!([
+                { "id": "default", "name": "Default" },
+                { "id": "plan", "name": "Plan" },
+                { "id": "dangerously_skip_permissions", "name": "Dangerously Skip Permissions" }
+            ]),
+        );
+        assert!(
+            agy_native_skip
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        agy_native_skip.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t2.join();
+
+        // Non-Agy ACP (OpenCode): rejects skip mode locally (0 RPCs), sends RPCs for normal modes.
+        let (mut opencode, t3) = spawn_mock_for_modes(
+            HarnessKind::OpenCode,
+            json!([
+                { "id": "build", "name": "Build" },
+                { "id": "plan", "name": "Plan" }
+            ]),
+        );
+        assert!(
+            !opencode
+                .will_send_rpc_for_session_set_mode(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert!(opencode.will_send_rpc_for_session_set_mode("build"));
+        assert!(opencode.will_send_rpc_for_session_set_mode("plan"));
+        opencode.shutdown(Duration::from_secs(2)).unwrap();
+        let _ = t3.join();
     }
 }

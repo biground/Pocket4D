@@ -1547,6 +1547,9 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect_err("create_thread without allow_create_thread must fail");
@@ -1576,6 +1579,9 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect_err("unauthorized model in create_thread must return 403");
@@ -1594,6 +1600,9 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("authorized create_thread succeeds");
@@ -1627,6 +1636,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 thread_id: created.thread_id.clone(),
                 model_id: Some("M2".into()),
                 thinking_level: Some(ThinkingLevel::Low),
+                permission_mode: None,
             })
             .await
             .expect_err("update_thread_config without allow_change_config must return 403");
@@ -1667,6 +1677,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 thread_id: created.thread_id.clone(),
                 model_id: Some("M-FORBIDDEN".into()),
                 thinking_level: None,
+                permission_mode: None,
             })
             .await
             .expect_err("update_thread_config to unauthorized model must return 403");
@@ -1680,6 +1691,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 thread_id: created.thread_id.clone(),
                 model_id: Some("M2".into()),
                 thinking_level: Some(ThinkingLevel::XHigh),
+                permission_mode: None,
             })
             .await
             .expect("authorized update_thread_config succeeds");
@@ -1746,9 +1758,13 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: Some(ThinkingLevel::Low),
+            permission_mode: None,
             first_prompt: "通过 UiCommand::CreateRemoteThread 新建远端会话".into(),
             references: Vec::new(),
             annotations: Vec::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            submission_id: "sub-grant-create-1".into(),
         })
         .unwrap();
     let (opened_tid, opened_model, opened_thinking) =
@@ -1772,6 +1788,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             shared_workspace_id: Some("sws-p0".into()),
             model_id: Some("M2".into()),
             thinking_level: Some(ThinkingLevel::High),
+            permission_mode: None,
         })
         .unwrap();
     let (cfg_model, cfg_thinking) = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
@@ -1780,6 +1797,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             thread_id,
             model_id,
             thinking_level,
+            ..
         } if host_id == server_id && thread_id == opened_tid => Some((model_id, thinking_level)),
         _ => None,
     });
@@ -2762,6 +2780,9 @@ fn wo177_unrestricted_peer_dynamically_sees_new_workspaces_and_threads_while_res
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("open create_thread on W2");
@@ -2813,6 +2834,9 @@ fn wo177_unrestricted_peer_dynamically_sees_new_workspaces_and_threads_while_res
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect_err("restricted peer must not create thread in new W2");

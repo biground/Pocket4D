@@ -978,16 +978,20 @@ pub enum UiCommand {
         tail_limit: usize,
         stream_queue_capacity: Option<usize>,
     },
-    /// Creates a new ordinary thread in a remote shared workspace and subscribes to it (`WO-119C-1`).
+    /// Creates a new ordinary thread in a remote shared workspace and subscribes to it (`WO-119C-1`, `WO-211A`).
     CreateRemoteThread {
         host_id: String,
         shared_workspace_id: String,
         harness: HarnessKind,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
         first_prompt: String,
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
+        images: Vec<crate::model::ImageAttachment>,
+        files: Vec<crate::model::FilePathAttachment>,
+        submission_id: String,
     },
     /// Stops an actively running turn on a remote paired host without affecting local threads (`WO-119C-1`).
     StopRemoteThread {
@@ -999,13 +1003,31 @@ pub enum UiCommand {
         host_id: String,
         shared_workspace_id: Option<String>,
     },
-    /// Updates model/thinking config on an existing remote thread without touching local defaults (`WO-119C-1`).
+    /// Updates model/thinking/permission config on an existing remote thread without touching local defaults (`WO-119C-1`, `WO-211A`).
     UpdateRemoteThreadConfig {
         host_id: String,
         thread_id: String,
         shared_workspace_id: Option<String>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
+    },
+    /// Fetches a remote thread's recorded image attachment thumbnail or full-res original bytes
+    /// via WO-208 Peer RPC `read_file_bytes` on `.p4d-thread-attachments/<thread_id>/<rel_path>` (`WO-211A`).
+    LoadRemoteThreadAttachmentBytes {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        /// Original `ImageAttachment.rel_path` (cache key on Desktop UI).
+        attachment_rel_path: String,
+        /// `true` requests bounded thumbnail PNG bytes; `false` requests full-res original bytes.
+        thumbnail: bool,
+        /// Relative path inside host `attachments_dir` to request (`rel_path` or `thumbnail_rel_path()`).
+        request_rel_path: String,
+        /// Expected SHA-256 hex digest of the full-res original image (verified when `thumbnail == false`).
+        expected_sha256: Option<String>,
+        /// Expected byte length of the full-res original image (verified when `thumbnail == false`).
+        expected_byte_len: Option<u64>,
     },
     /// Loads an older (`before_seq`) or newer (`after_seq`) transcript page for the active remote thread (`WO-119C-1`).
     LoadRemoteTranscriptPage {
@@ -1046,6 +1068,7 @@ pub enum UiCommand {
         references: Vec<ThreadReference>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
     /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`).
     SendRemoteAnnotatedPrompt {
@@ -1057,8 +1080,11 @@ pub enum UiCommand {
         annotations: Vec<DraftAnnotation>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
-    /// Explicitly rejected cross-host media prompt variant (`V3-14`: never silently drops images).
+    /// Cross-host media & file prompt variant: uploads local images/files via WO-195 chunked RPCs
+    /// before dispatching `thread_send` (fails cleanly if remote host lacks `attachment_upload_v1`,
+    /// NEVER silently drops images or files, `WO-211A`).
     SendRemoteMediaPrompt {
         host_id: String,
         thread_id: String,
@@ -1067,8 +1093,10 @@ pub enum UiCommand {
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
         images: Vec<crate::model::ImageAttachment>,
+        files: Vec<crate::model::FilePathAttachment>,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
     },
     /// Resolves a pending approval or structured question on a paired remote host over mTLS
     /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
@@ -1435,6 +1463,7 @@ impl UiCommand {
             Self::StopRemoteThread { .. } => "StopRemoteThread",
             Self::LoadRemoteCapabilities { .. } => "LoadRemoteCapabilities",
             Self::UpdateRemoteThreadConfig { .. } => "UpdateRemoteThreadConfig",
+            Self::LoadRemoteThreadAttachmentBytes { .. } => "LoadRemoteThreadAttachmentBytes",
             Self::LoadRemoteTranscriptPage { .. } => "LoadRemoteTranscriptPage",
             Self::LoadRemoteWorkspaceDir { .. } => "LoadRemoteWorkspaceDir",
             Self::ReadRemoteWorkspaceFile { .. } => "ReadRemoteWorkspaceFile",
@@ -2031,12 +2060,40 @@ pub enum CoreEvent {
         host_id: String,
         thread_id: String,
     },
-    /// Prompt accepted by remote peer over mTLS `thread_send` (`M6-06`).
+    /// Prompt accepted by remote peer over mTLS `thread_send` (`M6-06`, `WO-211A`).
     RemotePromptSubmitted {
         host_id: String,
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
+    },
+    /// Prompt rejected or failed over mTLS `thread_send`, tagged with exact `submission_id` so UI
+    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`).
+    RemotePromptFailed {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+        submission_id: String,
+        message: String,
+        is_transport_error: bool,
+    },
+    /// New remote thread created authoritatively on the peer host, decoupled from subsequent live
+    /// view subscription (`WO-211A`).
+    RemoteThreadCreated {
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        submission_id: String,
+    },
+    /// Remote `create_thread` RPC failed before Turn 1 execution, tagged with exact `submission_id`
+    /// so UI rolls back or preserves only the originating draft (`WO-211A`).
+    RemoteThreadCreateFailed {
+        host_id: String,
+        shared_workspace_id: String,
+        submission_id: String,
+        message: String,
+        is_transport_error: bool,
     },
     /// Remote `thread_cancel` accepted for `(host_id, thread_id)` (`WO-119C-1`).
     RemoteThreadStopped {
@@ -2045,12 +2102,23 @@ pub enum CoreEvent {
     },
     /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`).
     RemoteCapabilitiesLoaded(RemoteCapabilitiesResponse),
-    /// Remote thread model/thinking configuration updated authoritatively on the callee (`WO-119C-1`).
+    /// Remote thread model/thinking/permission configuration updated authoritatively on the callee (`WO-119C-1`, `WO-211A`).
     RemoteThreadConfigUpdated {
         host_id: String,
         thread_id: String,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        permission_mode: Option<String>,
+    },
+    /// Remote thread image attachment thumbnail or full-res original bytes fetched & verified (`WO-211A`).
+    RemoteThreadAttachmentBytesLoaded {
+        host_id: String,
+        thread_id: String,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        mime_type: String,
+        bytes: Option<Vec<u8>>,
+        error: Option<String>,
     },
     /// Scoped directory listing loaded from an authorized remote shared workspace (`WO-119C-2`).
     RemoteWorkspaceDirLoaded {

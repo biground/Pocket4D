@@ -2502,7 +2502,7 @@ rl.on('line', (line) => {{
         "agy MUST NOT silently drop images and send plain text"
     );
 
-    // 6. Cross-host remote thread image submission -> explicit error, ZERO silent drop.
+    // 6. Cross-host remote thread image submission to unpaired host -> explicit error, ZERO silent drop.
     handle
         .try_send(UiCommand::SendRemoteMediaPrompt {
             host_id: "peer-host-b".into(),
@@ -2512,14 +2512,37 @@ rl.on('line', (line) => {{
             references: Vec::new(),
             annotations: Vec::new(),
             images: vec![valid_att],
+            files: Vec::new(),
             draft_key: "remote::peer-host-b::remote-thr-1".into(),
             draft_version: 1,
+            submission_id: "sub-runtime-img-1".into(),
         })
         .unwrap();
-    let err_remote = wait_for_error("remote-image", &handle, &mut guard);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut err_remote = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Some(seq) = handle.recv_event_timeout(std::time::Duration::from_millis(50)) {
+            assert!(guard.accept_seq(seq.seq));
+            match seq.event {
+                CoreEvent::RemotePromptFailed {
+                    submission_id,
+                    message,
+                    ..
+                } if submission_id == "sub-runtime-img-1" => {
+                    err_remote = message;
+                    break;
+                }
+                CoreEvent::Error { message, .. } => {
+                    err_remote = message;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
     assert!(
-        err_remote.contains("跨电脑远端会话不支持发送图片附件"),
-        "unexpected remote image error: {err_remote}"
+        !err_remote.trim().is_empty(),
+        "unpaired remote image send must emit explicit error without silently dropping images"
     );
 
     handle.shutdown_sync();

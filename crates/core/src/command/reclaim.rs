@@ -746,6 +746,101 @@ impl CoreWorker {
         }
     }
 
+    /// Shared ACP/Agy background activity evaluation reused by both idle reclaim
+    /// (`collect_agy_reclaim_snapshot`) and live config-update / client-recycle protection
+    /// (`P1-R10-03`, `P1-R10-05`).
+    ///
+    /// Returns `(native_status, background_tasks, background_detail, has_confirmed_active_activity)`:
+    /// - `background_tasks` preserves `BackgroundTasksState::Unknown` when agy native SQLite
+    ///   status is unreadable so conservative idle auto-reclaim remains fail-closed.
+    /// - `has_confirmed_active_activity` is `true` iff any detached task, running subagent,
+    ///   active wake observation window, confirmed native `CASCADE_RUN_STATUS_RUNNING`, or
+    ///   active child delegation/watch is present.
+    pub(super) fn evaluate_agy_background_activity(
+        &self,
+        local_tid: &str,
+        effective_sid: Option<&str>,
+        now: i64,
+    ) -> (AgyNativeStatus, BackgroundTasksState, Option<String>, bool) {
+        let harness = self.acp_harness_for_thread(local_tid, now);
+        let is_agy_native = harness.is_agy_native();
+        let (native_status, mut background_tasks, mut background_detail, agy_confirmed_active) =
+            if is_agy_native {
+                let detached_tasks = self
+                    .agy_background_trackers
+                    .get(local_tid)
+                    .map_or(0, AgyBackgroundTracker::active_task_count);
+                let running_subagents = self
+                    .agy_background_trackers
+                    .get(local_tid)
+                    .map_or(0, AgyBackgroundTracker::running_subagent_count);
+                let wake_observing = self
+                    .agy_wake_observers
+                    .get(local_tid)
+                    .is_some_and(AgyWakeObserver::is_observing);
+                let native_status = effective_sid
+                    .map_or(AgyNativeStatus::Unknown, |sid| {
+                        self.agy_native_reader.read_conversation_status(sid)
+                    });
+                let (tasks, detail) = evaluate_agy_background_gate(
+                    detached_tasks,
+                    running_subagents,
+                    wake_observing,
+                    native_status,
+                );
+                let confirmed = matches!(tasks, BackgroundTasksState::Known(n) if n > 0)
+                    || native_status == AgyNativeStatus::Running;
+                (native_status, tasks, detail, confirmed)
+            } else {
+                (
+                    AgyNativeStatus::Idle,
+                    BackgroundTasksState::Known(0),
+                    None,
+                    false,
+                )
+            };
+        let (delegation_bg, delegation_detail) =
+            self.active_delegation_or_watch_blocker_for_thread(local_tid);
+        if delegation_bg > 0 {
+            background_tasks = match background_tasks {
+                BackgroundTasksState::Known(n) => {
+                    BackgroundTasksState::Known(n.saturating_add(delegation_bg))
+                }
+                BackgroundTasksState::Unknown => BackgroundTasksState::Unknown,
+            };
+            background_detail = match (background_detail, delegation_detail) {
+                (Some(existing), Some(extra)) => Some(format!("{existing}；{extra}")),
+                (None, Some(extra)) => Some(extra),
+                (existing, None) => existing,
+            };
+        }
+        let has_confirmed_active = agy_confirmed_active || delegation_bg > 0;
+        (
+            native_status,
+            background_tasks,
+            background_detail,
+            has_confirmed_active,
+        )
+    }
+
+    /// Returns `true` when `local_tid` has any confirmed active ACP/Agy background work
+    /// (detached background tasks, running subagents, active wake observation window,
+    /// confirmed native `CASCADE_RUN_STATUS_RUNNING`, or active child delegations/watches)
+    /// (`P1-R10-03`, `P1-R10-05`).
+    pub(super) fn has_active_agy_background_activity(&self, local_tid: &str, now: i64) -> bool {
+        let effective_sid = self.agy_session_ids.get(local_tid).cloned().or_else(|| {
+            self.db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .and_then(|m| m.native_session_id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        self.evaluate_agy_background_activity(local_tid, effective_sid.as_deref(), now)
+            .3
+    }
+
     pub(super) fn collect_agy_reclaim_snapshot(
         &self,
         local_tid: &str,
@@ -784,51 +879,8 @@ impl CoreWorker {
             .get(local_tid)
             .is_some_and(|ids| !ids.is_empty());
 
-        let harness = self.acp_harness_for_thread(local_tid, now);
-        let is_agy_native = harness.is_agy_native();
-        let (native_status, mut background_tasks, mut background_detail) = if is_agy_native {
-            let detached_tasks = self
-                .agy_background_trackers
-                .get(local_tid)
-                .map_or(0, AgyBackgroundTracker::active_task_count);
-            let running_subagents = self
-                .agy_background_trackers
-                .get(local_tid)
-                .map_or(0, AgyBackgroundTracker::running_subagent_count);
-            let wake_observing = self
-                .agy_wake_observers
-                .get(local_tid)
-                .is_some_and(AgyWakeObserver::is_observing);
-            let native_status = effective_sid
-                .as_deref()
-                .map_or(AgyNativeStatus::Unknown, |sid| {
-                    self.agy_native_reader.read_conversation_status(sid)
-                });
-            let (tasks, detail) = evaluate_agy_background_gate(
-                detached_tasks,
-                running_subagents,
-                wake_observing,
-                native_status,
-            );
-            (native_status, tasks, detail)
-        } else {
-            (AgyNativeStatus::Idle, BackgroundTasksState::Known(0), None)
-        };
-        let (delegation_bg, delegation_detail) =
-            self.active_delegation_or_watch_blocker_for_thread(local_tid);
-        if delegation_bg > 0 {
-            background_tasks = match background_tasks {
-                BackgroundTasksState::Known(n) => {
-                    BackgroundTasksState::Known(n.saturating_add(delegation_bg))
-                }
-                BackgroundTasksState::Unknown => BackgroundTasksState::Unknown,
-            };
-            background_detail = match (background_detail, delegation_detail) {
-                (Some(existing), Some(extra)) => Some(format!("{existing}；{extra}")),
-                (None, Some(extra)) => Some(extra),
-                (existing, None) => existing,
-            };
-        }
+        let (native_status, background_tasks, background_detail, _) =
+            self.evaluate_agy_background_activity(local_tid, effective_sid.as_deref(), now);
 
         let snapshot = SessionReclaimSnapshot {
             thread_id: local_tid.to_string(),
@@ -1014,6 +1066,7 @@ impl CoreWorker {
                 self.agy_available_models.remove(local_tid);
                 self.agy_prompt_image_support.remove(local_tid);
                 self.agy_current_modes.remove(local_tid);
+                self.take_agy_pending_recycle_and_record_mode_restore(local_tid);
                 self.agy_last_activity_at.remove(local_tid);
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);

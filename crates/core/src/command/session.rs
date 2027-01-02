@@ -215,6 +215,92 @@ impl CoreWorker {
             ControlRequest::McpBridgeCall(action) => Ok(ControlResponse::McpBridgeResult(
                 self.handle_mcp_bridge_action(action, now),
             )),
+            #[cfg(test)]
+            ControlRequest::InspectAgyCurrentMode { thread_id } => Ok(
+                ControlResponse::AgyCurrentMode(self.agy_current_modes.get(&thread_id).cloned()),
+            ),
+            #[cfg(test)]
+            ControlRequest::InspectAgyConfigOptions { thread_id } => Ok(
+                ControlResponse::AgyConfigOptions(
+                    self.agy_config_options.get(&thread_id).cloned(),
+                ),
+            ),
+            #[cfg(test)]
+            ControlRequest::InspectAgyHasLiveClient { thread_id } => Ok(
+                ControlResponse::AgyHasLiveClient(self.agy_clients.contains_key(&thread_id)),
+            ),
+            #[cfg(test)]
+            ControlRequest::ShutdownAgyClientForColdResumeTest { thread_id } => {
+                self.shutdown_agy_client_for_permission_restart(&thread_id);
+                Ok(ControlResponse::AgyHasLiveClient(
+                    self.agy_clients.contains_key(&thread_id),
+                ))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgySessionId { thread_id } => Ok(
+                ControlResponse::AgyOptionalString(self.agy_session_ids.get(&thread_id).cloned()),
+            ),
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingModeRestore { thread_id } => Ok(
+                ControlResponse::AgyOptionalString(
+                    self.agy_pending_mode_restore.get(&thread_id).cloned(),
+                ),
+            ),
+            #[cfg(test)]
+            ControlRequest::SetAgyPendingModeRestoreTest { thread_id, mode_id } => {
+                match mode_id {
+                    Some(mode) => {
+                        self.agy_pending_mode_restore.insert(thread_id.clone(), mode);
+                    }
+                    None => {
+                        self.agy_pending_mode_restore.remove(&thread_id);
+                    }
+                }
+                Ok(ControlResponse::AgyOptionalString(
+                    self.agy_pending_mode_restore.get(&thread_id).cloned(),
+                ))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingInteractionCount { thread_id } => {
+                let count = self
+                    .pending_agy_interactions
+                    .values()
+                    .filter(|p| p.local_thread_id == thread_id)
+                    .count();
+                Ok(ControlResponse::AgyPendingInteractionCount(count))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyLiveOpenedModelFamily { thread_id } => {
+                let family = self
+                    .agy_clients
+                    .get(&thread_id)
+                    .and_then(|c| c.opened_model_family())
+                    .map(|f| f.code().to_string());
+                Ok(ControlResponse::AgyOptionalString(family))
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyBackgroundCounts { thread_id } => {
+                let tracker = self.agy_background_trackers.get(&thread_id);
+                let detached_task_count =
+                    tracker.map_or(0, AgyBackgroundTracker::active_task_count);
+                let running_subagent_count =
+                    tracker.map_or(0, AgyBackgroundTracker::running_subagent_count);
+                let wake_observing = self
+                    .agy_wake_observers
+                    .get(&thread_id)
+                    .is_some_and(AgyWakeObserver::is_observing);
+                Ok(ControlResponse::AgyBackgroundCounts {
+                    detached_task_count,
+                    running_subagent_count,
+                    wake_observing,
+                })
+            }
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingRecycle { thread_id } => Ok(
+                ControlResponse::AgyPendingRecycle(
+                    self.agy_pending_recycle_threads.contains_key(&thread_id),
+                ),
+            ),
         };
         let _ = reply_tx.send(response);
     }

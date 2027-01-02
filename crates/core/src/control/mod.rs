@@ -208,6 +208,64 @@ pub enum ControlRequest {
     },
     /// Internal request dispatched from the external MCP Streamable HTTP gateway (`WO-137A`).
     McpBridgeCall(crate::mcp_bridge::McpBridgeAction),
+    /// Test-only direct read of in-memory `CoreRuntime::agy_current_modes` (`WO-211A`, P1-R2-02).
+    #[cfg(test)]
+    InspectAgyCurrentMode {
+        thread_id: String,
+    },
+    /// Test-only direct read of in-memory `CoreRuntime::agy_config_options` (`P2-R7-01`).
+    #[cfg(test)]
+    InspectAgyConfigOptions {
+        thread_id: String,
+    },
+    /// Test-only direct check of whether `CoreRuntime::agy_clients` has a live client (`P1-R3-01`).
+    #[cfg(test)]
+    InspectAgyHasLiveClient {
+        thread_id: String,
+    },
+    /// Test-only clean teardown of an idle live ACP client to simulate cold-resume (`P1-R3-01`).
+    #[cfg(test)]
+    ShutdownAgyClientForColdResumeTest {
+        thread_id: String,
+    },
+    /// Test-only read of `CoreRuntime::agy_session_ids` (`P1-R4-03`).
+    #[cfg(test)]
+    InspectAgySessionId {
+        thread_id: String,
+    },
+    /// Test-only read of `CoreRuntime::agy_pending_mode_restore` (`P1-R4-02`).
+    #[cfg(test)]
+    InspectAgyPendingModeRestore {
+        thread_id: String,
+    },
+    /// Test-only seed of `CoreRuntime::agy_pending_mode_restore` (`P1-R4-02`).
+    #[cfg(test)]
+    SetAgyPendingModeRestoreTest {
+        thread_id: String,
+        mode_id: Option<String>,
+    },
+    /// Test-only count of `CoreRuntime::pending_agy_interactions` for `thread_id` (`P1-R4-01`).
+    #[cfg(test)]
+    InspectAgyPendingInteractionCount {
+        thread_id: String,
+    },
+    /// Test-only read of the live ACP client's `opened_model_family` code (`P1-R4-03`).
+    #[cfg(test)]
+    InspectAgyLiveOpenedModelFamily {
+        thread_id: String,
+    },
+    /// Test-only read of `(detached_task_count, running_subagent_count, wake_observing)`
+    /// (`P1-R10-03`).
+    #[cfg(test)]
+    InspectAgyBackgroundCounts {
+        thread_id: String,
+    },
+    /// Test-only check of whether `thread_id` is marked in `agy_pending_recycle_threads`
+    /// (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    #[cfg(test)]
+    InspectAgyPendingRecycle {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -284,6 +342,24 @@ pub enum ControlResponse {
     HasActivePeerInvite(bool),
     PeerInviteRedeemed(PeerInviteRedeemResponse),
     McpBridgeResult(crate::mcp_bridge::McpBridgeActionReply),
+    #[cfg(test)]
+    AgyCurrentMode(Option<String>),
+    #[cfg(test)]
+    AgyConfigOptions(Option<Vec<crate::harness::agy::AgyConfigOption>>),
+    #[cfg(test)]
+    AgyHasLiveClient(bool),
+    #[cfg(test)]
+    AgyOptionalString(Option<String>),
+    #[cfg(test)]
+    AgyPendingInteractionCount(usize),
+    #[cfg(test)]
+    AgyBackgroundCounts {
+        detached_task_count: usize,
+        running_subagent_count: usize,
+        wake_observing: bool,
+    },
+    #[cfg(test)]
+    AgyPendingRecycle(bool),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

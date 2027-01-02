@@ -406,6 +406,9 @@ fn wo210_remote_params_serde_roundtrip_and_empty_omitted_on_wire() {
         references: vec![local_ref.clone(), remote_pinned_ref.clone()],
         annotations: Vec::new(),
         creation_intent: Some("interactive".into()),
+        image_attachments: Vec::new(),
+        file_attachments: Vec::new(),
+        permission_mode: None,
     };
     let create_json = serde_json::to_string(&create_with_refs).expect("serialize create params");
     assert!(create_json.contains("\"references\""));
@@ -426,6 +429,9 @@ fn wo210_remote_params_serde_roundtrip_and_empty_omitted_on_wire() {
         references: Vec::new(),
         annotations: Vec::new(),
         creation_intent: None,
+        image_attachments: Vec::new(),
+        file_attachments: Vec::new(),
+        permission_mode: None,
     };
     let create_plain_json =
         serde_json::to_string(&create_plain).expect("serialize plain create params");
@@ -546,6 +552,9 @@ fn wo210_normalize_references_and_legacy_fallback_payload_formatting() {
         references: normalized.clone(),
         annotations: vec![ann.clone()],
         creation_intent: None,
+        image_attachments: Vec::new(),
+        file_attachments: Vec::new(),
+        permission_mode: None,
     };
     let create_fallback = build_legacy_create_thread_params_with_inlined_references(&create_params);
     assert!(create_fallback.references.is_empty());
@@ -652,6 +661,9 @@ fn wo210_create_thread_and_thread_send_persist_references_and_dispatch_prompt() 
                 references: vec![ref_from_caller.clone(), ref_on_server_pinned.clone()],
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("create_thread with references must succeed");
@@ -814,9 +826,13 @@ fn wo210_ui_command_create_and_send_remote_thread_end_to_end_preserves_reference
             harness: HarnessKind::Codex,
             model_id: Some("gpt-5.4".into()),
             thinking_level: Some(ThinkingLevel::High),
+            permission_mode: None,
             first_prompt: "通过 UI 命令新建远端带引用会话".into(),
             references: vec![caller_local_ref],
             annotations: Vec::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            submission_id: "sub-wo210-create-1".into(),
         })
         .unwrap();
 
@@ -870,6 +886,7 @@ fn wo210_ui_command_create_and_send_remote_thread_end_to_end_preserves_reference
             references: vec![target_ref],
             draft_key: format!("remote:{}:{}", server.host_id, opened_tid),
             draft_version: 1,
+            submission_id: "sub-wo210-send-1".into(),
         })
         .unwrap();
 

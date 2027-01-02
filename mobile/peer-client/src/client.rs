@@ -1625,6 +1625,9 @@ impl MobilePeerBridge {
             references: Vec::new(),
             annotations: Vec::new(),
             creation_intent,
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            permission_mode: None,
         };
         let resp = self.runtime.block_on(client.create_thread(&params))?;
         Ok(resp)
@@ -1644,6 +1647,7 @@ impl MobilePeerBridge {
             thread_id: thread_id.to_string(),
             model_id,
             thinking_level,
+            permission_mode: None,
         };
         let resp = self
             .runtime

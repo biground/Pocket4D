@@ -285,6 +285,7 @@ fn normalize_field_key(key: &str) -> String {
 fn audit_json_value_for_forbidden_fields(
     value: &Value,
     prefix: &str,
+    allow_top_level_permission_mode: bool,
 ) -> Result<(), PeerPolicyRejection> {
     match value {
         Value::Object(map) => {
@@ -295,10 +296,22 @@ fn audit_json_value_for_forbidden_fields(
                     format!("{prefix}.{k}")
                 };
                 let normalized = normalize_field_key(k);
+                if allow_top_level_permission_mode
+                    && prefix.is_empty()
+                    && k == "permission_mode"
+                {
+                    if !v.is_null() && !v.is_string() {
+                        return Err(PeerPolicyRejection::invalid_payload(
+                            "permission_mode must be a string or null".to_string(),
+                            Some(field_path),
+                        ));
+                    }
+                    continue;
+                }
                 if FORBIDDEN_REMOTE_FIELDS.contains(&normalized.as_str()) {
                     return Err(PeerPolicyRejection::forbidden_field(field_path));
                 }
-                audit_json_value_for_forbidden_fields(v, &field_path)?;
+                audit_json_value_for_forbidden_fields(v, &field_path, false)?;
             }
         }
         Value::Array(items) => {
@@ -308,7 +321,7 @@ fn audit_json_value_for_forbidden_fields(
                 } else {
                     format!("{prefix}[{idx}]")
                 };
-                audit_json_value_for_forbidden_fields(item, &next_prefix)?;
+                audit_json_value_for_forbidden_fields(item, &next_prefix, false)?;
             }
         }
         _ => {}
@@ -319,7 +332,23 @@ fn audit_json_value_for_forbidden_fields(
 /// Recursively audits any remote JSON payload against [`FORBIDDEN_REMOTE_FIELDS`]
 /// BEFORE typed deserialization (`M6-03`/`M6-04`).
 pub fn audit_remote_json_value(value: &Value) -> Result<(), PeerPolicyRejection> {
-    audit_json_value_for_forbidden_fields(value, "")
+    audit_json_value_for_forbidden_fields(value, "", false)
+}
+
+/// Method-scoped variant of [`audit_remote_json_value`] (`WO-211A`):
+/// permits ONLY the top-level `"permission_mode"` string field on explicit interactive session
+/// configuration RPCs (`create_thread` and `update_thread_config`), while keeping every other
+/// method (including `delegate_start`) and all nested keys strictly bound by
+/// [`FORBIDDEN_REMOTE_FIELDS`].
+pub fn audit_remote_json_value_for_method(
+    method: &str,
+    value: &Value,
+) -> Result<(), PeerPolicyRejection> {
+    let allow_top_level_permission_mode = matches!(
+        method,
+        super::rpc::METHOD_CREATE_THREAD | super::rpc::METHOD_UPDATE_THREAD_CONFIG
+    );
+    audit_json_value_for_forbidden_fields(value, "", allow_top_level_permission_mode)
 }
 
 /// Validates that an opaque identifier (`shared_workspace_id`, `request_id`, `thread_id`) contains
@@ -375,7 +404,7 @@ pub fn authorize_remote_request_json(
     }
 
     // Step 1: Recursive blacklist audit catches forbidden fields anywhere in the JSON tree.
-    audit_json_value_for_forbidden_fields(&raw_value, "")?;
+    audit_json_value_for_forbidden_fields(&raw_value, "", false)?;
 
     // Step 2: Strict typed deserialization with `#[serde(deny_unknown_fields)]`.
     let parsed: RemotePeerRequest = serde_json::from_value(raw_value).map_err(|err| {

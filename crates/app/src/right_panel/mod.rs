@@ -4245,6 +4245,7 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                permission_mode: None,
                 state: ThreadRunState::Running {
                     action_summary: "运行中".into(),
                 },

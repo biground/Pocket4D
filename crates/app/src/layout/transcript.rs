@@ -38,6 +38,201 @@ use crate::thread::annotations::{
 
 use super::{WorkbenchShell, question_input_key};
 
+/// Maximum number of cached remote thread thumbnails held in memory per active remote view (`WO-211A`).
+pub(crate) const REMOTE_THREAD_THUMB_CACHE_CAPACITY: usize = 64;
+
+/// Cache key scoping a remote thread's image thumbnail strictly to `(host_id, thread_id, rel_path)`.
+pub(crate) type RemoteThreadThumbKey = (String, String, String);
+
+enum RemoteThumbSlot {
+    Loading,
+    Loaded(std::sync::Arc<gpui::Image>),
+    Failed,
+}
+
+struct RemoteThumbEntry {
+    slot: RemoteThumbSlot,
+    last_used: u64,
+}
+
+/// Bounded LRU in-memory thumbnail cache for the active remote thread (`WO-211A`), deferring
+/// `Arc<gpui::Image>` removals until a `cx` handle is available so GPU textures are never leaked.
+pub(crate) struct RemoteThreadThumbCache {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<RemoteThreadThumbKey, RemoteThumbEntry>,
+    pending_removals: Vec<std::sync::Arc<gpui::Image>>,
+}
+
+impl Default for RemoteThreadThumbCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteThreadThumbCache {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(REMOTE_THREAD_THUMB_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+            pending_removals: Vec::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    pub(crate) fn get_loaded(
+        &mut self,
+        key: &RemoteThreadThumbKey,
+    ) -> Option<std::sync::Arc<gpui::Image>> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        match &entry.slot {
+            RemoteThumbSlot::Loaded(img) => Some(img.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_loading(&self, key: &RemoteThreadThumbKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|e| matches!(e.slot, RemoteThumbSlot::Loading))
+    }
+
+    pub(crate) fn is_present(&self, key: &RemoteThreadThumbKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn evict_if_over_capacity(&mut self) {
+        while self.entries.len() > self.capacity {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key)
+                && let RemoteThumbSlot::Loaded(img) = removed.slot
+            {
+                self.pending_removals.push(img);
+            }
+        }
+    }
+
+    pub(crate) fn mark_loading(&mut self, key: RemoteThreadThumbKey) {
+        let tick = self.next_tick();
+        if let Some(prev) = self.entries.insert(
+            key,
+            RemoteThumbEntry {
+                slot: RemoteThumbSlot::Loading,
+                last_used: tick,
+            },
+        ) && let RemoteThumbSlot::Loaded(img) = prev.slot
+        {
+            self.pending_removals.push(img);
+        }
+        self.evict_if_over_capacity();
+    }
+
+    pub(crate) fn insert_loaded(
+        &mut self,
+        key: RemoteThreadThumbKey,
+        img: std::sync::Arc<gpui::Image>,
+    ) {
+        let tick = self.next_tick();
+        if let Some(prev) = self.entries.insert(
+            key,
+            RemoteThumbEntry {
+                slot: RemoteThumbSlot::Loaded(img),
+                last_used: tick,
+            },
+        ) && let RemoteThumbSlot::Loaded(old_img) = prev.slot
+        {
+            self.pending_removals.push(old_img);
+        }
+        self.evict_if_over_capacity();
+    }
+
+    pub(crate) fn insert_failed(&mut self, key: RemoteThreadThumbKey) {
+        let tick = self.next_tick();
+        if let Some(prev) = self.entries.insert(
+            key,
+            RemoteThumbEntry {
+                slot: RemoteThumbSlot::Failed,
+                last_used: tick,
+            },
+        ) && let RemoteThumbSlot::Loaded(old_img) = prev.slot
+        {
+            self.pending_removals.push(old_img);
+        }
+        self.evict_if_over_capacity();
+    }
+
+    pub(crate) fn evict_all(&mut self) {
+        let drained = std::mem::take(&mut self.entries);
+        for (_, entry) in drained {
+            if let RemoteThumbSlot::Loaded(img) = entry.slot {
+                self.pending_removals.push(img);
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_removals(
+        &mut self,
+        protected_image_id: Option<u64>,
+    ) -> Vec<std::sync::Arc<gpui::Image>> {
+        let pending = std::mem::take(&mut self.pending_removals);
+        let mut ready = Vec::new();
+        let mut deferred = Vec::new();
+        for img in pending {
+            if Some(img.id()) == protected_image_id {
+                deferred.push(img);
+            } else {
+                ready.push(img);
+            }
+        }
+        self.pending_removals = deferred;
+        ready
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_removals_len(&self) -> usize {
+        self.pending_removals.len()
+    }
+}
+
+fn infer_gpui_image_format(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return gpui::ImageFormat::Png;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return gpui::ImageFormat::Jpeg;
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return gpui::ImageFormat::Webp;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return gpui::ImageFormat::Gif;
+    }
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
+        "image/webp" => gpui::ImageFormat::Webp,
+        "image/gif" => gpui::ImageFormat::Gif,
+        _ => gpui::ImageFormat::Png,
+    }
+}
+
 /// O(1) structural fingerprint for caching `store.prompt_anchors_for_thread(thread)` across render
 /// frames without cloning or deep-comparing hundreds of `ThreadPromptAnchor` entries (`WO-183`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1122,6 +1317,7 @@ impl WorkbenchShell {
         self.table_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.diagram_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.chat_image_lightbox.update(cx, |lb, cx| lb.close(cx));
+        self.flush_remote_thumb_removals(cx);
         self.right_files.panel.focus_change_path = None;
         self.right_files.panel.presented_changes = None;
         self.right_files.panel.changes_revision =
@@ -1129,7 +1325,7 @@ impl WorkbenchShell {
         self.sync_right_files_workspace_state(cx);
     }
 
-    /// Releases cached GPUI thumbnail assets for inactive threads and unused draft images (`V3-14`).
+    /// Releases cached GPUI thumbnail assets for inactive threads and unused draft images (`V3-14`, `WO-211A`).
     pub(super) fn evict_inactive_thumbnail_caches(&mut self, cx: &mut Context<Self>) {
         let old_thread_thumbs = std::mem::take(&mut self.thread_thumb_cache);
         for (sha, img) in old_thread_thumbs {
@@ -1137,9 +1333,117 @@ impl WorkbenchShell {
                 img.remove_asset(cx);
             }
         }
+        self.evict_remote_thumb_cache(cx);
         self.prune_unused_draft_thumbnails(cx);
         let active_lightbox_image_id = self.active_chat_image_lightbox_image_id(cx);
         crate::thread::image_lightbox::clear_local_image_thumb_cache(active_lightbox_image_id, cx);
+    }
+
+    /// Evicts all cached remote thread thumbnails and releases their GPUI GPU texture assets (`WO-211A`).
+    pub(super) fn evict_remote_thumb_cache(&mut self, cx: &mut Context<Self>) {
+        self.remote_thumb_cache.evict_all();
+        self.flush_remote_thumb_removals(cx);
+    }
+
+    pub(crate) fn flush_remote_thumb_removals(&mut self, cx: &mut Context<Self>) {
+        let protected = self.active_chat_image_lightbox_image_id(cx);
+        for img in self.remote_thumb_cache.take_pending_removals(protected) {
+            img.remove_asset(cx);
+        }
+    }
+
+    /// Dispatches a `LoadRemoteThreadAttachmentBytes` RPC through `CoreHandle` (`WO-211A`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_remote_thread_attachment_bytes(
+        &mut self,
+        host_id: String,
+        shared_workspace_id: String,
+        thread_id: String,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        request_rel_path: String,
+        expected_sha256: Option<String>,
+        expected_byte_len: Option<u64>,
+    ) -> Result<(), String> {
+        if self.core_handle.is_none() {
+            return Err("远端连接未就绪，无法加载原图".to_string());
+        }
+        self.try_dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
+            host_id,
+            shared_workspace_id,
+            thread_id,
+            attachment_rel_path,
+            thumbnail,
+            request_rel_path,
+            expected_sha256,
+            expected_byte_len,
+        })
+    }
+
+    /// Handles `CoreEvent::RemoteThreadAttachmentBytesLoaded` for either thumbnail cache hydration
+    /// or full-resolution [`ChatImageLightbox`] display + clipboard copy (`WO-211A`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_remote_thread_attachment_bytes_loaded(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        mime_type: String,
+        bytes: Option<Vec<u8>>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.flush_remote_thumb_removals(cx);
+        if !thumbnail {
+            self.chat_image_lightbox.update(cx, |lb, cx| {
+                lb.on_remote_image_bytes_loaded(
+                    &host_id,
+                    &thread_id,
+                    &attachment_rel_path,
+                    bytes,
+                    error,
+                    cx,
+                );
+            });
+            return true;
+        }
+
+        let still_active = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| r.host_id == host_id && r.summary.thread_id == thread_id);
+        if !still_active {
+            return false;
+        }
+
+        let key = (host_id, thread_id, attachment_rel_path);
+        if let Some(raw) = bytes.filter(|b| !b.is_empty()) {
+            let fmt = infer_gpui_image_format(&mime_type, &raw);
+            let img = std::sync::Arc::new(gpui::Image::from_bytes(fmt, raw));
+            self.remote_thumb_cache.insert_loaded(key, img);
+        } else {
+            self.remote_thumb_cache.insert_failed(key);
+        }
+        self.flush_remote_thumb_removals(cx);
+        true
+    }
+
+    /// Returns `true` when `attachment`'s remote thumbnail fetch is currently in flight (`WO-211A`).
+    pub fn is_thread_thumbnail_loading(
+        &self,
+        attachment: &workbench_core::model::ImageAttachment,
+    ) -> bool {
+        let Some(remote) = self.store.active_remote_thread.as_ref() else {
+            return false;
+        };
+        let key = (
+            remote.host_id.clone(),
+            remote.summary.thread_id.clone(),
+            attachment.rel_path.clone(),
+        );
+        self.remote_thumb_cache.is_loading(&key)
     }
 
     /// Releases draft thumbnail assets that are no longer referenced by the active composer draft.
@@ -1171,12 +1475,39 @@ impl WorkbenchShell {
     }
 
     /// Lazily loads a bounded (`<= 240px`) PNG thumbnail for one active-thread user message image.
-    /// Remote sessions strictly skip local disk reads (`005` / E4).
+    /// For remote threads, queries the bounded in-memory `(host_id, thread_id, rel_path)` cache and
+    /// triggers async WO-208 `LoadRemoteThreadAttachmentBytes` on cache miss (`WO-211A`).
     pub fn ensure_thread_thumbnail(
         &mut self,
         attachment: &workbench_core::model::ImageAttachment,
     ) -> Option<std::sync::Arc<gpui::Image>> {
-        if self.store.active_remote_thread.is_some() {
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            let host_id = remote.host_id.clone();
+            let shared_workspace_id = remote.shared_workspace_id.clone();
+            let thread_id = remote.summary.thread_id.clone();
+            let key = (host_id.clone(), thread_id.clone(), attachment.rel_path.clone());
+            if let Some(cached) = self.remote_thumb_cache.get_loaded(&key) {
+                return Some(cached);
+            }
+            if self.remote_thumb_cache.is_present(&key) {
+                return None;
+            }
+            if self.core_handle.is_some()
+                && self
+                    .try_dispatch_core_command(UiCommand::LoadRemoteThreadAttachmentBytes {
+                        host_id,
+                        shared_workspace_id,
+                        thread_id,
+                        attachment_rel_path: attachment.rel_path.clone(),
+                        thumbnail: true,
+                        request_rel_path: attachment.thumbnail_rel_path(),
+                        expected_sha256: None,
+                        expected_byte_len: None,
+                    })
+                    .is_ok()
+            {
+                self.remote_thumb_cache.mark_loading(key);
+            }
             return None;
         }
         if let Some(cached) = self.thread_thumb_cache.get(&attachment.sha256) {
@@ -3769,7 +4100,8 @@ impl WorkbenchShell {
         }
     }
 
-    /// Opens an image attachment from the prompt preview card in the existing full-resolution Lightbox.
+    /// Opens an image attachment from the prompt preview card in the full-resolution Lightbox
+    /// (routing remote threads through [`ChatImageLightbox`] + WO-208 `read_file_bytes`, `WO-211A`).
     pub fn preview_prompt_image(
         &mut self,
         att: workbench_core::model::ImageAttachment,
@@ -3778,20 +4110,34 @@ impl WorkbenchShell {
     ) {
         self.capture_overlay_restore_focus(window, cx);
         let fallback_img = self.ensure_thread_thumbnail(&att);
-        let disk_path = self.original_image_path(&att.rel_path);
-        let title = att.display_name();
-        let display_path = format!("{}×{} · {}", att.width, att.height, att.format_size());
-        self.right_files.lightbox.update(cx, |lb, cx| {
-            lb.open_draft_attachment(
-                att.id.clone(),
-                title,
-                display_path,
-                disk_path,
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            let payload = crate::thread::image_lightbox::ChatImageLightboxPayload::from_remote_attachment(
+                &att,
+                crate::thread::image_lightbox::RemoteImageSource {
+                    host_id: remote.host_id.clone(),
+                    shared_workspace_id: remote.shared_workspace_id.clone(),
+                    thread_id: remote.summary.thread_id.clone(),
+                    rel_path: att.rel_path.clone(),
+                },
                 fallback_img,
-                window,
-                cx,
             );
-        });
+            self.open_chat_image_lightbox(payload, window, cx);
+        } else {
+            let disk_path = self.original_image_path(&att.rel_path);
+            let title = att.display_name();
+            let display_path = format!("{}×{} · {}", att.width, att.height, att.format_size());
+            self.right_files.lightbox.update(cx, |lb, cx| {
+                lb.open_draft_attachment(
+                    att.id.clone(),
+                    title,
+                    display_path,
+                    disk_path,
+                    fallback_img,
+                    window,
+                    cx,
+                );
+            });
+        }
         self.prompt_nav_close_task = None;
         let _ = self.prompt_nav.cancel_pending_hover_close();
         cx.notify();

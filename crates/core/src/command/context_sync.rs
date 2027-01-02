@@ -2314,6 +2314,54 @@ impl CoreWorker {
         self.settle_in_flight_receipt_with_kind(thread_id, kind, now);
     }
 
+    /// Settles a `staged` receipt that failed locally BEFORE `mark_receipt_dispatched_before_wire`
+    /// promoted it into `in_flight_receipts` (`P2-R4-01`).
+    pub(super) fn settle_staged_receipt_before_dispatch(
+        &mut self,
+        thread_id: &str,
+        staged_receipt: Option<&InFlightFactReceipt>,
+        now: i64,
+    ) {
+        let Some(rec) = staged_receipt else {
+            return;
+        };
+        if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
+            match self.db.fail_receipt_and_restage_handoff_carrier(
+                &rec.receipt_id,
+                thread_id,
+                edge_id,
+                now,
+            ) {
+                Ok(Some((new_rid, new_digest))) => {
+                    if let Some(carrier) = self
+                        .context_runtime
+                        .pending_handoff_carriers
+                        .get_mut(thread_id)
+                    {
+                        carrier.initial_receipt_id = Some(new_rid);
+                        carrier.initial_effective_digest = Some(new_digest);
+                    }
+                }
+                _ => {
+                    let _ = self
+                        .db
+                        .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+                    if let Some(carrier) = self
+                        .context_runtime
+                        .pending_handoff_carriers
+                        .get_mut(thread_id)
+                    {
+                        carrier.initial_receipt_id = None;
+                    }
+                }
+            }
+        } else {
+            let _ = self
+                .db
+                .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
+        }
+    }
+
     /// Category 1 failure handler (`R3-P1-03`, `R4-P1-02`): strictly for confirmed pre-wire
     /// failures (`dispatch_attempted == false`, e.g. 4096 B fact budget overflow, Band 0 window
     /// overflow, secret scan block, ReadOnlyReview isolation preflight block).
@@ -2332,43 +2380,7 @@ impl CoreWorker {
         is_config_error: bool,
         now: i64,
     ) {
-        if let Some(rec) = staged_receipt {
-            if let Some(edge_id) = rec.handoff_edge_id.as_deref() {
-                match self.db.fail_receipt_and_restage_handoff_carrier(
-                    &rec.receipt_id,
-                    &thread.id,
-                    edge_id,
-                    now,
-                ) {
-                    Ok(Some((new_rid, new_digest))) => {
-                        if let Some(carrier) = self
-                            .context_runtime
-                            .pending_handoff_carriers
-                            .get_mut(&thread.id)
-                        {
-                            carrier.initial_receipt_id = Some(new_rid);
-                            carrier.initial_effective_digest = Some(new_digest);
-                        }
-                    }
-                    _ => {
-                        let _ = self
-                            .db
-                            .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
-                        if let Some(carrier) = self
-                            .context_runtime
-                            .pending_handoff_carriers
-                            .get_mut(&thread.id)
-                        {
-                            carrier.initial_receipt_id = None;
-                        }
-                    }
-                }
-            } else {
-                let _ = self
-                    .db
-                    .mark_fact_delivery_receipt_failed(&rec.receipt_id, now);
-            }
-        }
+        self.settle_staged_receipt_before_dispatch(&thread.id, staged_receipt, now);
         // WO-160 (P1-10): Any local preflight failure on a review thread MUST irreversibly settle
         // its pending verification as `unchecked` so it can never linger in `pending`.
         let _ = self

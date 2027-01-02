@@ -47,10 +47,10 @@ use crate::harness::acp_profile::{
     DEFAULT_OPENCODE_MODELS_CLI_TIMEOUT, list_opencode_models_via_cli,
 };
 use crate::harness::agy::{
-    AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
-    AgyLaunchConfig, AgyModelFamily, AgyModesState, AgyPermissionRequest, AgySessionUpdate,
-    AgyToolCallUpdate, agy_model_family_for_model, agy_model_switch_crosses_family,
-    extract_tool_output_text, is_agy_fork_unsupported_error,
+    AgyAvailableModel, AgyClient, AgyConfigOption, AgyConfigUpdateSuppressionGuard,
+    AgyElicitationRequest, AgyEvent, AgyImageBlock, AgyLaunchConfig, AgyModelFamily, AgyModesState,
+    AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate, agy_model_family_for_model,
+    agy_model_switch_crosses_family, extract_tool_output_text, is_agy_fork_unsupported_error,
     project_acp_config_options, resolve_agy_additional_dirs_for_model,
     resolve_agy_model_config_target, resolve_agy_thought_level_target,
 };
@@ -122,7 +122,8 @@ use crate::model::{
 };
 use crate::theme::ToolCategory;
 pub use crate::peer::{
-    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1,
+    FEATURE_THREAD_REFERENCES_V1,
 };
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
@@ -174,11 +175,11 @@ use crate::peer::{
     RemoteUploadAttachmentCommitResponse, RemoteUploadStore, RemoteViewPushOutcome,
     RemoteViewStreamSignal, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
     ScopedFileChunkRequest, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
-    WatchTerminalCallbackParams, audit_remote_json_value, connect_peer_with_fallback,
+    WatchTerminalCallbackParams, audit_remote_json_value_for_method, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
     read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
     spawn_remote_thread_stream_task, validate_opaque_remote_id,
-    validate_remote_send_file_attachments, validate_remote_send_image_attachments,
+    validate_remote_send_file_attachments_for_workspace, validate_remote_send_image_attachments,
 };
 use crate::peer::rpc::{
     AuthorizedFileBytesScope, AuthorizedThreadIndexSnapshot, AuthorizedThreadViewSnapshot,
@@ -740,6 +741,171 @@ impl CoreHandle {
         self.peer_shared.remote_view_cached_items()
     }
 
+    /// Directly reads `CoreRuntime::agy_current_modes` on the worker thread for unit tests (`WO-211A`).
+    #[cfg(test)]
+    pub fn test_agy_current_mode(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyCurrentMode {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyCurrentMode(mode)) => mode,
+            other => panic!("unexpected InspectAgyCurrentMode response: {other:?}"),
+        }
+    }
+
+    /// Directly reads `CoreRuntime::agy_config_options` on the worker thread for unit tests (`P2-R7-01`).
+    #[cfg(test)]
+    pub fn test_agy_config_options(&self, thread_id: &str) -> Option<Vec<AgyConfigOption>> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyConfigOptions {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyConfigOptions(opts)) => opts,
+            other => panic!("unexpected InspectAgyConfigOptions response: {other:?}"),
+        }
+    }
+
+    /// Directly checks whether `CoreRuntime::agy_clients` holds a live ACP client for `thread_id`.
+    #[cfg(test)]
+    pub fn test_has_live_agy_client(&self, thread_id: &str) -> bool {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyHasLiveClient {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyHasLiveClient(live)) => live,
+            other => panic!("unexpected InspectAgyHasLiveClient response: {other:?}"),
+        }
+    }
+
+    /// Tears down a live ACP client on the worker thread without modifying SQLite (`P1-R3-01`).
+    #[cfg(test)]
+    pub fn test_shutdown_agy_client_for_cold_resume(&self, thread_id: &str) {
+        match self.control.call(
+            crate::control::ControlRequest::ShutdownAgyClientForColdResumeTest {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyHasLiveClient(false)) => {}
+            other => panic!("unexpected ShutdownAgyClientForColdResumeTest response: {other:?}"),
+        }
+    }
+
+    /// Reads `CoreRuntime::agy_session_ids` for `thread_id` (`P1-R4-03`).
+    #[cfg(test)]
+    pub fn test_agy_session_id(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgySessionId {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(sid)) => sid,
+            other => panic!("unexpected InspectAgySessionId response: {other:?}"),
+        }
+    }
+
+    /// Reads `CoreRuntime::agy_pending_mode_restore` for `thread_id` (`P1-R4-02`).
+    #[cfg(test)]
+    pub fn test_agy_pending_mode_restore(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingModeRestore {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(mode)) => mode,
+            other => panic!("unexpected InspectAgyPendingModeRestore response: {other:?}"),
+        }
+    }
+
+    /// Seeds or clears `CoreRuntime::agy_pending_mode_restore` for `thread_id` (`P1-R4-02`).
+    #[cfg(test)]
+    pub fn test_set_agy_pending_mode_restore(
+        &self,
+        thread_id: &str,
+        mode_id: Option<String>,
+    ) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::SetAgyPendingModeRestoreTest {
+                thread_id: thread_id.to_string(),
+                mode_id,
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(mode)) => mode,
+            other => panic!("unexpected SetAgyPendingModeRestoreTest response: {other:?}"),
+        }
+    }
+
+    /// Returns the number of live `pending_agy_interactions` for `thread_id` (`P1-R4-01`).
+    #[cfg(test)]
+    pub fn test_agy_pending_interaction_count(&self, thread_id: &str) -> usize {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingInteractionCount {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyPendingInteractionCount(count)) => count,
+            other => panic!("unexpected InspectAgyPendingInteractionCount response: {other:?}"),
+        }
+    }
+
+    /// Returns the live ACP client's `opened_model_family` code (`P1-R4-03`).
+    #[cfg(test)]
+    pub fn test_agy_live_opened_model_family(&self, thread_id: &str) -> Option<String> {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyLiveOpenedModelFamily {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyOptionalString(family)) => family,
+            other => panic!("unexpected InspectAgyLiveOpenedModelFamily response: {other:?}"),
+        }
+    }
+
+    /// Reads `(detached_task_count, running_subagent_count, wake_observing)` for `thread_id`
+    /// (`P1-R10-03`).
+    #[cfg(test)]
+    pub fn test_agy_background_counts(&self, thread_id: &str) -> (usize, usize, bool) {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyBackgroundCounts {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyBackgroundCounts {
+                detached_task_count,
+                running_subagent_count,
+                wake_observing,
+            }) => (detached_task_count, running_subagent_count, wake_observing),
+            other => panic!("unexpected InspectAgyBackgroundCounts response: {other:?}"),
+        }
+    }
+
+    /// Directly checks whether `CoreWorker::agy_pending_recycle_threads` contains `thread_id`
+    /// (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    #[cfg(test)]
+    pub fn test_is_agy_pending_recycle(&self, thread_id: &str) -> bool {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingRecycle {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyPendingRecycle(pending)) => pending,
+            other => panic!("unexpected InspectAgyPendingRecycle response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(
@@ -994,6 +1160,29 @@ impl CoreRuntime {
         )
     }
 
+    /// Spawns a file-backed core runtime with explicit Harness factories and additional non-Agy
+    /// ACP harness factories (e.g. `OpenCode`, `QwenCode`) for deterministic in-process tests.
+    #[cfg(test)]
+    pub fn spawn_file_with_all_and_acp_factories(
+        db_path: PathBuf,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+        extra_acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
+    ) -> CoreHandle {
+        Self::spawn_inner_with_extra_acp(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            None,
+            pi_factory,
+            agy_factory,
+            None,
+            extra_acp_factories,
+        )
+    }
+
     fn spawn_inner(
         source: DbSource,
         config: CoreRuntimeConfig,
@@ -1002,6 +1191,29 @@ impl CoreRuntime {
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
         agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
+    ) -> CoreHandle {
+        Self::spawn_inner_with_extra_acp(
+            source,
+            config,
+            codex_factory,
+            codex_review_factory,
+            pi_factory,
+            agy_factory,
+            agy_native_reader,
+            BTreeMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner_with_extra_acp(
+        source: DbSource,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        codex_review_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+        agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
+        extra_acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
     ) -> CoreHandle {
         let cmd_cap = config.command_channel_capacity.max(1);
         let ev_cap = config.event_channel_capacity.max(1);
@@ -1052,6 +1264,9 @@ impl CoreRuntime {
             if let Some(factory) = acp_factory_from_mode(kind, mode) {
                 acp_factories.insert(kind, factory);
             }
+        }
+        for (kind, factory) in extra_acp_factories {
+            acp_factories.insert(kind, factory);
         }
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
@@ -1547,11 +1762,164 @@ struct AgyReclaimTeardownOutcome {
     auto_triggered: bool,
 }
 
-struct AgyEnsureOutcome {
+#[derive(Debug)]
+pub(super) struct DeferredAgyModelFamilyReset {
+    pub(super) previous_family: AgyModelFamily,
+    pub(super) next_family: AgyModelFamily,
+    pub(super) previous_model: Option<String>,
+    pub(super) next_model: Option<String>,
+    pub(super) previous_native_sid: Option<String>,
+}
+
+struct DeferredAgyPermissionRestart {
+    native_session_id: String,
+    previous_skip_permissions: bool,
+    require_skip_permissions: bool,
+}
+
+struct DeferredAgyEnsureCommit {
+    harness: HarnessKind,
+    is_agy_native: bool,
     session_id: String,
     cold_resumed: bool,
     resume_latency_ms: Option<u64>,
+    config_options: Vec<AgyConfigOption>,
+    available_models: Vec<AgyAvailableModel>,
+    current_model_id: Option<String>,
+    available_modes: Vec<crate::model::AgyModeOption>,
+    saved_config_was_empty: bool,
+    deferred_model_family_reset: Option<DeferredAgyModelFamilyReset>,
+    deferred_permission_restart: Option<DeferredAgyPermissionRestart>,
+    deferred_events: Vec<AgyEvent>,
+}
+
+impl DeferredAgyEnsureCommit {
+    pub(super) fn has_pending_bidirectional_interactions(&self) -> bool {
+        self.deferred_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AgyEvent::PermissionRequested(_) | AgyEvent::ElicitationRequested(_)
+            )
+        })
+    }
+}
+
+struct AgyEnsureOutcome {
+    session_id: String,
+    cold_resumed: bool,
     reset_for_model_family: bool,
+    spawned_new_client: bool,
+    /// Set when `mode_probe_defer_side_effects == true` cold-resumes into
+    /// `dangerously-skip-permissions` from a non-default ACP mode (such as `plan`), so the
+    /// caller executes `session_set_mode(AGY_MODE_DEFAULT)` ONLY after its pre-mutation 409
+    /// bidirectional-interaction check passes (`P1-R10-01`).
+    needs_reset_to_default_for_skip: bool,
+    deferred_commit: Option<DeferredAgyEnsureCommit>,
+}
+
+/// Per-thread pending-recycle isolation flags for ACP clients kept alive while background work
+/// or queued ACP events drain (`P1-R12-01..03`, `P1-R13-04`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AgyPendingRecycleState {
+    /// Set when a rolled-back or post-commit unrecycled request dispatched `session/set_mode`, so
+    /// late `ModeUpdate` notifications from the surviving client are ignored until idle recycle
+    /// (`P1-R13-04`). Pure model/thinking updates leave this `false` so independent external
+    /// `ModeUpdate` notifications still apply normally.
+    pub isolate_mode_updates: bool,
+    /// Pre-resolved concrete committed execution mode snapshot (e.g. `"build"` for OpenCode,
+    /// `"code"` for Kilo, `"act"` for Cline, `"default"` for Agy when SQLite `permission_mode`
+    /// was unset) captured at request time from authoritative `meta.harness` +
+    /// `meta.permission_mode` whenever `isolate_mode_updates` is set (`P1-R16-03`, `P1-R17-03`).
+    pub committed_mode: Option<String>,
+}
+
+/// Controls catalog deferral, strict model-switch verification, and live-RPC failure teardown
+/// inside [`CoreWorker::apply_agy_config_overrides_with_options`] (`P1-R5-01`, `P1-R5-02`,
+/// `P1-R7-03`, `P1-R7-04`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AgyConfigOverrideOptions {
+    /// Suppresses immediate `emit_acp_catalog` calls and returns the latest updated catalog in
+    /// [`AgyConfigOverrideOutcome`] so the caller emits once after full persistence succeeds.
+    pub defer_catalog_emit: bool,
+    /// Requires ACP to either already be on the explicitly requested `model_id` or confirm
+    /// switching via a supported ACP RPC; rejects unconfirmed switches instead of returning
+    /// optimistic success (`P1-R5-01`).
+    pub require_confirmed_model_switch: bool,
+    /// Preserves cold-resume (`session/load`) empty-catalog compatibility when ACP omitted both
+    /// `currentModelId` and `configOptions` (`P1-R5-01`).
+    pub allow_cold_resume_empty_catalog: bool,
+    /// When `true`, tears down the ACP client immediately via
+    /// `shutdown_agy_client_for_permission_restart` (instead of sending compensating RPCs) if any
+    /// live mutating RPC was dispatched before a failure (`P1-R7-03`, `P1-R7-04`). When
+    /// `!is_fresh_spawned_client` and confirmed background activity is active on a reused client,
+    /// teardown is deferred into `agy_pending_recycle_threads` instead (`P1-R12-02`).
+    pub teardown_on_live_rpc_failure: bool,
+    /// Set when the live ACP client was freshly spawned during the current request (e.g. remote
+    /// mode-switch restart), so failure teardown can cleanly destroy the temp client without
+    /// risking pre-existing background activity (`P1-R12-02`).
+    pub is_fresh_spawned_client: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AgyConfigOverrideOutcome {
+    /// Latest non-empty `configOptions` returned by ACP during this override pass.
+    pub updated_config_options: Option<Vec<AgyConfigOption>>,
+    /// Latest confirmed active model ID (if switched or verified during this pass).
+    pub updated_current_model: Option<String>,
+    /// Number of live `session/set_config_option` RPCs dispatched during this override pass
+    /// (`P1-R10-02`).
+    pub live_config_rpc_count: usize,
+    /// Set whenever at least one live mutating ACP RPC (`session/set_config_option`) was
+    /// dispatched during this override pass (`P1-R7-03`, `P1-R7-04`).
+    pub sent_live_mutation_rpc: bool,
+    /// Set when two or more live `session/set_config_option` RPCs (`model` followed by
+    /// `thought_level`) executed in sequence during this override pass. Callers gracefully
+    /// recycle the idle ACP client after SQLite commit so late step-1 intermediate notifications
+    /// can never arrive post-commit (`P1-R8-02`, `P1-R9`).
+    pub sent_multi_step_config_rpcs: bool,
+    /// Lazily created `config_option_update` suppression guard activated ONLY right before the
+    /// first real `session/set_config_option` RPC; returned to callers so suppression stays active
+    /// through SQLite commit and post-commit cleanup while remaining `None` on 0-RPC passes
+    /// (`P1-R17-01`).
+    pub config_update_suppress_guard: Option<AgyConfigUpdateSuppressionGuard>,
+    /// Independent non-`ConfigUpdate` events drained from `event_rx` when lazily creating
+    /// `config_update_suppress_guard` before the first real `session/set_config_option` RPC,
+    /// preserved in FIFO order for post-commit replay (`P1-R18-02`).
+    pub drained_events: Vec<AgyEvent>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ApplyThreadConfigOptions {
+    /// Set when the live ACP session was freshly opened via `session/new` with
+    /// `additionalDirectories` already provisioned for the target model family in the current
+    /// remote combined update (`P1-R5-01`): switches the fresh session in-place instead of
+    /// closing/resetting it.
+    pub acp_fresh_session_for_target_family: bool,
+    /// Forbids immediate `reset_agy_native_session_for_model_family_switch` side effects during
+    /// deferred remote config updates (`P1-R6-03`, `P1-R7-05`).
+    pub forbid_immediate_family_reset: bool,
+    /// When `forbid_immediate_family_reset` is set and the caller did NOT already ensure a
+    /// mode-switch ACP client (omitted `permission_mode`), defers the cross-family reset payload
+    /// into [`ApplyThreadConfigOutcome::deferred_model_family_reset`] so the caller commits
+    /// config + native session reset + epoch advance in one SQLite `IMMEDIATE` transaction
+    /// (`P1-R7-05`).
+    pub defer_model_family_reset: bool,
+    /// Defers writing `model_id`/`thinking_level` to SQLite so the caller can commit all fields
+    /// in one atomic `IMMEDIATE` SQLite transaction (`P1-R6-04`, `P1-R7-05`).
+    pub defer_db_write: bool,
+    /// Skips live ACP config RPCs (and cross-family resets) on local config updates when active
+    /// background activity or another recycle blocker prevents safe post-commit idle recycling,
+    /// persisting only to SQLite just like active foreground turns (`P1-R11-04`).
+    pub skip_live_acp_when_unrecyclable: bool,
+    /// Options forwarded to `apply_agy_config_overrides_with_options`.
+    pub agy_overrides: AgyConfigOverrideOptions,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ApplyThreadConfigOutcome {
+    pub event: Option<CoreEvent>,
+    pub agy_override: AgyConfigOverrideOutcome,
+    pub deferred_model_family_reset: Option<DeferredAgyModelFamilyReset>,
 }
 
 struct CodexPreparedThread {
@@ -1640,13 +2008,23 @@ enum WorkerAsyncResult {
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+        submission_id: String,
         result: Result<serde_json::Value, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`).
+    /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`, `WO-211A`).
     RemoteThreadCreated {
         host_id: String,
         shared_workspace_id: String,
+        submission_id: String,
         result: Result<RemoteCreateThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `read_file_bytes` fetch for a remote thread image attachment (`WO-211A`).
+    RemoteThreadAttachmentBytesLoaded {
+        host_id: String,
+        thread_id: String,
+        attachment_rel_path: String,
+        thumbnail: bool,
+        result: Result<(String, Vec<u8>), PeerRpcError>,
     },
     /// Completed UI-initiated remote `thread_cancel` RPC (`WO-119C-1`).
     RemoteThreadStopped {
@@ -1988,6 +2366,13 @@ struct CoreWorker {
     agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,
     agy_pending_mode_restore: HashMap<String, String>,
+    /// ACP threads whose live client was kept alive for background activity or queued events while
+    /// its in-process config may diverge from SQLite (e.g. 409 keepalive after live mutation,
+    /// live-RPC failure keepalive, post-commit recycle failure, or local deferred SQLite-only
+    /// config update). Late `ConfigUpdate` notifications (and `ModeUpdate` when
+    /// `isolate_mode_updates == true`) from these clients are ignored, and the client must be
+    /// cleanly recycled once idle before being reused (`P1-R12-01..03`, `P1-R13-02..04`).
+    agy_pending_recycle_threads: HashMap<String, AgyPendingRecycleState>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
     agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,
@@ -2558,16 +2943,13 @@ fn encode_validated_images_base64(
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    let abs_paths = validate_image_attachments_batch(images, Some(attachments_dir))
-        .map_err(HarnessError::new)?;
+    // P2-R3-01 (WO-211A): Single disk read + size/SHA-256 verification + Base64 encoding on the
+    // exact verified in-memory byte buffer (no second `fs::read` and no TOCTOU gap).
+    let validated =
+        crate::model::read_and_validate_image_attachments_batch(images, attachments_dir)
+            .map_err(HarnessError::new)?;
     let mut encoded = Vec::with_capacity(images.len());
-    for (att, abs_path) in images.iter().zip(abs_paths.iter()) {
-        let bytes = std::fs::read(abs_path).map_err(|err| {
-            HarnessError::new(format!(
-                "读取本地图片附件失败（{}）：{err}",
-                att.display_name()
-            ))
-        })?;
+    for (att, (_abs_path, bytes)) in images.iter().zip(validated.into_iter()) {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         encoded.push((att.mime_type.clone(), b64));
     }

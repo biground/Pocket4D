@@ -31,7 +31,7 @@ use super::mtls::{
     AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor,
     PeerMtlsConnector, build_pair_enrollment_client_config, peer_server_name,
 };
-use super::policy::audit_remote_json_value;
+use super::policy::audit_remote_json_value_for_method;
 use super::relay_client::{RelayTlsConfig, open_relay_dial_stream_with_token};
 use super::runtime::classify_endpoint_transport;
 use crate::model::PeerTransportKind;
@@ -864,7 +864,7 @@ where
 
                 // Hard security boundary: audit EVERY incoming RPC parameter tree against
                 // `policy::FORBIDDEN_REMOTE_FIELDS` BEFORE any deserialization or CoreWorker hop.
-                if let Err(rej) = audit_remote_json_value(&params) {
+                if let Err(rej) = audit_remote_json_value_for_method(&method, &params) {
                     let resp = PeerRpcFrame::Response {
                         id,
                         ok: false,

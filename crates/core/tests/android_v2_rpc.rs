@@ -1280,6 +1280,9 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("create_thread with creation_intent=interactive");
@@ -1295,6 +1298,9 @@ fn wo_142a_top_level_only_and_list_thread_index_rollups_pagination_and_attention
                 references: Vec::new(),
                 annotations: Vec::new(),
                 creation_intent: None,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: None,
             })
             .await
             .expect("create_thread without creation_intent");

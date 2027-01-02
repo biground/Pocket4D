@@ -726,6 +726,12 @@ impl CoreWorker {
         {
             features.push(FEATURE_CREATION_INTENT_V1.to_string());
         }
+        if (grant.has_capability(PeerCapabilityKind::CreateThread)
+            && grant.has_capability(PeerCapabilityKind::Send))
+            || grant.has_capability(PeerCapabilityKind::ChangeConfig)
+        {
+            features.push(FEATURE_REMOTE_PERMISSION_MODE_V1.to_string());
+        }
         if grant.has_capability(PeerCapabilityKind::ReadFiles) {
             features.push(FEATURE_FILE_BYTES_V1.to_string());
         }
@@ -785,7 +791,7 @@ impl CoreWorker {
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
             return;
         }
-        if let Err(rej) = audit_remote_json_value(&params) {
+        if let Err(rej) = audit_remote_json_value_for_method(method, &params) {
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
                 PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason),
             )));
@@ -1293,7 +1299,7 @@ impl CoreWorker {
         params: serde_json::Value,
         now: i64,
     ) -> PeerRpcControlReply {
-        if let Err(rej) = audit_remote_json_value(&params) {
+        if let Err(rej) = audit_remote_json_value_for_method(method, &params) {
             return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
         }
         let caller_host_id = ctx.caller_host_id.as_str();
@@ -1368,7 +1374,11 @@ impl CoreWorker {
                 {
                     return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
                 }
-                if req.first_prompt.trim().is_empty() && req.annotations.is_empty() {
+                if req.first_prompt.trim().is_empty()
+                    && req.annotations.is_empty()
+                    && req.image_attachments.is_empty()
+                    && req.file_attachments.is_empty()
+                {
                     return PeerRpcControlReply::err(
                         400,
                         "invalid_payload",
@@ -1411,6 +1421,51 @@ impl CoreWorker {
                     );
                 };
 
+                let validated_permission_mode = match req
+                    .permission_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_mode) => {
+                        match validate_remote_permission_mode_for_harness(
+                            req.harness,
+                            raw_mode,
+                            true,
+                        ) {
+                            Ok(mode) => Some(mode),
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    err.status_code,
+                                    err.code,
+                                    err.message,
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
+                let validated_images = match validate_remote_send_image_attachments(
+                    self.db.attachments_dir(),
+                    &req.image_attachments,
+                ) {
+                    Ok(imgs) => imgs,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+                let validated_files = match validate_remote_send_file_attachments_for_workspace(
+                    self.db.attachments_dir(),
+                    Some(&workspace.shared_workspace_id),
+                    &req.file_attachments,
+                ) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
+                    }
+                };
+
                 let creation_origin = match req
                     .creation_intent
                     .as_deref()
@@ -1438,20 +1493,24 @@ impl CoreWorker {
                     request_id: String::new(),
                     parent_thread_id: String::new(),
                 };
+                let composed_first_prompt = crate::model::compose_prompt_with_file_paths(
+                    &req.first_prompt,
+                    &validated_files,
+                );
                 let normalized_refs =
                     normalize_incoming_peer_references(req.references, &local_host_id);
                 let harness_prompt =
                     crate::delegation::tools::format_prompt_with_references_and_annotations(
-                        &req.first_prompt,
+                        &composed_first_prompt,
                         &normalized_refs,
                         &req.annotations,
                     );
-                let (created_thread, user_item, created_new_thread) = match self
+                let (mut created_thread, user_item, created_new_thread) = match self
                     .db
                     .submit_prompt_with_creation_meta(
                         &workspace.project_id,
                         None,
-                        &req.first_prompt,
+                        &composed_first_prompt,
                         req.harness,
                         Some(effective_model_id.as_str()),
                         req.thinking_level,
@@ -1459,7 +1518,7 @@ impl CoreWorker {
                         Some(&creation_meta),
                         &normalized_refs,
                         &req.annotations,
-                        &[],
+                        &validated_images,
                         now,
                     ) {
                     Ok(triple) => triple,
@@ -1468,11 +1527,37 @@ impl CoreWorker {
                     }
                 };
 
+                // Persist requested permission/execution mode BEFORE harness launch so Turn 1
+                // starts immediately with the chosen policy (e.g. `codex-full-access` ->
+                // `approvalPolicy=never` & `danger-full-access`, `WO-211A`).
+                if let Some(ref perm_mode) = validated_permission_mode {
+                    if let Err(err) = self.db.update_thread_permission_mode(
+                        &created_thread.id,
+                        Some(perm_mode),
+                        now,
+                    ) {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                    let journal_kind = if req.harness == HarnessKind::Codex {
+                        "codex.permission.set"
+                    } else {
+                        "agy.mode.initial"
+                    };
+                    let _ = self.db.append_journal_event(
+                        Some(&created_thread.id),
+                        journal_kind,
+                        &serde_json::json!({ "mode_id": perm_mode }).to_string(),
+                        now,
+                    );
+                    created_thread.permission_mode = Some(perm_mode.clone());
+                }
+
                 let response_model = created_thread
                     .model_id
                     .clone()
                     .or_else(|| Some(effective_model_id.clone()));
                 let response_thinking = created_thread.thinking_level;
+                let response_permission_mode = created_thread.permission_mode.clone();
                 let user_item_seq = user_item.item_seq;
                 let created_tid = created_thread.id.clone();
 
@@ -1485,7 +1570,7 @@ impl CoreWorker {
                 self.enqueue_and_dispatch_prompt_with_images(
                     created_thread,
                     harness_prompt,
-                    Vec::new(),
+                    validated_images,
                     Some(effective_model_id),
                     response_thinking,
                     None,
@@ -1500,6 +1585,7 @@ impl CoreWorker {
                         harness: req.harness,
                         model_id: response_model,
                         thinking_level: response_thinking,
+                        permission_mode: response_permission_mode,
                         user_item_seq,
                     })
                     .unwrap_or_else(|_| serde_json::json!({})),
@@ -1518,7 +1604,7 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, _ws) = match self.authorize_peer_thread(
+                let (mut meta, _ws) = match self.authorize_peer_thread(
                     &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
@@ -1527,7 +1613,7 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
-                let target_model = if let Some(ref raw_model) = req.model_id {
+                let mut target_model = if let Some(ref raw_model) = req.model_id {
                     let trimmed = raw_model.trim();
                     if trimmed.is_empty() {
                         return PeerRpcControlReply::err(
@@ -1551,29 +1637,944 @@ impl CoreWorker {
                 } else {
                     meta.model_id.clone()
                 };
-                let target_thinking = req.thinking_level.or(meta.thinking_level);
-                match self.apply_thread_config_update(
-                    &meta.id,
-                    target_model.clone(),
-                    target_thinking,
+                let mut target_thinking = req.thinking_level.or(meta.thinking_level);
+                let requested_permission_mode = match req
+                    .permission_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw_mode) => {
+                        match validate_remote_permission_mode_for_harness(
+                            meta.harness,
+                            raw_mode,
+                            false,
+                        ) {
+                            Ok(mode) => Some(mode),
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    err.status_code,
+                                    err.code,
+                                    err.message,
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
+                // Pre-validate permission_mode preconditions BEFORE applying any config mutations
+                // (atomic behavior + parity with local `SetAgySessionMode` / `SetThreadPermissionMode`, P1-05).
+                if let Some(ref next_mode) = requested_permission_mode {
+                    match meta.harness {
+                        HarnessKind::Codex => match self.try_codex_role_for_thread(&meta.id) {
+                            Ok(CodexClientRole::ReadOnlyReview)
+                                if next_mode != crate::model::CODEX_MODE_READ_ONLY_STRICT =>
+                            {
+                                return PeerRpcControlReply::err(
+                                    403,
+                                    "permission_denied",
+                                    "只读验收会话（readonly_review）已锁定强只读权限，禁止运行期提权或切换权限模式",
+                                );
+                            }
+                            Err(reason) => {
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "config_update_failed",
+                                    reason,
+                                );
+                            }
+                            Ok(_) => {}
+                        },
+                        h if h.is_acp() => {
+                            if self.acp_factory_for(h).is_none() {
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "adapter_unavailable",
+                                    format!("{} ACP 适配器未启用，无法切换执行模式", h.label()),
+                                );
+                            }
+                        }
+                        other => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                format!("{} 不支持权限或执行模式切换", other.label()),
+                            );
+                        }
+                    }
+                }
+
+                // P1-R2-02 + P1-R3-01 + P1-R4-01/02/03 + P1-R6-01..04 + P1-R7-01..05 + P2-R7-01 (WO-211A):
+                // 1) Under strict model confirmation, immediately reject ACP `model_id` switches
+                //    when a foreground turn or pending user interaction is active (Path A).
+                // 2) Capture the REAL original in-memory snapshot BEFORE any ACP operation so
+                //    mode-only or config failures restore exact pre-request memory (`P2-R7-01`).
+                // 3) Hold `AgyConfigUpdateSuppressionGuard` across the entire synchronous update
+                //    window to suppress BOTH `ConfigUpdate` and `ModeUpdate` notifications at the
+                //    reader layer (`P1-R7-01`, `P1-R7-02`).
+                // 4) If ANY live mutating ACP RPC (`session/set_mode` or `session/set_config_option`)
+                //    was dispatched and a later confirmation/override/DB step fails, tear down the
+                //    ACP client directly instead of issuing compensating RPCs (`P1-R7-03`, `P1-R7-04`).
+                // 5) Commit ALL fields (`model_id`, `thinking_level`, `permission_mode`, cross-family
+                //    `native_epoch` advance & `native_session_id` reset/binding — even when
+                //    `permission_mode` is omitted!) in ONE SQLite `IMMEDIATE` transaction (`P1-R7-05`).
+                struct AcpModeSwitchGuard {
+                    spawned_new_client: bool,
+                    cold_resumed: bool,
+                    deferred_commit: Option<DeferredAgyEnsureCommit>,
+                }
+                let explicit_target_model = req
+                    .model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let will_update_config = req.model_id.is_some() || req.thinking_level.is_some();
+                let will_mutate_acp_live = will_update_config || requested_permission_mode.is_some();
+                // P1-R8-01 / P1-R10-03 (WO-211A): Reject ANY remote ACP update that would trigger
+                // live mutations (mode-only, thinking-only, model, or combined) with 409 whenever
+                // a foreground turn, pending user interaction, or confirmed background activity
+                // (detached task, running subagent, wake observer, native RUNNING, active
+                // delegation/watch) is active — never mutate, write DB, or recycle/interrupt an
+                // active ACP session.
+                if meta.harness.is_acp() && will_mutate_acp_live {
+                    let has_active_foreground = self.active_agy_turns.contains_key(&meta.id)
+                        || self
+                            .pending_agy_interactions
+                            .values()
+                            .any(|p| p.local_thread_id == meta.id)
+                        || self
+                            .agy_clients
+                            .get(&meta.id)
+                            .is_some_and(|c| c.pending_server_request_count() > 0);
+                    let has_active_background =
+                        self.has_active_agy_background_activity(&meta.id, now);
+                    if has_active_foreground || has_active_background {
+                        return PeerRpcControlReply::err(
+                            409,
+                            "config_update_failed",
+                            if has_active_background && !has_active_foreground {
+                                format!(
+                                    "{} 当前会话仍有后台任务、子代理或唤醒监听运行中，无法立即更新会话配置或执行模式",
+                                    meta.harness.label()
+                                )
+                            } else {
+                                format!(
+                                    "{} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式",
+                                    meta.harness.label()
+                                )
+                            },
+                        );
+                    }
+                    // P1-R12-01 / P1-R12-02 / P1-R12-03 / P1-R17-02: If the thread had a
+                    // dirty/deferred-config client pending recycle from a prior
+                    // background-keepalive event, recycle it cleanly now that the session is idle
+                    // before applying a new remote update. Whenever pre-request recycling actually
+                    // ran (or cleared the pending-recycle client, potentially consuming independent
+                    // `ModeUpdate` events into SQLite), re-read authoritative `meta` from SQLite
+                    // BEFORE capturing `prev_committed_mode` or sending any mutating RPC; abort
+                    // with 500 on DB read error instead of continuing with a stale snapshot.
+                    if self.agy_pending_recycle_threads.contains_key(&meta.id) {
+                        let recycled = self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+                        if self.agy_pending_recycle_threads.contains_key(&meta.id)
+                            && self.agy_clients.contains_key(&meta.id)
+                        {
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} 当前会话存在待回收的脏配置状态且暂不可安全回收，请稍后重试",
+                                    meta.harness.label()
+                                ),
+                            );
+                        }
+                        if recycled || !self.agy_pending_recycle_threads.contains_key(&meta.id) {
+                            meta = match self.db.get_thread_metadata(&meta.id, now) {
+                                Ok(Some(fresh)) => fresh,
+                                Ok(None) => {
+                                    return PeerRpcControlReply::err(
+                                        404,
+                                        "thread_not_found",
+                                        format!("thread '{}' not found", meta.id),
+                                    );
+                                }
+                                Err(err) => {
+                                    return PeerRpcControlReply::err(
+                                        500,
+                                        "store_error",
+                                        err.to_string(),
+                                    );
+                                }
+                            };
+                            if req.model_id.is_none() {
+                                target_model = meta.model_id.clone();
+                            }
+                            target_thinking = req.thinking_level.or(meta.thinking_level);
+                        }
+                    }
+                }
+                // P1-R17-03: Resolve the authoritative committed execution mode into a concrete
+                // string using `meta.harness` right at request entry (`OpenCode -> "build"`,
+                // `Kilo -> "code"`, `Cline -> "act"`, `Agy -> "default"` when unset) so later
+                // teardown/disconnect/reclaim paths NEVER query SQLite or re-infer harness kind.
+                let prev_committed_mode = Self::resolve_committed_acp_mode(
+                    meta.harness,
+                    meta.permission_mode.as_deref(),
+                );
+                let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
+                let prev_agy_config_options = self.agy_config_options.get(&meta.id).cloned();
+                let prev_agy_available_models = self.agy_available_models.get(&meta.id).cloned();
+                let prev_agy_reported_model = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::acp_reported_model);
+                let prev_agy_reported_mode = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::acp_reported_mode);
+                let prev_agy_opened_family = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::opened_model_family);
+
+                let rollback_acp_on_failure = |this: &mut Self,
+                                               spawned_new_client: bool,
+                                               cold_resumed_client: bool,
+                                               mutated_live_client: bool,
+                                               mutated_live_mode: bool,
+                                               has_drained_events: bool| {
+                    let keep_reused_client_for_bg = !spawned_new_client
+                        && this.agy_clients.contains_key(&meta.id)
+                        && (this.has_active_agy_background_activity(&meta.id, now)
+                            || this.has_queued_agy_events(&meta.id)
+                            || has_drained_events);
+                    if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
+                        this.shutdown_agy_client_for_permission_restart(&meta.id);
+                        // P1-R15-03 / P1-R16-03 / P1-R17-03: Whenever `session/set_mode` mutated
+                        // the preserved native session (reused client OR cold-resumed persisted
+                        // SID) and this update failed without committing, record the pre-resolved
+                        // concrete committed mode snapshot directly in `agy_pending_mode_restore`
+                        // without re-querying SQLite or re-inferring harness.
+                        if mutated_live_mode && (!spawned_new_client || cold_resumed_client) {
+                            this.record_agy_pending_mode_restore(&meta.id, &prev_committed_mode);
+                        }
+                    } else if mutated_live_client && keep_reused_client_for_bg {
+                        this.mark_agy_pending_recycle_with_committed_mode(
+                            &meta.id,
+                            mutated_live_mode,
+                            prev_committed_mode.clone(),
+                        );
+                    }
+                    this.restore_agy_memory_snapshot(
+                        &meta.id,
+                        prev_agy_current_mode.clone(),
+                        prev_agy_config_options.clone(),
+                        prev_agy_available_models.clone(),
+                        prev_agy_reported_model.as_deref(),
+                        prev_agy_reported_mode.as_deref(),
+                        prev_agy_opened_family,
+                    );
+                };
+
+                // P1-R8-03 / P1-R17-01 (WO-211A): Suppress ONLY when a real mutating ACP RPC is
+                // about to be dispatched — mode suppression lazily right before a live
+                // `session/set_mode` RPC, and config suppression lazily inside
+                // `apply_agy_config_overrides_with_options` (returned in
+                // `AgyConfigOverrideOutcome::config_update_suppress_guard` and held here until
+                // commit/post-commit cleanup completes). Zero modifying RPCs activate zero guards.
+                let mut _acp_config_update_suppress_guards: Vec<AgyConfigUpdateSuppressionGuard> =
+                    Vec::new();
+                let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
+                let mut sent_live_acp_mutation = false;
+                let mut sent_live_acp_mode_mutation = false;
+                let mut total_config_rpc_count = 0usize;
+                if let Some(ref next_mode) = requested_permission_mode
+                    && meta.harness.is_acp()
+                {
+                    let wants_skip = meta.harness.is_agy_native()
+                        && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                            next_mode,
+                        );
+                    let ensure_target_model = if will_update_config {
+                        target_model.as_deref()
+                    } else {
+                        None
+                    };
+                    let ensure = match self.ensure_agy_client_for_remote_mode_switch(
+                        &meta.id,
+                        &meta.workspace_id,
+                        ensure_target_model,
+                        None,
+                        wants_skip,
+                        now,
+                    ) {
+                        Ok(ensure) => ensure,
+                        Err(err) => {
+                            rollback_acp_on_failure(self, false, false, false, false, false);
+                            return PeerRpcControlReply::err(
+                                400,
+                                "config_update_failed",
+                                err.message,
+                            );
+                        }
+                    };
+                    if ensure.spawned_new_client {
+                        // P1-R9 boundary guard: if cold-resuming (`session/load`) produced
+                        // pending bidirectional interactions (`PermissionRequested` /
+                        // `ElicitationRequested`) while the caller also requested a multi-step
+                        // `model + thinking` update, reject with 409 BEFORE dispatching any
+                        // mutating RPC so post-commit idle client recycling can never orphan
+                        // pending bidirectional interactions.
+                        let has_cold_resume_bidir = ensure
+                            .deferred_commit
+                            .as_ref()
+                            .is_some_and(
+                                DeferredAgyEnsureCommit::has_pending_bidirectional_interactions,
+                            )
+                            || self
+                                .agy_clients
+                                .get(&meta.id)
+                                .is_some_and(|c| c.pending_server_request_count() > 0);
+                        let non_agy_mode_uses_config_option = !meta.harness.is_agy_native()
+                            && self.agy_config_options.get(&meta.id).is_some_and(|opts| {
+                                opts.iter().any(|o| {
+                                    o.category.as_deref() == Some("mode") || o.id == "mode"
+                                })
+                            });
+                        let requests_multi_step_config = will_update_config
+                            && ((req.model_id.is_some() && req.thinking_level.is_some())
+                                || non_agy_mode_uses_config_option
+                                || self.would_send_multi_step_agy_config_rpcs(
+                                    &meta.id,
+                                    target_model.as_deref(),
+                                    target_thinking,
+                                    explicit_target_model.is_some(),
+                                    ensure.cold_resumed,
+                                ));
+                        if has_cold_resume_bidir && requests_multi_step_config {
+                            rollback_acp_on_failure(
+                                self,
+                                ensure.spawned_new_client,
+                                ensure.cold_resumed,
+                                false,
+                                false,
+                                false,
+                            );
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} 冷恢复会话存在待处理用户交互，无法同时执行多步模型与思考档位配置更新",
+                                    meta.harness.label()
+                                ),
+                            );
+                        }
+                    }
+                    // P1-R10-01 / P1-R11-01 / P1-R17-01: Execute deferred `session_set_mode(default)`
+                    // for skip-permissions cold-resume ONLY AFTER the pre-mutation 409 guard passes,
+                    // activating `suppress_mode_updates()` lazily ONLY when an actual RPC will be
+                    // dispatched. Any failure MUST roll back immediately.
+                    let mut mode_suppress_guard_active = false;
+                    if ensure.needs_reset_to_default_for_skip {
+                        if let Some(client) = self.agy_clients.get(&meta.id) {
+                            if client.will_send_rpc_for_session_set_mode(
+                                crate::model::AGY_MODE_DEFAULT,
+                            ) {
+                                _acp_config_update_suppress_guards
+                                    .push(client.suppress_mode_updates());
+                                mode_suppress_guard_active = true;
+                                sent_live_acp_mutation = true;
+                                sent_live_acp_mode_mutation = true;
+                            }
+                        }
+                        let reset_res = self
+                            .agy_clients
+                            .get(&meta.id)
+                            .ok_or_else(|| {
+                                HarnessError::new(format!(
+                                    "{} ACP 会话进程未就绪",
+                                    meta.harness.label()
+                                ))
+                            })
+                            .and_then(|client| {
+                                client.session_set_mode(
+                                    &ensure.session_id,
+                                    crate::model::AGY_MODE_DEFAULT,
+                                )
+                            });
+                        match reset_res {
+                            Ok(reset_outcome) => {
+                                if reset_outcome.used_config_option_fallback {
+                                    total_config_rpc_count += 1;
+                                }
+                            }
+                            Err(err) => {
+                                rollback_acp_on_failure(
+                                    self,
+                                    ensure.spawned_new_client,
+                                    ensure.cold_resumed,
+                                    sent_live_acp_mutation,
+                                    sent_live_acp_mode_mutation,
+                                    false,
+                                );
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "config_update_failed",
+                                    err.message,
+                                );
+                            }
+                        }
+                    }
+                    // P1-R18-01: Activate mode suppression and mark live mode mutation ONLY when
+                    // `session_set_mode(next_mode)` will actually dispatch an ACP RPC (preserving
+                    // flags already set if `needs_reset_to_default_for_skip` sent an RPC above).
+                    if let Some(client) = self.agy_clients.get(&meta.id) {
+                        let will_send_mode_rpc =
+                            client.will_send_rpc_for_session_set_mode(next_mode);
+                        if will_send_mode_rpc {
+                            if !mode_suppress_guard_active {
+                                _acp_config_update_suppress_guards
+                                    .push(client.suppress_mode_updates());
+                            }
+                            sent_live_acp_mutation = true;
+                            sent_live_acp_mode_mutation = true;
+                        }
+                    }
+                    let set_mode_res = self
+                        .agy_clients
+                        .get(&meta.id)
+                        .ok_or_else(|| {
+                            HarnessError::new(format!(
+                                "{} ACP 会话进程未就绪",
+                                meta.harness.label()
+                            ))
+                        })
+                        .and_then(|client| client.session_set_mode(&ensure.session_id, next_mode));
+                    let mode_outcome = match set_mode_res {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            rollback_acp_on_failure(
+                                self,
+                                ensure.spawned_new_client,
+                                ensure.cold_resumed,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                                false,
+                            );
+                            return PeerRpcControlReply::err(
+                                400,
+                                "config_update_failed",
+                                err.message,
+                            );
+                        }
+                    };
+                    // P1-R10-02: Non-Agy adapters falling back from `session/set_mode` to
+                    // `session/set_config_option("mode", ...)` count toward multi-step config RPCs.
+                    if mode_outcome.used_config_option_fallback {
+                        total_config_rpc_count += 1;
+                    }
+                    acp_mode_guard = Some(AcpModeSwitchGuard {
+                        spawned_new_client: ensure.spawned_new_client,
+                        cold_resumed: ensure.cold_resumed,
+                        deferred_commit: ensure.deferred_commit,
+                    });
+                }
+
+                let mut pending_config_event: Option<CoreEvent> = None;
+                let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
+                let mut pending_agy_catalog_model: Option<String> = None;
+                let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
+                let mut drained_config_override_events: Vec<AgyEvent> = Vec::new();
+                if will_update_config {
+                    let spawned_temp_acp = acp_mode_guard
+                        .as_ref()
+                        .is_some_and(|g| g.spawned_new_client);
+                    let cold_resumed_acp = acp_mode_guard
+                        .as_ref()
+                        .is_some_and(|g| g.cold_resumed);
+                    let apply_options = ApplyThreadConfigOptions {
+                        acp_fresh_session_for_target_family: spawned_temp_acp && !cold_resumed_acp,
+                        forbid_immediate_family_reset: true,
+                        defer_model_family_reset: acp_mode_guard.is_none(),
+                        defer_db_write: true,
+                        skip_live_acp_when_unrecyclable: false,
+                        agy_overrides: AgyConfigOverrideOptions {
+                            defer_catalog_emit: true,
+                            require_confirmed_model_switch: explicit_target_model.is_some(),
+                            allow_cold_resume_empty_catalog: if acp_mode_guard.is_some() {
+                                cold_resumed_acp
+                            } else {
+                                true
+                            },
+                            teardown_on_live_rpc_failure: true,
+                            is_fresh_spawned_client: spawned_temp_acp,
+                        },
+                    };
+                    match self.apply_thread_config_update_with_options(
+                        &meta.id,
+                        target_model.clone(),
+                        target_thinking,
+                        apply_options,
+                        &mut drained_config_override_events,
+                        now,
+                    ) {
+                        Ok(mut outcome) => {
+                            if let Some(guard) =
+                                outcome.agy_override.config_update_suppress_guard.take()
+                            {
+                                _acp_config_update_suppress_guards.push(guard);
+                            }
+                            pending_config_event = outcome.event;
+                            sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
+                            total_config_rpc_count += outcome.agy_override.live_config_rpc_count;
+                            deferred_config_family_reset =
+                                outcome.deferred_model_family_reset.take();
+                            // P1-R5-02: Merge updated catalog into deferred ensure commit so we
+                            // publish once with the latest post-switch options (never overwritten
+                            // by the stale open-session catalog).
+                            if let Some(ref mut guard) = acp_mode_guard
+                                && let Some(ref mut commit) = guard.deferred_commit
+                            {
+                                if let Some(latest_opts) =
+                                    outcome.agy_override.updated_config_options.take()
+                                {
+                                    commit.config_options = latest_opts;
+                                }
+                                if let Some(latest_model) =
+                                    outcome.agy_override.updated_current_model.take()
+                                {
+                                    commit.current_model_id = Some(latest_model);
+                                }
+                            } else {
+                                pending_agy_catalog_opts =
+                                    outcome.agy_override.updated_config_options.take();
+                                pending_agy_catalog_model =
+                                    outcome.agy_override.updated_current_model.take();
+                            }
+                        }
+                        Err(err) => {
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                cold_resumed,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                                !drained_config_override_events.is_empty(),
+                            );
+                            if !spawned_new && self.agy_clients.contains_key(&meta.id) {
+                                for ev in drained_config_override_events {
+                                    self.handle_agy_event(meta.id.clone(), ev);
+                                }
+                            }
+                            return PeerRpcControlReply::err(400, "config_update_failed", err);
+                        }
+                    }
+                }
+
+                // P1-R5-03 + P1-R6-04 + P1-R7-05: Verify newly spawned ACP client is still live on
+                // the same session BEFORE starting the single atomic SQLite transaction so a stale
+                // session never touches SQLite at all.
+                let (bind_native_session_id, ensure_reset_model_family) =
+                    if let Some(ref guard) = acp_mode_guard
+                        && guard.spawned_new_client
+                    {
+                        let Some(commit) = guard.deferred_commit.as_ref() else {
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                cold_resumed,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                                false,
+                            );
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} ACP 会话在提交前已关闭或变更，配置更新已回滚",
+                                    meta.harness.label()
+                                ),
+                            );
+                        };
+                        if !self.deferred_agy_ensure_is_live(&meta.id, commit) {
+                            let (spawned_new, cold_resumed) = acp_mode_guard
+                                .take()
+                                .map_or((false, false), |g| {
+                                    (g.spawned_new_client, g.cold_resumed)
+                                });
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                cold_resumed,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                                false,
+                            );
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} ACP 会话在提交前已关闭或变更，配置更新已回滚",
+                                    meta.harness.label()
+                                ),
+                            );
+                        }
+                        (
+                            Some(commit.session_id.as_str()),
+                            commit.deferred_model_family_reset.is_some(),
+                        )
+                    } else {
+                        (None, false)
+                    };
+                let reset_model_family =
+                    ensure_reset_model_family || deferred_config_family_reset.is_some();
+
+                // P1-R9 / P1-R10-02 / P1-R10-03 safety invariant: before committing a multi-step
+                // config update (`>= 2` live `session/set_config_option` calls including any
+                // non-Agy `session/set_mode` fallback) that will gracefully recycle the idle ACP
+                // client, verify zero bidirectional interactions and zero confirmed background
+                // activity arrived mid-flight so recycling can never orphan pending requests or
+                // interrupt background tasks/subagents.
+                let sent_multi_step_config_rpcs = total_config_rpc_count >= 2;
+                if sent_multi_step_config_rpcs {
+                    let has_pending_bidir = acp_mode_guard
+                        .as_ref()
+                        .and_then(|g| g.deferred_commit.as_ref())
+                        .is_some_and(
+                            DeferredAgyEnsureCommit::has_pending_bidirectional_interactions,
+                        )
+                        || drained_config_override_events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                AgyEvent::PermissionRequested(_)
+                                    | AgyEvent::ElicitationRequested(_)
+                            )
+                        })
+                        || self
+                            .agy_clients
+                            .get(&meta.id)
+                            .is_some_and(|c| c.pending_server_request_count() > 0)
+                        || self
+                            .pending_agy_interactions
+                            .values()
+                            .any(|p| p.local_thread_id == meta.id);
+                    let has_active_background =
+                        self.has_active_agy_background_activity(&meta.id, now);
+                    if has_pending_bidir || has_active_background {
+                        let (spawned_new, cold_resumed) = acp_mode_guard
+                            .take()
+                            .map_or((false, false), |g| (g.spawned_new_client, g.cold_resumed));
+                        let has_queued_events = self.has_queued_agy_events(&meta.id)
+                            || !drained_config_override_events.is_empty();
+                        // P1-R11-02 / P1-R12-01 / P1-R13-03 / P1-R13-04: When active background
+                        // work or unconsumed queued ACP events exist on an existing REUSED client
+                        // (`!spawned_new`), NEVER tear down the client or clear its background
+                        // trackers / wake observers — mark the dirty client in
+                        // `agy_pending_recycle_threads` (carrying `isolate_mode_updates` when
+                        // `session/set_mode` was dispatched), restore in-memory snapshots (SQLite
+                        // is untouched), and return 409. Tear down only if this request spawned a
+                        // fresh temp client (`spawned_new == true`) or when rejecting solely due
+                        // to pending bidirectional interactions without active background activity
+                        // or queued ACP events.
+                        if !spawned_new && (has_active_background || has_queued_events) {
+                            if sent_live_acp_mutation && self.agy_clients.contains_key(&meta.id) {
+                                self.mark_agy_pending_recycle_with_committed_mode(
+                                    &meta.id,
+                                    sent_live_acp_mode_mutation,
+                                    prev_committed_mode.clone(),
+                                );
+                            } else if sent_live_acp_mode_mutation {
+                                self.record_agy_pending_mode_restore(
+                                    &meta.id,
+                                    &prev_committed_mode,
+                                );
+                            }
+                            rollback_acp_on_failure(self, false, false, false, false, false);
+                            if self.agy_clients.contains_key(&meta.id) {
+                                for ev in drained_config_override_events {
+                                    self.handle_agy_event(meta.id.clone(), ev);
+                                }
+                            }
+                        } else {
+                            rollback_acp_on_failure(
+                                self,
+                                spawned_new,
+                                cold_resumed,
+                                sent_live_acp_mutation,
+                                sent_live_acp_mode_mutation,
+                                !drained_config_override_events.is_empty(),
+                            );
+                        }
+                        return PeerRpcControlReply::err(
+                            409,
+                            "config_update_failed",
+                            if has_active_background && !has_pending_bidir {
+                                format!(
+                                    "{} 会话在多步配置更新期间检测到活跃后台任务或子代理，配置更新已回滚",
+                                    meta.harness.label()
+                                )
+                            } else {
+                                format!(
+                                    "{} 会话在多步配置更新期间收到待处理用户交互，配置更新已回滚",
+                                    meta.harness.label()
+                                )
+                            },
+                        );
+                    }
+                }
+
+                // P1-R6-04 + P1-R7-05: Commit `model_id`, `thinking_level`, `permission_mode`,
+                // cross-family `native_epoch` advance, and `native_session_id` reset/binding in ONE
+                // SQLite `IMMEDIATE` transaction — zero partial writes and zero compensating DB
+                // rollbacks.
+                if let Err(err) = self.db.commit_thread_config_atomically(
+                    crate::store::AtomicThreadConfigCommit {
+                        thread_id: &meta.id,
+                        update_config: will_update_config,
+                        model_id: target_model.as_deref(),
+                        thinking_level: target_thinking,
+                        permission_mode: requested_permission_mode.as_deref(),
+                        bind_native_session_id,
+                        reset_model_family,
+                    },
                     now,
                 ) {
-                    Ok(ev_opt) => {
-                        if let Some(ev) = ev_opt {
-                            self.emit(ev);
+                    let (spawned_new, cold_resumed) = acp_mode_guard
+                        .take()
+                        .map_or((false, false), |g| (g.spawned_new_client, g.cold_resumed));
+                    rollback_acp_on_failure(
+                        self,
+                        spawned_new,
+                        cold_resumed,
+                        sent_live_acp_mutation,
+                        sent_live_acp_mode_mutation,
+                        !drained_config_override_events.is_empty(),
+                    );
+                    if !spawned_new && self.agy_clients.contains_key(&meta.id) {
+                        for ev in drained_config_override_events {
+                            self.handle_agy_event(meta.id.clone(), ev);
                         }
-                        PeerRpcControlReply::ok(
-                            serde_json::to_value(RemoteUpdateThreadConfigResponse {
-                                host_id: local_host_id,
-                                thread_id: meta.id,
-                                model_id: target_model,
-                                thinking_level: target_thinking,
-                            })
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                        )
                     }
-                    Err(err) => PeerRpcControlReply::err(400, "config_update_failed", err),
+                    return PeerRpcControlReply::err(500, "store_error", err.to_string());
                 }
+
+                let mut effective_permission_mode = meta.permission_mode.clone();
+                let mut pending_mode_event: Option<CoreEvent> = None;
+                let mut emit_codex_next_turn_notice = false;
+                let mut deferred_agy_events_to_replay: Vec<AgyEvent> = Vec::new();
+                let mut committed_deferred_agy_ensure = false;
+                if let Some(ref next_mode) = requested_permission_mode {
+                    match meta.harness {
+                        HarnessKind::Codex => {
+                            let _ = self.db.append_journal_event(
+                                Some(&meta.id),
+                                "codex.permission.set",
+                                &serde_json::json!({ "mode_id": next_mode }).to_string(),
+                                now,
+                            );
+                            pending_mode_event = Some(CoreEvent::SessionModeUpdated {
+                                thread_id: meta.id.clone(),
+                                mode_id: next_mode.clone(),
+                            });
+                            emit_codex_next_turn_notice = self.active_turns.contains_key(&meta.id);
+                            effective_permission_mode = Some(next_mode.clone());
+                        }
+                        h if h.is_acp() => {
+                            if let Some(mut guard) = acp_mode_guard.take()
+                                && guard.spawned_new_client
+                                && let Some(deferred_commit) = guard.deferred_commit.take()
+                            {
+                                committed_deferred_agy_ensure = true;
+                                deferred_agy_events_to_replay = self
+                                    .finalize_committed_deferred_agy_ensure(
+                                        &meta.id,
+                                        deferred_commit,
+                                        will_update_config,
+                                        now,
+                                    );
+                            }
+                            self.agy_pending_mode_restore.remove(&meta.id);
+                            if self.agy_clients.contains_key(&meta.id) {
+                                self.touch_agy_activity(&meta.id);
+                                self.agy_current_modes
+                                    .insert(meta.id.clone(), next_mode.clone());
+                                if let Some(opts) = self.agy_config_options.get_mut(&meta.id)
+                                    && let Some(mode_opt) = opts.iter_mut().find(|opt| {
+                                        opt.category.as_deref() == Some("mode") || opt.id == "mode"
+                                    })
+                                {
+                                    mode_opt.current_value = next_mode.clone();
+                                }
+                            }
+                            let _ = self.db.append_journal_event(
+                                Some(&meta.id),
+                                "agy.mode.set",
+                                &serde_json::json!({ "mode_id": next_mode }).to_string(),
+                                now,
+                            );
+                            pending_mode_event = Some(CoreEvent::SessionModeUpdated {
+                                thread_id: meta.id.clone(),
+                                mode_id: next_mode.clone(),
+                            });
+                            effective_permission_mode = Some(next_mode.clone());
+                        }
+                        other => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                format!("{} 不支持权限或执行模式切换", other.label()),
+                            );
+                        }
+                    }
+                }
+
+                // P1-R7-05: Only after the single SQLite `IMMEDIATE` transaction succeeds, close
+                // the old-family client, write `agy.session.model_family_reset` journal, and emit
+                // `NativeSessionUpdated(None)` for omitted-`permission_mode` cross-family updates.
+                if let Some(reset) = deferred_config_family_reset.take() {
+                    self.finalize_committed_deferred_agy_model_family_reset(&meta.id, reset, now);
+                }
+
+                // P1-R5-02: Emit deferred catalog once for reused-client / non-mode ACP updates
+                // ONLY after all SQLite persistence has succeeded.
+                if !committed_deferred_agy_ensure
+                    && let Some(latest_opts) = pending_agy_catalog_opts.take()
+                {
+                    let avail = self
+                        .agy_available_models
+                        .get(&meta.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let _ = self.emit_acp_catalog(
+                        meta.harness,
+                        &latest_opts,
+                        &avail,
+                        pending_agy_catalog_model.as_deref(),
+                    );
+                }
+                if let Some(ev) = pending_config_event {
+                    self.emit(ev);
+                }
+                if let Some(ev) = pending_mode_event {
+                    self.emit(ev);
+                }
+                // P1-R18-02: Append independent events drained right before the first real
+                // `session/set_config_option` RPC after any cold-resume `deferred_events` so
+                // every non-`ConfigUpdate` event (titles, interactions, and independent
+                // `ModeUpdate` when no live `session/set_mode` RPC ran) replays in exact FIFO
+                // order after commit.
+                for ev in drained_config_override_events {
+                    if sent_live_acp_mode_mutation
+                        && matches!(
+                            ev,
+                            AgyEvent::SessionUpdate {
+                                update: AgySessionUpdate::ModeUpdate { .. },
+                                ..
+                            }
+                        )
+                    {
+                        continue;
+                    }
+                    deferred_agy_events_to_replay.push(ev);
+                }
+                let replayed_deferred_agy_events = !deferred_agy_events_to_replay.is_empty();
+                if replayed_deferred_agy_events {
+                    for ev in deferred_agy_events_to_replay {
+                        self.handle_agy_event(meta.id.clone(), ev);
+                    }
+                }
+                if !self.agy_clients.contains_key(&meta.id)
+                    && will_update_config
+                    && deferred_config_family_reset.is_none()
+                {
+                    self.sync_cached_agy_config_options_after_offline_commit(
+                        &meta.id,
+                        target_model.as_deref(),
+                        target_thinking,
+                    );
+                }
+                // P1-R8-02 / P1-R9 / P1-R10-02 / P1-R10-03 / P1-R10-04 / P1-R18-01: After a
+                // committed multi-step ACP config update (`>= 2` live `session/set_config_option`
+                // calls), non-blockingly drain & dispatch queued independent events (preserving
+                // `current_mode_update` whenever no live `session/set_mode` RPC ran — including
+                // RPC-free launch-arg skip mode), then gracefully recycle the idle ACP subprocess
+                // while preserving SQLite persistence (`native_session_id`, config, mode) and the
+                // committed in-memory config/catalog snapshots. Closing its stdout reader & event
+                // channel physically prevents any late step-1 intermediate notification from
+                // arriving post-commit, while single-step updates keep hot clients alive.
+                let mut recycled_idle_client = false;
+                if sent_multi_step_config_rpcs {
+                    recycled_idle_client = self.recycle_idle_agy_client_preserving_committed_config(
+                        &meta.id,
+                        sent_live_acp_mode_mutation,
+                        now,
+                    );
+                    if !recycled_idle_client && self.agy_clients.contains_key(&meta.id) {
+                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03 / P1-R17-03 / P1-R18-01:
+                        // Always mark pending recycle if post-commit recycle returned `false` on a
+                        // still-live client, storing the newly committed concrete mode snapshot
+                        // only when a live mode RPC was actually dispatched.
+                        let committed_mode_after = Self::resolve_committed_acp_mode(
+                            meta.harness,
+                            effective_permission_mode.as_deref(),
+                        );
+                        self.mark_agy_pending_recycle_with_committed_mode(
+                            &meta.id,
+                            sent_live_acp_mode_mutation,
+                            committed_mode_after,
+                        );
+                    }
+                }
+                if (sent_multi_step_config_rpcs || replayed_deferred_agy_events)
+                    && !sent_live_acp_mode_mutation
+                    && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
+                {
+                    effective_permission_mode = refreshed.permission_mode;
+                }
+                if committed_deferred_agy_ensure || recycled_idle_client {
+                    self.sample_and_emit_memory();
+                }
+                if emit_codex_next_turn_notice {
+                    self.persist_and_emit_notice(
+                        &meta.id,
+                        "codex-permission-next-turn",
+                        "Codex 权限模式已更新，将于下一条消息生效。".to_string(),
+                        now,
+                    );
+                }
+
+                let (response_model, response_thinking) =
+                    if committed_deferred_agy_ensure
+                        && !will_update_config
+                        && target_model.is_none()
+                        && target_thinking.is_none()
+                        && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
+                    {
+                        (refreshed.model_id, refreshed.thinking_level)
+                    } else {
+                        (target_model, target_thinking)
+                    };
+
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteUpdateThreadConfigResponse {
+                        host_id: local_host_id,
+                        thread_id: meta.id,
+                        model_id: response_model,
+                        thinking_level: response_thinking,
+                        permission_mode: effective_permission_mode,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
             }
             METHOD_LIST_THREADS => {
                 let grant = match self.authorize_peer_request(
@@ -2946,7 +3947,7 @@ impl CoreWorker {
                         "thread_send message must not be empty",
                     );
                 }
-                let (meta, _ws) = match self.authorize_peer_thread(
+                let (meta, ws) = match self.authorize_peer_thread(
                     &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
@@ -2955,6 +3956,25 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
+                // P1-R12-01(b/c): Before accepting a remote prompt on an ACP thread whose live
+                // client is pending recycle, recycle it if background activity is now idle; if
+                // background activity is still running, reject with 409 rather than sending on a
+                // dirty client with diverged in-process config.
+                if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains_key(&meta.id) {
+                    self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+                    if self.agy_pending_recycle_threads.contains_key(&meta.id)
+                        && self.agy_clients.contains_key(&meta.id)
+                    {
+                        return PeerRpcControlReply::err(
+                            409,
+                            "session_pending_recycle",
+                            format!(
+                                "{} 当前会话存在待回收的配置变更且仍有后台任务运行中，暂不能在未回收的会话上发送新消息，请等待后台任务结束后重试",
+                                meta.harness.label()
+                            ),
+                        );
+                    }
+                }
                 let validated_images = match validate_remote_send_image_attachments(
                     self.db.attachments_dir(),
                     &req.image_attachments,
@@ -2964,8 +3984,9 @@ impl CoreWorker {
                         return PeerRpcControlReply::err(err.status_code, err.code, err.message);
                     }
                 };
-                let validated_files = match validate_remote_send_file_attachments(
+                let validated_files = match validate_remote_send_file_attachments_for_workspace(
                     self.db.attachments_dir(),
+                    Some(&ws.shared_workspace_id),
                     &req.file_attachments,
                 ) {
                     Ok(files) => files,
@@ -2985,7 +4006,7 @@ impl CoreWorker {
                     parent_thread_id: caller_principal,
                 };
                 let submitted = if !validated_images.is_empty() {
-                    self.handle_submit_prompt_inner(
+                    self.handle_submit_prompt_inner_with_image_verification(
                         "SubmitMediaPrompt",
                         meta.workspace_id.clone(),
                         Some(meta.id.clone()),
@@ -2998,6 +4019,7 @@ impl CoreWorker {
                         req.annotations,
                         validated_images,
                         false,
+                        true,
                         now,
                     )
                 } else if req.annotations.is_empty() {
@@ -5291,6 +6313,107 @@ fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(
             Box::new(PeerRpcControlReply::err(400, "invalid_payload", msg))
         }
     })
+}
+
+/// Validates and canonicalizes a remote `permission_mode` against the target `harness` (`WO-211A`).
+///
+/// - `Codex`: allows ONLY `codex-ask` / `codex-auto` / `codex-full-access` (rejecting bare `"auto"`
+///   and unknown strings).
+/// - `Agy`: allows valid agy modes (`default`, `plan`, `accept-edits`, `dangerously-skip-permissions`,
+///   plus `auto` on existing threads).
+/// - Non-`Agy` ACP (`OpenCode`, `QwenCode`, `Kilo`, `Omp`, `Cline`): allows valid modes from
+///   `acp_mode_catalog(harness)` and strictly rejects `dangerously-skip-permissions`.
+/// - `Pi`: rejected (`Pi` has no permission/execution mode selector).
+pub(crate) fn validate_remote_permission_mode_for_harness(
+    harness: HarnessKind,
+    raw: &str,
+    is_new_thread: bool,
+) -> Result<String, PeerRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PeerRpcError::new(
+            400,
+            "invalid_payload",
+            "permission_mode must not be empty",
+        ));
+    }
+    match harness {
+        HarnessKind::Codex => {
+            let Some(normalized) = crate::model::normalize_codex_permission_mode(trimmed) else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported Codex permission_mode '{trimmed}'"),
+                ));
+            };
+            if !matches!(
+                normalized.as_str(),
+                crate::model::CODEX_MODE_ASK
+                    | crate::model::CODEX_MODE_AUTO
+                    | crate::model::CODEX_MODE_FULL_ACCESS
+            ) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("Codex permission_mode '{trimmed}' is not permitted via remote RPC"),
+                ));
+            }
+            Ok(normalized)
+        }
+        HarnessKind::Agy => {
+            let normalized = crate::model::AgyModeOption::normalize_mode_id(trimmed);
+            let catalog = crate::model::AgyModeOption::default_catalog();
+            let Some(canonical) = catalog
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case(&normalized))
+                .map(|opt| opt.id.clone())
+            else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported agy permission_mode '{trimmed}'"),
+                ));
+            };
+            if is_new_thread && !crate::model::AgyModeOption::is_safe_initial_mode_id(&canonical) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("agy permission_mode '{canonical}' is not allowed before ACP confirmation on create_thread"),
+                ));
+            }
+            Ok(canonical)
+        }
+        h if h.is_acp() => {
+            if crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!(
+                        "{} does not support agy-exclusive dangerously-skip-permissions mode",
+                        h.label()
+                    ),
+                ));
+            }
+            let catalog = crate::model::acp_mode_catalog(h);
+            let Some(canonical) = catalog
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+                .map(|opt| opt.id.clone())
+            else {
+                return Err(PeerRpcError::new(
+                    400,
+                    "invalid_payload",
+                    format!("unsupported {} permission_mode '{trimmed}'", h.label()),
+                ));
+            };
+            Ok(canonical)
+        }
+        other => Err(PeerRpcError::new(
+            400,
+            "invalid_payload",
+            format!("{} does not support permission_mode", other.label()),
+        )),
+    }
 }
 
 /// Normalizes incoming Peer RPC `ThreadReference` entries from the receiving host's perspective

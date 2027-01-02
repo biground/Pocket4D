@@ -780,36 +780,55 @@ impl CoreWorker {
                 thread_id,
                 draft_key,
                 draft_version,
+                submission_id,
                 result,
             } => match result {
                 Ok(_) => {
-                    let _ = self.db.save_draft_versioned(
-                        (!draft_key.is_empty()).then_some(draft_key.as_str()),
-                        "",
-                        draft_version as i64,
-                        "[]",
-                        now,
-                    );
+                    if !draft_key.is_empty() && !draft_key.starts_with("queued::") {
+                        let _ = self.db.save_draft_versioned(
+                            Some(draft_key.as_str()),
+                            "",
+                            draft_version as i64,
+                            "[]",
+                            now,
+                        );
+                    }
                     self.emit(CoreEvent::RemotePromptSubmitted {
                         host_id,
                         thread_id,
                         draft_key,
                         draft_version,
+                        submission_id,
                     });
                 }
                 Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                    let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    self.emit(CoreEvent::RemotePromptFailed {
+                        host_id,
+                        thread_id,
+                        draft_key,
+                        submission_id,
                         message: err.to_string(),
+                        is_transport_error,
                     });
                 }
             },
             WorkerAsyncResult::RemoteThreadCreated {
                 host_id,
                 shared_workspace_id,
+                submission_id,
                 result,
             } => match result {
                 Ok(resp) => {
+                    // P1-01 (WO-211A): Emit authoritative creation confirmation keyed by exact
+                    // `submission_id` immediately so UI releases the create guard before opening
+                    // the live view; an open/subscribe failure later will NEVER roll back Turn 1.
+                    self.emit(CoreEvent::RemoteThreadCreated {
+                        host_id: host_id.clone(),
+                        shared_workspace_id: resp.shared_workspace_id.clone(),
+                        thread_id: resp.thread_id.clone(),
+                        submission_id,
+                    });
                     self.dispatch_open_remote_thread(
                         &host_id,
                         &resp.thread_id,
@@ -819,9 +838,43 @@ impl CoreWorker {
                     );
                 }
                 Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
+                    let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    self.emit(CoreEvent::RemoteThreadCreateFailed {
+                        host_id,
+                        shared_workspace_id,
+                        submission_id,
                         message: err.to_string(),
+                        is_transport_error,
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadAttachmentBytesLoaded {
+                host_id,
+                thread_id,
+                attachment_rel_path,
+                thumbnail,
+                result,
+            } => match result {
+                Ok((mime_type, bytes)) => {
+                    self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id,
+                        thread_id,
+                        attachment_rel_path,
+                        thumbnail,
+                        mime_type,
+                        bytes: Some(bytes),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id,
+                        thread_id,
+                        attachment_rel_path,
+                        thumbnail,
+                        mime_type: String::new(),
+                        bytes: None,
+                        error: Some(err.to_string()),
                     });
                 }
             },
@@ -862,12 +915,14 @@ impl CoreWorker {
                         &resp.thread_id,
                         resp.model_id.clone(),
                         resp.thinking_level,
+                        resp.permission_mode.clone(),
                     );
                     self.emit(CoreEvent::RemoteThreadConfigUpdated {
                         host_id: resp.host_id,
                         thread_id: resp.thread_id,
                         model_id: resp.model_id,
                         thinking_level: resp.thinking_level,
+                        permission_mode: resp.permission_mode,
                     });
                 }
                 Err(err) => {
@@ -1866,6 +1921,7 @@ pub(super) fn run_worker_loop(
         agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
+        agy_pending_recycle_threads: HashMap::new(),
         active_agy_turns: HashMap::new(),
         agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),

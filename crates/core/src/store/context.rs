@@ -19,13 +19,27 @@ use crate::context::{
     normalize_credential_guide_fields, normalize_model_proposal_payload, normalize_topic_key,
     resolve_effective_facts,
 };
-use crate::model::HarnessKind;
+use crate::model::{HarnessKind, ThinkingLevel};
 use crate::peer::sha256_hex;
 
 use super::{
     PREF_DELEGATION_ROUTES_JSON, PREF_LONG_SESSION_ENABLED_THREADS_JSON, StoreError, WorkbenchDb,
     next_unique_id,
 };
+
+/// Atomic multi-field thread config + optional permission mode + optional deferred native
+/// session binding & cross-family `native_epoch` advance in a single SQLite `IMMEDIATE`
+/// transaction (`P1-R6-04`).
+#[derive(Debug, Clone, Copy)]
+pub struct AtomicThreadConfigCommit<'a> {
+    pub thread_id: &'a str,
+    pub update_config: bool,
+    pub model_id: Option<&'a str>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub permission_mode: Option<&'a str>,
+    pub bind_native_session_id: Option<&'a str>,
+    pub reset_model_family: bool,
+}
 
 /// Agy billing provenance classification (`default_agent_clean` vs `legacy_custom_prompt_unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -2031,6 +2045,158 @@ impl WorkbenchDb {
         )?;
         tx.commit()?;
         Ok(next_epoch)
+    }
+
+    /// Atomically persists deferred ACP session binding (`P1-R5-03`): delegates to
+    /// [`Self::commit_thread_config_atomically`] in a single SQLite `IMMEDIATE` transaction.
+    pub fn commit_deferred_native_session_binding(
+        &mut self,
+        thread_id: &str,
+        new_native_session_id: &str,
+        reset_model_family: bool,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.commit_thread_config_atomically(
+            AtomicThreadConfigCommit {
+                thread_id,
+                update_config: false,
+                model_id: None,
+                thinking_level: None,
+                permission_mode: None,
+                bind_native_session_id: Some(new_native_session_id),
+                reset_model_family,
+            },
+            now_ms,
+        )
+    }
+
+    /// Atomically persists any combination of `model_id`, `thinking_level`, `permission_mode`,
+    /// cross-family `native_epoch` advance, and `native_session_id` binding inside ONE SQLite
+    /// `IMMEDIATE` transaction (`P1-R6-04`), eliminating multi-step writes and best-effort
+    /// compensating DB rollbacks.
+    pub fn commit_thread_config_atomically(
+        &mut self,
+        commit: AtomicThreadConfigCommit<'_>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cap_profile: Option<String> = tx
+            .query_row(
+                "SELECT capability_profile FROM threads WHERE id = ?1",
+                params![commit.thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("thread '{}'", commit.thread_id)))?;
+        let normalized_mode = commit
+            .permission_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::model::AgyModeOption::normalize_mode_id);
+        if normalized_mode.is_some()
+            && cap_profile
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("readonly_review"))
+            && normalized_mode.as_deref() != Some(crate::model::CODEX_MODE_READ_ONLY_STRICT)
+        {
+            return Err(StoreError::InvalidInput(
+                "只读验收会话已锁定严格只读权限，禁止切换或提权至其他权限模式".into(),
+            ));
+        }
+
+        if commit.reset_model_family {
+            ensure_thread_context_state_in_tx(&tx, commit.thread_id, now_ms)?;
+            let current_epoch: i64 = tx.query_row(
+                "SELECT native_epoch FROM thread_context_states WHERE thread_id = ?1",
+                params![commit.thread_id],
+                |row| row.get(0),
+            )?;
+            let next_epoch = current_epoch.saturating_add(1);
+            tx.execute(
+                "UPDATE thread_context_states
+                 SET native_session_id = NULL,
+                     native_epoch = ?1,
+                     frozen_prefix_hash = NULL,
+                     compaction_generation = 0,
+                     max_observed_agy_compaction_step = NULL,
+                     agy_bootstrap_delivered_epoch = NULL,
+                     agy_bootstrap_delivered_generation = NULL,
+                     agy_billing_provenance = 'default_agent_clean',
+                     sidecar_synced_epoch = NULL,
+                     sidecar_synced_native_session_id = NULL,
+                     sidecar_synced_digest = NULL,
+                     pi_last_leaf_id = NULL,
+                     native_prefix_invalidated_reason = NULL,
+                     codex_context_tool_sid = NULL,
+                     delivery_status = 'pending',
+                     pending_relay_excerpt = NULL,
+                     pending_relay_epoch = NULL,
+                     updated_at_ms = ?2
+                 WHERE thread_id = ?3",
+                params![next_epoch, now_ms, commit.thread_id],
+            )?;
+        }
+
+        if commit.update_config {
+            let rows = tx.execute(
+                "UPDATE threads
+                 SET model_id = ?1,
+                     thinking_level = ?2,
+                     updated_at_ms = MAX(updated_at_ms, ?3)
+                 WHERE id = ?4",
+                params![
+                    commit.model_id,
+                    commit.thinking_level.map(ThinkingLevel::code),
+                    now_ms,
+                    commit.thread_id,
+                ],
+            )?;
+            if rows == 0 {
+                return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
+            }
+        }
+
+        if let Some(ref mode) = normalized_mode {
+            let rows = tx.execute(
+                "UPDATE threads
+                 SET permission_mode = ?1,
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE id = ?3",
+                params![mode, now_ms, commit.thread_id],
+            )?;
+            if rows == 0 {
+                return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
+            }
+        }
+
+        if let Some(new_native_session_id) = commit.bind_native_session_id {
+            let rows = tx.execute(
+                "UPDATE threads
+                 SET native_session_id = ?1,
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE id = ?3",
+                params![Some(new_native_session_id), now_ms, commit.thread_id],
+            )?;
+            if rows == 0 {
+                return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
+            }
+        } else if commit.reset_model_family {
+            let rows = tx.execute(
+                "UPDATE threads
+                 SET native_session_id = NULL,
+                     updated_at_ms = MAX(updated_at_ms, ?1)
+                 WHERE id = ?2",
+                params![now_ms, commit.thread_id],
+            )?;
+            if rows == 0 {
+                return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     /// Clears `pending_relay_excerpt` after the relayed turn has been accepted.

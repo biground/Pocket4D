@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::imageops::FilterType;
 use image::{ImageFormat as RasterFormat, ImageReader};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context as Sha256Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 /// Single image file size cap (`8 MiB`).
@@ -243,11 +243,36 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// Computes lowercase hex SHA-256 and exact byte length for a file on disk using streaming I/O
+/// (fixed 64 KiB buffer, avoiding full-file heap reads).
+pub fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest_val = ctx.finish();
+    let mut hex = String::with_capacity(digest_val.as_ref().len() * 2);
+    for b in digest_val.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((hex, total))
+}
+
 /// Computes lowercase hex SHA-256 for a file on disk.
 pub fn sha256_hex_file(path: &Path) -> Result<String, String> {
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("读取本地图片附件失败（{}）：{err}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    sha256_file_streaming(path)
+        .map(|(hex, _)| hex)
+        .map_err(|err| format!("读取本地图片附件失败（{}）：{err}", path.display()))
 }
 
 /// Rejects empty, absolute, drive-prefixed, or parent-traversing relative paths.
@@ -681,6 +706,32 @@ pub fn validate_image_attachments_batch(
                     format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64)
                 ));
             }
+            if actual_len != att.byte_len {
+                return Err(format!(
+                    "本地图片附件 '{}' 文件大小与描述符不一致（磁盘 {}，声明 {}）",
+                    att.display_name(),
+                    format_byte_size(actual_len),
+                    format_byte_size(att.byte_len)
+                ));
+            }
+            let (actual_sha, read_len) = sha256_file_streaming(&abs).map_err(|err| {
+                format!(
+                    "读取本地图片附件失败（{}）：{err}",
+                    att.display_name()
+                )
+            })?;
+            if read_len != att.byte_len {
+                return Err(format!(
+                    "本地图片附件 '{}' 校验期间文件大小发生变化",
+                    att.display_name()
+                ));
+            }
+            if !actual_sha.eq_ignore_ascii_case(att.sha256.trim()) {
+                return Err(format!(
+                    "本地图片附件 '{}' 内容 SHA-256 与描述符不匹配，文件可能已被篡改",
+                    att.display_name()
+                ));
+            }
             resolved_paths.push(abs);
             actual_len
         } else {
@@ -698,6 +749,85 @@ pub fn validate_image_attachments_batch(
     }
 
     Ok(resolved_paths)
+}
+
+/// Validates a full batch of [`ImageAttachment`]s and reads each image file from disk **once**,
+/// verifying path safety, regular-file metadata, exact `byte_len`, and real SHA-256 on the very
+/// same in-memory byte buffer returned to the caller (`WO-211A`, P2-R3-01).
+///
+/// Eliminates duplicate full-file `fs::read` passes and TOCTOU windows in Harness base64 encoders
+/// (`ACP` / `Pi`) while preserving 100% of [`validate_image_attachments_batch`] invariants.
+pub fn read_and_validate_image_attachments_batch(
+    attachments: &[ImageAttachment],
+    attachments_root: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    validate_image_attachments_batch(attachments, None)?;
+    let mut results = Vec::with_capacity(attachments.len());
+    let mut total_bytes: u64 = 0;
+
+    for att in attachments {
+        let abs = resolve_attachment_path(attachments_root, &att.rel_path)?;
+        let meta = std::fs::metadata(&abs).map_err(|_| {
+            format!(
+                "本地图片附件文件缺失：{}（路径：{}）",
+                att.display_name(),
+                att.rel_path
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!("本地图片附件不是有效文件：{}", att.rel_path));
+        }
+        let actual_len = meta.len();
+        if actual_len == 0 {
+            return Err(format!("本地图片附件文件为空：{}", att.display_name()));
+        }
+        if actual_len > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
+            return Err(format!(
+                "本地图片附件 '{}' 实际体积超限（{}，上限 {}）",
+                att.display_name(),
+                format_byte_size(actual_len),
+                format_byte_size(MAX_IMAGE_ATTACHMENT_BYTES as u64)
+            ));
+        }
+        if actual_len != att.byte_len {
+            return Err(format!(
+                "本地图片附件 '{}' 文件大小与描述符不一致（磁盘 {}，声明 {}）",
+                att.display_name(),
+                format_byte_size(actual_len),
+                format_byte_size(att.byte_len)
+            ));
+        }
+        let raw_bytes = std::fs::read(&abs).map_err(|err| {
+            format!(
+                "读取本地图片附件失败（{}）：{err}",
+                att.display_name()
+            )
+        })?;
+        if raw_bytes.len() as u64 != att.byte_len {
+            return Err(format!(
+                "本地图片附件 '{}' 校验期间文件大小发生变化",
+                att.display_name()
+            ));
+        }
+        let actual_sha = sha256_hex(&raw_bytes);
+        if !actual_sha.eq_ignore_ascii_case(att.sha256.trim()) {
+            return Err(format!(
+                "本地图片附件 '{}' 内容 SHA-256 与描述符不匹配，文件可能已被篡改",
+                att.display_name()
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(raw_bytes.len() as u64);
+        if total_bytes > MAX_TOTAL_IMAGE_ATTACHMENT_BYTES as u64 {
+            return Err(format!(
+                "单条消息图片总大小超限（{}，上限 {}）",
+                format_byte_size(total_bytes),
+                format_byte_size(MAX_TOTAL_IMAGE_ATTACHMENT_BYTES as u64)
+            ));
+        }
+        results.push((abs, raw_bytes));
+    }
+
+    Ok(results)
 }
 
 /// Checks whether adding `candidate` to `existing` stays within draft count and total byte limits.

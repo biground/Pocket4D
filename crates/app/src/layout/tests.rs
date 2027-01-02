@@ -168,6 +168,7 @@ fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cro
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 2000,
@@ -462,6 +463,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms: ts,
@@ -601,6 +603,14 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    submission_id: "rsend-guard-1".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 t0,
             )
@@ -613,16 +623,20 @@ fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_time
                     host_id: "wb-remote-1".into(),
                     thread_id: "rthr-1".into(),
                     draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    submission_id: "rsend-guard-2".into(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 t0,
             )
             .is_none()
     );
-    assert!(guard.on_remote_prompt_submitted(
-        "wb-remote-1",
-        "rthr-1",
-        "remote::wb-remote-1::rthr-1"
-    ));
+    assert!(guard.on_remote_prompt_submitted("rsend-guard-1"));
     assert!(!guard.is_submitting());
 
     // 3. Timeout fallback clears a stuck submission guard cleanly.
@@ -1014,6 +1028,7 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::NeedsAttention,
         updated_label: "刚刚".into(),
         updated_at_ms: 9000,
@@ -1775,6 +1790,7 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Completed,
             updated_label: "2 分钟前".into(),
             updated_at_ms: 9000,
@@ -2235,6 +2251,7 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 0,
@@ -2261,6 +2278,9 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
         },
         1,
     ));
+    // WO-211A (P0-2): Remote threads now accept pasted images into the remote draft
+    // (uploaded via WO-195 chunked Peer RPC on submit).
+    last_error = None;
     let remote_out = compose::ingest_clipboard_item_into_store(
         &png_item,
         false,
@@ -2269,12 +2289,13 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
         &mut last_error,
     );
     assert!(remote_out.handled);
-    assert!(remote_out.draft_payload.is_none());
     assert!(
-        last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image paste must set explicit error: {last_error:?}"
+        remote_out.draft_payload.is_some(),
+        "WO-211A remote image paste must attach into remote draft"
+    );
+    assert!(
+        last_error.is_none(),
+        "WO-211A remote image paste must not error: {last_error:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3215,6 +3236,7 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::NeedsAttention,
             updated_label: "刚刚".into(),
             updated_at_ms: 4000,
@@ -4672,6 +4694,7 @@ fn wo_014_edit_delete_single_steer_and_ctrl_enter_steer_all() {
             references: vec![ref_a, ref_b],
             annotations: vec![],
             images: vec![],
+            files: vec![],
         }
     );
     assert!(queue.is_empty_for(&tid));
@@ -5678,12 +5701,12 @@ fn wo_005_d1_d2_composer_actions_and_geometry_matrix() {
     );
     assert!(!opt_run.can_stop);
 
-    // Remote + draft image blocks sending with explicit reason.
+    // WO-211A (P0-2): Remote + draft image is allowed and routes through WO-195 chunked upload.
     let remote_img = resolve_composer_actions(
         false, true, false, true, false, true, false, false, false, false, false, false, false, 0,
     );
-    assert_eq!(remote_img.primary, ComposerPrimaryAction::Blocked);
-    assert!(!remote_img.can_send_or_queue);
+    assert_eq!(remote_img.primary, ComposerPrimaryAction::Send);
+    assert!(remote_img.can_send_or_queue);
 
     // D2: 1440x860 yields full 6 rows (144 DIP); 640x480 dense stays >= 2 rows (48 DIP).
     let wide_g = compute_composer_geometry(764.0, 24.0, 64.0, 0.0, false);
@@ -5859,6 +5882,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
         OptimisticRollbackPayload {
             temp_thread_id: temp1.clone(),
             saved_workspace_id: ws1.clone(),
+            remote_draft_key: None,
             saved_draft_text: "hello ws1".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -5897,6 +5921,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
         OptimisticRollbackPayload {
             temp_thread_id: temp2.clone(),
             saved_workspace_id: ws1.clone(),
+            remote_draft_key: None,
             saved_draft_text: "from ws1".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -6289,6 +6314,7 @@ fn wo_005_r005_round2_cross_workspace_optimistic_rollback_preserves_draft_on_ret
         OptimisticRollbackPayload {
             temp_thread_id: temp_id.clone(),
             saved_workspace_id: ws_a.clone(),
+            remote_draft_key: None,
             saved_draft_text: "draft from A".into(),
             saved_draft_inline_tokens: Vec::new(),
             saved_draft_references: Vec::new(),
@@ -6418,6 +6444,14 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
                     host_id: "host-1".into(),
                     thread_id: "remote-t1".into(),
                     draft_key: "remote::host-1::remote-t1".into(),
+                    submission_id: String::new(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -6489,6 +6523,14 @@ fn wo_005_r005_round3_remote_error_scope_includes_host_and_rejects_mismatched_ta
                     host_id: "host-a".into(),
                     thread_id: "thread-42".into(),
                     draft_key: "remote::host-a::thread-42".into(),
+                    submission_id: String::new(),
+                    saved_draft_text: String::new(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -7118,6 +7160,7 @@ fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_ta
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 100,
@@ -7560,6 +7603,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Running {
             action_summary: "流式输出中".into(),
         },
@@ -7842,7 +7886,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
 
     use crate::composer::{ComposerPrimaryAction, resolve_composer_actions};
     use super::compose::{
-        QueuedMessage, REMOTE_LOCAL_PATH_BLOCKED_MSG, compose_prompt_for_target,
+        QueuedMessage, compose_prompt_for_target,
         ingest_clipboard_item_into_store, ingest_external_paths_into_store,
         merge_queued_messages_for_target,
     };
@@ -7885,6 +7929,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         harness: HarnessKind::Codex,
         model_id: Some("remote-M1".into()),
         thinking_level: Some(ThinkingLevel::Low),
+        permission_mode: None,
         state: ThreadRunState::Running {
             action_summary: "远端执行中".into(),
         },
@@ -7964,6 +8009,7 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         "rthr-p0-1",
         Some("remote-M2".into()),
         Some(ThinkingLevel::XHigh),
+        None,
     ));
     assert_eq!(
         store.active_selected_model().map(|m| m.id),
@@ -7992,18 +8038,33 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
     assert_eq!(remote_anchors[0].item_id, "u-remote-1");
     assert!(remote_anchors[0].prompt_preview.contains("远端用户首条提示"));
 
-    // 3. P0 security ban: remote direct send, queued send, drag-drop, and clipboard paste
-    //    ALL block controller-local absolute file paths with the exact Chinese notice.
+    // 3. WO-211A (P0-2) security boundary: remote direct/queued sends NEVER concatenate
+    //    controller-local absolute file paths into prompt text (regular files are carried
+    //    out-of-band for WO-195 upload), and remote directories are explicitly rejected!
     let local_abs_path = PathBuf::from(if cfg!(windows) {
         r"C:\Users\secret\project\main.rs"
     } else {
         "/home/secret/project/main.rs"
     });
     let file_att = FilePathAttachment::from_path(&local_abs_path).expect("file path attachment");
+    let dir_att = FilePathAttachment {
+        path: if cfg!(windows) {
+            r"C:\Users\secret\project".into()
+        } else {
+            "/home/secret/project".into()
+        },
+        is_dir: true,
+    };
 
-    let direct_err = compose_prompt_for_target(true, "请检查这个文件", std::slice::from_ref(&file_att))
-        .expect_err("remote direct send with local path must be blocked");
-    assert_eq!(direct_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    let remote_prompt =
+        compose_prompt_for_target(true, "请检查这个文件", std::slice::from_ref(&file_att))
+            .expect("remote direct send with regular file keeps prompt clean");
+    assert_eq!(remote_prompt, "请检查这个文件");
+    assert!(!remote_prompt.contains("secret"));
+    let remote_dir_err =
+        compose_prompt_for_target(true, "请检查目录", std::slice::from_ref(&dir_att))
+            .expect_err("remote direct send with directory must be blocked");
+    assert!(remote_dir_err.contains("文件夹"));
 
     let local_ok = compose_prompt_for_target(false, "请检查这个文件", std::slice::from_ref(&file_att))
         .expect("local direct send still allows local file paths");
@@ -8016,34 +8077,60 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         references: Vec::new(),
         annotations: Vec::new(),
         images: Vec::new(),
-        files: vec![file_att],
+        files: vec![file_att.clone()],
         confirmed_slash: None,
     };
-    let queued_err = merge_queued_messages_for_target(
+    let merged_remote = merge_queued_messages_for_target(
         std::slice::from_ref(&queued_with_file),
         HarnessKind::Codex,
         true,
     )
-    .expect_err("remote queued send with local path must be blocked");
-    assert_eq!(queued_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    .expect("remote queued send with regular file succeeds without local path concat")
+    .expect("merged remote submission present");
+    assert_eq!(merged_remote.content, "排队检查本机文件");
+    assert_eq!(merged_remote.files, vec![file_att]);
+
+    let queued_with_dir = QueuedMessage {
+        id: 2,
+        text: "排队检查目录".into(),
+        inline_tokens: Vec::new(),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        images: Vec::new(),
+        files: vec![dir_att],
+        confirmed_slash: None,
+    };
+    assert!(
+        merge_queued_messages_for_target(
+            std::slice::from_ref(&queued_with_dir),
+            HarnessKind::Codex,
+            true,
+        )
+        .is_err(),
+        "remote queued send with directory must still be blocked"
+    );
 
     let att_dir = std::env::temp_dir().join("wb-wo119c1-noop-att");
+    let _ = std::fs::create_dir_all(&att_dir);
     let mut drop_err = None;
     let drop_outcome = ingest_external_paths_into_store(
-        std::slice::from_ref(&local_abs_path),
+        std::slice::from_ref(&att_dir),
         &mut store,
         &att_dir,
         &mut drop_err,
     );
     assert_eq!(drop_outcome.attached_files, 0);
     assert_eq!(drop_outcome.attached_images, 0);
-    assert_eq!(drop_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+    assert!(
+        drop_err.as_deref().is_some_and(|e| e.contains("文件夹")),
+        "remote directory drop must error: {drop_err:?}"
+    );
     let remote_draft_key = store.active_composer_draft_key();
     assert!(store.draft_files_for(remote_draft_key.as_deref()).is_empty());
 
     let clip = ClipboardItem {
         entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-            vec![local_abs_path.clone()].into(),
+            vec![att_dir.clone()].into(),
         ))],
     };
     let mut paste_err = None;
@@ -8051,7 +8138,11 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         ingest_clipboard_item_into_store(&clip, false, &mut store, &att_dir, &mut paste_err);
     assert!(paste_outcome.handled);
     assert!(paste_outcome.draft_payload.is_none());
-    assert_eq!(paste_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+    assert!(
+        paste_err.as_deref().is_some_and(|e| e.contains("文件夹")),
+        "remote directory paste must error: {paste_err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&att_dir);
 
     // Remote new-thread draft preserves local workspace & local defaults untouched.
     store.start_remote_new_thread_draft(
@@ -8238,6 +8329,7 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
         harness: HarnessKind::Codex,
         model_id: Some("M1".into()),
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Completed,
         updated_label: "刚刚".into(),
         updated_at_ms: 1000,
@@ -8990,6 +9082,7 @@ fn wo173_draft_payload_inline_tokens_roundtrip_and_rollback_restore() {
         OptimisticRollbackPayload {
             temp_thread_id: temp,
             saved_workspace_id: ws1,
+            remote_draft_key: None,
             saved_draft_text: text.into(),
             saved_draft_inline_tokens: vec![valid_tok.clone()],
             saved_draft_references: Vec::new(),
@@ -9082,6 +9175,7 @@ fn wo182_remote_parity_commands_events_and_bubble_fork_wiring() {
         harness: HarnessKind::Codex,
         model_id: None,
         thinking_level: None,
+        permission_mode: None,
         state: ThreadRunState::Completed,
         updated_label: "刚刚".into(),
         updated_at_ms: 1_000,
@@ -10317,7 +10411,7 @@ fn wo189_r1_preview_reopen_resets_write_compact_guard_preview_ctrl_enter_and_esc
 #[test]
 fn wo_194_long_image_drop_and_toast_error_surfacing() {
     use super::compose::{
-        REMOTE_LOCAL_PATH_BLOCKED_MSG, ingest_clipboard_item_into_store,
+        ingest_clipboard_item_into_store,
         ingest_external_paths_into_store,
     };
     use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, ImageFormat};
@@ -10548,6 +10642,7 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: None,
+            permission_mode: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 0,
@@ -10574,18 +10669,18 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         },
         1,
     ));
+    // WO-211A (P0-2): Remote image & regular file drops/pastes succeed cleanly,
+    // while remote directory drops/pastes still return explicit errors for toast surfacing.
     let remote_img_drop = ingest_external_paths_into_store(
         std::slice::from_ref(&small_path),
         &mut store,
         &attachments_dir,
         &mut last_error,
     );
+    assert_eq!(remote_img_drop.attached_images, 1);
     assert!(
-        remote_img_drop
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image drop must carry error: {:?}",
+        remote_img_drop.error.is_none(),
+        "WO-211A remote image drop must succeed: {:?}",
         remote_img_drop.error
     );
     let remote_file_drop = ingest_external_paths_into_store(
@@ -10594,9 +10689,21 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         &attachments_dir,
         &mut last_error,
     );
-    assert_eq!(
-        remote_file_drop.error.as_deref(),
-        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    assert_eq!(remote_file_drop.attached_files, 1);
+    assert!(remote_file_drop.error.is_none());
+    let remote_dir_drop = ingest_external_paths_into_store(
+        std::slice::from_ref(&attachments_dir),
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(
+        remote_dir_drop
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "remote directory drop must carry error: {:?}",
+        remote_dir_drop.error
     );
     let remote_img_paste = ingest_clipboard_item_into_store(
         &ClipboardItem::new_image(&gpui::Image::from_bytes(ImageFormat::Png, small_png)),
@@ -10607,17 +10714,14 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
     );
     assert!(remote_img_paste.handled);
     assert!(
-        remote_img_paste
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("远端会话")),
-        "remote image paste must carry error: {:?}",
+        remote_img_paste.error.is_none(),
+        "WO-211A remote image paste must succeed: {:?}",
         remote_img_paste.error
     );
-    let remote_file_paste = ingest_clipboard_item_into_store(
+    let remote_dir_paste = ingest_clipboard_item_into_store(
         &ClipboardItem {
             entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                vec![plain_file].into(),
+                vec![attachments_dir.clone()].into(),
             ))],
         },
         false,
@@ -10625,10 +10729,14 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
         &attachments_dir,
         &mut last_error,
     );
-    assert!(remote_file_paste.handled);
-    assert_eq!(
-        remote_file_paste.error.as_deref(),
-        Some(REMOTE_LOCAL_PATH_BLOCKED_MSG)
+    assert!(remote_dir_paste.handled);
+    assert!(
+        remote_dir_paste
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "remote directory paste must carry error: {:?}",
+        remote_dir_paste.error
     );
 
     // 9. Verify UI methods in compose.rs unconditionally show an Error Toast from `outcome.error`.
@@ -10670,4 +10778,2659 @@ fn wo_194_long_image_drop_and_toast_error_surfacing() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_remote_draft_permission_mode_isolation_never_mutates_local_prefs() {
+    use workbench_core::model::{
+        CODEX_MODE_ASK, CODEX_MODE_FULL_ACCESS, HarnessKind, ThreadRunState, TranscriptPage,
+        WorkbenchStore,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+
+    let mut store = WorkbenchStore::empty_state();
+    // Seed distinct local new-thread preferences across Codex, Agy, and OpenCode.
+    store
+        .set_codex_new_thread_permission_pref(Some(CODEX_MODE_ASK))
+        .expect("set local codex pref");
+    store
+        .set_agy_new_thread_mode_pref("plan")
+        .expect("set local agy pref");
+    store
+        .set_acp_new_thread_mode_pref(HarnessKind::OpenCode, "plan")
+        .expect("set local opencode pref");
+
+    // 1. Enter remote new-thread draft on Codex -> starts clean (does NOT read local `codex-ask`!).
+    store.start_remote_new_thread_draft(
+        "peer-wo211a".into(),
+        "sws-repo".into(),
+        Some("Remote Repo".into()),
+    );
+    let remote_codex_initial = store
+        .active_codex_permission_view()
+        .expect("remote codex draft view");
+    assert_eq!(remote_codex_initial.thread_id, None);
+    assert_eq!(
+        remote_codex_initial.mode_id, "",
+        "remote draft must NOT inherit local codex_new_thread_permission_pref"
+    );
+
+    // Selecting `codex-full-access` on remote draft NEVER mutates local `codex_new_thread_permission_pref`!
+    store
+        .set_remote_new_thread_permission_mode(CODEX_MODE_FULL_ACCESS)
+        .expect("set remote codex full-access");
+    assert_eq!(
+        store.active_codex_permission_view().unwrap().mode_id,
+        CODEX_MODE_FULL_ACCESS
+    );
+    assert_eq!(
+        store.codex_new_thread_permission_pref.as_deref(),
+        Some(CODEX_MODE_ASK),
+        "local codex_new_thread_permission_pref MUST stay untouched"
+    );
+
+    // 2. Switch remote draft to Agy: `auto` rejected before ACP confirmation, `dangerously-skip-permissions`
+    //    allowed, local `agy_new_thread_mode_pref` stays `"plan"`.
+    {
+        let draft = store.remote_new_thread_draft.as_mut().unwrap();
+        draft.harness = HarnessKind::Agy;
+        draft.permission_mode = None;
+    }
+    assert_eq!(store.active_agy_mode_view().unwrap().mode_id, "default");
+    assert!(
+        store.set_remote_new_thread_permission_mode("auto").is_err(),
+        "remote agy draft must block unconfirmed auto escalation"
+    );
+    store
+        .set_remote_new_thread_permission_mode("dangerously-skip-permissions")
+        .expect("remote agy draft allows skip-permissions");
+    assert_eq!(
+        store.active_agy_mode_view().unwrap().mode_id,
+        "dangerously-skip-permissions"
+    );
+    assert_eq!(store.agy_new_thread_mode_pref.as_deref(), Some("plan"));
+
+    // 3. Switch remote draft to OpenCode: rejects `dangerously-skip-permissions`, allows `plan`,
+    //    and leaves local `acp_new_thread_mode_prefs` untouched.
+    {
+        let draft = store.remote_new_thread_draft.as_mut().unwrap();
+        draft.harness = HarnessKind::OpenCode;
+        draft.permission_mode = None;
+    }
+    assert_eq!(
+        store.active_acp_mode_view(HarnessKind::OpenCode).unwrap().mode_id,
+        "build"
+    );
+    assert!(
+        store
+            .set_remote_new_thread_permission_mode("dangerously-skip-permissions")
+            .is_err()
+    );
+    store
+        .set_remote_new_thread_permission_mode("plan")
+        .expect("set remote opencode plan");
+    assert_eq!(
+        store.active_acp_mode_view(HarnessKind::OpenCode).unwrap().mode_id,
+        "plan"
+    );
+    assert_eq!(
+        store.acp_new_thread_mode_pref(HarnessKind::OpenCode),
+        Some("plan")
+    );
+
+    // 4. Active remote thread views read `summary.permission_mode` and reflect `apply_remote_thread_config_updated`.
+    let remote_summary = RemoteThreadSummary {
+        host_id: "peer-wo211a".into(),
+        shared_workspace_id: "sws-repo".into(),
+        thread_id: "rthr-perm-1".into(),
+        title: "Remote Codex".into(),
+        harness: HarnessKind::Codex,
+        model_id: Some("gpt-5.4".into()),
+        thinking_level: None,
+        permission_mode: Some(CODEX_MODE_ASK.into()),
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 100,
+        total_transcript_items: 0,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+        is_pinned: false,
+        scheduled_task_id: None,
+        scheduled_task_name: None,
+        archived_at_ms: None,
+        active_watch_count: 0,
+    };
+    store.apply_remote_thread_opened(
+        "peer-wo211a".into(),
+        remote_summary,
+        TranscriptPage {
+            thread_id: "rthr-perm-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    );
+    let active_view = store
+        .active_codex_permission_view()
+        .expect("active remote codex permission view");
+    assert!(active_view.is_confirmed);
+    assert_eq!(active_view.mode_id, CODEX_MODE_ASK);
+    assert_eq!(
+        active_view.thread_id.as_deref(),
+        Some("remote::peer-wo211a::rthr-perm-1")
+    );
+
+    store.apply_remote_thread_config_updated(
+        "peer-wo211a",
+        "rthr-perm-1",
+        None,
+        None,
+        Some(CODEX_MODE_FULL_ACCESS.into()),
+    );
+    assert_eq!(
+        store.active_codex_permission_view().unwrap().mode_id,
+        CODEX_MODE_FULL_ACCESS
+    );
+    assert_eq!(
+        store.codex_new_thread_permission_pref.as_deref(),
+        Some(CODEX_MODE_ASK),
+        "remote live mode update MUST NEVER pollute local codex pref"
+    );
+}
+
+#[test]
+fn wo211a_remote_composer_optimistic_clear_rollback_and_new_draft_protection() {
+    use super::compose::{
+        PendingSubmitKind, SubmitGuardState, apply_optimistic_rollback_scoped,
+        parse_remote_submit_error_scope,
+    };
+    use super::navigation::WorkspaceEmptyDraftCache;
+    use std::time::Instant;
+    use workbench_core::model::{
+        DraftAnnotation, DraftInlineToken, FilePathAttachment, HarnessKind, ImageAttachment,
+        ThreadReference, WorkbenchStore,
+    };
+
+    let mut store = WorkbenchStore::empty_state();
+    let mut empty_drafts = WorkspaceEmptyDraftCache::default();
+    let mut slashes = BTreeMap::new();
+    let mut guard = SubmitGuardState::default();
+
+    store.start_remote_new_thread_draft(
+        "host-wo211a".into(),
+        "sws-alpha".into(),
+        Some("Alpha".into()),
+    );
+    let new_key = store.active_composer_draft_key().expect("remote new key");
+    assert_eq!(new_key, "remote_new::host-wo211a::sws-alpha");
+
+    let tok = DraftInlineToken {
+        start: 0,
+        end: 10,
+        id: "skill:workorder".into(),
+        text: "/workorder".into(),
+        label: "/workorder".into(),
+    };
+    let reference = ThreadReference::local("thr-ref-1", "Ref", HarnessKind::Codex);
+    let ann = DraftAnnotation::new("ann-1", "msg-1", 0..4, "code", "note");
+    let img = ImageAttachment {
+        id: "img-1".into(),
+        rel_path: "img-1.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 100,
+        width: 10,
+        height: 10,
+        sha256: "b".repeat(64),
+        file_name: Some("shot.png".into()),
+    };
+    let file = FilePathAttachment {
+        path: r"C:\tmp\spec.md".into(),
+        is_dir: false,
+    };
+
+    // 1. Snapshot full draft into PendingSubmitKind::RemoteNew, clear draft at 0ms, then fail RPC ->
+    //    exact `submission_id` match restores ALL fields when user has not typed a new draft.
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::RemoteNew {
+                    host_id: "host-wo211a".into(),
+                    shared_workspace_id: "sws-alpha".into(),
+                    draft_key: new_key.clone(),
+                    submission_id: "rcreate-wo211a-1".into(),
+                    saved_draft_text: "/skill hello remote".into(),
+                    saved_draft_inline_tokens: vec![tok.clone()],
+                    saved_draft_references: vec![reference.clone()],
+                    saved_draft_annotations: vec![ann.clone()],
+                    saved_draft_images: vec![img.clone()],
+                    saved_draft_files: vec![file.clone()],
+                    saved_confirmed_slash: None,
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    // Mismatched submission_id MUST NOT unlock or steal the RemoteNew guard.
+    assert!(guard.on_remote_thread_created("other-sub-id").is_none());
+    assert!(guard.on_remote_thread_create_failed("other-sub-id").is_none());
+    assert!(guard.is_submitting());
+
+    let matched = guard
+        .on_remote_thread_create_failed("rcreate-wo211a-1")
+        .expect("CreateRemoteThread exact submission_id failure matches RemoteNew guard");
+    let rollback = matched.rollback.expect("RemoteNew must carry rollback payload");
+    let should_sync = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut empty_drafts,
+        &mut slashes,
+        rollback,
+    );
+    assert!(should_sync, "still viewing remote_new draft -> sync UI");
+    let restored = store.draft_payload_for(Some(&new_key));
+    assert_eq!(restored.text, "/skill hello remote");
+    assert_eq!(restored.inline_tokens, vec![tok.clone()]);
+    assert_eq!(restored.references, vec![reference.clone()]);
+    assert_eq!(restored.annotations, vec![ann.clone()]);
+    assert_eq!(restored.images, vec![img.clone()]);
+    assert_eq!(restored.files, vec![file.clone()]);
+
+    // 2. If the user starts typing a brand-new draft while RPC is in flight, rollback on error MUST
+    //    NOT overwrite their new draft, AND exact `submission_id` prevents queued/direct confusion!
+    let v = store.draft_version_for(Some(&new_key));
+    let _ = store.clear_draft_if_version_matches(Some(&new_key), v);
+    store.set_draft_text(Some(&new_key), "brand new draft typed in flight".into());
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "host-wo211a".into(),
+                    thread_id: "thr-r1".into(),
+                    draft_key: new_key.clone(),
+                    submission_id: "rsend-wo211a-2".into(),
+                    saved_draft_text: "old failed prompt".into(),
+                    saved_draft_inline_tokens: Vec::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
+                    saved_confirmed_slash: None,
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    // Queued batch receipt with a different submission_id MUST NOT unlock direct submit guard!
+    assert!(!guard.on_remote_prompt_submitted("rqueue-1"));
+    assert!(guard.on_remote_prompt_failed("rqueue-1").is_none());
+    assert!(guard.is_submitting());
+
+    assert_eq!(
+        parse_remote_submit_error_scope("SendRemoteMediaPrompt(host-wo211a/thr-r1)").as_deref(),
+        Some("remote::host-wo211a::thr-r1")
+    );
+    let media_err = guard
+        .on_remote_prompt_failed("rsend-wo211a-2")
+        .expect("exact submission_id error matches Remote guard");
+    let did_sync = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut empty_drafts,
+        &mut slashes,
+        media_err.rollback.expect("Remote rollback payload"),
+    );
+    assert!(!did_sync, "must not overwrite newly typed draft");
+    assert_eq!(
+        store.draft_for(Some(&new_key)),
+        "brand new draft typed in flight"
+    );
+}
+
+#[test]
+fn wo211a_remote_attachments_drop_paste_and_no_local_path_concat() {
+    use super::compose::{
+        QueuedMessage, compose_prompt_for_target, ingest_clipboard_item_into_store,
+        ingest_external_paths_into_store, merge_queued_messages_for_target,
+    };
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, ImageFormat};
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+    use workbench_core::model::{FilePathAttachment, HarnessKind, WorkbenchStore};
+
+    let dir = std::env::temp_dir().join(format!("wb-wo211a-att-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let att_dir = dir.join("attachments");
+    let sub_dir = dir.join("folder");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sample_file = dir.join("notes.txt");
+    std::fs::write(&sample_file, b"wo211a remote file content").unwrap();
+
+    let mut png_bytes = Vec::new();
+    RgbaImage::from_pixel(16, 16, Rgba([10, 180, 90, 255]))
+        .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+        .unwrap();
+    let sample_png = dir.join("pic.png");
+    std::fs::write(&sample_png, &png_bytes).unwrap();
+
+    let mut store = WorkbenchStore::empty_state();
+    store.start_remote_new_thread_draft(
+        "peer-wo211a".into(),
+        "sws-1".into(),
+        Some("Repo".into()),
+    );
+    let key = store.active_composer_draft_key();
+    let mut last_error = None;
+
+    // 1. Remote drop accepts image & regular file, and rejects directory cleanly.
+    let drop_res = ingest_external_paths_into_store(
+        &[sample_png.clone(), sample_file.clone(), sub_dir.clone()],
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert_eq!(drop_res.attached_images, 1);
+    assert_eq!(drop_res.attached_files, 1);
+    assert!(
+        drop_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("文件夹")),
+        "directory drop on remote must surface clear error: {:?}",
+        drop_res.error
+    );
+    assert_eq!(store.draft_images_for(key.as_deref()).len(), 1);
+    assert_eq!(store.draft_files_for(key.as_deref()).len(), 1);
+
+    // 2. Remote clipboard image paste succeeds without blocking.
+    let paste_img = ingest_clipboard_item_into_store(
+        &ClipboardItem::new_image(&gpui::Image::from_bytes(ImageFormat::Png, png_bytes)),
+        false,
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert!(paste_img.handled);
+    assert!(paste_img.error.is_none());
+
+    // 3. Remote clipboard file paste attaches regular file cleanly (and rejects directory).
+    let file_clip = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![sample_file.clone()].into(),
+        ))],
+    };
+    let paste_file = ingest_clipboard_item_into_store(
+        &file_clip,
+        false,
+        &mut store,
+        &att_dir,
+        &mut last_error,
+    );
+    assert!(paste_file.handled);
+    assert!(paste_file.error.is_none());
+
+    // 4. `compose_prompt_for_target` & `merge_queued_messages_for_target` on remote NEVER
+    //    concatenate controller-local absolute paths into outbound prompt text; instead `files`
+    //    are carried separately for WO-195 upload!
+    let file_att = FilePathAttachment::from_path(&sample_file).unwrap();
+    let composed = compose_prompt_for_target(true, "check file", std::slice::from_ref(&file_att))
+        .expect("remote compose allows regular files without path concat");
+    assert_eq!(composed, "check file");
+    assert!(!composed.contains("notes.txt"));
+
+    let queued = QueuedMessage {
+        id: 1,
+        text: "queued check".into(),
+        inline_tokens: Vec::new(),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        images: Vec::new(),
+        files: vec![file_att.clone()],
+        confirmed_slash: None,
+    };
+    let merged = merge_queued_messages_for_target(&[queued], HarnessKind::Codex, true)
+        .expect("remote queued merge succeeds")
+        .expect("some submission");
+    assert_eq!(merged.content, "queued check");
+    assert_eq!(merged.files, vec![file_att]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_remote_thumb_cache_lru_and_lightbox_remote_payload() {
+    use super::transcript::RemoteThreadThumbCache;
+    use crate::thread::image_lightbox::{ChatImageLightboxPayload, RemoteImageSource};
+    use gpui::{Image, ImageFormat};
+    use workbench_core::model::ImageAttachment;
+
+    let mut cache = RemoteThreadThumbCache::with_capacity(2);
+    let img1 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
+    let img2 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![4, 5, 6]));
+    let img3 = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, vec![7, 8, 9]));
+    let id1 = img1.id();
+    let id2 = img2.id();
+    let id3 = img3.id();
+
+    let k1 = ("h1".into(), "t1".into(), "img-1.png".into());
+    let k2 = ("h1".into(), "t1".into(), "img-2.png".into());
+    let k3 = ("h1".into(), "t1".into(), "img-3.png".into());
+
+    cache.insert_loaded(k1.clone(), img1.clone());
+    cache.insert_loaded(k2.clone(), img2);
+    // Touch k1 so k2 becomes LRU.
+    assert!(cache.get_loaded(&k1).is_some());
+    cache.insert_loaded(k3.clone(), img3);
+
+    // k2 evicted; if protected as active lightbox fallback, deferred until lightbox closes!
+    assert!(cache.take_pending_removals(Some(id2)).is_empty());
+    let released = cache.take_pending_removals(None);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id(), id2);
+
+    // Evicting all on host/thread switch releases remaining cached images (id1, id3).
+    cache.evict_all();
+    let mut drained_ids: Vec<u64> = cache
+        .take_pending_removals(None)
+        .into_iter()
+        .map(|i| i.id())
+        .collect();
+    drained_ids.sort_unstable();
+    let mut expected = vec![id1, id3];
+    expected.sort_unstable();
+    assert_eq!(drained_ids, expected);
+
+    // Remote lightbox payload carries remote source + SHA-256 + cached fallback without disk_path.
+    let att = ImageAttachment {
+        id: "img-r1".into(),
+        rel_path: "img-remote.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 4096,
+        width: 800,
+        height: 600,
+        sha256: "c".repeat(64),
+        file_name: Some("remote.png".into()),
+    };
+    let payload = ChatImageLightboxPayload::from_remote_attachment(
+        &att,
+        RemoteImageSource {
+            host_id: "h1".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: "t1".into(),
+            rel_path: "img-remote.png".into(),
+        },
+        Some(img1),
+    );
+    assert!(payload.disk_path.is_none());
+    assert!(payload.remote_source.is_some());
+    assert_eq!(payload.expected_sha256.as_deref(), Some(att.sha256.as_str()));
+    assert_eq!(payload.expected_byte_len, Some(4096));
+    assert!(payload.fallback_image.is_some());
+}
+
+/// Real GPUI hidden-window interactive test verifying all WO-211A audit fixes in `WorkbenchShell`:
+/// - P0-01: Opening remote image lightbox from BOTH transcript click (`open_chat_image_lightbox`)
+///   and Prompt Rail card (`preview_prompt_image`) inside `shell.update(...)` NEVER triggers GPUI
+///   `double_lease_panic`, loads full-res bytes, enables copy, and closes cleanly.
+/// - P2-01: Protected remote thumbnail is flushed from `pending_removals` both when full-res
+///   replaces the fallback thumbnail AND when the lightbox closes.
+/// - P2-02: Synchronous core command dispatch failure NEVER leaves remote thumbnail stuck in
+///   `Loading` or `pending_agy_mode_switch` stuck in `Some(...)`.
+/// - P0-02: Concurrent in-flight remote queued batches (`q1`, `q2`) + direct submit (`direct-1`)
+///   correlate strictly by `submission_id` across out-of-order failure, out-of-order success,
+///   and stale unmatched receipts (ZERO FIFO `pop_front()` guessing).
+/// - P1-01: `RemoteThreadCreated` unlocks `RemoteNew` guard independently of `RemoteThreadOpened`;
+///   unrelated `RemoteThreadOpened` in the same workspace does NOT steal the guard, and a later
+///   `OpenRemoteThread` failure NEVER rolls back Turn 1 (offers `ReopenRemoteThread` retry).
+/// - P1-02 / P0-R2-01 / P0-R2-02 / P1-R2-01: Failed & timed-out remote direct/new-thread submits
+///   protect newly typed drafts WITHOUT losing any original payload (manual-only timeout recovery
+///   auto-revoked on late success, multi-slot lossless `RestoreRemoteDraftRecovery` swap with IME
+///   guard, and non-zero unique queue IDs across repeated `send_all_queued` failures).
+#[test]
+fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
+    use super::compose::{PendingRemoteQueuedSend, PendingSubmitKind, QueuedMessage};
+    use super::WorkbenchShell;
+    use crate::theme::{
+        ContextualRetryKind, FontConfig, GpuiTheme, apply_theme_mode, init_theme_preference,
+    };
+    use crate::thread::image_lightbox::{ChatImageLightboxPayload, RemoteImageSource};
+    use crate::{AutomationConfig, LaunchConfig};
+    use gpui::{Image, ImageFormat};
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
+    use workbench_core::model::{
+        FilePathAttachment, HarnessKind, ImageAttachment, ThreadRunState, TranscriptPage,
+        WorkbenchStore, sha256_hex,
+    };
+    use workbench_core::peer::{
+        FEATURE_REMOTE_PERMISSION_MODE_V1, PeerCapabilities, RemoteCapabilitiesResponse,
+        RemoteThreadSummary,
+    };
+    use workbench_core::theme::ThemeMode;
+
+    // Build two real valid PNGs (thumbnail + full-res).
+    let make_png = |w: u32, h: u32, color: [u8; 4]| -> Vec<u8> {
+        let img = RgbaImage::from_pixel(w, h, Rgba(color));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), RasterFormat::Png)
+            .expect("encode png");
+        out
+    };
+    let thumb_png = make_png(16, 16, [20, 80, 200, 255]);
+    let full_png = make_png(48, 32, [220, 60, 40, 255]);
+    let full_sha = sha256_hex(&full_png);
+    let full_len = full_png.len() as u64;
+
+    let att = ImageAttachment {
+        id: "img-remote-gpui-1".into(),
+        rel_path: "img-gpui-remote-1.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: full_len,
+        width: 48,
+        height: 32,
+        sha256: full_sha.clone(),
+        file_name: Some("remote-gpui.png".into()),
+    };
+    let att_2 = ImageAttachment {
+        id: "img-remote-gpui-2".into(),
+        rel_path: "img-gpui-remote-2.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: full_len,
+        width: 48,
+        height: 32,
+        sha256: full_sha.clone(),
+        file_name: Some("remote-gpui-2.png".into()),
+    };
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let core_for_test = Arc::clone(&core_handle);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
+            ..Default::default()
+        };
+        let thumb_png = thumb_png.clone();
+        let full_png = full_png.clone();
+        let att = att.clone();
+        let att_2 = att_2.clone();
+        let core_for_window = Arc::clone(&core_for_test);
+        let done_tx_inner = done_tx.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_window)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+
+            // Prepare an active remote Agy thread + cached thumbnail.
+            let remote_summary = RemoteThreadSummary {
+                host_id: "host-gpui-1".into(),
+                shared_workspace_id: "sws-gpui-1".into(),
+                thread_id: "rthr-gpui-1".into(),
+                title: "GPUI Remote".into(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: None,
+                permission_mode: Some("default".into()),
+                state: ThreadRunState::Idle,
+                updated_label: "刚刚".into(),
+                updated_at_ms: 1000,
+                total_transcript_items: 1,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+                is_pinned: false,
+                scheduled_task_id: None,
+                scheduled_task_name: None,
+                archived_at_ms: None,
+                active_watch_count: 0,
+            };
+            let fallback_thumb = Arc::new(Image::from_bytes(ImageFormat::Png, thumb_png.clone()));
+            let thumb_key = (
+                "host-gpui-1".to_string(),
+                "rthr-gpui-1".to_string(),
+                att.rel_path.clone(),
+            );
+
+            // 1. P0-01: Open remote image lightbox inside `shell.update` from BOTH
+            //    transcript click path (`open_chat_image_lightbox`) and Prompt Rail (`preview_prompt_image`)
+            //    -> MUST NOT trigger GPUI double_lease_panic!
+            shell.update(cx, |this, cx| {
+                // Stop background CoreEvent pump so synthetic `apply_core_event` calls below are
+                // 100% deterministic and never raced by unpaired-host errors from `core_for_window`.
+                this._core_event_task = None;
+                this.store.apply_remote_thread_opened(
+                    "host-gpui-1".into(),
+                    remote_summary.clone(),
+                    TranscriptPage {
+                        thread_id: "rthr-gpui-1".into(),
+                        items: Vec::new(),
+                        earliest_seq: None,
+                        latest_seq: None,
+                        total_items: 0,
+                        has_more: false,
+                        has_newer: false,
+                        payload_blobs: Vec::new(),
+                    },
+                    1,
+                );
+                this.store.apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+                    host_id: "host-gpui-1".into(),
+                    shared_workspace_id: Some("sws-gpui-1".into()),
+                    harnesses: vec![HarnessKind::Agy, HarnessKind::Codex],
+                    models_by_harness: std::collections::BTreeMap::new(),
+                    capabilities: PeerCapabilities::all(),
+                    features: vec![FEATURE_REMOTE_PERMISSION_MODE_V1.to_string()],
+                });
+                this.remote_thumb_cache
+                    .insert_loaded(thumb_key.clone(), fallback_thumb.clone());
+
+                // Entry A: Transcript message thumbnail click path.
+                let payload = ChatImageLightboxPayload::from_remote_attachment(
+                    &att,
+                    RemoteImageSource {
+                        host_id: "host-gpui-1".into(),
+                        shared_workspace_id: "sws-gpui-1".into(),
+                        thread_id: "rthr-gpui-1".into(),
+                        rel_path: att.rel_path.clone(),
+                    },
+                    Some(fallback_thumb.clone()),
+                );
+                this.open_chat_image_lightbox(payload, window, cx);
+                {
+                    let lb = this.chat_image_lightbox.read(cx);
+                    assert!(lb.is_open(), "remote lightbox must be open");
+                    assert!(lb.is_loading(), "remote lightbox must be loading full-res");
+                    assert!(lb.load_error().is_none());
+                    assert!(!lb.can_copy_for_test(), "cannot copy before full-res bytes arrive");
+                }
+                // Prove `WorkbenchShell::open_chat_image_lightbox` actually dispatched
+                // `UiCommand::LoadRemoteThreadAttachmentBytes` to CoreRuntime without re-entrancy!
+                let mut saw_core_fetch_reply = false;
+                let fetch_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < fetch_deadline {
+                    if let Some(seq) = core_for_window.recv_event_timeout(Duration::from_millis(40))
+                        && matches!(
+                            seq.event,
+                            CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                                ref host_id,
+                                ref thread_id,
+                                ref attachment_rel_path,
+                                thumbnail: false,
+                                ..
+                            } if host_id == "host-gpui-1"
+                                && thread_id == "rthr-gpui-1"
+                                && attachment_rel_path == &att.rel_path
+                        )
+                    {
+                        saw_core_fetch_reply = true;
+                        break;
+                    }
+                }
+                assert!(
+                    saw_core_fetch_reply,
+                    "open_chat_image_lightbox must dispatch LoadRemoteThreadAttachmentBytes to CoreRuntime"
+                );
+
+                // Entry B: Prompt preview card click path (`preview_prompt_image`).
+                this.preview_prompt_image(att.clone(), window, cx);
+                {
+                    let lb = this.chat_image_lightbox.read(cx);
+                    assert!(lb.is_open());
+                    assert!(lb.is_loading());
+                }
+
+                // P2-01 part 1: Evict remote thumb cache while lightbox protects `fallback_thumb`.
+                this.evict_remote_thumb_cache(cx);
+                assert_eq!(
+                    this.remote_thumb_cache.pending_removals_len(),
+                    1,
+                    "protected lightbox fallback thumb must remain deferred while displayed"
+                );
+
+                // Feed full-res PNG bytes asynchronously to lightbox.
+                let mut refresh = false;
+                this.apply_core_event(
+                    CoreEvent::RemoteThreadAttachmentBytesLoaded {
+                        host_id: "host-gpui-1".into(),
+                        thread_id: "rthr-gpui-1".into(),
+                        attachment_rel_path: att.rel_path.clone(),
+                        thumbnail: false,
+                        mime_type: "image/png".into(),
+                        bytes: Some(full_png.clone()),
+                        error: None,
+                    },
+                    &mut refresh,
+                    window,
+                    cx,
+                );
+            });
+
+            // Wait inside GPUI async task for background full-res decode + `cx.defer` flush,
+            // then verify P0-01/P2-01/P0-02/P1-01/P1-02/P2-02 inside the same live window!
+            let shell_for_async = shell.clone();
+            let core_for_async = Arc::clone(&core_for_window);
+            let done_tx_async = done_tx_inner.clone();
+            let att_async = att.clone();
+            let att2_async = att_2.clone();
+            let thumb_png_async = thumb_png.clone();
+            window.spawn(cx, async move |cx| {
+                // Poll briefly until background full-res decode completes (usually <20ms).
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut decoded = false;
+                while Instant::now() < deadline {
+                    let ready = cx
+                        .update(|_, cx| {
+                            let lb = shell_for_async.read(cx).chat_image_lightbox.read(cx);
+                            !lb.is_loading() && lb.has_raw_bytes()
+                        })
+                        .unwrap_or(false);
+                    if ready {
+                        decoded = true;
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(15))
+                        .await;
+                }
+                // Give one tick for `cx.defer` flush of `pending_removals`.
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+
+                let step1_res = cx.update(|window, cx| {
+                    assert!(decoded, "remote full-res image must decode cleanly");
+                    shell_for_async.update(cx, |this, cx| {
+                        {
+                            let lb = this.chat_image_lightbox.read(cx);
+                            assert!(lb.is_open());
+                            assert!(!lb.is_loading());
+                            assert!(lb.load_error().is_none());
+                            assert!(lb.has_raw_bytes());
+                            assert!(
+                                lb.can_copy_for_test(),
+                                "copy must be unlocked once full-res remote bytes are verified"
+                            );
+                        }
+                        // P2-01: Deferred protected thumb MUST be flushed once full-res replaced it!
+                        assert_eq!(
+                            this.remote_thumb_cache.pending_removals_len(),
+                            0,
+                            "P2-01: protected fallback thumb must be flushed after full-res swap"
+                        );
+
+                        // P2-01 part 2: Re-open with a protected thumb, evict it, then call standalone
+                        // `lb.close(cx)` directly (as X button / Escape does) -> deferred flush must clear it.
+                        let thumb2 = Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            thumb_png_async.clone(),
+                        ));
+                        let k2 = (
+                            "host-gpui-1".to_string(),
+                            "rthr-gpui-1".to_string(),
+                            att2_async.rel_path.clone(),
+                        );
+                        this.remote_thumb_cache.insert_loaded(k2, thumb2.clone());
+                        this.open_chat_image_lightbox(
+                            ChatImageLightboxPayload::from_remote_attachment(
+                                &att2_async,
+                                RemoteImageSource {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    rel_path: att2_async.rel_path.clone(),
+                                },
+                                Some(thumb2),
+                            ),
+                            window,
+                            cx,
+                        );
+                        this.evict_remote_thumb_cache(cx);
+                        assert_eq!(this.remote_thumb_cache.pending_removals_len(), 1);
+                        this.chat_image_lightbox.update(cx, |lb, cx| lb.close(cx));
+                        assert!(!this.chat_image_lightbox.read(cx).is_open());
+                    });
+                });
+                assert!(step1_res.is_ok());
+
+                // One tick for `lb.close(cx)`'s `cx.defer` flush.
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+
+                let step2_res = cx.update(|window, cx| {
+                    shell_for_async.update(cx, |this, cx| {
+                        assert_eq!(
+                            this.remote_thumb_cache.pending_removals_len(),
+                            0,
+                            "P2-01: closing lightbox must flush protected remote thumbnail"
+                        );
+
+                        // 2. P0-02: Same-thread out-of-order queued failure/success + concurrent direct submit!
+                        let remote_key = WorkbenchStore::remote_draft_key("host-gpui-1", "rthr-gpui-1");
+                        let q_item_1 = QueuedMessage {
+                            id: 101,
+                            text: "queued-batch-1".into(),
+                            inline_tokens: Vec::new(),
+                            references: Vec::new(),
+                            annotations: Vec::new(),
+                            images: Vec::new(),
+                            files: Vec::new(),
+                            confirmed_slash: None,
+                        };
+                        let q_item_2 = QueuedMessage {
+                            id: 102,
+                            text: "queued-batch-2".into(),
+                            inline_tokens: Vec::new(),
+                            references: Vec::new(),
+                            annotations: Vec::new(),
+                            images: Vec::new(),
+                            files: Vec::new(),
+                            confirmed_slash: None,
+                        };
+                        this.pending_remote_queued_sends.insert(
+                            "rqueue-1".into(),
+                            PendingRemoteQueuedSend {
+                                submission_id: "rqueue-1".into(),
+                                draft_key: remote_key.clone(),
+                                items: vec![q_item_1],
+                            },
+                        );
+                        this.pending_remote_queued_sends.insert(
+                            "rqueue-2".into(),
+                            PendingRemoteQueuedSend {
+                                submission_id: "rqueue-2".into(),
+                                draft_key: remote_key.clone(),
+                                items: vec![q_item_2],
+                            },
+                        );
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::Remote {
+                                        host_id: "host-gpui-1".into(),
+                                        thread_id: "rthr-gpui-1".into(),
+                                        draft_key: remote_key.clone(),
+                                        submission_id: "rsend-direct-1".into(),
+                                        saved_draft_text: "direct-in-flight".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+
+                        let mut refresh = false;
+                        // Out-of-order failure: `rqueue-2` fails BEFORE `rqueue-1` finishes!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: "rqueue-2".into(),
+                                message: "network hiccup on q2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        // ONLY `queued-batch-2` restored; `rqueue-1` still pending; `rsend-direct-1` STILL locked!
+                        let q_after_fail = this.queued_messages.items_for(&remote_key);
+                        assert_eq!(q_after_fail.len(), 1);
+                        assert_eq!(q_after_fail[0].text, "queued-batch-2");
+                        assert!(this.pending_remote_queued_sends.contains_key("rqueue-1"));
+                        assert!(!this.pending_remote_queued_sends.contains_key("rqueue-2"));
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "queued failure MUST NOT steal direct submit guard"
+                        );
+
+                        // Unmatched stale receipt MUST NOT pop `rqueue-1` or unlock `rsend-direct-1`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: "rqueue-stale-999".into(),
+                                message: "stale error".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(this.pending_remote_queued_sends.contains_key("rqueue-1"));
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 1);
+                        assert!(this.submit_guard.is_submitting());
+
+                        // Out-of-order success: `rqueue-1` succeeds -> removed cleanly, direct guard STILL locked!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                draft_version: 0,
+                                submission_id: "rqueue-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(this.pending_remote_queued_sends.is_empty());
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "queued success MUST NOT unlock direct submit guard"
+                        );
+
+                        // Direct submit succeeds -> unlocks `submit_guard`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                draft_version: 1,
+                                submission_id: "rsend-direct-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(!this.submit_guard.is_submitting());
+
+                        // 3. P1-02 (Existing remote thread): User types new draft while direct submit
+                        //    is in flight -> failure MUST keep new draft untouched AND push failed
+                        //    original message (with image + file!) into `queued_messages` with honest note!
+                        this.queued_messages.take_all(&remote_key);
+                        this.store
+                            .set_draft_text(Some(&remote_key), "user brand new draft".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("user brand new draft", window, cx);
+                        });
+                        let failed_file = FilePathAttachment {
+                            path: r"C:\tmp\failed-report.md".into(),
+                            is_dir: false,
+                        };
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::Remote {
+                                        host_id: "host-gpui-1".into(),
+                                        thread_id: "rthr-gpui-1".into(),
+                                        draft_key: remote_key.clone(),
+                                        submission_id: "rsend-p102-1".into(),
+                                        saved_draft_text: "original failed text".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: vec![att_async.clone()],
+                                        saved_draft_files: vec![failed_file.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                submission_id: "rsend-p102-1".into(),
+                                message: "upload timeout".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert_eq!(this.store.draft_for(Some(&remote_key)), "user brand new draft");
+                        let recovered_q = this.queued_messages.items_for(&remote_key);
+                        assert_eq!(recovered_q.len(), 1);
+                        assert_eq!(recovered_q[0].text, "original failed text");
+                        assert_eq!(recovered_q[0].images.len(), 1);
+                        assert_eq!(recovered_q[0].files, vec![failed_file.clone()]);
+                        assert!(
+                            this.contextual_error
+                                .as_ref()
+                                .and_then(|e| e.preserved_note.as_deref())
+                                .is_some_and(|n| n.contains("待发队列")),
+                            "P1-02: preserved_note must truthfully state failed message was moved to queue: {:?}",
+                            this.contextual_error
+                        );
+
+                        // 4. P1-01 + P1-02 (RemoteNew):
+                        //    (a) RemoteNew guard is NOT stolen by unrelated RemoteThreadOpened in same workspace;
+                        //    (b) RemoteThreadCreated unlocks guard immediately;
+                        //    (c) Subsequent OpenRemoteThread error does NOT roll back Turn 1 and sets ReopenRemoteThread retry!
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        let new_key = WorkbenchStore::remote_new_thread_draft_key(
+                            "host-gpui-1",
+                            "sws-gpui-1",
+                        );
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p101-1".into(),
+                                        saved_draft_text: "first prompt turn 1".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        // Unrelated thread in same (host, sws) opens -> MUST NOT consume RemoteNew guard!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadOpened {
+                                host_id: "host-gpui-1".into(),
+                                thread: RemoteThreadSummary {
+                                    thread_id: "rthr-other-existing".into(),
+                                    ..remote_summary.clone()
+                                },
+                                snapshot: TranscriptPage {
+                                    thread_id: "rthr-other-existing".into(),
+                                    items: Vec::new(),
+                                    earliest_seq: None,
+                                    latest_seq: None,
+                                    total_items: 0,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                pending_interactions: Vec::new(),
+                                subscription_id: 2,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.submit_guard.is_submitting(),
+                            "P1-01: unrelated RemoteThreadOpened must not consume RemoteNew guard"
+                        );
+
+                        // Authoritative RemoteThreadCreated unlocks guard immediately!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-newly-created-99".into(),
+                                submission_id: "rcreate-p101-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(!this.submit_guard.is_submitting());
+
+                        // Post-create OpenRemoteThread failure MUST NOT roll back first prompt,
+                        // and MUST offer `ReopenRemoteThread` retry!
+                        this.apply_core_event(
+                            CoreEvent::Error {
+                                operation: "OpenRemoteThread(host-gpui-1/rthr-newly-created-99)".into(),
+                                message: "stream rejected".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.store.draft_for(Some(&new_key)).is_empty(),
+                            "P1-01: post-create open failure MUST NOT roll back already-created Turn 1"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::ReopenRemoteThread {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-newly-created-99".into(),
+                            })
+                        );
+
+                        // P1-02 + P0-R2-02 (RemoteNew failure recovery — ALL 3 draft-loss paths):
+                        // (A) Clicking retry while composer holds draft B or IME composition NEVER
+                        //     silently overwrites B: IME blocks cleanly, non-IME swaps B into
+                        //     recoverable storage so A and B (with attachments!) both round-trip;
+                        // (B) Sending & succeeding on an unrelated submission C NEVER deletes A;
+                        // (C) Consecutive failures A1 & A2 in the same workspace NEVER overwrite
+                        //     each other because storage is keyed strictly by unique submission_id!
+                        let failed_file_a = FilePathAttachment {
+                            path: r"C:\tmp\failed-report-a.md".into(),
+                            is_dir: false,
+                        };
+                        let failed_file_a2 = FilePathAttachment {
+                            path: r"C:\tmp\failed-report-a2.md".into(),
+                            is_dir: false,
+                        };
+                        let draft_file_b = FilePathAttachment {
+                            path: r"C:\tmp\draft-b-spec.pdf".into(),
+                            is_dir: false,
+                        };
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        this.store
+                            .set_draft_text(Some(&new_key), "newer remote-new draft B".into());
+                        let mut draft_b_payload = this.store.draft_payload_for(Some(&new_key));
+                        draft_b_payload.text = "newer remote-new draft B".into();
+                        draft_b_payload.images = vec![att2_async.clone()];
+                        draft_b_payload.files = vec![draft_file_b.clone()];
+                        draft_b_payload.version = draft_b_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key), Some(draft_b_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("newer remote-new draft B", window, cx);
+                        });
+                        // Failure #1 (`rcreate-p102-a1`) while draft B is in composer:
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p102-a1".into(),
+                                        saved_draft_text: "stashed failed create prompt A1".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: vec![att_async.clone()],
+                                        saved_draft_files: vec![failed_file_a.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreateFailed {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                submission_id: "rcreate-p102-a1".into(),
+                                message: "legacy host unsupported A1".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        // Path C: Consecutive failure #2 (`rcreate-p102-a2`) in SAME workspace MUST
+                        // NOT overwrite `rcreate-p102-a1`!
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-p102-a2".into(),
+                                        saved_draft_text: "stashed failed create prompt A2".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: vec![failed_file_a2.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreateFailed {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                submission_id: "rcreate-p102-a2".into(),
+                                message: "legacy host unsupported A2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1")
+                                && this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path C: consecutive failures in same workspace must coexist by submission_id"
+                        );
+                        assert_eq!(this.store.draft_for(Some(&new_key)), "newer remote-new draft B");
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            })
+                        );
+
+                        // Path B: Unrelated submission `rcreate-unrelated-ok` succeeds in the SAME
+                        // workspace -> MUST NOT delete `rcreate-p102-a1` or `rcreate-p102-a2` and
+                        // MUST preserve the recovery banner!
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-unrelated-ok".into(),
+                                        saved_draft_text: "unrelated create".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: Vec::new(),
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-unrelated-created".into(),
+                                submission_id: "rcreate-unrelated-ok".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1")
+                                && this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path B: unrelated RemoteThreadCreated must NEVER delete failed recovery records"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            }),
+                            "P0-R2-02 Path B: unrelated RemoteThreadCreated must preserve active recovery banner"
+                        );
+
+                        // Path A (IME guard): When composer is in active IME composition, clicking
+                        // retry MUST block cleanly without overwriting B or losing A2/banner!
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                                ta,
+                                None,
+                                "zhong",
+                                None,
+                                window,
+                                cx,
+                            );
+                            assert!(ta.is_composing());
+                        });
+                        this.retry_contextual_error(window, cx);
+                        assert!(
+                            this.composer_textarea.read(cx).is_composing(),
+                            "P0-R2-02 Path A: IME composition must not be interrupted by retry"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a2"),
+                            "P0-R2-02 Path A: IME-blocked retry must keep recovery record intact"
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rcreate-p102-a2".into(),
+                                draft_key: new_key.clone(),
+                            }),
+                            "P0-R2-02 Path A: IME-blocked retry must keep banner intact"
+                        );
+                        // Finish IME composition back to clean draft B before lossless swap test.
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("newer remote-new draft B", window, cx);
+                            assert!(!ta.is_composing());
+                        });
+
+                        // Path A (lossless swap): Clicking retry restores A2 AND stashes B (with B's
+                        // image + file attachments!) under a fresh recovery ID pointed to by banner.
+                        this.retry_contextual_error(window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "stashed failed create prompt A2"
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file_a2.clone()]
+                        );
+                        let swapped_b_id = match this
+                            .contextual_error
+                            .as_ref()
+                            .and_then(|e| e.retry_kind.clone())
+                        {
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id,
+                                draft_key,
+                            }) => {
+                                assert_eq!(draft_key, new_key);
+                                recovery_id
+                            }
+                            other => panic!(
+                                "P0-R2-02 Path A: banner must point to swapped-out draft B, got {other:?}"
+                            ),
+                        };
+                        assert!(
+                            this.remote_draft_recoveries.contains_key(&swapped_b_id),
+                            "swapped-out draft B must exist in remote_draft_recoveries"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rcreate-p102-a1"),
+                            "earlier failure A1 must still remain intact after swapping A2 <-> B"
+                        );
+
+                        // Clicking retry again swaps back to B WITH ALL of B's attachments intact!
+                        this.retry_contextual_error(window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "newer remote-new draft B"
+                        );
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att2_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[draft_file_b.clone()]
+                        );
+
+                        // And A1 (with A1's image + file attachments!) can ALSO be restored cleanly!
+                        let res_a1 = this.restore_remote_draft_recovery("rcreate-p102-a1", window, cx);
+                        assert_eq!(
+                            res_a1,
+                            super::compose::RestoreRemoteDraftResult::Restored {
+                                swapped_live_draft: true,
+                            }
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "stashed failed create prompt A1"
+                        );
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file_a.clone()]
+                        );
+                        // Clear remaining recoveries before next section.
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+
+                        // 4b. P0-R2-01: Slow upload -> 30s submit_guard timeout -> user types new
+                        //     draft -> late RemotePromptSubmitted with original submission_id ->
+                        //     remote turn completes -> MUST NOT auto-resend AND recovery record
+                        //     MUST be auto-revoked!
+                        let mut running_remote_summary = remote_summary.clone();
+                        running_remote_summary.state = ThreadRunState::Running {
+                            action_summary: "remote turn running".into(),
+                        };
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            running_remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            4,
+                        );
+                        this.queued_messages.take_all(&remote_key);
+                        this.pending_remote_queued_sends.clear();
+                        this.store.set_draft_text(Some(&remote_key), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+                        // Step 1: Slow upload starts (`rsend-slow-timeout-1`).
+                        let slow_guard_id = this
+                            .submit_guard
+                            .try_begin(
+                                PendingSubmitKind::Remote {
+                                    host_id: "host-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    draft_key: remote_key.clone(),
+                                    submission_id: "rsend-slow-timeout-1".into(),
+                                    saved_draft_text: "slow uploaded message A".into(),
+                                    saved_draft_inline_tokens: Vec::new(),
+                                    saved_draft_references: Vec::new(),
+                                    saved_draft_annotations: Vec::new(),
+                                    saved_draft_images: vec![att_async.clone()],
+                                    saved_draft_files: vec![failed_file.clone()],
+                                    saved_confirmed_slash: None,
+                                },
+                                Instant::now(),
+                            )
+                            .expect("begin slow upload guard");
+                        // Step 2: 30s `submit_guard` timeout fires while upload is still in flight!
+                        this.handle_submit_guard_timeout(slow_guard_id, window, cx);
+                        assert!(
+                            !this.submit_guard.is_submitting(),
+                            "30s timeout must unlock submit_guard"
+                        );
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "P0-R2-01: unconfirmed timeout MUST NEVER enter auto-dequeue queued_messages"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries.contains_key("rsend-slow-timeout-1"),
+                            "P0-R2-01: timed-out submission must be stashed as manual-only recovery keyed by submission_id"
+                        );
+                        assert_eq!(
+                            this.remote_draft_recoveries
+                                .get("rsend-slow-timeout-1")
+                                .map(|r| r.reason),
+                            Some(super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout)
+                        );
+                        assert_eq!(
+                            this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                            Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                recovery_id: "rsend-slow-timeout-1".into(),
+                                draft_key: remote_key.clone(),
+                            })
+                        );
+                        // Step 3: User starts typing a new draft B after timeout unlocked composer.
+                        this.store
+                            .set_draft_text(Some(&remote_key), "fresh user draft after timeout".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("fresh user draft after timeout", window, cx);
+                        });
+                        // Step 4 (35s): Late `RemotePromptSubmitted` arrives with original `submission_id`!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                draft_version: 1,
+                                submission_id: "rsend-slow-timeout-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            !this.remote_draft_recoveries.contains_key("rsend-slow-timeout-1"),
+                            "P0-R2-01: late RemotePromptSubmitted MUST auto-revoke timed-out recovery record"
+                        );
+                        assert!(
+                            this.contextual_error.is_none(),
+                            "P0-R2-01: timeout banner must clear once late success revokes recovery"
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "fresh user draft after timeout",
+                            "late success must leave user's new draft untouched"
+                        );
+                        // Step 5 (40s): Remote turn finishes (`Running` -> `Completed`)!
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadUpdated {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                update: workbench_core::peer::RemoteThreadViewUpdate::ThreadStateUpdated {
+                                    state: ThreadRunState::Completed,
+                                    turn_metrics: workbench_core::model::TurnMetrics::default(),
+                                    active_watch_count: 0,
+                                },
+                                latest_seq: Some(2),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "P0-R2-01: queue must remain empty after turn completes"
+                        );
+                        assert!(
+                            this.pending_remote_queued_sends.is_empty(),
+                            "P0-R2-01: turn completion MUST NOT auto-resend the timed-out submission"
+                        );
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "fresh user draft after timeout"
+                        );
+
+                        // Also verify late `RemoteThreadCreated` auto-revokes a timed-out `RemoteNew` recovery!
+                        let slow_create_guard = this
+                            .submit_guard
+                            .try_begin(
+                                PendingSubmitKind::RemoteNew {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    draft_key: new_key.clone(),
+                                    submission_id: "rcreate-slow-timeout-1".into(),
+                                    saved_draft_text: "slow create first prompt".into(),
+                                    saved_draft_inline_tokens: Vec::new(),
+                                    saved_draft_references: Vec::new(),
+                                    saved_draft_annotations: Vec::new(),
+                                    saved_draft_images: Vec::new(),
+                                    saved_draft_files: Vec::new(),
+                                    saved_confirmed_slash: None,
+                                },
+                                Instant::now(),
+                            )
+                            .expect("begin slow create guard");
+                        this.handle_submit_guard_timeout(slow_create_guard, window, cx);
+                        assert!(
+                            this.remote_draft_recoveries
+                                .contains_key("rcreate-slow-timeout-1")
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-slow-created-1".into(),
+                                submission_id: "rcreate-slow-timeout-1".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            !this.remote_draft_recoveries
+                                .contains_key("rcreate-slow-timeout-1"),
+                            "P0-R2-01: late RemoteThreadCreated MUST auto-revoke timed-out RemoteNew recovery"
+                        );
+
+                        // 4c. P1-R2-01: Two consecutive `send_all_queued` failures on a remote
+                        //     thread MUST allocate unique non-zero queue IDs (NEVER id: 0) so
+                        //     editing, deleting, and single-item steering by ID each target the
+                        //     exact message!
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            running_remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            5,
+                        );
+                        this.queued_messages.take_all(&remote_key);
+                        this.pending_remote_queued_sends.clear();
+                        let q0 = this
+                            .queued_messages
+                            .enqueue(
+                                &remote_key,
+                                "initial-queued-0".into(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                            )
+                            .expect("enqueue initial q0");
+                        assert!(q0.id > 0);
+
+                        // Failure round 1 of `send_all_queued` with composer draft 1:
+                        this.store
+                            .set_draft_text(Some(&remote_key), "send-all-draft-1".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("send-all-draft-1", window, cx);
+                        });
+                        this.send_all_queued(window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let sid_fail_1 = this
+                            .pending_remote_queued_sends
+                            .keys()
+                            .next()
+                            .cloned()
+                            .expect("pending send_all 1");
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: sid_fail_1,
+                                message: "network fail 1".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+
+                        // Failure round 2 of `send_all_queued` with composer draft 2:
+                        this.store
+                            .set_draft_text(Some(&remote_key), "send-all-draft-2".into());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("send-all-draft-2", window, cx);
+                        });
+                        this.send_all_queued(window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let sid_fail_2 = this
+                            .pending_remote_queued_sends
+                            .keys()
+                            .next()
+                            .cloned()
+                            .expect("pending send_all 2");
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptFailed {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: String::new(),
+                                submission_id: sid_fail_2,
+                                message: "network fail 2".into(),
+                                is_transport_error: false,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+
+                        // Inspect all 3 restored items: ALL IDs must be > 0 and pairwise distinct!
+                        let restored_items: Vec<(u64, String)> = this
+                            .queued_messages
+                            .items_for(&remote_key)
+                            .into_iter()
+                            .map(|m| (m.id, m.text.clone()))
+                            .collect();
+                        assert_eq!(
+                            restored_items.len(),
+                            3,
+                            "expected q0 + draft1 + draft2 restored, got {restored_items:?}"
+                        );
+                        assert_eq!(restored_items[0].1, "initial-queued-0");
+                        assert_eq!(restored_items[1].1, "send-all-draft-1");
+                        assert_eq!(restored_items[2].1, "send-all-draft-2");
+                        let unique_ids: std::collections::BTreeSet<u64> =
+                            restored_items.iter().map(|(id, _)| *id).collect();
+                        assert_eq!(
+                            unique_ids.len(),
+                            3,
+                            "P1-R2-01: all restored queue IDs must be strictly unique: {restored_items:?}"
+                        );
+                        assert!(
+                            unique_ids.iter().all(|id| *id > 0),
+                            "P1-R2-01: queue IDs must NEVER be 0: {restored_items:?}"
+                        );
+
+                        let id_q0 = restored_items[0].0;
+                        let id_draft1 = restored_items[1].0;
+                        let id_draft2 = restored_items[2].0;
+
+                        // 1) Edit by ID targeting the THIRD item (`send-all-draft-2`):
+                        this.edit_queued_message(id_draft2, window, cx);
+                        assert_eq!(
+                            this.store.draft_for(Some(&remote_key)),
+                            "send-all-draft-2",
+                            "edit_queued_message must restore exact item by ID"
+                        );
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 2);
+                        // Clear composer so subsequent queue ops stay clean.
+                        this.store.set_draft_text(Some(&remote_key), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+
+                        // 2) Single-item steer by ID targeting the SECOND item (`send-all-draft-1`):
+                        this.steer_queued_message(id_draft1, window, cx);
+                        assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                        let steered_batch = this
+                            .pending_remote_queued_sends
+                            .values()
+                            .next()
+                            .expect("steered batch");
+                        assert_eq!(steered_batch.items.len(), 1);
+                        assert_eq!(steered_batch.items[0].id, id_draft1);
+                        assert_eq!(steered_batch.items[0].text, "send-all-draft-1");
+                        assert_eq!(this.queued_messages.items_for(&remote_key).len(), 1);
+                        assert_eq!(this.queued_messages.items_for(&remote_key)[0].id, id_q0);
+                        this.pending_remote_queued_sends.clear();
+
+                        // 3) Delete by ID targeting `id_q0`:
+                        this.delete_queued_message(id_q0, window, cx);
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "delete_queued_message must remove the exact item by ID"
+                        );
+
+                        // 4d. P0-R3-01: Stale expired `submit_guard` (> 30s) when timer has NOT
+                        //     fired yet and user triggers `send_or_queue()` via `submit_composer()`:
+                        //     MUST route through `handle_expired_submit_guard`, NEVER push into
+                        //     auto-dequeue `queued_messages`, preserve original `submission_id`,
+                        //     and auto-revoke on late `RemotePromptSubmitted`!
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            6,
+                        );
+                        this.queued_messages.take_all(&remote_key);
+                        this.pending_remote_queued_sends.clear();
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.set_draft_text(Some(&remote_key), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+                        let expired_started_at = Instant::now()
+                            .checked_sub(
+                                super::compose::SUBMIT_GUARD_TIMEOUT + Duration::from_secs(2),
+                            )
+                            .unwrap_or_else(Instant::now);
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::Remote {
+                                        host_id: "host-gpui-1".into(),
+                                        thread_id: "rthr-gpui-1".into(),
+                                        draft_key: remote_key.clone(),
+                                        submission_id: "rsend-stale-enter-r3".into(),
+                                        saved_draft_text: "slow upload expired before timer".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: vec![att_async.clone()],
+                                        saved_draft_files: Vec::new(),
+                                        saved_confirmed_slash: None,
+                                    },
+                                    expired_started_at,
+                                )
+                                .is_some()
+                        );
+                        // Trigger `send_or_queue()` directly (via public `submit_composer`) BEFORE
+                        // any timeout timer fires!
+                        this.submit_composer(window, cx);
+                        assert!(
+                            !this.submit_guard.is_submitting(),
+                            "P0-R3-01: send_or_queue must unlock expired guard"
+                        );
+                        assert!(
+                            this.queued_messages.is_empty_for(&remote_key),
+                            "P0-R3-01: send_or_queue timeout fallback MUST NEVER push into auto-dequeue queue"
+                        );
+                        assert!(
+                            this.remote_draft_recoveries
+                                .contains_key("rsend-stale-enter-r3"),
+                            "P0-R3-01: send_or_queue timeout must stash manual-only recovery with original submission_id"
+                        );
+                        assert_eq!(
+                            this.remote_draft_recoveries
+                                .get("rsend-stale-enter-r3")
+                                .map(|r| r.reason),
+                            Some(super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout)
+                        );
+                        // Late success receipt auto-revokes it!
+                        this.apply_core_event(
+                            CoreEvent::RemotePromptSubmitted {
+                                host_id: "host-gpui-1".into(),
+                                thread_id: "rthr-gpui-1".into(),
+                                draft_key: remote_key.clone(),
+                                draft_version: 1,
+                                submission_id: "rsend-stale-enter-r3".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            !this.remote_draft_recoveries
+                                .contains_key("rsend-stale-enter-r3"),
+                            "P0-R3-01: late RemotePromptSubmitted must auto-revoke send_or_queue timeout recovery"
+                        );
+                        assert!(this.queued_messages.is_empty_for(&remote_key));
+
+                        // 4e. P0-R3-02: Real user path: A1 & A2 fail -> user types & submits B ->
+                        //     RemoteThreadCreated -> RemoteThreadOpened -> user switches back to
+                        //     workspace new-thread page -> user dismisses error banner -> user
+                        //     types new draft B2 -> recovers A1, A2, and B2 in turn strictly via
+                        //     the public composer recovery shelf UI state & handlers!
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        let mut b_draft_payload = this.store.draft_payload_for(Some(&new_key));
+                        b_draft_payload.text = "user draft B submitted".into();
+                        b_draft_payload.images = vec![att2_async.clone()];
+                        b_draft_payload.files = vec![draft_file_b.clone()];
+                        b_draft_payload.version = b_draft_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key), Some(b_draft_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("user draft B submitted", window, cx);
+                        });
+
+                        for (sid, txt, imgs, files) in [
+                            (
+                                "rcreate-ui-r3-a1",
+                                "ui flow failed A1",
+                                vec![att_async.clone()],
+                                vec![failed_file_a.clone()],
+                            ),
+                            (
+                                "rcreate-ui-r3-a2",
+                                "ui flow failed A2",
+                                Vec::new(),
+                                vec![failed_file_a2.clone()],
+                            ),
+                        ] {
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::RemoteNew {
+                                            host_id: "host-gpui-1".into(),
+                                            shared_workspace_id: "sws-gpui-1".into(),
+                                            draft_key: new_key.clone(),
+                                            submission_id: sid.into(),
+                                            saved_draft_text: txt.into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: imgs,
+                                            saved_draft_files: files,
+                                            saved_confirmed_slash: None,
+                                        },
+                                        Instant::now(),
+                                    )
+                                    .is_some()
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadCreateFailed {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    submission_id: sid.into(),
+                                    message: format!("failed {sid}"),
+                                    is_transport_error: false,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                        }
+
+                        // Now user submits B -> RemoteThreadCreated -> RemoteThreadOpened!
+                        assert!(
+                            this.submit_guard
+                                .try_begin(
+                                    PendingSubmitKind::RemoteNew {
+                                        host_id: "host-gpui-1".into(),
+                                        shared_workspace_id: "sws-gpui-1".into(),
+                                        draft_key: new_key.clone(),
+                                        submission_id: "rcreate-ui-r3-b".into(),
+                                        saved_draft_text: "user draft B submitted".into(),
+                                        saved_draft_inline_tokens: Vec::new(),
+                                        saved_draft_references: Vec::new(),
+                                        saved_draft_annotations: Vec::new(),
+                                        saved_draft_images: vec![att2_async.clone()],
+                                        saved_draft_files: vec![draft_file_b.clone()],
+                                        saved_confirmed_slash: None,
+                                    },
+                                    Instant::now(),
+                                )
+                                .is_some()
+                        );
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadCreated {
+                                host_id: "host-gpui-1".into(),
+                                shared_workspace_id: "sws-gpui-1".into(),
+                                thread_id: "rthr-ui-r3-b".into(),
+                                submission_id: "rcreate-ui-r3-b".into(),
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        let mut opened_b_summary = remote_summary.clone();
+                        opened_b_summary.thread_id = "rthr-ui-r3-b".into();
+                        this.apply_core_event(
+                            CoreEvent::RemoteThreadOpened {
+                                host_id: "host-gpui-1".into(),
+                                thread: opened_b_summary,
+                                snapshot: TranscriptPage {
+                                    thread_id: "rthr-ui-r3-b".into(),
+                                    items: Vec::new(),
+                                    earliest_seq: None,
+                                    latest_seq: None,
+                                    total_items: 0,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                pending_interactions: Vec::new(),
+                                subscription_id: 7,
+                            },
+                            &mut refresh,
+                            window,
+                            cx,
+                        );
+                        // P0-R3-02(a): RemoteThreadOpened MUST NOT have cleared A's recovery banner!
+                        assert!(
+                            this.contextual_error.is_some(),
+                            "P0-R3-02(a): RemoteThreadOpened must preserve recovery banner for create_scope"
+                        );
+
+                        // User switches back to the workspace new-thread page & dismisses the banner,
+                        // then types a new draft B2 (with attachments)!
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        this.dismiss_contextual_error(cx);
+                        assert!(this.contextual_error.is_none());
+                        let mut b2_payload = this.store.draft_payload_for(Some(&new_key));
+                        b2_payload.text = "fresh workspace draft B2".into();
+                        b2_payload.images = vec![att2_async.clone()];
+                        b2_payload.files = vec![draft_file_b.clone()];
+                        b2_payload.version = b2_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key), Some(b2_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("fresh workspace draft B2", window, cx);
+                        });
+
+                        // P0-R3-02(b): Even after dismissing the banner, the composer recovery shelf
+                        // (`build_composer_queued_messages_state().remote_recoveries`) MUST expose
+                        // BOTH A1 and A2 as clickable entries!
+                        let shelf_1 = this.build_composer_queued_messages_state().remote_recoveries;
+                        assert_eq!(shelf_1.len(), 2, "shelf must show both A2 and A1: {shelf_1:?}");
+                        let ui_id_a1 = shelf_1
+                            .iter()
+                            .find(|r| r.summary.contains("ui flow failed A1"))
+                            .expect("shelf must list A1")
+                            .recovery_id
+                            .clone();
+                        let ui_id_a2 = shelf_1
+                            .iter()
+                            .find(|r| r.summary.contains("ui flow failed A2"))
+                            .expect("shelf must list A2")
+                            .recovery_id
+                            .clone();
+
+                        // 1) Recover A1 via public UI shelf action -> B2 is losslessly stashed!
+                        assert!(this.restore_remote_draft_recovery_entry(ui_id_a1, window, cx));
+                        assert_eq!(this.store.draft_for(Some(&new_key)), "ui flow failed A1");
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file_a.clone()]
+                        );
+
+                        // 2) Recover A2 via public UI shelf action -> A1 is stashed, B2 still in shelf!
+                        let shelf_2 = this.build_composer_queued_messages_state().remote_recoveries;
+                        assert_eq!(shelf_2.len(), 2, "shelf must show B2 and A2: {shelf_2:?}");
+                        assert!(
+                            shelf_2
+                                .iter()
+                                .any(|r| r.summary.contains("fresh workspace draft B2")),
+                            "swapped B2 must appear in recovery shelf: {shelf_2:?}"
+                        );
+                        assert!(this.restore_remote_draft_recovery_entry(ui_id_a2, window, cx));
+                        assert_eq!(this.store.draft_for(Some(&new_key)), "ui flow failed A2");
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[failed_file_a2.clone()]
+                        );
+
+                        // 3) Recover B2 via public UI shelf action -> B2 + all attachments restored!
+                        let shelf_3 = this.build_composer_queued_messages_state().remote_recoveries;
+                        assert_eq!(shelf_3.len(), 2, "shelf must show A1 and B2: {shelf_3:?}");
+                        let ui_id_b2 = shelf_3
+                            .iter()
+                            .find(|r| r.summary.contains("fresh workspace draft B2"))
+                            .expect("shelf must list swapped B2")
+                            .recovery_id
+                            .clone();
+                        assert!(this.restore_remote_draft_recovery_entry(ui_id_b2, window, cx));
+                        assert_eq!(
+                            this.store.draft_for(Some(&new_key)),
+                            "fresh workspace draft B2"
+                        );
+                        assert_eq!(
+                            this.store.draft_images_for(Some(&new_key)),
+                            &[att2_async.clone()]
+                        );
+                        assert_eq!(
+                            this.store.draft_files_for(Some(&new_key)),
+                            &[draft_file_b.clone()]
+                        );
+
+                        // 4) Dismiss a single entry from shelf -> only that entry is removed!
+                        let shelf_4 = this.build_composer_queued_messages_state().remote_recoveries;
+                        assert_eq!(shelf_4.len(), 2);
+                        let dismiss_one_id = shelf_4[0].recovery_id.clone();
+                        let keep_other_id = shelf_4[1].recovery_id.clone();
+                        assert!(this.dismiss_remote_draft_recovery_entry(dismiss_one_id, cx));
+                        let shelf_5 = this.build_composer_queued_messages_state().remote_recoveries;
+                        assert_eq!(shelf_5.len(), 1);
+                        assert_eq!(shelf_5[0].recovery_id, keep_other_id);
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                    });
+                });
+
+                // 4f. P2-R4-02: Real GPUI rendered control click test on `btn-restore-remote-recovery-*`
+                //     and `btn-dismiss-remote-recovery-*` across BOTH `CenteredEmpty` (new remote page)
+                //     and `BottomDock` (existing opened remote thread), clicking non-first entries and
+                //     verifying bidirectional lossless attachment swaps!
+                //     Note: `WindowsWindow::resize()` runs `SetWindowPos` asynchronously, so trigger it
+                //     first and wait briefly for the hidden window's `viewport_size` to become 1280x800.
+                let _ = cx.update(|window, _| {
+                    window.resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+                });
+                let resize_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < resize_deadline {
+                    let sized = cx
+                        .update(|window, cx| {
+                            window.bounds_changed(cx);
+                            window.viewport_size().width > gpui::px(600.)
+                                && window.viewport_size().height > gpui::px(400.)
+                        })
+                        .unwrap_or(false);
+                    if sized {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(15))
+                        .await;
+                }
+                let step2b_res = cx.update(|window, cx| {
+                    use crate::composer::{
+                        ComposerPlacement, reset_test_remote_recovery_probe,
+                        snapshot_test_remote_recovery_probe,
+                    };
+                    use gpui::{
+                        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+                        PlatformInput, Pixels, Point,
+                    };
+
+                    let click_at = |window: &mut gpui::Window, cx: &mut gpui::App, pos: Point<Pixels>| {
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: pos,
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                position: pos,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                position: pos,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                    };
+
+                    let att_r4_a1 = att_async.clone();
+                    let att_r4_b = att2_async.clone();
+                    let file_r4_a1 = FilePathAttachment {
+                        path: "crates/app/src/r4_a1.rs".into(),
+                        is_dir: false,
+                    };
+                    let file_r4_a2 = FilePathAttachment {
+                        path: "crates/app/src/r4_a2.rs".into(),
+                        is_dir: false,
+                    };
+                    let file_r4_b = FilePathAttachment {
+                        path: "crates/app/src/r4_b.rs".into(),
+                        is_dir: false,
+                    };
+                    let new_key_r4 = WorkbenchStore::remote_new_thread_draft_key(
+                        "host-gpui-1",
+                        "sws-gpui-1",
+                    );
+                    let remote_key_r4 =
+                        WorkbenchStore::remote_draft_key("host-gpui-1", "rthr-gpui-1");
+
+                    assert!(
+                        window.viewport_size().width > gpui::px(600.)
+                            && window.viewport_size().height > gpui::px(400.),
+                        "expected initialized viewport size, got {:?}",
+                        window.viewport_size()
+                    );
+
+                    // --- Placement A: CenteredEmpty (remote new-thread page) ---
+                    shell_for_async.update(cx, |this, cx| {
+                        let mut refresh = false;
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.start_remote_new_thread_draft(
+                            "host-gpui-1".into(),
+                            "sws-gpui-1".into(),
+                            Some("WS1".into()),
+                        );
+                        for (sid, txt, imgs, files) in [
+                            (
+                                "rcreate-click-r4-a1",
+                                "click centered A1",
+                                vec![att_r4_a1.clone()],
+                                vec![file_r4_a1.clone()],
+                            ),
+                            (
+                                "rcreate-click-r4-a2",
+                                "click centered A2",
+                                Vec::new(),
+                                vec![file_r4_a2.clone()],
+                            ),
+                        ] {
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::RemoteNew {
+                                            host_id: "host-gpui-1".into(),
+                                            shared_workspace_id: "sws-gpui-1".into(),
+                                            draft_key: new_key_r4.clone(),
+                                            submission_id: sid.into(),
+                                            saved_draft_text: txt.into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: imgs,
+                                            saved_draft_files: files,
+                                            saved_confirmed_slash: None,
+                                        },
+                                        Instant::now(),
+                                    )
+                                    .is_some()
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadCreateFailed {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    submission_id: sid.into(),
+                                    message: format!("failed {sid}"),
+                                    is_transport_error: false,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.dismiss_contextual_error(cx);
+                        let mut b_payload = this.store.draft_payload_for(Some(&new_key_r4));
+                        b_payload.text = "click centered draft B".into();
+                        b_payload.images = vec![att_r4_b.clone()];
+                        b_payload.files = vec![file_r4_b.clone()];
+                        b_payload.version = b_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&new_key_r4), Some(b_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("click centered draft B", window, cx);
+                        });
+                        cx.notify();
+                    });
+
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_1 = snapshot_test_remote_recovery_probe();
+                    assert_eq!(
+                        probe_empty_1.last_placement,
+                        Some(ComposerPlacement::CenteredEmpty),
+                        "P2-R4-02: new remote draft page must render recovery shelf in CenteredEmpty"
+                    );
+                    let shelf_empty_1 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_1.len(), 2);
+                    let a1_idx_empty = shelf_empty_1
+                        .iter()
+                        .position(|r| r.summary.contains("click centered A1"))
+                        .expect("A1 must appear in CenteredEmpty recovery shelf");
+                    assert_ne!(
+                        a1_idx_empty, 0,
+                        "P2-R4-02: A1 must be a non-first item (idx={a1_idx_empty}) to exercise non-first click"
+                    );
+                    let a1_btn_bounds = *probe_empty_1
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{a1_idx_empty}"))
+                        .expect("btn-restore-remote-recovery-{a1_idx_empty} must be painted");
+                    assert!(
+                        a1_btn_bounds.size.width > gpui::px(0.)
+                            && a1_btn_bounds.size.height > gpui::px(0.),
+                        "restore button must have non-zero painted bounds: {a1_btn_bounds:?}"
+                    );
+                    click_at(window, cx, a1_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&new_key_r4)),
+                            "click centered A1",
+                            "P2-R4-02: real click on non-first CenteredEmpty restore button must restore A1"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&new_key_r4)),
+                            &[att_r4_a1.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&new_key_r4)),
+                            &[file_r4_a1.clone()]
+                        );
+                    }
+
+                    // Redraw CenteredEmpty -> click B's restore button -> bidirectional lossless swap!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_2 = snapshot_test_remote_recovery_probe();
+                    let shelf_empty_2 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_2.len(), 2);
+                    let b_idx_empty = shelf_empty_2
+                        .iter()
+                        .position(|r| r.summary.contains("click centered draft B"))
+                        .expect("stashed draft B must appear in CenteredEmpty shelf");
+                    let b_btn_bounds = *probe_empty_2
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{b_idx_empty}"))
+                        .expect("btn-restore-remote-recovery for B must be painted");
+                    click_at(window, cx, b_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&new_key_r4)),
+                            "click centered draft B",
+                            "P2-R4-02: bidirectional click must swap back draft B in CenteredEmpty"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&new_key_r4)),
+                            &[att_r4_b.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&new_key_r4)),
+                            &[file_r4_b.clone()]
+                        );
+                    }
+
+                    // Redraw CenteredEmpty -> click non-first dismiss button (`btn-dismiss-remote-recovery-1`)!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_empty_3 = snapshot_test_remote_recovery_probe();
+                    let shelf_empty_3 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_3.len(), 2);
+                    let keep_empty_id = shelf_empty_3[0].recovery_id.clone();
+                    let dismiss_empty_bounds = *probe_empty_3
+                        .button_bounds
+                        .get("btn-dismiss-remote-recovery-1")
+                        .expect("btn-dismiss-remote-recovery-1 must be painted in CenteredEmpty");
+                    click_at(window, cx, dismiss_empty_bounds.center());
+                    let shelf_empty_after_dismiss = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_empty_after_dismiss.len(), 1);
+                    assert_eq!(
+                        shelf_empty_after_dismiss[0].recovery_id, keep_empty_id,
+                        "P2-R4-02: clicking btn-dismiss-remote-recovery-1 must dismiss only row 1"
+                    );
+
+                    // --- Placement B: BottomDock (existing opened remote thread) ---
+                    shell_for_async.update(cx, |this, cx| {
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            8,
+                        );
+                        // On existing remote threads (`remote::*`, BottomDock), unconfirmed send
+                        // timeouts stash manual-only recovery entries (P0-R2-01 / P0-R3-01) so
+                        // the composer recovery shelf renders in BottomDock!
+                        this.queued_messages.take_all(&remote_key_r4);
+                        this.store.set_draft_text(Some(&remote_key_r4), String::new());
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("", window, cx);
+                        });
+                        let expired_at = Instant::now()
+                            .checked_sub(
+                                super::compose::SUBMIT_GUARD_TIMEOUT + Duration::from_secs(2),
+                            )
+                            .unwrap_or_else(Instant::now);
+                        for (sid, txt, imgs, files) in [
+                            (
+                                "rsend-click-r4-s1",
+                                "click dock S1",
+                                vec![att_r4_a1.clone()],
+                                vec![file_r4_a1.clone()],
+                            ),
+                            (
+                                "rsend-click-r4-s2",
+                                "click dock S2",
+                                Vec::new(),
+                                vec![file_r4_a2.clone()],
+                            ),
+                        ] {
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::Remote {
+                                            host_id: "host-gpui-1".into(),
+                                            thread_id: "rthr-gpui-1".into(),
+                                            draft_key: remote_key_r4.clone(),
+                                            submission_id: sid.into(),
+                                            saved_draft_text: txt.into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: imgs,
+                                            saved_draft_files: files,
+                                            saved_confirmed_slash: None,
+                                        },
+                                        expired_at,
+                                    )
+                                    .is_some()
+                            );
+                            this.submit_composer(window, cx);
+                        }
+                        this.dismiss_contextual_error(cx);
+                        let mut d_payload = this.store.draft_payload_for(Some(&remote_key_r4));
+                        d_payload.text = "click dock current draft D".into();
+                        d_payload.images = vec![att_r4_b.clone()];
+                        d_payload.files = vec![file_r4_b.clone()];
+                        d_payload.version = d_payload.version.saturating_add(1);
+                        this.store
+                            .hydrate_draft_from_db(Some(&remote_key_r4), Some(d_payload));
+                        this.composer_textarea.update(cx, |ta, cx| {
+                            ta.set_value("click dock current draft D", window, cx);
+                        });
+                        cx.notify();
+                    });
+
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_1 = snapshot_test_remote_recovery_probe();
+                    assert_eq!(
+                        probe_dock_1.last_placement,
+                        Some(ComposerPlacement::BottomDock),
+                        "P2-R4-02: existing remote thread must render recovery shelf in BottomDock"
+                    );
+                    let shelf_dock_1 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_1.len(), 2);
+                    let s1_idx_dock = shelf_dock_1
+                        .iter()
+                        .position(|r| r.summary.contains("click dock S1"))
+                        .expect("S1 must appear in BottomDock recovery shelf");
+                    assert_ne!(
+                        s1_idx_dock, 0,
+                        "P2-R4-02: S1 must be a non-first item (idx={s1_idx_dock}) in BottomDock"
+                    );
+                    let s1_btn_bounds = *probe_dock_1
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{s1_idx_dock}"))
+                        .expect("btn-restore-remote-recovery-{s1_idx_dock} must be painted in BottomDock");
+                    click_at(window, cx, s1_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&remote_key_r4)),
+                            "click dock S1",
+                            "P2-R4-02: real click on non-first BottomDock restore button must restore S1"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&remote_key_r4)),
+                            &[att_r4_a1.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&remote_key_r4)),
+                            &[file_r4_a1.clone()]
+                        );
+                    }
+
+                    // Redraw BottomDock -> click D's restore button -> bidirectional lossless swap!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_2 = snapshot_test_remote_recovery_probe();
+                    let shelf_dock_2 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_2.len(), 2);
+                    let d_idx_dock = shelf_dock_2
+                        .iter()
+                        .position(|r| r.summary.contains("click dock current draft D"))
+                        .expect("stashed draft D must appear in BottomDock shelf");
+                    let d_btn_bounds = *probe_dock_2
+                        .button_bounds
+                        .get(&format!("btn-restore-remote-recovery-{d_idx_dock}"))
+                        .expect("btn-restore-remote-recovery for D must be painted in BottomDock");
+                    click_at(window, cx, d_btn_bounds.center());
+                    {
+                        let shell_ref = shell_for_async.read(cx);
+                        assert_eq!(
+                            shell_ref.store.draft_for(Some(&remote_key_r4)),
+                            "click dock current draft D",
+                            "P2-R4-02: bidirectional click must swap back draft D in BottomDock"
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_images_for(Some(&remote_key_r4)),
+                            &[att_r4_b.clone()]
+                        );
+                        assert_eq!(
+                            shell_ref.store.draft_files_for(Some(&remote_key_r4)),
+                            &[file_r4_b.clone()]
+                        );
+                    }
+
+                    // Redraw BottomDock -> click non-first dismiss button (`btn-dismiss-remote-recovery-1`)!
+                    reset_test_remote_recovery_probe();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let probe_dock_3 = snapshot_test_remote_recovery_probe();
+                    let shelf_dock_3 = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_3.len(), 2);
+                    let keep_dock_id = shelf_dock_3[0].recovery_id.clone();
+                    let dismiss_dock_bounds = *probe_dock_3
+                        .button_bounds
+                        .get("btn-dismiss-remote-recovery-1")
+                        .expect("btn-dismiss-remote-recovery-1 must be painted in BottomDock");
+                    click_at(window, cx, dismiss_dock_bounds.center());
+                    let shelf_dock_after_dismiss = shell_for_async
+                        .read(cx)
+                        .build_composer_queued_messages_state()
+                        .remote_recoveries;
+                    assert_eq!(shelf_dock_after_dismiss.len(), 1);
+                    assert_eq!(
+                        shelf_dock_after_dismiss[0].recovery_id, keep_dock_id,
+                        "P2-R4-02: clicking btn-dismiss-remote-recovery-1 must dismiss only row 1 in BottomDock"
+                    );
+
+                    shell_for_async.update(cx, |this, _| {
+                        this.remote_draft_recoveries.clear();
+                        this.contextual_error = None;
+                    });
+                });
+
+                let step3_res = cx.update(|window, cx| {
+                    shell_for_async.update(cx, |this, cx| {
+                        // 5. P2-02: Shut down CoreHandle so `try_dispatch_core_command` fails synchronously:
+                        //    - `ensure_thread_thumbnail` MUST NOT get stuck in `Loading`;
+                        //    - `select_agy_session_mode` MUST NOT get stuck in `pending_agy_mode_switch`;
+                        //    - `open_chat_image_lightbox` MUST surface `load_error` instead of spinning forever.
+                        this.store.apply_remote_thread_opened(
+                            "host-gpui-1".into(),
+                            remote_summary.clone(),
+                            TranscriptPage {
+                                thread_id: "rthr-gpui-1".into(),
+                                items: Vec::new(),
+                                earliest_seq: None,
+                                latest_seq: None,
+                                total_items: 0,
+                                has_more: false,
+                                has_newer: false,
+                                payload_blobs: Vec::new(),
+                            },
+                            3,
+                        );
+                        this.evict_remote_thumb_cache(cx);
+                        core_for_async.shutdown_sync();
+
+                        assert!(this.ensure_thread_thumbnail(&att_async).is_none());
+                        assert!(
+                            !this.is_thread_thumbnail_loading(&att_async),
+                            "P2-02: failed dispatch must not leave remote thumbnail stuck in Loading"
+                        );
+                        this.select_agy_session_mode("plan".to_string(), cx);
+                        assert!(
+                            this.pending_agy_mode_switch.is_none(),
+                            "P2-02: failed dispatch must clear pending_agy_mode_switch immediately"
+                        );
+                        this.open_chat_image_lightbox(
+                            ChatImageLightboxPayload::from_remote_attachment(
+                                &att_async,
+                                RemoteImageSource {
+                                    host_id: "host-gpui-1".into(),
+                                    shared_workspace_id: "sws-gpui-1".into(),
+                                    thread_id: "rthr-gpui-1".into(),
+                                    rel_path: att_async.rel_path.clone(),
+                                },
+                                None,
+                            ),
+                            window,
+                            cx,
+                        );
+                        {
+                            let lb = this.chat_image_lightbox.read(cx);
+                            assert!(!lb.is_loading());
+                            assert!(lb.load_error().is_some());
+                        }
+                    });
+                });
+                let final_res = step2_res
+                    .and(step2b_res)
+                    .and(step3_res)
+                    .map_err(|e| format!("{e:?}"));
+                let _ = done_tx_async.send(final_res);
+                let _ = cx.update(|_, cx| cx.quit());
+            })
+            .detach();
+
+            shell
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("GPUI interactive test timed out")
+        .expect("GPUI interactive test failed");
 }
