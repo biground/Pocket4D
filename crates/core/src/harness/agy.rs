@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1776,6 +1776,51 @@ impl Drop for ActiveSessionLoadGuard<'_> {
     }
 }
 
+/// RAII guard that suppresses asynchronous ACP `session/update(config_option_update)`
+/// notifications while a combined config update or rollback is in flight (`P1-R6-02`).
+pub struct AgyConfigUpdateSuppressionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for AgyConfigUpdateSuppressionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ActiveSetConfigOptionRpc {
+    rpc_id: i64,
+    session_id: String,
+    saw_notification: bool,
+}
+
+struct ActiveSetConfigOptionGuard<'a> {
+    slot: &'a Mutex<Option<ActiveSetConfigOptionRpc>>,
+    rpc_id: i64,
+}
+
+impl Drop for ActiveSetConfigOptionGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock()
+            && guard.as_ref().is_some_and(|a| a.rpc_id == self.rpc_id)
+        {
+            *guard = None;
+        }
+    }
+}
+
+struct PendingConfigUpdateEcho {
+    session_id: String,
+    config_options: Vec<AgyConfigOption>,
+    expires_at: Instant,
+}
+
+type ActiveSetConfigOptionRpcSlot = Arc<Mutex<Option<ActiveSetConfigOptionRpc>>>;
+type PendingConfigUpdateEchoQueue = Arc<Mutex<VecDeque<PendingConfigUpdateEcho>>>;
+
+const MAX_PENDING_CONFIG_UPDATE_ECHOES: usize = 16;
+const PENDING_CONFIG_UPDATE_ECHO_TTL: Duration = Duration::from_secs(5);
+
 struct PendingAgyServerRequestSlot {
     raw_id: Value,
     cancel_response: ServerRequestResponse,
@@ -1821,6 +1866,12 @@ pub struct AgyClient {
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
     active_session_load_rpc_id: Arc<AtomicI64>,
+    /// Scoped suppression counter for asynchronous `session/update(config_option_update)`
+    /// notifications during combined updates and rollback compensation (`P1-R6-02`).
+    suppress_config_updates: Arc<AtomicUsize>,
+    /// In-flight synchronous `session/set_config_option` RPC state so accompanying
+    /// `config_option_update` notifications arriving before the RPC response are intercepted.
+    active_set_config_option_rpc: ActiveSetConfigOptionRpcSlot,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -1914,6 +1965,10 @@ impl AgyClient {
         let in_flight_prompts: InFlightPromptMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
         let active_session_load_rpc_id = Arc::new(AtomicI64::new(0));
+        let suppress_config_updates = Arc::new(AtomicUsize::new(0));
+        let active_set_config_option_rpc: ActiveSetConfigOptionRpcSlot = Arc::new(Mutex::new(None));
+        let pending_config_update_echoes: PendingConfigUpdateEchoQueue =
+            Arc::new(Mutex::new(VecDeque::new()));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1968,6 +2023,9 @@ impl AgyClient {
         let reader_in_flight = Arc::clone(&in_flight_prompts);
         let reader_pending_srv = Arc::clone(&pending_server_requests);
         let reader_active_load_id = Arc::clone(&active_session_load_rpc_id);
+        let reader_suppress_config_updates = Arc::clone(&suppress_config_updates);
+        let reader_active_set_config_rpc = Arc::clone(&active_set_config_option_rpc);
+        let reader_pending_config_echoes = Arc::clone(&pending_config_update_echoes);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -1979,6 +2037,9 @@ impl AgyClient {
                     reader_in_flight,
                     reader_pending_srv,
                     reader_active_load_id,
+                    reader_suppress_config_updates,
+                    reader_active_set_config_rpc,
+                    reader_pending_config_echoes,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -2009,6 +2070,8 @@ impl AgyClient {
             acp_reported_model: Arc::new(Mutex::new(None)),
             opened_model_family: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
+            suppress_config_updates,
+            active_set_config_option_rpc,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -2094,6 +2157,15 @@ impl AgyClient {
     pub fn restore_opened_model_family(&self, family: Option<AgyModelFamily>) {
         if let Ok(mut guard) = self.opened_model_family.lock() {
             *guard = family;
+        }
+    }
+
+    /// Suppresses asynchronous `session/update(config_option_update)` notifications on this
+    /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R6-02`).
+    pub fn suppress_config_option_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        self.suppress_config_updates.fetch_add(1, Ordering::AcqRel);
+        AgyConfigUpdateSuppressionGuard {
+            counter: Arc::clone(&self.suppress_config_updates),
         }
     }
 
@@ -2201,6 +2273,16 @@ impl AgyClient {
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_with_id(id, method, params, timeout)
+    }
+
+    fn request_with_id(
+        &self,
+        id: i64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
         let (resp_tx, resp_rx) = flume::bounded(1);
         {
             let mut map = self
@@ -2707,7 +2789,22 @@ impl AgyClient {
             if !self.harness.is_agy_native()
                 && matches!(err.rpc_code, Some(JSONRPC_METHOD_NOT_FOUND | -32602))
             {
-                let _ = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+                let updated = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+                if let Some(mode_opt) = updated
+                    .iter()
+                    .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+                    && !mode_opt.current_value.trim().is_empty()
+                    && !mode_opt
+                        .current_value
+                        .trim()
+                        .eq_ignore_ascii_case(&effective_mode)
+                {
+                    return Err(HarnessError::new(format!(
+                        "{} ACP 未确认将模式切换到 '{effective_mode}'（实际当前模式：'{}'）",
+                        self.harness.label(),
+                        mode_opt.current_value.trim()
+                    )));
+                }
             } else {
                 return Err(err);
             }
@@ -2718,13 +2815,30 @@ impl AgyClient {
 
     /// Updates an ACP session configuration option (`session/set_config_option`) and returns
     /// the full refreshed `configOptions` list reported by the agent.
+    ///
+    /// Intercepts the accompanying asynchronous `session/update(config_option_update)`
+    /// notification (whether delivered before or immediately after the JSON-RPC response) so
+    /// callers retain full control over deferred catalog publication (`P1-R6-02`).
     pub fn session_set_config_option(
         &self,
         session_id: &str,
         config_id: &str,
         value: &str,
     ) -> Result<Vec<AgyConfigOption>, HarnessError> {
-        let res = self.request(
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active_set_config_option_rpc.lock() {
+            *guard = Some(ActiveSetConfigOptionRpc {
+                rpc_id: id,
+                session_id: session_id.to_string(),
+                saw_notification: false,
+            });
+        }
+        let _active_guard = ActiveSetConfigOptionGuard {
+            slot: &self.active_set_config_option_rpc,
+            rpc_id: id,
+        };
+        let res = self.request_with_id(
+            id,
             "session/set_config_option",
             json!({
                 "sessionId": session_id,
@@ -3043,6 +3157,9 @@ fn run_reader_loop<R: Read>(
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
     active_session_load_rpc_id: Arc<AtomicI64>,
+    suppress_config_updates: Arc<AtomicUsize>,
+    active_set_config_option_rpc: ActiveSetConfigOptionRpcSlot,
+    pending_config_update_echoes: PendingConfigUpdateEchoQueue,
     writer_tx: Sender<WriterCommand>,
     event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -3071,6 +3188,9 @@ fn run_reader_loop<R: Read>(
                     &in_flight_prompts,
                     &pending_server_requests,
                     &active_session_load_rpc_id,
+                    &suppress_config_updates,
+                    &active_set_config_option_rpc,
+                    &pending_config_update_echoes,
                     &writer_tx,
                     &event_tx,
                     normalize_opencode_raw_output,
@@ -3081,6 +3201,12 @@ fn run_reader_loop<R: Read>(
     };
 
     active_session_load_rpc_id.store(0, Ordering::Release);
+    if let Ok(mut slot) = active_set_config_option_rpc.lock() {
+        *slot = None;
+    }
+    if let Ok(mut echoes) = pending_config_update_echoes.lock() {
+        echoes.clear();
+    }
     if let Ok(mut map) = pending_rpc.lock() {
         map.clear();
     }
@@ -3107,6 +3233,9 @@ fn handle_inbound_frame(
     in_flight_prompts: &InFlightPromptMap,
     pending_server_requests: &PendingServerRequestMap,
     active_session_load_rpc_id: &AtomicI64,
+    suppress_config_updates: &AtomicUsize,
+    active_set_config_option_rpc: &ActiveSetConfigOptionRpcSlot,
+    pending_config_update_echoes: &PendingConfigUpdateEchoQueue,
     writer_tx: &Sender<WriterCommand>,
     event_tx: &super::ReaderEvents<AgyEvent>,
     normalize_opencode_raw_output: bool,
@@ -3132,6 +3261,32 @@ fn handle_inbound_frame(
             Ordering::AcqRel,
             Ordering::Relaxed,
         );
+
+        // P1-R6-02: If a `session/set_config_option` RPC response arrives BEFORE its accompanying
+        // async `session/update(config_option_update)` notification, record the echo fingerprint
+        // strictly BEFORE waking the waiter so the trailing notification is suppressed race-free.
+        if let Ok(mut active_guard) = active_set_config_option_rpc.lock()
+            && active_guard.as_ref().is_some_and(|a| a.rpc_id == id_num)
+            && let Some(active) = active_guard.take()
+            && !active.saw_notification
+            && let Ok(ref res_val) = rpc_result
+        {
+            let updated = parse_config_options(res_val.get("configOptions"));
+            if !updated.is_empty()
+                && let Ok(mut echoes) = pending_config_update_echoes.lock()
+            {
+                let now = Instant::now();
+                echoes.retain(|e| e.expires_at > now);
+                if echoes.len() >= MAX_PENDING_CONFIG_UPDATE_ECHOES {
+                    echoes.pop_front();
+                }
+                echoes.push_back(PendingConfigUpdateEcho {
+                    session_id: active.session_id,
+                    config_options: updated,
+                    expires_at: now + PENDING_CONFIG_UPDATE_ECHO_TTL,
+                });
+            }
+        }
 
         // Synchronous control request response
         let sync_waiter = pending_rpc.lock().ok().and_then(|mut map| map.remove(&id_num));
@@ -3247,6 +3402,41 @@ fn handle_inbound_frame(
                 && update.is_historical_replay_frame()
             {
                 return;
+            }
+            if let AgySessionUpdate::ConfigUpdate { ref config_options } = update {
+                let mut suppressed_by_active = false;
+                if let Ok(mut active_guard) = active_set_config_option_rpc.lock()
+                    && let Some(ref mut active) = *active_guard
+                    && (active.session_id.is_empty()
+                        || session_id.is_empty()
+                        || active.session_id == session_id)
+                {
+                    active.saw_notification = true;
+                    suppressed_by_active = true;
+                }
+                if suppressed_by_active {
+                    return;
+                }
+                let matched_echo = if let Ok(mut echoes) = pending_config_update_echoes.lock() {
+                    let now = Instant::now();
+                    echoes.retain(|e| e.expires_at > now);
+                    if let Some(pos) = echoes.iter().position(|e| {
+                        (e.session_id.is_empty()
+                            || session_id.is_empty()
+                            || e.session_id == session_id)
+                            && e.config_options == *config_options
+                    }) {
+                        echoes.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if matched_echo || suppress_config_updates.load(Ordering::Acquire) > 0 {
+                    return;
+                }
             }
             event_tx.send(AgyEvent::SessionUpdate { session_id, update });
         }

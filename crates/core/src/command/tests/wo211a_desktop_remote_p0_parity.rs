@@ -4681,3 +4681,1976 @@ fn wo211a_p1_r5_03_commit_deferred_agy_ensure_propagates_sqlite_errors_without_f
     server.handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo211a_p1_r6_01_strict_model_confirmation_rejects_active_foreground_and_post_thinking_drift() {
+    let dir = wo211a_temp_dir("p1-r6-01-strict-model-confirm");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Path A1 + A2: Active foreground turn AND pending user interaction MUST reject strict remote
+    // `model_id` switch explicitly without mutating SQLite or emitting false success events.
+    {
+        let (release_tx, release_rx) = flume::bounded::<()>(4);
+        let release_rx = Arc::new(release_rx);
+        let prompt_started_tx_slot = Arc::new(Mutex::new(None::<flume::Sender<()>>));
+        let (prompt_started_tx, prompt_started_rx) = flume::bounded::<()>(2);
+        *prompt_started_tx_slot.lock().unwrap() = Some(prompt_started_tx);
+        let recorded_rpcs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorded_ref = Arc::clone(&recorded_rpcs);
+        let sess_seq = Arc::new(AtomicU64::new(1));
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let release_rx = Arc::clone(&release_rx);
+            let prompt_started_slot = Arc::clone(&prompt_started_tx_slot);
+            let recorded = Arc::clone(&recorded_ref);
+            let seq = Arc::clone(&sess_seq);
+            let launched_skip = req.require_skip_permissions;
+            let (c2s_read, c2s_write) = std::io::pipe().expect("r6-01a c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("r6-01a s2c pipe");
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut active_sid = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                let make_opts = |m: &str, t: &str| {
+                    json!([
+                        {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": m,
+                            "options": [
+                                { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                            ]
+                        },
+                        {
+                            "id": "thought_level",
+                            "name": "Thought Level",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": t,
+                            "options": [
+                                { "value": "medium", "name": "Medium" },
+                                { "value": "high", "name": "High" }
+                            ]
+                        }
+                    ])
+                };
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        line.clear();
+                        continue;
+                    };
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentInfo": { "name": "wo211a-r6-01a-mock", "version": "1.7.0" },
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/new" => {
+                            let n = seq.fetch_add(1, Ordering::SeqCst);
+                            active_sid = format!("agy-r6-01a-sess-{n}");
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": active_sid,
+                                        "models": {
+                                            "currentModelId": "gemini-3-pro",
+                                            "availableModels": [
+                                                { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                                { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                                { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                            ]
+                                        },
+                                        "modes": {
+                                            "currentModeId": "default",
+                                            "availableModes": [
+                                                { "id": "default", "name": "Default" },
+                                                { "id": "plan", "name": "Plan" }
+                                            ]
+                                        },
+                                        "configOptions": make_opts("gemini-3-pro", "medium")
+                                    }
+                                }),
+                            );
+                        }
+                        "session/prompt" => {
+                            let text = params["prompt"]
+                                .as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|p| p["text"].as_str())
+                                .unwrap_or("");
+                            if text.contains("HOLD_TURN") {
+                                if let Some(tx) = prompt_started_slot.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": active_sid,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "held-turn-done" }
+                                            }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id.unwrap(),
+                                        "result": { "stopReason": "end_turn" }
+                                    }),
+                                );
+                                // Emit a pending permission interaction AFTER the turn completes so
+                                // `active_agy_turns` is cleared while `pending_agy_interactions` is 1.
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 9101,
+                                        "method": "session/request_permission",
+                                        "params": {
+                                            "sessionId": active_sid,
+                                            "toolCall": {
+                                                "toolCallId": "call-r6-01a",
+                                                "name": "run_command",
+                                                "kind": "execute",
+                                                "args": { "CommandLine": "echo r6-01a" }
+                                            },
+                                            "options": [
+                                                { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                                            ]
+                                        }
+                                    }),
+                                );
+                            } else {
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id.unwrap(),
+                                        "result": { "stopReason": "end_turn" }
+                                    }),
+                                );
+                            }
+                        }
+                        "session/set_mode" => {
+                            let mode = params["modeId"].as_str().unwrap_or("").to_string();
+                            recorded.lock().unwrap().push(("session/set_mode".into(), mode));
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }));
+                        }
+                        "session/set_config_option" => {
+                            let cfg = params["configId"].as_str().unwrap_or("");
+                            let val = params["value"].as_str().unwrap_or("");
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push(("session/set_config_option".into(), format!("{cfg}={val}")));
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "configOptions": make_opts("gemini-3-pro", "medium") }
+                                }),
+                            );
+                        }
+                        _ => {
+                            if let Some(id_val) = id {
+                                send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            }
+                        }
+                    }
+                    line.clear();
+                }
+            });
+            Ok(AgyClient::from_io_with_skip_permissions(
+                s2c_read,
+                c2s_write,
+                launched_skip,
+            ))
+        });
+
+        let server = spawn_peer_node_with_factories(&dir, "srv-r6-01a", None, Some(factory));
+        let client = spawn_peer_node(&dir, "cli-r6-01a", None);
+        mutually_pair(&server, &client);
+        let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r6-01a"), "sws-r6-01a");
+        set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+        let tid = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            let created = rpc
+                .create_thread(&RemoteCreateThreadParams {
+                    shared_workspace_id: sws_id.clone(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-3-pro".into()),
+                    thinking_level: Some(ThinkingLevel::Medium),
+                    first_prompt: "HOLD_TURN".into(),
+                    client_op_id: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    creation_intent: Some("interactive".into()),
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
+                    permission_mode: Some("default".into()),
+                })
+                .await
+                .expect("create active agy thread");
+            created.thread_id
+        });
+        prompt_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock must receive active HOLD_TURN prompt");
+        while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+        recorded_rpcs.lock().unwrap().clear();
+
+        // Path A1: Active turn running -> BOTH combined and model-only strict updates MUST be rejected!
+        for req in [
+            RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                model_id: Some("claude-sonnet-4-5".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                permission_mode: Some("plan".into()),
+            },
+            RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                model_id: Some("gemini-3-flash".into()),
+                thinking_level: None,
+                permission_mode: None,
+            },
+        ] {
+            let err = rt.block_on(async {
+                let rpc = connect_rpc_client(&client, &server).await;
+                rpc.update_thread_config(&req)
+                    .await
+                    .expect_err("strict model switch during active turn must be rejected")
+            });
+            assert_eq!(err.status_code, 409);
+            assert_eq!(err.code, "config_update_failed");
+        }
+        assert!(
+            recorded_rpcs.lock().unwrap().is_empty(),
+            "P1-R6-01(A1): must not send any live set_mode/set_config_option during active turn: {:?}",
+            recorded_rpcs.lock().unwrap()
+        );
+        let db = WorkbenchDb::open(&server.db_path).expect("open db");
+        let meta_a1 = db
+            .get_thread_metadata(&tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_a1.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_a1.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_a1.permission_mode.as_deref(), Some("default"));
+        let mut spurious_a1 = Vec::new();
+        while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+            if matches!(
+                seq.event,
+                CoreEvent::ThreadConfigUpdated { .. } | CoreEvent::SessionModeUpdated { .. }
+            ) {
+                spurious_a1.push(format!("{:?}", seq.event));
+            }
+        }
+        assert!(
+            spurious_a1.is_empty(),
+            "P1-R6-01(A1): zero false success events allowed: {spurious_a1:?}"
+        );
+
+        // Release the turn so `active_agy_turns` clears while `pending_agy_interactions` stays at 1.
+        release_tx.send(()).unwrap();
+        recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: crate::model::ThreadRunState::Completed,
+                ..
+            } if thread_id == tid => Some(()),
+            _ => None,
+        });
+        let wait_interaction = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_interaction
+            && server.handle.test_agy_pending_interaction_count(&tid) == 0
+        {
+            let _ = server.handle.recv_event_timeout(Duration::from_millis(30));
+        }
+        assert_eq!(
+            server.handle.test_agy_pending_interaction_count(&tid),
+            1,
+            "precondition: pending interaction must remain open after turn completion"
+        );
+        while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+        recorded_rpcs.lock().unwrap().clear();
+
+        // Path A2: Pending user interaction (no active turn) -> MUST also reject strict model switch!
+        let err_a2 = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                model_id: Some("gemini-3-flash".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect_err("strict model switch with pending interaction must be rejected")
+        });
+        assert_eq!(err_a2.status_code, 409);
+        assert_eq!(err_a2.code, "config_update_failed");
+        assert!(recorded_rpcs.lock().unwrap().is_empty());
+        let meta_a2 = db
+            .get_thread_metadata(&tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_a2.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_a2.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_a2.permission_mode.as_deref(), Some("default"));
+        let mut spurious_a2 = Vec::new();
+        while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(80)) {
+            if matches!(
+                seq.event,
+                CoreEvent::ThreadConfigUpdated { .. } | CoreEvent::SessionModeUpdated { .. }
+            ) {
+                spurious_a2.push(format!("{:?}", seq.event));
+            }
+        }
+        assert!(
+            spurious_a2.is_empty(),
+            "P1-R6-01(A2): zero false success events allowed: {spurious_a2:?}"
+        );
+
+        client.handle.shutdown_sync();
+        server.handle.shutdown_sync();
+    }
+
+    // Path B1 + B2: Thinking-level `session/set_config_option` returns full `configOptions` whose
+    // `model.currentValue` drifted away from the requested target model -> MUST fail & roll back!
+    {
+        #[derive(Default)]
+        struct DriftState {
+            current_mode: String,
+            current_model: String,
+            current_thought: String,
+            calls: Vec<(String, String)>,
+        }
+        let drift_state = Arc::new(Mutex::new(DriftState {
+            current_mode: "default".into(),
+            current_model: "gemini-3-pro".into(),
+            current_thought: "medium".into(),
+            calls: Vec::new(),
+        }));
+        let state_ref = Arc::clone(&drift_state);
+        let sess_seq = Arc::new(AtomicU64::new(1));
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let state = Arc::clone(&state_ref);
+            let seq = Arc::clone(&sess_seq);
+            let launched_skip = req.require_skip_permissions;
+            let (c2s_read, c2s_write) = std::io::pipe().expect("r6-01b c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("r6-01b s2c pipe");
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut cur_model = "gemini-3-pro".to_string();
+                let mut cur_thought = "medium".to_string();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                let make_opts = |m: &str, t: &str| {
+                    json!([
+                        {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": m,
+                            "options": [
+                                { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                            ]
+                        },
+                        {
+                            "id": "thought_level",
+                            "name": "Thought Level",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": t,
+                            "options": [
+                                { "value": "medium", "name": "Medium" },
+                                { "value": "high", "name": "High" }
+                            ]
+                        }
+                    ])
+                };
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        line.clear();
+                        continue;
+                    };
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentInfo": { "name": "wo211a-r6-01b-mock", "version": "1.7.0" },
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/new" => {
+                            let n = seq.fetch_add(1, Ordering::SeqCst);
+                            let active_sid = format!("agy-r6-01b-sess-{n}");
+                            cur_model = "gemini-3-pro".to_string();
+                            cur_thought = "medium".to_string();
+                            let cur_mode = "default".to_string();
+                            {
+                                let mut g = state.lock().unwrap();
+                                g.current_mode = cur_mode.clone();
+                                g.current_model = cur_model.clone();
+                                g.current_thought = cur_thought.clone();
+                            }
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": active_sid,
+                                        "models": {
+                                            "currentModelId": cur_model,
+                                            "availableModels": [
+                                                { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                                { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                                { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                            ]
+                                        },
+                                        "modes": {
+                                            "currentModeId": cur_mode,
+                                            "availableModes": [
+                                                { "id": "default", "name": "Default" },
+                                                { "id": "plan", "name": "Plan" }
+                                            ]
+                                        },
+                                        "configOptions": make_opts(&cur_model, &cur_thought)
+                                    }
+                                }),
+                            );
+                        }
+                        "session/set_mode" => {
+                            let cur_mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                            {
+                                let mut g = state.lock().unwrap();
+                                g.current_mode = cur_mode.clone();
+                                g.calls.push(("mode".into(), cur_mode));
+                            }
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }));
+                        }
+                        "session/set_config_option" => {
+                            let cfg = params["configId"].as_str().unwrap_or("").to_string();
+                            let val = params["value"].as_str().unwrap_or("").to_string();
+                            if cfg == "model" {
+                                cur_model = val.clone();
+                            } else if cfg == "thought_level" {
+                                cur_thought = val.clone();
+                                // Simulate ACP drifting the model back to `gemini-3-pro` when
+                                // switching thinking_level to `"high"`!
+                                if val == "high" {
+                                    cur_model = "gemini-3-pro".to_string();
+                                }
+                            }
+                            {
+                                let mut g = state.lock().unwrap();
+                                g.current_model = cur_model.clone();
+                                g.current_thought = cur_thought.clone();
+                                g.calls.push((cfg, val));
+                            }
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "configOptions": make_opts(&cur_model, &cur_thought) }
+                                }),
+                            );
+                        }
+                        "session/prompt" => {
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        _ => {
+                            if let Some(id_val) = id {
+                                send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            }
+                        }
+                    }
+                    line.clear();
+                }
+            });
+            Ok(AgyClient::from_io_with_skip_permissions(
+                s2c_read,
+                c2s_write,
+                launched_skip,
+            ))
+        });
+
+        let server = spawn_peer_node_with_factories(&dir, "srv-r6-01b", None, Some(factory));
+        let client = spawn_peer_node(&dir, "cli-r6-01b", None);
+        mutually_pair(&server, &client);
+        let (ws_id, sws_id) = open_shared_workspace(&server, &dir.join("ws-r6-01b"), "sws-r6-01b");
+        set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+        // Path B1: Fresh temporary ACP client — model switches to `claude-sonnet-4-5`, then
+        // `thought_level = High` drifts `model.currentValue` back to `gemini-3-pro` -> MUST FAIL!
+        server
+            .handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id,
+                title: "R6-01B1 Fresh Drift".into(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                native_session_id: None,
+            })
+            .unwrap();
+        let tid_b1 = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadCreated { thread: t, .. } if t.title == "R6-01B1 Fresh Drift" => {
+                Some(t.id)
+            }
+            _ => None,
+        });
+        while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+
+        let err_b1 = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid_b1.clone(),
+                model_id: Some("claude-sonnet-4-5".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect_err("post-thinking model drift MUST fail combined update")
+        });
+        assert_eq!(err_b1.status_code, 400);
+        assert_eq!(err_b1.code, "config_update_failed");
+        assert!(!server.handle.test_has_live_agy_client(&tid_b1));
+        let db = WorkbenchDb::open(&server.db_path).expect("open db");
+        let meta_b1 = db
+            .get_thread_metadata(&tid_b1, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_b1.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_b1.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_b1.permission_mode, None);
+        assert_eq!(meta_b1.native_session_id, None);
+
+        // Path B2: Reused live ACP client — model switches `gemini-3-pro -> gemini-3-flash`, then
+        // `thought_level = High` drifts model back -> MUST fail AND restore mode/model/thinking!
+        let tid_b2 = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            let created = rpc
+                .create_thread(&RemoteCreateThreadParams {
+                    shared_workspace_id: sws_id.clone(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-3-pro".into()),
+                    thinking_level: Some(ThinkingLevel::Medium),
+                    first_prompt: "seed live client for r6-01b2".into(),
+                    client_op_id: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    creation_intent: Some("interactive".into()),
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
+                    permission_mode: Some("default".into()),
+                })
+                .await
+                .expect("create live agy thread");
+            created.thread_id
+        });
+        recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: crate::model::ThreadRunState::Completed,
+                ..
+            } if thread_id == tid_b2 => Some(()),
+            _ => None,
+        });
+        assert!(server.handle.test_has_live_agy_client(&tid_b2));
+        while server.handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+        drift_state.lock().unwrap().calls.clear();
+
+        let err_b2 = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid_b2.clone(),
+                model_id: Some("gemini-3-flash".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect_err("reused client post-thinking model drift MUST fail and roll back")
+        });
+        assert_eq!(err_b2.status_code, 400);
+        assert_eq!(err_b2.code, "config_update_failed");
+        {
+            let g = drift_state.lock().unwrap();
+            assert_eq!(g.current_mode, "default", "mode must be rolled back: {:?}", g.calls);
+            assert_eq!(
+                g.current_model, "gemini-3-pro",
+                "model must be rolled back: {:?}",
+                g.calls
+            );
+            assert_eq!(
+                g.current_thought, "medium",
+                "thinking_level must be rolled back: {:?}",
+                g.calls
+            );
+        }
+        let meta_b2 = db
+            .get_thread_metadata(&tid_b2, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_b2.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_b2.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_b2.permission_mode.as_deref(), Some("default"));
+        let mut drift_events_b2 = Vec::new();
+        while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(100)) {
+            if matches!(
+                seq.event,
+                CoreEvent::ThreadConfigUpdated { .. }
+                    | CoreEvent::SessionModeUpdated { .. }
+                    | CoreEvent::ModelsLoaded { .. }
+                    | CoreEvent::ThinkingLevelsLoaded { .. }
+            ) {
+                drift_events_b2.push(format!("{:?}", seq.event));
+            }
+        }
+        assert!(
+            drift_events_b2.is_empty(),
+            "P1-R6-01(B2): zero drift events allowed: {drift_events_b2:?}"
+        );
+
+        client.handle.shutdown_sync();
+        server.handle.shutdown_sync();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r6_02_suppresses_async_config_option_update_during_combined_update_and_rollback() {
+    let dir = wo211a_temp_dir("p1-r6-02-suppress-async-config-update");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Test BOTH real ACP orderings:
+    //   1) `notification_before_response = true`  (standard ACP: notify then reply)
+    //   2) `notification_before_response = false` (race order: reply then immediate async notify)
+    for notification_before_response in [true, false] {
+        let tag = if notification_before_response {
+            "before"
+        } else {
+            "after"
+        };
+        let sess_seq = Arc::new(AtomicU64::new(1));
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let seq = Arc::clone(&sess_seq);
+            let launched_skip = req.require_skip_permissions;
+            let (c2s_read, c2s_write) = std::io::pipe().expect("r6-02 c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("r6-02 s2c pipe");
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut active_sid = String::new();
+                let mut cur_model = "gemini-3-pro".to_string();
+                let mut cur_thought = "medium".to_string();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                let make_opts = |m: &str, t: &str, external_extra: bool| {
+                    if external_extra {
+                        json!([
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": m,
+                                "options": [
+                                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                    { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" },
+                                    { "value": "claude-external-pushed", "name": "Claude External Pushed" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thought Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": t,
+                                "options": [
+                                    { "value": "medium", "name": "Medium" },
+                                    { "value": "high", "name": "High" }
+                                ]
+                            }
+                        ])
+                    } else if m == "claude-sonnet-4-5" {
+                        json!([
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": m,
+                                "options": [
+                                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                    { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" },
+                                    { "value": "claude-opus-4-6-dynamic", "name": "Claude Opus 4.6 Dynamic" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thought Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": t,
+                                "options": [
+                                    { "value": "medium", "name": "Medium" },
+                                    { "value": "high", "name": "High" },
+                                    { "value": "xhigh", "name": "XHigh" }
+                                ]
+                            }
+                        ])
+                    } else if m == "gemini-3-flash" {
+                        json!([
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": m,
+                                "options": [
+                                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                    { "value": "gemini-3-flash-extra", "name": "Gemini 3 Flash Extra" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thought Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": t,
+                                "options": [
+                                    { "value": "medium", "name": "Medium" },
+                                    { "value": "high", "name": "High" },
+                                    { "value": "xhigh", "name": "XHigh" }
+                                ]
+                            }
+                        ])
+                    } else {
+                        json!([
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": m,
+                                "options": [
+                                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                    { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "name": "Thought Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": t,
+                                "options": [
+                                    { "value": "low", "name": "Low" },
+                                    { "value": "medium", "name": "Medium" }
+                                ]
+                            }
+                        ])
+                    }
+                };
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        line.clear();
+                        continue;
+                    };
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentInfo": { "name": "wo211a-r6-02-mock", "version": "1.7.0" },
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/new" => {
+                            let n = seq.fetch_add(1, Ordering::SeqCst);
+                            active_sid = format!("agy-r6-02-{tag}-sess-{n}");
+                            cur_model = "gemini-3-pro".to_string();
+                            cur_thought = "medium".to_string();
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": active_sid,
+                                        "models": {
+                                            "currentModelId": cur_model,
+                                            "availableModels": [
+                                                { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                                { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                                { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                            ]
+                                        },
+                                        "modes": {
+                                            "currentModeId": "default",
+                                            "availableModes": [
+                                                { "id": "default", "name": "Default" },
+                                                { "id": "plan", "name": "Plan" }
+                                            ]
+                                        },
+                                        "configOptions": make_opts(&cur_model, &cur_thought, false)
+                                    }
+                                }),
+                            );
+                        }
+                        "session/set_config_option" => {
+                            let sid = params["sessionId"]
+                                .as_str()
+                                .unwrap_or(&active_sid)
+                                .to_string();
+                            let cfg = params["configId"].as_str().unwrap_or("");
+                            let val = params["value"].as_str().unwrap_or("");
+                            if cfg == "thought_level" && val == "xhigh" {
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id.unwrap(),
+                                        "error": { "code": -32002, "message": "mock ACP rejected xhigh" }
+                                    }),
+                                );
+                            } else {
+                                if cfg == "model" {
+                                    cur_model = val.to_string();
+                                } else if cfg == "thought_level" {
+                                    cur_thought = val.to_string();
+                                }
+                                let opts = make_opts(&cur_model, &cur_thought, false);
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": opts
+                                        }
+                                    }
+                                });
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "configOptions": opts }
+                                });
+                                if notification_before_response {
+                                    send(&mut w, notif);
+                                    send(&mut w, resp);
+                                } else {
+                                    send(&mut w, resp);
+                                    send(&mut w, notif);
+                                }
+                            }
+                        }
+                        "session/prompt" => {
+                            let text = params["prompt"]
+                                .as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|p| p["text"].as_str())
+                                .unwrap_or("");
+                            if text.contains("PUSH_EXTERNAL_CONFIG") {
+                                send(
+                                    &mut w,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": active_sid,
+                                            "update": {
+                                                "sessionUpdate": "config_option_update",
+                                                "configOptions": make_opts(&cur_model, &cur_thought, true)
+                                            }
+                                        }
+                                    }),
+                                );
+                            }
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        _ => {
+                            if let Some(id_val) = id {
+                                send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                            }
+                        }
+                    }
+                    line.clear();
+                }
+            });
+            Ok(AgyClient::from_io_with_skip_permissions(
+                s2c_read,
+                c2s_write,
+                launched_skip,
+            ))
+        });
+
+        let server =
+            spawn_peer_node_with_factories(&dir, &format!("srv-r6-02-{tag}"), None, Some(factory));
+        let client = spawn_peer_node(&dir, &format!("cli-r6-02-{tag}"), None);
+        mutually_pair(&server, &client);
+        let (_, sws_id) = open_shared_workspace(
+            &server,
+            &dir.join(format!("ws-r6-02-{tag}")),
+            &format!("sws-r6-02-{tag}"),
+        );
+        set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+        // Start a live reused Gemini client so BOTH reused-client rollback AND fresh cross-family
+        // updates are exercised against real async `session/update(config_option_update)` frames!
+        let tid = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            let created = rpc
+                .create_thread(&RemoteCreateThreadParams {
+                    shared_workspace_id: sws_id.clone(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-3-pro".into()),
+                    thinking_level: Some(ThinkingLevel::Medium),
+                    first_prompt: "seed live client for r6-02".into(),
+                    client_op_id: None,
+                    references: Vec::new(),
+                    annotations: Vec::new(),
+                    creation_intent: Some("interactive".into()),
+                    image_attachments: Vec::new(),
+                    file_attachments: Vec::new(),
+                    permission_mode: Some("default".into()),
+                })
+                .await
+                .expect("create agy thread");
+            created.thread_id
+        });
+        recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: crate::model::ThreadRunState::Completed,
+                ..
+            } if thread_id == tid => Some(()),
+            _ => None,
+        });
+        assert!(server.handle.test_has_live_agy_client(&tid));
+        while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+        server
+            .handle
+            .peer_shared
+            .set_live_catalog_models(HarnessKind::Agy, vec!["gemini-3-pro".into()]);
+
+        // Case 1 (Reused client thinking failure + rollback with async config_option_update):
+        // Model switches `gemini-3-pro -> gemini-3-flash` (sending async config_option_update with
+        // `gemini-3-flash-extra`), thinking `XHigh` fails, model rolls back `gemini-3-flash ->
+        // gemini-3-pro` (also sending async config_option_update) -> ZERO catalog events, ZERO
+        // shared catalog pollution, ZERO DB writes!
+        let err_reused = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                model_id: Some("gemini-3-flash".into()),
+                thinking_level: Some(ThinkingLevel::XHigh),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect_err("reused client thinking failure must fail")
+        });
+        assert_eq!(err_reused.status_code, 400);
+        let mut leaked_reused = Vec::new();
+        while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(200)) {
+            if matches!(
+                seq.event,
+                CoreEvent::ModelsLoaded { .. }
+                    | CoreEvent::ThinkingLevelsLoaded { .. }
+                    | CoreEvent::ThreadConfigUpdated { .. }
+                    | CoreEvent::SessionModeUpdated { .. }
+                    | CoreEvent::NativeSessionUpdated { .. }
+            ) {
+                leaked_reused.push(format!("{:?}", seq.event));
+            }
+        }
+        assert!(
+            leaked_reused.is_empty(),
+            "P1-R6-02({tag}/reused-fail): async config_option_update leaked during rollback: {leaked_reused:?}"
+        );
+        assert_eq!(
+            server
+                .handle
+                .peer_shared
+                .live_catalog_models(HarnessKind::Agy),
+            vec!["gemini-3-pro".to_string()],
+            "P1-R6-02({tag}/reused-fail): shared catalog must not be polluted"
+        );
+        let db = WorkbenchDb::open(&server.db_path).expect("open db");
+        let meta_fail = db
+            .get_thread_metadata(&tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_fail.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_fail.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_fail.permission_mode.as_deref(), Some("default"));
+
+        // Case 2 (Combined update success with async config_option_update on BOTH model & thinking):
+        // MUST emit EXACTLY ONE final `ModelsLoaded` & `ThinkingLevelsLoaded` (no duplicates, no
+        // intermediate overwrite)!
+        let ok = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                model_id: Some("claude-sonnet-4-5".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                permission_mode: Some("plan".into()),
+            })
+            .await
+            .expect("combined cross-family update must succeed")
+        });
+        assert_eq!(ok.model_id.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(ok.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(ok.permission_mode.as_deref(), Some("plan"));
+
+        let mut models_events = Vec::new();
+        let mut thinking_events = Vec::new();
+        let drain_until = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < drain_until {
+            if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(60)) {
+                match seq.event {
+                    CoreEvent::ModelsLoaded {
+                        harness: HarnessKind::Agy,
+                        models,
+                    } => models_events.push(models),
+                    CoreEvent::ThinkingLevelsLoaded {
+                        harness: HarnessKind::Agy,
+                        levels,
+                    } => thinking_events.push(levels),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            models_events.len(),
+            1,
+            "P1-R6-02({tag}/success): expected EXACTLY 1 ModelsLoaded event despite async notifications: {models_events:?}"
+        );
+        assert_eq!(
+            thinking_events.len(),
+            1,
+            "P1-R6-02({tag}/success): expected EXACTLY 1 ThinkingLevelsLoaded event despite async notifications: {thinking_events:?}"
+        );
+        let final_ids: Vec<String> = models_events[0].iter().map(|m| m.id.clone()).collect();
+        assert_eq!(
+            final_ids,
+            vec![
+                "gemini-3-pro".to_string(),
+                "gemini-3-flash".to_string(),
+                "claude-sonnet-4-5".to_string(),
+                "claude-opus-4-6-dynamic".to_string()
+            ]
+        );
+        assert_eq!(
+            thinking_events[0],
+            vec![
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh
+            ]
+        );
+
+        // Case 3: Genuine out-of-band external `session/update(config_option_update)` AFTER the
+        // combined update MUST still pass through normally!
+        rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.thread_send(&RemoteThreadSendParams {
+                shared_workspace_id: Some(sws_id.clone()),
+                thread_id: tid.clone(),
+                message: "PUSH_EXTERNAL_CONFIG".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                steer: false,
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+            })
+            .await
+            .expect("send prompt triggering external config_option_update");
+        });
+        let external_models = recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Agy,
+                models,
+            } if models.iter().any(|m| m.id == "claude-external-pushed") => Some(models),
+            _ => None,
+        });
+        assert!(
+            external_models
+                .iter()
+                .any(|m| m.id == "claude-external-pushed"),
+            "P1-R6-02({tag}): genuine external config_option_update must not be suppressed"
+        );
+
+        client.handle.shutdown_sync();
+        server.handle.shutdown_sync();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r6_03_cold_resume_model_family_conflict_aborts_with_zero_side_effects() {
+    let dir = wo211a_temp_dir("p1-r6-03-cold-resume-family-conflict");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let recorded_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_ref = Arc::clone(&recorded_methods);
+    let sess_seq = Arc::new(AtomicU64::new(1));
+
+    // Mock whose `session/new` opens Gemini (for Turn 1 seeding), while cold-resume `session/load`
+    // reports the persisted native session actually switched externally to Claude (`claude-sonnet-4-5`)!
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let recorded = Arc::clone(&recorded_ref);
+        let seq = Arc::clone(&sess_seq);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r6-03 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r6-03 s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            let make_opts = |m: &str| {
+                json!([
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": m,
+                        "options": [
+                            { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                            { "value": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                            { "value": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought Level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            { "value": "medium", "name": "Medium" },
+                            { "value": "high", "name": "High" }
+                        ]
+                    }
+                ])
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                recorded.lock().unwrap().push(method.to_string());
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r6-03-mock", "version": "1.7.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let n = seq.fetch_add(1, Ordering::SeqCst);
+                        let active_sid = format!("agy-r6-03-sid-{n}");
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": active_sid,
+                                    "models": {
+                                        "currentModelId": "gemini-3-pro",
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                            { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts("gemini-3-pro")
+                                }
+                            }),
+                        );
+                    }
+                    "session/load" => {
+                        let active_sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or("agy-r6-03-sid-1")
+                            .to_string();
+                        // Cold resume reveals actual model is Claude (`Other` family), conflicting
+                        // with SQLite's persisted Gemini family!
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": active_sid,
+                                    "models": {
+                                        "currentModelId": "claude-sonnet-4-5",
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" },
+                                            { "modelId": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts("claude-sonnet-4-5")
+                                }
+                            }),
+                        );
+                    }
+                    "session/prompt" => {
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    });
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r6-03", None, Some(factory));
+    let client = spawn_peer_node(&dir, "cli-r6-03", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r6-03"), "sws-r6-03");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                first_prompt: "seed gemini native session for r6-03".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some("default".into()),
+            })
+            .await
+            .expect("create gemini agy thread");
+        created.thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    // Shut down live client so next combined update cold-resumes via `session/load`.
+    server.handle.test_shutdown_agy_client_for_cold_resume(&tid);
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    server
+        .handle
+        .test_set_agy_pending_mode_restore(&tid, Some("auto".into()));
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let orig_meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    let orig_sid = orig_meta
+        .native_session_id
+        .clone()
+        .expect("persisted native_session_id");
+    let orig_epoch = query_native_epoch(&db, &tid);
+    let orig_journal = query_journal_event_types(&db, &tid);
+
+    // Test both explicit same-family model switch AND thinking+mode combined update (which carries
+    // persisted Gemini `meta.model_id`): BOTH must abort cleanly with ZERO side effects!
+    for req in [
+        RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        },
+        RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        },
+    ] {
+        recorded_methods.lock().unwrap().clear();
+        let err = rt.block_on(async {
+            let rpc = connect_rpc_client(&client, &server).await;
+            rpc.update_thread_config(&req)
+                .await
+                .expect_err("cold-resume actual model family conflict MUST abort")
+        });
+        assert_eq!(err.status_code, 400);
+        assert_eq!(err.code, "config_update_failed");
+        {
+            let methods = recorded_methods.lock().unwrap();
+            assert!(
+                methods.iter().any(|m| m == "session/load"),
+                "precondition: must have attempted cold-resume session/load: {methods:?}"
+            );
+            assert!(
+                !methods.iter().any(|m| m == "session/set_mode" || m == "session/close"),
+                "P1-R6-03: must abort before session/set_mode or session/close: {methods:?}"
+            );
+        }
+        assert!(
+            !server.handle.test_has_live_agy_client(&tid),
+            "P1-R6-03: temporary cold-resumed client must be torn down"
+        );
+        let meta_after = db
+            .get_thread_metadata(&tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            meta_after.native_session_id.as_deref(),
+            Some(orig_sid.as_str()),
+            "P1-R6-03: native_session_id must remain 100% intact"
+        );
+        assert_eq!(meta_after.model_id.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(meta_after.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(meta_after.permission_mode.as_deref(), Some("default"));
+        assert_eq!(
+            query_native_epoch(&db, &tid),
+            orig_epoch,
+            "P1-R6-03: native_epoch must remain 100% untouched"
+        );
+        assert_eq!(
+            server.handle.test_agy_pending_mode_restore(&tid).as_deref(),
+            Some("auto"),
+            "P1-R6-03: agy_pending_mode_restore must remain 100% intact"
+        );
+        assert_eq!(
+            query_journal_event_types(&db, &tid),
+            orig_journal,
+            "P1-R6-03: event_journal must have zero reset/bound entries added"
+        );
+        let mut leaked_events = Vec::new();
+        while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(100)) {
+            if matches!(
+                seq.event,
+                CoreEvent::NativeSessionUpdated { .. }
+                    | CoreEvent::ThreadConfigUpdated { .. }
+                    | CoreEvent::SessionModeUpdated { .. }
+                    | CoreEvent::ModelsLoaded { .. }
+                    | CoreEvent::ThinkingLevelsLoaded { .. }
+                    | CoreEvent::AgyModesLoaded { .. }
+            ) {
+                leaked_events.push(format!("{:?}", seq.event));
+            }
+        }
+        assert!(
+            leaked_events.is_empty(),
+            "P1-R6-03: zero side-effect events allowed on cold-resume family conflict: {leaked_events:?}"
+        );
+    }
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r6_04_reused_client_rollback_restores_thinking_or_tears_down_and_commits_db_atomically()
+{
+    let dir = wo211a_temp_dir("p1-r6-04-reused-rollback-atomic-db");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    #[derive(Default)]
+    struct ReusedMockState {
+        current_mode: String,
+        current_model: String,
+        current_thought: String,
+        reject_thought_rollback_to_medium: bool,
+        calls: Vec<(String, String)>,
+    }
+    let state = Arc::new(Mutex::new(ReusedMockState {
+        current_mode: "default".into(),
+        current_model: "gemini-3-pro".into(),
+        current_thought: "medium".into(),
+        reject_thought_rollback_to_medium: false,
+        calls: Vec::new(),
+    }));
+    let state_ref = Arc::clone(&state);
+    let sess_seq = Arc::new(AtomicU64::new(1));
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let state = Arc::clone(&state_ref);
+        let seq = Arc::clone(&sess_seq);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r6-04 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r6-04 s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut active_sid = String::new();
+            let mut cur_model = "gemini-3-pro".to_string();
+            let mut cur_thought = "medium".to_string();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            let make_opts = |m: &str, t: &str| {
+                json!([
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": m,
+                        "options": [
+                            { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                            { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought Level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": t,
+                        "options": [
+                            { "value": "medium", "name": "Medium" },
+                            { "value": "high", "name": "High" }
+                        ]
+                    }
+                ])
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r6-04-mock", "version": "1.7.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let n = seq.fetch_add(1, Ordering::SeqCst);
+                        active_sid = format!("agy-r6-04-sid-{n}");
+                        let cur_mode = "default".to_string();
+                        cur_model = "gemini-3-pro".to_string();
+                        cur_thought = "medium".to_string();
+                        {
+                            let mut g = state.lock().unwrap();
+                            g.current_mode = cur_mode.clone();
+                            g.current_model = cur_model.clone();
+                            g.current_thought = cur_thought.clone();
+                        }
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": active_sid,
+                                    "models": {
+                                        "currentModelId": cur_model,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": cur_mode,
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&cur_model, &cur_thought)
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_mode" => {
+                        let cur_mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                        {
+                            let mut g = state.lock().unwrap();
+                            g.current_mode = cur_mode.clone();
+                            g.calls.push(("mode".into(), cur_mode));
+                        }
+                        send(&mut w, json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }));
+                    }
+                    "session/set_config_option" => {
+                        let sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or(&active_sid)
+                            .to_string();
+                        let cfg = params["configId"].as_str().unwrap_or("").to_string();
+                        let val = params["value"].as_str().unwrap_or("").to_string();
+                        let reject_rollback = state.lock().unwrap().reject_thought_rollback_to_medium;
+                        if cfg == "thought_level" && val == "medium" && reject_rollback {
+                            state
+                                .lock()
+                                .unwrap()
+                                .calls
+                                .push(("thought_level:rollback_rejected".into(), val));
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "error": { "code": -32005, "message": "mock refused thought_level rollback" }
+                                }),
+                            );
+                        } else {
+                            if cfg == "model" {
+                                cur_model = val.clone();
+                            } else if cfg == "thought_level" {
+                                cur_thought = val.clone();
+                            }
+                            {
+                                let mut g = state.lock().unwrap();
+                                g.current_model = cur_model.clone();
+                                g.current_thought = cur_thought.clone();
+                                g.calls.push((cfg, val));
+                            }
+                            let opts = make_opts(&cur_model, &cur_thought);
+                            // Also emit real async config_option_update to prove rollback RPCs
+                            // never leak catalog/DB updates either!
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": opts
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": { "configOptions": opts }
+                                }),
+                            );
+                        }
+                    }
+                    "session/prompt" => {
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(&mut w, json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }));
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    });
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r6-04", None, Some(factory));
+    let client = spawn_peer_node(&dir, "cli-r6-04", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r6-04"), "sws-r6-04");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        let created = rpc
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: sws_id.clone(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-3-pro".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+                first_prompt: "seed reused live client for r6-04".into(),
+                client_op_id: None,
+                references: Vec::new(),
+                annotations: Vec::new(),
+                creation_intent: Some("interactive".into()),
+                image_attachments: Vec::new(),
+                file_attachments: Vec::new(),
+                permission_mode: Some("default".into()),
+            })
+            .await
+            .expect("create agy thread");
+        created.thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    assert!(server.handle.test_has_live_agy_client(&tid));
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let orig_meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    let orig_sid = orig_meta
+        .native_session_id
+        .clone()
+        .expect("bound native_session_id");
+
+    // Inject SQLite write failure on `permission_mode` AFTER `model_id`/`thinking_level` UPDATE
+    // runs in the same IMMEDIATE transaction -> proves atomic rollback of ALL SQLite fields!
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER wo211a_r6_04_fail_permission_mode
+             BEFORE UPDATE OF permission_mode ON threads
+             WHEN NEW.id = '{tid}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected permission_mode atomic tx failure');
+             END;"
+        ))
+        .expect("install permission_mode failure trigger");
+
+    // Part A: Reused client combined `{ model_id, thinking_level, permission_mode }` hits SQLite
+    // error -> ACP MUST restore mode (`default`), model (`gemini-3-pro`), AND thinking (`medium`)
+    // and verify recovery, keeping the healthy client alive, with ALL SQLite fields unchanged!
+    state.lock().unwrap().calls.clear();
+    let err_a = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect_err("SQLite failure on permission_mode must fail and atomically roll back")
+    });
+    assert_eq!(err_a.status_code, 500);
+    assert_eq!(err_a.code, "store_error");
+    assert!(
+        err_a
+            .message
+            .contains("injected permission_mode atomic tx failure"),
+        "unexpected error: {}",
+        err_a.message
+    );
+    assert!(
+        server.handle.test_has_live_agy_client(&tid),
+        "P1-R6-04(A): reused client verified restored cleanly should remain alive"
+    );
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(g.current_mode, "default", "ACP mode must be rolled back: {:?}", g.calls);
+        assert_eq!(
+            g.current_model, "gemini-3-pro",
+            "ACP model must be rolled back: {:?}",
+            g.calls
+        );
+        assert_eq!(
+            g.current_thought, "medium",
+            "ACP thinking_level must be rolled back to medium: {:?}",
+            g.calls
+        );
+    }
+    let meta_a = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta_a.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta_a.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(meta_a.permission_mode.as_deref(), Some("default"));
+    assert_eq!(meta_a.native_session_id.as_deref(), Some(orig_sid.as_str()));
+    let mut leaked_a = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(120)) {
+        if matches!(
+            seq.event,
+            CoreEvent::ThreadConfigUpdated { .. }
+                | CoreEvent::SessionModeUpdated { .. }
+                | CoreEvent::ModelsLoaded { .. }
+                | CoreEvent::ThinkingLevelsLoaded { .. }
+        ) {
+            leaked_a.push(format!("{:?}", seq.event));
+        }
+    }
+    assert!(
+        leaked_a.is_empty(),
+        "P1-R6-04(A): zero leaked events allowed after atomic rollback: {leaked_a:?}"
+    );
+
+    // Part B: When ACP compensation fails to restore thinking_level (`medium`), the reused client
+    // MUST be torn down immediately (NEVER left alive in a drifted state), and SQLite stays intact!
+    {
+        let mut g = state.lock().unwrap();
+        g.reject_thought_rollback_to_medium = true;
+        g.calls.clear();
+    }
+    let err_b = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: None,
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect_err("SQLite failure with failed ACP rollback must fail")
+    });
+    assert_eq!(err_b.status_code, 500);
+    assert_eq!(err_b.code, "store_error");
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R6-04(B): reused client MUST be torn down when thinking_level compensation fails"
+    );
+    let meta_b = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta_b.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta_b.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(meta_b.permission_mode.as_deref(), Some("default"));
+    assert_eq!(meta_b.native_session_id.as_deref(), Some(orig_sid.as_str()));
+    let mut leaked_b = Vec::new();
+    while let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(120)) {
+        if matches!(
+            seq.event,
+            CoreEvent::ThreadConfigUpdated { .. }
+                | CoreEvent::SessionModeUpdated { .. }
+                | CoreEvent::ModelsLoaded { .. }
+                | CoreEvent::ThinkingLevelsLoaded { .. }
+        ) {
+            leaked_b.push(format!("{:?}", seq.event));
+        }
+    }
+    assert!(
+        leaked_b.is_empty(),
+        "P1-R6-04(B): zero leaked events allowed when rollback tears down client: {leaked_b:?}"
+    );
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

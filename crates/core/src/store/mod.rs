@@ -27,13 +27,14 @@ pub use thread_timers::{
 };
 
 pub use context::{
-    AgyBillingProvenance, CompactionRecordOutcome, ConfirmFactReceiptParams,
-    ContextDeliveryStatus, ContextMutationError, ContextMutationResult, ContextObservabilityMode,
-    CreateVerificationBaselineParams, DelegationBriefRecord, DelegationVerificationRecord,
-    FactDeliveryReceiptRecord, FactReceiptState, FinalizeVerificationParams,
-    PiCompactionReconcileOutcome, ProjectContextProfileRecord, ProposeContextOutcome,
-    ProposeContextParams, ReceiptConfirmOutcome, ResolveContextProposalParams,
-    StageFactReceiptParams, SubmitCandidateVerdictParams, ThreadContextStateRecord,
+    AgyBillingProvenance, AtomicThreadConfigCommit, CompactionRecordOutcome,
+    ConfirmFactReceiptParams, ContextDeliveryStatus, ContextMutationError, ContextMutationResult,
+    ContextObservabilityMode, CreateVerificationBaselineParams, DelegationBriefRecord,
+    DelegationVerificationRecord, FactDeliveryReceiptRecord, FactReceiptState,
+    FinalizeVerificationParams, PiCompactionReconcileOutcome, ProjectContextProfileRecord,
+    ProposeContextOutcome, ProposeContextParams, ReceiptConfirmOutcome,
+    ResolveContextProposalParams, StageFactReceiptParams, SubmitCandidateVerdictParams,
+    ThreadContextStateRecord,
 };
 
 pub use handoff::{

@@ -47,10 +47,10 @@ use crate::harness::acp_profile::{
     DEFAULT_OPENCODE_MODELS_CLI_TIMEOUT, list_opencode_models_via_cli,
 };
 use crate::harness::agy::{
-    AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
-    AgyLaunchConfig, AgyModelFamily, AgyModesState, AgyPermissionRequest, AgySessionUpdate,
-    AgyToolCallUpdate, agy_model_family_for_model, agy_model_switch_crosses_family,
-    extract_tool_output_text, is_agy_fork_unsupported_error,
+    AgyAvailableModel, AgyClient, AgyConfigOption, AgyConfigUpdateSuppressionGuard,
+    AgyElicitationRequest, AgyEvent, AgyImageBlock, AgyLaunchConfig, AgyModelFamily, AgyModesState,
+    AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate, agy_model_family_for_model,
+    agy_model_switch_crosses_family, extract_tool_output_text, is_agy_fork_unsupported_error,
     project_acp_config_options, resolve_agy_additional_dirs_for_model,
     resolve_agy_model_config_target, resolve_agy_thought_level_target,
 };
@@ -1703,13 +1703,6 @@ struct AgyEnsureOutcome {
     deferred_commit: Option<DeferredAgyEnsureCommit>,
 }
 
-/// Explicit outcome of [`CoreWorker::commit_deferred_agy_ensure`] (`P1-R5-03`).
-pub(super) enum DeferredAgyEnsureCommitResult {
-    Committed(Vec<AgyEvent>),
-    StaleSession,
-    DbError(String),
-}
-
 /// Controls catalog deferral, strict model-switch verification, and partial-failure rollback
 /// inside [`CoreWorker::apply_agy_config_overrides_with_options`] (`P1-R5-01`, `P1-R5-02`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -1724,8 +1717,8 @@ pub(super) struct AgyConfigOverrideOptions {
     /// Preserves cold-resume (`session/load`) empty-catalog compatibility when ACP omitted both
     /// `currentModelId` and `configOptions` (`P1-R5-01`).
     pub allow_cold_resume_empty_catalog: bool,
-    /// When `true` (reused live ACP client), attempts best-effort RPC rollback of an already
-    /// switched model if a subsequent thinking-level or DB step fails.
+    /// When `true` (reused live ACP client), attempts verified RPC rollback of already switched
+    /// model/thinking overrides (or tears down the reused client if rollback fails) (`P1-R6-04`).
     pub restore_model_on_failure: bool,
 }
 
@@ -1735,9 +1728,15 @@ pub(super) struct AgyConfigOverrideOutcome {
     pub updated_config_options: Option<Vec<AgyConfigOption>>,
     /// Latest confirmed active model ID (if switched or verified during this pass).
     pub updated_current_model: Option<String>,
-    /// Previous `(config_id, model_value)` before an in-place model switch, used for best-effort
-    /// rollback when a later persistence step fails on a reused client.
+    /// Previous `(config_id, model_value)` before an in-place model switch, used for verified
+    /// rollback when a later step fails on a reused client.
     pub switched_from_model: Option<(String, String)>,
+    /// Previous `(config_id, thinking_value)` before an in-place thinking-level switch, used for
+    /// verified rollback when a later step fails on a reused client (`P1-R6-04`).
+    pub switched_from_thinking: Option<(String, String)>,
+    /// Set when an in-place ACP config switch occurred without a known previous value to restore,
+    /// forcing teardown of a reused client on rollback rather than leaving drifted state (`P1-R6-04`).
+    pub unrecoverable_override_applied: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1747,6 +1746,12 @@ pub(super) struct ApplyThreadConfigOptions {
     /// remote combined update (`P1-R5-01`): switches the fresh session in-place instead of
     /// closing/resetting it.
     pub acp_fresh_session_for_target_family: bool,
+    /// Forbids immediate `reset_agy_native_session_for_model_family_switch` side effects during
+    /// deferred remote combined updates (`P1-R6-03`).
+    pub forbid_immediate_family_reset: bool,
+    /// Defers writing `model_id`/`thinking_level` to SQLite so the caller can commit all fields
+    /// in one atomic `IMMEDIATE` SQLite transaction (`P1-R6-04`).
+    pub defer_db_write: bool,
     /// Options forwarded to `apply_agy_config_overrides_with_options`.
     pub agy_overrides: AgyConfigOverrideOptions,
 }
@@ -1754,6 +1759,7 @@ pub(super) struct ApplyThreadConfigOptions {
 #[derive(Debug, Default)]
 pub(super) struct ApplyThreadConfigOutcome {
     pub event: Option<CoreEvent>,
+    pub agy_live_sid: Option<String>,
     pub agy_override: AgyConfigOverrideOutcome,
     pub prev_agy_config_options: Option<Vec<AgyConfigOption>>,
     pub prev_agy_reported_model: Option<String>,
