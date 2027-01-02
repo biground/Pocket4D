@@ -178,7 +178,7 @@ use crate::peer::{
     WatchTerminalCallbackParams, audit_remote_json_value_for_method, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
     read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
-    spawn_remote_thread_stream_task, validate_opaque_remote_id,
+    alloc_atomic_remote_ext_seq, spawn_remote_thread_stream_task, validate_opaque_remote_id,
     validate_remote_send_file_attachments_for_workspace, validate_remote_send_image_attachments,
 };
 use crate::peer::rpc::{
@@ -1619,10 +1619,11 @@ pub(super) enum PromptSteerPolicy {
     ForbidSteer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct SubmitPromptOutcome {
     pub submitted: bool,
     pub steered: bool,
+    pub steer_error: Option<String>,
 }
 
 struct QueuedCodexPrompt {
@@ -1985,7 +1986,7 @@ enum WorkerAsyncResult {
         launch: PendingTurnLaunch,
         result: Result<TurnStartResult, HarnessError>,
     },
-    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`).
+    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`, `WO-211B` R2-P1-01).
     CodexTurnSteered {
         thread: ThreadSummary,
         native_tid: String,
@@ -1995,6 +1996,7 @@ enum WorkerAsyncResult {
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         submitted_at: Instant,
+        steer_policy: PromptSteerPolicy,
         result: Result<TurnSteerResult, HarnessError>,
     },
     /// Completed background Phase-3 end-of-review workspace fingerprint (`WO-160`, `R3-P1-05`).
@@ -2051,9 +2053,10 @@ enum WorkerAsyncResult {
         thread_id: String,
         result: Result<serde_json::Value, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `get_capabilities` RPC (`WO-119C-1`).
+    /// Completed UI-initiated remote `get_capabilities` RPC (`WO-119C-1`, `WO-211B` R2-P2-04).
     RemoteCapabilitiesLoaded {
         host_id: String,
+        refresh_epoch: u64,
         result: Result<RemoteCapabilitiesResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `update_thread_config` RPC (`WO-119C-1`).
@@ -2216,6 +2219,7 @@ enum WorkerAsyncResult {
     /// Completed background everyday mTLS reachability & capability probe (`WO-162`).
     PeerHostProbed {
         host_id: String,
+        capabilities_refresh_epoch: u64,
         result: Result<PeerHostProbeSuccess, PeerRpcError>,
     },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
@@ -2527,12 +2531,15 @@ struct CoreWorker {
     active_remote_stream: Option<ActiveRemoteStreamHandle>,
     /// Monotonic generation token guarding against stale signals from closed remote streams.
     remote_stream_gen: u64,
-    /// Monotonic sequence counter ordering independent remote view extension RPCs & live pushes (`WO-211B` P1-03).
-    remote_ext_op_seq: u64,
+    /// Monotonic sequence counter ordering independent remote view extension RPCs & live pushes (`WO-211B` P1-03 / R2-P2-01).
+    remote_ext_op_seq: Arc<AtomicU64>,
     /// Highest applied sequence for remote context proposals in the active remote stream (`WO-211B` P1-03).
     remote_proposals_latest_seq: u64,
     /// Highest applied sequence for remote pinned outputs in the active remote stream (`WO-211B` P1-03).
     remote_pins_latest_seq: u64,
+    /// Per-host monotonic capability refresh epoch so stale pre-refresh workspace capability
+    /// receipts are dropped (`WO-211B` R2-P2-04).
+    capabilities_refresh_epoch: HashMap<String, u64>,
     /// Per-host background `subscribe_thread_index` watchers for real-time workspace/thread push sync (`WO-181`).
     remote_index_subscriptions: HashMap<String, ActiveRemoteIndexSubHandle>,
     /// Monotonic generation token for per-host `remote_index_subscriptions` (`WO-181`).

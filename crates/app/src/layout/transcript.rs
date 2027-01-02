@@ -3119,12 +3119,12 @@ impl WorkbenchShell {
                     target_seq: active.item_seq,
                     before_seq,
                 });
-            } else {
-                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
-                    thread_id,
-                    target_seq: active.item_seq,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
+            } else if !self.dispatch_select_thread_command(
+                thread_id,
+                Some(active.item_seq),
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            ) {
+                self.find_bar.pending_jump = None;
             }
             cx.notify();
         }
@@ -3421,21 +3421,27 @@ impl WorkbenchShell {
                 .unwrap_or(1);
             let preview_text = workbench_core::model::extract_pinned_output_preview(&raw_content);
             let now_ms = workbench_core::store::unix_epoch_ms();
-            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
             let prev_capsule_active_index = self.pinned_capsule.active_index;
             let prev_capsule_list_open = self.pinned_capsule.list_open;
+            let pinned_item = workbench_core::model::ThreadPinnedOutput {
+                thread_id: remote.summary.thread_id.clone(),
+                item_id: item_id.clone(),
+                item_seq,
+                preview_text: preview_text.clone(),
+                pinned_at_ms: now_ms,
+            };
             if self.core_handle.is_some() {
                 let operation_id = self.next_context_operation_id("rpin");
                 let request_seq = self.next_remote_ext_request_seq();
                 if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
                     operation_id: operation_id.clone(),
-                    host_id: remote.host_id,
+                    host_id: remote.host_id.clone(),
                     thread_id: remote.summary.thread_id.clone(),
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     action: workbench_core::peer::RemotePinnedOutputAction::Pin {
-                        item_id: item_id.clone(),
+                        item_id,
                         item_seq,
-                        preview_text: preview_text.clone(),
+                        preview_text,
                     },
                     view_generation: Some(remote.view_generation),
                     request_seq,
@@ -3448,37 +3454,31 @@ impl WorkbenchShell {
                     cx.notify();
                     return;
                 }
-                self.pending_remote_pinned_ops.insert(
-                    operation_id.clone(),
-                    super::PendingRemotePinnedOp {
-                        remote_key: remote_key.clone(),
-                        view_generation: remote.view_generation,
-                        base_pins_version: self.remote_pins_applied_version,
-                        kind: super::RemotePinnedOpKind::Pin,
-                        prev_pinned_outputs,
-                        prev_capsule_active_index,
-                        prev_capsule_list_open,
-                    },
+                self.pending_remote_pin_ops.push(super::PendingRemotePinOp {
+                    operation_id,
+                    remote_key,
+                    view_generation: remote.view_generation,
+                    action: super::RemotePinnedOpAction::Pin(pinned_item),
+                    prev_capsule_active_index,
+                    prev_capsule_list_open,
+                });
+                let _ = self.recompute_active_remote_pinned_outputs(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    None,
                 );
-            }
-            let updated = self.store.pin_thread_output_for_key(
-                remote_key.clone(),
-                workbench_core::model::ThreadPinnedOutput {
-                    thread_id: remote.summary.thread_id,
-                    item_id,
-                    item_seq,
-                    preview_text,
-                    pinned_at_ms: now_ms,
-                },
-            );
-            let visible_seq = self
-                .store
-                .active_display_thread()
-                .and_then(|t| self.transcript.visible_item_seq_range(&self.store, t));
-            self.pinned_capsule
-                .sync_with_viewport(&remote_key, &updated, visible_seq);
-            self.sync_prompt_nav_preview_top_clearance();
-            if self.core_handle.is_none() {
+            } else {
+                let updated = self
+                    .store
+                    .pin_thread_output_for_key(remote_key.clone(), pinned_item);
+                self.remote_pins_authoritative = updated.clone();
+                let visible_seq = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|t| self.transcript.visible_item_seq_range(&self.store, t));
+                self.pinned_capsule
+                    .sync_with_viewport(&remote_key, &updated, visible_seq);
+                self.sync_prompt_nav_preview_top_clearance();
                 self.show_toast(
                     crate::theme::ToastTone::Success,
                     "已置顶远端输出（阅读书签，不注入上下文）",
@@ -3549,10 +3549,11 @@ impl WorkbenchShell {
                 return;
             }
             let remote_key = remote.draft_key();
-            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
             let prev_capsule_active_index = self.pinned_capsule.active_index;
             let prev_capsule_list_open = self.pinned_capsule.list_open;
-            let removed_index = prev_pinned_outputs
+            let removed_index = self
+                .store
+                .pinned_outputs_for(&remote_key)
                 .iter()
                 .position(|p| p.item_id == item_id);
             if self.core_handle.is_some() {
@@ -3560,8 +3561,8 @@ impl WorkbenchShell {
                 let request_seq = self.next_remote_ext_request_seq();
                 if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
                     operation_id: operation_id.clone(),
-                    host_id: remote.host_id,
-                    thread_id: remote.summary.thread_id,
+                    host_id: remote.host_id.clone(),
+                    thread_id: remote.summary.thread_id.clone(),
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     action: workbench_core::peer::RemotePinnedOutputAction::Unpin {
                         item_id: item_id.clone(),
@@ -3577,24 +3578,28 @@ impl WorkbenchShell {
                     cx.notify();
                     return;
                 }
-                self.pending_remote_pinned_ops.insert(
+                self.pending_remote_pin_ops.push(super::PendingRemotePinOp {
                     operation_id,
-                    super::PendingRemotePinnedOp {
-                        remote_key: remote_key.clone(),
-                        view_generation: remote.view_generation,
-                        base_pins_version: self.remote_pins_applied_version,
-                        kind: super::RemotePinnedOpKind::Unpin,
-                        prev_pinned_outputs,
-                        prev_capsule_active_index,
-                        prev_capsule_list_open,
-                    },
+                    remote_key,
+                    view_generation: remote.view_generation,
+                    action: super::RemotePinnedOpAction::Unpin { item_id },
+                    prev_capsule_active_index,
+                    prev_capsule_list_open,
+                });
+                let remaining = self.recompute_active_remote_pinned_outputs(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    None,
                 );
-            }
-            let remaining = self.store.unpin_thread_output_local(&remote_key, &item_id);
-            self.pinned_capsule
-                .on_item_unpinned(&remaining, removed_index);
-            self.sync_prompt_nav_preview_top_clearance();
-            if self.core_handle.is_none() {
+                self.pinned_capsule
+                    .on_item_unpinned(&remaining, removed_index);
+                self.sync_prompt_nav_preview_top_clearance();
+            } else {
+                let remaining = self.store.unpin_thread_output_local(&remote_key, &item_id);
+                self.remote_pins_authoritative = remaining.clone();
+                self.pinned_capsule
+                    .on_item_unpinned(&remaining, removed_index);
+                self.sync_prompt_nav_preview_top_clearance();
                 if remaining.is_empty() {
                     self.show_toast(
                         crate::theme::ToastTone::Info,
@@ -3645,7 +3650,6 @@ impl WorkbenchShell {
                 return;
             }
             let remote_key = remote.draft_key();
-            let prev_pinned_outputs = self.store.pinned_outputs_for(&remote_key).to_vec();
             let prev_capsule_active_index = self.pinned_capsule.active_index;
             let prev_capsule_list_open = self.pinned_capsule.list_open;
             if self.core_handle.is_some() {
@@ -3653,8 +3657,8 @@ impl WorkbenchShell {
                 let request_seq = self.next_remote_ext_request_seq();
                 if let Err(err) = self.try_dispatch_core_command(UiCommand::SetRemotePinnedOutput {
                     operation_id: operation_id.clone(),
-                    host_id: remote.host_id,
-                    thread_id: remote.summary.thread_id,
+                    host_id: remote.host_id.clone(),
+                    thread_id: remote.summary.thread_id.clone(),
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     action: workbench_core::peer::RemotePinnedOutputAction::Clear,
                     view_generation: Some(remote.view_generation),
@@ -3668,23 +3672,26 @@ impl WorkbenchShell {
                     cx.notify();
                     return;
                 }
-                self.pending_remote_pinned_ops.insert(
+                self.pending_remote_pin_ops.push(super::PendingRemotePinOp {
                     operation_id,
-                    super::PendingRemotePinnedOp {
-                        remote_key: remote_key.clone(),
-                        view_generation: remote.view_generation,
-                        base_pins_version: self.remote_pins_applied_version,
-                        kind: super::RemotePinnedOpKind::Clear,
-                        prev_pinned_outputs,
-                        prev_capsule_active_index,
-                        prev_capsule_list_open,
-                    },
+                    remote_key,
+                    view_generation: remote.view_generation,
+                    action: super::RemotePinnedOpAction::ClearAll,
+                    prev_capsule_active_index,
+                    prev_capsule_list_open,
+                });
+                let _ = self.recompute_active_remote_pinned_outputs(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    None,
                 );
-            }
-            self.store.clear_thread_pinned_outputs_local(&remote_key);
-            self.pinned_capsule.on_cleared();
-            self.sync_prompt_nav_preview_top_clearance();
-            if self.core_handle.is_none() {
+                self.pinned_capsule.on_cleared();
+                self.sync_prompt_nav_preview_top_clearance();
+            } else {
+                self.store.clear_thread_pinned_outputs_local(&remote_key);
+                self.remote_pins_authoritative.clear();
+                self.pinned_capsule.on_cleared();
+                self.sync_prompt_nav_preview_top_clearance();
                 self.show_toast(crate::theme::ToastTone::Info, "已清空全部置顶输出", cx);
             }
             cx.notify();
@@ -3787,14 +3794,21 @@ impl WorkbenchShell {
                         item_seq: target.item_seq,
                     },
                 );
-                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                if let Err(err) = self.try_dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
                     host_id: remote.host_id,
                     thread_id: remote.summary.thread_id,
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     before_seq,
                     after_seq: None,
                     limit,
-                });
+                }) {
+                    self.pinned_capsule.pending_jump = None;
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("加载远端历史失败：{err}"),
+                        cx,
+                    );
+                }
                 cx.notify();
             }
             return;
@@ -3841,11 +3855,13 @@ impl WorkbenchShell {
                 });
             } else {
                 self.store.set_active_search_jump(None);
-                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                if !self.dispatch_select_thread_command(
                     thread_id,
-                    target_seq: target.item_seq,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
+                    Some(target.item_seq),
+                    DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                ) {
+                    self.pinned_capsule.pending_jump = None;
+                }
             }
             cx.notify();
         }
@@ -3888,14 +3904,21 @@ impl WorkbenchShell {
             {
                 let span = earliest.saturating_sub(pending.item_seq).max(1) as usize + 12;
                 let limit = span.clamp(DEFAULT_TRANSCRIPT_PAGE_SIZE, 500);
-                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                if let Err(err) = self.try_dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
                     host_id: remote.host_id,
                     thread_id: remote.summary.thread_id,
                     shared_workspace_id: Some(remote.shared_workspace_id),
                     before_seq: Some(earliest),
                     after_seq: None,
                     limit,
-                });
+                }) {
+                    self.pinned_capsule.pending_jump = None;
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("加载远端历史失败：{err}"),
+                        cx,
+                    );
+                }
                 return false;
             }
             self.pinned_capsule.pending_jump = None;
@@ -3996,10 +4019,11 @@ impl WorkbenchShell {
             self.pending_newer_history_thread = None;
             self.pending_history_anchor = None;
             self.store.set_active_search_jump(None);
-            self.dispatch_core_command(UiCommand::SelectThread {
+            let _ = self.dispatch_select_thread_command(
                 thread_id,
-                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            });
+                None,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            );
             cx.notify();
             return;
         }
@@ -4116,11 +4140,13 @@ impl WorkbenchShell {
                 });
             } else {
                 self.store.set_active_search_jump(None);
-                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                if !self.dispatch_select_thread_command(
                     thread_id,
-                    target_seq: anchor.item_seq,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
+                    Some(anchor.item_seq),
+                    DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                ) {
+                    self.pending_prompt_anchor_jump = None;
+                }
             }
             cx.notify();
             return;

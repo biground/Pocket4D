@@ -1991,7 +1991,9 @@ impl WorkbenchShell {
                 self.local_transcript_load_error = None;
                 self.remote_proposals_applied_version = 0;
                 self.remote_pins_applied_version = 0;
-                self.pending_remote_pinned_ops.clear();
+                self.remote_pins_authoritative.clear();
+                self.pending_remote_pin_ops.clear();
+                self.clear_remote_mention_failed_dirs();
                 let opened_tid = thread.thread_id.clone();
                 let opened_sw_id = thread.shared_workspace_id.clone();
                 // P1-01 (WO-211A): Clear post-create open tracking only when the created thread
@@ -2165,13 +2167,12 @@ impl WorkbenchShell {
                         let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                         self.remote_pinned_outputs_supported
                             .insert(remote_key, true);
-                        self.store.apply_remote_pinned_outputs_updated(
+                        self.remote_pins_authoritative = pinned_outputs.clone();
+                        let _ = self.recompute_active_remote_pinned_outputs(
                             &host_id,
                             &thread_id,
-                            pinned_outputs.clone(),
+                            None,
                         );
-                        self.sync_pinned_capsule_with_viewport();
-                        self.sync_prompt_nav_preview_top_clearance();
                     }
                     if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } =
                         &update
@@ -2437,10 +2438,12 @@ impl WorkbenchShell {
                 self.remote_context_proposals.remove(&remote_key);
                 self.remote_pinned_outputs_supported.remove(&remote_key);
                 self.proposal_trays.remove(&remote_key);
-                self.pending_remote_pinned_ops
-                    .retain(|_, op| op.remote_key != remote_key);
+                self.pending_remote_pin_ops
+                    .retain(|op| op.remote_key != remote_key);
+                self.remote_pins_authoritative.clear();
                 self.remote_proposals_applied_version = 0;
                 self.remote_pins_applied_version = 0;
+                self.clear_remote_mention_failed_dirs();
                 self.evict_remote_thumb_cache(cx);
                 self.clear_stop_pending_for(&remote_key);
                 if self
@@ -2769,11 +2772,19 @@ impl WorkbenchShell {
                 }
                 true
             }
-            CoreEvent::RemoteCapabilitiesLoaded(caps) => {
+            CoreEvent::RemoteCapabilitiesLoaded {
+                capabilities: caps,
+                refresh_epoch,
+            } => {
                 let host_id = caps.host_id.clone();
                 let sw_opt = caps.shared_workspace_id.clone();
                 let allow_files = caps.capabilities.allow_read_files;
-                self.store.apply_remote_capabilities_loaded(caps);
+                if !self
+                    .store
+                    .apply_remote_capabilities_loaded_with_epoch(caps, Some(refresh_epoch))
+                {
+                    return false;
+                }
                 // P2-03 (`WO-211B`): After a host-level capabilities refresh invalidates stale
                 // workspace-level caches, proactively re-fetch the currently active remote target's
                 // workspace-scoped capabilities so workspace-specific grants & catalogs stay exact.
@@ -2877,11 +2888,13 @@ impl WorkbenchShell {
                 entries,
                 source,
             } => {
-                let was_mention_load = self.remote_mention_loading_dirs.remove(&(
+                let dir_key = (
                     host_id.clone(),
                     shared_workspace_id.clone(),
                     relative_path.clone(),
-                ));
+                );
+                let was_mention_load = self.remote_mention_loading_dirs.remove(&dir_key);
+                self.remote_mention_failed_dirs.remove(&dir_key);
                 let applied = self.right_files.remote_files.apply_dir_loaded_with_source(
                     &host_id,
                     &shared_workspace_id,
@@ -2898,15 +2911,18 @@ impl WorkbenchShell {
                 source,
                 message,
             } => {
-                let was_mention_load = self.remote_mention_loading_dirs.remove(&(
+                let dir_key = (
                     host_id.clone(),
                     shared_workspace_id.clone(),
                     relative_path.clone(),
-                ));
+                );
+                let was_mention_load = self.remote_mention_loading_dirs.remove(&dir_key);
                 match source {
                     workbench_core::command::RemoteWorkspaceDirSource::MentionAutocomplete => {
-                        // P1-05 (`WO-211B`): `@file` autocomplete failure clears ONLY its own
-                        // per-dir loading mark so retry works, and NEVER disturbs the right panel.
+                        // P1-05 + R2-P1-04 (`WO-211B`): `@file` autocomplete failure records
+                        // the failed directory to stop `render()` from infinitely retrying, and
+                        // NEVER disturbs the right panel.
+                        self.remote_mention_failed_dirs.insert(dir_key);
                         was_mention_load
                     }
                     workbench_core::command::RemoteWorkspaceDirSource::RightPanel => {
@@ -3052,10 +3068,11 @@ impl WorkbenchShell {
                         if self.core_handle.is_some()
                             && !WorkbenchStore::is_optimistic_thread_id(&next_id)
                         {
-                            self.dispatch_core_command(UiCommand::SelectThread {
-                                thread_id: next_id,
-                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                            });
+                            let _ = self.dispatch_select_thread_command(
+                                next_id,
+                                None,
+                                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            );
                         } else {
                             self.ensure_question_inputs_for_active_thread(window, cx);
                         }
@@ -3420,19 +3437,50 @@ impl WorkbenchShell {
                 {
                     self.right_files.panel.remote_changes_denied = Some((host_id, tid));
                 }
-                if operation == "SelectThread" || operation == "SelectThreadAtSeq" {
-                    let failed_tid = self
-                        .local_transcript_loading_thread_id
-                        .take()
-                        .or_else(|| self.store.active_thread_id.clone());
-                    if let Some(tid) = failed_tid
-                        && self.store.active_remote_thread.is_none()
-                        && self.store.active_thread_id.as_deref() == Some(tid.as_str())
-                    {
-                        self.local_transcript_load_error = Some((tid, message.clone()));
+                if let Some((is_at_seq, explicit_tid)) = parse_select_thread_error_op(&operation) {
+                    let failed_tid = explicit_tid.map(str::to_string).or_else(|| {
+                        self.local_transcript_loading_thread_id
+                            .clone()
+                            .or_else(|| self.store.active_thread_id.clone())
+                    });
+                    if let Some(tid) = failed_tid {
+                        if self.local_transcript_loading_thread_id.as_deref() == Some(tid.as_str())
+                        {
+                            self.local_transcript_loading_thread_id = None;
+                        }
+                        if self.store.active_remote_thread.is_none()
+                            && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                        {
+                            self.local_transcript_load_error = Some((tid.clone(), message.clone()));
+                        }
+                        if is_at_seq {
+                            if self
+                                .pending_prompt_anchor_jump
+                                .as_ref()
+                                .is_some_and(|(pt, _, _)| pt == &tid)
+                            {
+                                self.pending_prompt_anchor_jump = None;
+                            }
+                            if self
+                                .pinned_capsule
+                                .pending_jump
+                                .as_ref()
+                                .is_some_and(|pj| pj.thread_id == tid)
+                            {
+                                self.pinned_capsule.pending_jump = None;
+                            }
+                            if self
+                                .find_bar
+                                .pending_jump
+                                .as_ref()
+                                .is_some_and(|fj| fj.thread_id == tid)
+                            {
+                                self.find_bar.pending_jump = None;
+                            }
+                        }
                     }
                 }
-                if operation == "LoadTranscriptUntilSeq" || operation == "SelectThreadAtSeq" {
+                if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
                     self.pinned_capsule.pending_jump = None;
                 }
@@ -3987,10 +4035,8 @@ impl WorkbenchShell {
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                 self.remote_pinned_outputs_supported
                     .insert(remote_key, supported);
-                self.store
-                    .apply_remote_pinned_outputs_updated(&host_id, &thread_id, pinned_outputs);
-                self.sync_pinned_capsule_with_viewport();
-                self.sync_prompt_nav_preview_top_clearance();
+                self.remote_pins_authoritative = pinned_outputs;
+                let _ = self.recompute_active_remote_pinned_outputs(&host_id, &thread_id, None);
                 true
             }
             CoreEvent::RemotePinnedOutputsUpdated {
@@ -4003,7 +4049,7 @@ impl WorkbenchShell {
             } => {
                 let pending = operation_id
                     .as_deref()
-                    .and_then(|op_id| self.pending_remote_pinned_ops.remove(op_id));
+                    .and_then(|op_id| self.remove_pending_remote_pin_op(op_id));
                 if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
                     return false;
                 }
@@ -4016,16 +4062,11 @@ impl WorkbenchShell {
                     let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                     self.remote_pinned_outputs_supported
                         .insert(remote_key, true);
-                    self.store.apply_remote_pinned_outputs_updated(
-                        &host_id,
-                        &thread_id,
-                        pinned_outputs,
-                    );
-                    self.sync_pinned_capsule_with_viewport();
-                    self.sync_prompt_nav_preview_top_clearance();
+                    self.remote_pins_authoritative = pinned_outputs;
                 }
+                let _ = self.recompute_active_remote_pinned_outputs(&host_id, &thread_id, None);
                 if let Some(op) = pending {
-                    match op.kind {
+                    match op.action.kind() {
                         super::RemotePinnedOpKind::Pin => {
                             self.show_toast(
                                 crate::theme::ToastTone::Success,
@@ -4061,7 +4102,7 @@ impl WorkbenchShell {
                 view_generation,
                 request_seq: _,
             } => {
-                let pending = self.pending_remote_pinned_ops.remove(&operation_id);
+                let pending = self.remove_pending_remote_pin_op(&operation_id);
                 if !self.active_remote_matches(&host_id, &thread_id, view_generation) {
                     return false;
                 }
@@ -4071,8 +4112,12 @@ impl WorkbenchShell {
                         .insert(remote_key, false);
                 }
                 if let Some(op) = pending {
-                    let op_kind = op.kind;
-                    self.rollback_pending_remote_pinned_op(&host_id, &thread_id, op);
+                    let op_kind = op.action.kind();
+                    let _ = self.recompute_active_remote_pinned_outputs(
+                        &host_id,
+                        &thread_id,
+                        Some((op.prev_capsule_active_index, op.prev_capsule_list_open)),
+                    );
                     let toast_msg = if unsupported {
                         message
                     } else {
@@ -4378,24 +4423,27 @@ impl WorkbenchShell {
                         let remote_key = remote.draft_key();
                         self.remote_pinned_outputs_supported
                             .insert(remote_key.clone(), false);
-                        let keys: Vec<String> = self
-                            .pending_remote_pinned_ops
-                            .iter()
-                            .filter(|(_, op)| {
-                                op.remote_key == remote_key
-                                    && op.view_generation == remote.view_generation
-                            })
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for k in keys {
-                            if let Some(op) = self.pending_remote_pinned_ops.remove(&k) {
-                                self.rollback_pending_remote_pinned_op(
-                                    &remote.host_id,
-                                    &remote.summary.thread_id,
-                                    op,
-                                );
+                        let mut restore_capsule = None;
+                        self.pending_remote_pin_ops.retain(|op| {
+                            if op.remote_key == remote_key
+                                && op.view_generation == remote.view_generation
+                            {
+                                if restore_capsule.is_none() {
+                                    restore_capsule = Some((
+                                        op.prev_capsule_active_index,
+                                        op.prev_capsule_list_open,
+                                    ));
+                                }
+                                false
+                            } else {
+                                true
                             }
-                        }
+                        });
+                        let _ = self.recompute_active_remote_pinned_outputs(
+                            &remote.host_id,
+                            &remote.summary.thread_id,
+                            restore_capsule,
+                        );
                     }
                     self.show_toast(crate::theme::ToastTone::Error, message, cx);
                     true
@@ -4418,6 +4466,32 @@ impl WorkbenchShell {
             | CoreEvent::ShutdownComplete => false,
         }
     }
+}
+
+fn parse_select_thread_error_op(operation: &str) -> Option<(bool, Option<&str>)> {
+    if operation == "SelectThread" {
+        return Some((false, None));
+    }
+    if operation == "SelectThreadAtSeq" {
+        return Some((true, None));
+    }
+    if let Some(tid) = operation
+        .strip_prefix("SelectThread(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((false, Some(tid)));
+    }
+    if let Some(tid) = operation
+        .strip_prefix("SelectThreadAtSeq(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((true, Some(tid)));
+    }
+    None
 }
 
 fn parse_remote_op_pair(operation: &str, prefix: &str) -> Option<(String, String)> {

@@ -1279,8 +1279,11 @@ pub fn resolve_thread_transcript_load_state(
             message: msg.to_string(),
         };
     }
-    let _ = loading_thread_id;
-    ThreadTranscriptLoadState::Loading
+    if loading_thread_id == Some(thread.id.as_str()) {
+        ThreadTranscriptLoadState::Loading
+    } else {
+        ThreadTranscriptLoadState::Idle
+    }
 }
 
 impl ToolGroupViewState {
@@ -12647,6 +12650,15 @@ mod tests {
                 Some(("thr-other", "sqlite busy")),
             ),
             ThreadTranscriptLoadState::Loading
+        );
+        // R2-P2-05: Only returns Loading when `loading_thread_id == Some(thread.id)`.
+        assert_eq!(
+            resolve_thread_transcript_load_state(&thread, None, None),
+            ThreadTranscriptLoadState::Idle
+        );
+        assert_eq!(
+            resolve_thread_transcript_load_state(&thread, Some("thr-other"), None),
+            ThreadTranscriptLoadState::Idle
         );
 
         // Once loaded, state transitions to Idle even if a stale error tuple is passed.

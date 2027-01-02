@@ -578,6 +578,7 @@ impl CoreWorker {
                 effective_model,
                 effective_thinking,
                 submitted_at,
+                steer_policy,
                 result,
             } => {
                 // B4: Never let an in-flight `turn/steer` reply resurrect or mutate a turn
@@ -623,6 +624,24 @@ impl CoreWorker {
                                 .to_string(),
                                 now,
                             );
+                            return;
+                        }
+                        // WO-211B (R2-P1-01): Explicit `RequireSteer` MUST NEVER degrade into
+                        // queueing a deferred prompt or launching a fresh Codex turn when async
+                        // `turn/steer` fails (`no active turn` / `expectedTurnId` / `activeTurnNotSteerable`).
+                        if steer_policy == PromptSteerPolicy::RequireSteer {
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.turn.steer_rejected_require_steer",
+                                &serde_json::json!({
+                                    "native_session_id": native_tid,
+                                    "expected_turn_id": expected_turn_id,
+                                    "reason": clean_diagnostic(&err.message),
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.handle_codex_steer_error(&thread, err, now);
                             return;
                         }
                         let _ = self.db.append_journal_event(
@@ -674,6 +693,10 @@ impl CoreWorker {
                             self.handle_codex_steer_error(&thread, err, now);
                         } else if turn_cancelled && !is_transport_disconnect_error(&err) {
                             return;
+                        } else if steer_policy == PromptSteerPolicy::RequireSteer
+                            && !is_transport_disconnect_error(&err)
+                        {
+                            self.handle_codex_steer_error(&thread, err, now);
                         } else {
                             self.handle_codex_dispatch_error(
                                 &thread,
@@ -893,17 +916,34 @@ impl CoreWorker {
                     });
                 }
             },
-            WorkerAsyncResult::RemoteCapabilitiesLoaded { host_id, result } => match result {
-                Ok(resp) => {
-                    self.emit(CoreEvent::RemoteCapabilitiesLoaded(resp));
+            WorkerAsyncResult::RemoteCapabilitiesLoaded {
+                host_id,
+                refresh_epoch,
+                result,
+            } => {
+                let current_epoch = self
+                    .capabilities_refresh_epoch
+                    .get(&host_id)
+                    .copied()
+                    .unwrap_or(0);
+                if refresh_epoch < current_epoch {
+                    return;
                 }
-                Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("LoadRemoteCapabilities({host_id})"),
-                        message: err.to_string(),
-                    });
+                match result {
+                    Ok(resp) => {
+                        self.emit(CoreEvent::RemoteCapabilitiesLoaded {
+                            capabilities: resp,
+                            refresh_epoch,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("LoadRemoteCapabilities({host_id})"),
+                            message: err.to_string(),
+                        });
+                    }
                 }
-            },
+            }
             WorkerAsyncResult::RemoteThreadConfigUpdated {
                 host_id,
                 thread_id,
@@ -1537,8 +1577,12 @@ impl CoreWorker {
             } => {
                 self.finish_peer_invite_redeemed(request_id, invite, result, now);
             }
-            WorkerAsyncResult::PeerHostProbed { host_id, result } => {
-                self.finish_peer_host_probed(host_id, result);
+            WorkerAsyncResult::PeerHostProbed {
+                host_id,
+                capabilities_refresh_epoch,
+                result,
+            } => {
+                self.finish_peer_host_probed(host_id, capabilities_refresh_epoch, result);
             }
             WorkerAsyncResult::PeerRelayStateChanged(state) => {
                 self.peer_shared.set_relay_state(state.clone());
@@ -2200,9 +2244,10 @@ pub(super) fn run_worker_loop(
         remote_views: RemoteHostViewManager::new(),
         active_remote_stream: None,
         remote_stream_gen: 0,
-        remote_ext_op_seq: 0,
+        remote_ext_op_seq: Arc::new(AtomicU64::new(0)),
         remote_proposals_latest_seq: 0,
         remote_pins_latest_seq: 0,
+        capabilities_refresh_epoch: HashMap::new(),
         remote_index_subscriptions: HashMap::new(),
         remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),

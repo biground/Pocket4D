@@ -1341,14 +1341,74 @@ pub(super) enum RemotePinnedOpKind {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PendingRemotePinnedOp {
+pub(super) enum RemotePinnedOpAction {
+    Pin(workbench_core::model::ThreadPinnedOutput),
+    Unpin { item_id: String },
+    ClearAll,
+}
+
+impl RemotePinnedOpAction {
+    pub(super) fn kind(&self) -> RemotePinnedOpKind {
+        match self {
+            Self::Pin(_) => RemotePinnedOpKind::Pin,
+            Self::Unpin { .. } => RemotePinnedOpKind::Unpin,
+            Self::ClearAll => RemotePinnedOpKind::Clear,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingRemotePinOp {
+    pub operation_id: String,
     pub remote_key: String,
     pub view_generation: u64,
-    pub base_pins_version: u64,
-    pub kind: RemotePinnedOpKind,
-    pub prev_pinned_outputs: Vec<workbench_core::model::ThreadPinnedOutput>,
+    pub action: RemotePinnedOpAction,
     pub prev_capsule_active_index: usize,
     pub prev_capsule_list_open: bool,
+}
+
+/// Replays ordered in-flight optimistic pin mutations on top of the authoritative host pin list
+/// for `(remote_key, view_generation)` (`WO-211B` R2-P1-03), eliminating ghost pins under
+/// interleaved failures.
+pub(super) fn replay_remote_pinned_outputs(
+    authoritative: &[workbench_core::model::ThreadPinnedOutput],
+    pending_ops: &[PendingRemotePinOp],
+    remote_key: &str,
+    view_generation: u64,
+) -> Vec<workbench_core::model::ThreadPinnedOutput> {
+    let mut list = authoritative.to_vec();
+    for op in pending_ops {
+        if op.remote_key != remote_key || op.view_generation != view_generation {
+            continue;
+        }
+        match &op.action {
+            RemotePinnedOpAction::Pin(item) => {
+                let mut normalized = item.clone();
+                normalized.preview_text =
+                    workbench_core::model::extract_pinned_output_preview(&normalized.preview_text);
+                if let Some(existing) = list.iter_mut().find(|p| p.item_id == normalized.item_id) {
+                    *existing = normalized;
+                } else {
+                    list.push(normalized);
+                }
+            }
+            RemotePinnedOpAction::Unpin { item_id } => {
+                list.retain(|p| p.item_id != *item_id);
+            }
+            RemotePinnedOpAction::ClearAll => {
+                list.clear();
+            }
+        }
+    }
+    list.sort_by(|a, b| {
+        a.item_seq
+            .cmp(&b.item_seq)
+            .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+    let mut seen = HashSet::with_capacity(list.len());
+    list.retain(|p| seen.insert(p.item_id.clone()));
+    list
 }
 
 pub struct WorkbenchShell {
@@ -1442,14 +1502,24 @@ pub struct WorkbenchShell {
     remote_proposals_applied_version: u64,
     /// Highest applied version for remote pinned outputs in the active remote view (`WO-211B` P1-03).
     remote_pins_applied_version: u64,
-    /// In-flight remote pin/unpin/clear optimistic snapshots keyed by `operation_id` for rollback on failure (`WO-211B` P1-04).
-    pending_remote_pinned_ops: BTreeMap<String, PendingRemotePinnedOp>,
+    /// Authoritative remote pinned outputs list for the active remote thread (updated solely by
+    /// host list/push/success receipts, `WO-211B` R2-P1-03).
+    remote_pins_authoritative: Vec<workbench_core::model::ThreadPinnedOutput>,
+    /// Ordered in-flight optimistic remote pin/unpin/clear mutations replayed over
+    /// `remote_pins_authoritative` (`WO-211B` R2-P1-03).
+    pending_remote_pin_ops: Vec<PendingRemotePinOp>,
     /// Local thread currently awaiting `UiCommand::SelectThread` transcript load (`WO-211B` P2-05).
     local_transcript_loading_thread_id: Option<String>,
     /// Most recent local `SelectThread` failure `(thread_id, error_message)` for retry UX (`WO-211B` P2-05).
     local_transcript_load_error: Option<(String, String)>,
     /// In-flight remote `@file` `list_dir` queries keyed by `(host_id, shared_workspace_id, dir_rel)` (`WO-211B`).
     remote_mention_loading_dirs: BTreeSet<(String, String, String)>,
+    /// Failed remote `@file` `list_dir` queries keyed by `(host_id, shared_workspace_id, dir_rel)`
+    /// to prevent `render()` from infinitely auto-retrying (`WO-211B` R2-P1-04).
+    remote_mention_failed_dirs: HashSet<(String, String, String)>,
+    /// Last observed `(host_id, shared_workspace_id, query)` while `@` completion menu is open
+    /// so query/scope changes or menu reopen clear `remote_mention_failed_dirs` (`WO-211B` R2-P1-04).
+    remote_mention_last_query: Option<(String, String, String)>,
     context_facts_tab: crate::composer::ContextFactsPopoverTab,
     pending_paste_guard: Option<crate::composer::PendingPasteGuardState>,
     proposal_trays: BTreeMap<String, crate::thread::context_proposals::ThreadProposalTrayState>,
@@ -1740,7 +1810,12 @@ impl WorkbenchShell {
             )
         };
         let mut pending_session_tab_reconcile_after_hydrate = false;
-        let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
+        let (
+            mut store,
+            core_handle,
+            initial_local_transcript_loading_thread_id,
+            initial_local_transcript_load_error,
+        ) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
@@ -1764,15 +1839,20 @@ impl WorkbenchShell {
                     .is_ok();
             }
             let _ = handle.try_send(UiCommand::ListArchivedThreads);
+            let mut initial_loading_tid = None;
+            let mut initial_load_err = None;
             if let Some(ref tid) = initial_active_thread_id {
                 st.active_thread_id = Some(tid.clone());
-                let _ = handle.try_send(UiCommand::SelectThread {
+                match handle.try_send(UiCommand::SelectThread {
                     thread_id: tid.clone(),
                     tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
+                }) {
+                    Ok(_) => initial_loading_tid = Some(tid.clone()),
+                    Err(err) => initial_load_err = Some((tid.clone(), err.to_string())),
+                }
             }
             let _ = handle.try_send(UiCommand::SampleMemoryTelemetry);
-            (st, Some(handle))
+            (st, Some(handle), initial_loading_tid, initial_load_err)
         } else {
             let mut st = automation.scenario.build_store();
             st.set_background_host_mode(initial_background_host_mode);
@@ -1781,7 +1861,7 @@ impl WorkbenchShell {
             st.set_session_tab_local_thread_ids(
                 initial_session_tab_local_ids.iter().cloned().collect(),
             );
-            (st, None)
+            (st, None, None, None)
         };
         // Sample real Windows/Linux Private Working Set on startup (zero subprocesses).
         let mut memory_history = MemoryHistoryRing::new();
@@ -2954,9 +3034,24 @@ impl WorkbenchShell {
                                         })
                                         .is_ok();
                                 }
-                                // R-018 / WO-119B: resynchronize whichever view is active (remote or local).
+                                // R-018 / WO-119B / WO-211B R2-P2-05: resynchronize whichever view
+                                // is active (remote or local), tracking local SelectThread state.
                                 if let Some(resync_cmd) = active_view_resync_command(&this.store) {
-                                    let _ = handle.try_send(resync_cmd);
+                                    match resync_cmd {
+                                        UiCommand::SelectThread {
+                                            thread_id,
+                                            tail_limit,
+                                        } => {
+                                            let _ = this.dispatch_select_thread_command(
+                                                thread_id,
+                                                None,
+                                                tail_limit,
+                                            );
+                                        }
+                                        other => {
+                                            let _ = handle.try_send(other);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3074,10 +3169,13 @@ impl WorkbenchShell {
             next_remote_ext_request_seq: 0,
             remote_proposals_applied_version: 0,
             remote_pins_applied_version: 0,
-            pending_remote_pinned_ops: BTreeMap::new(),
-            local_transcript_loading_thread_id: None,
-            local_transcript_load_error: None,
+            remote_pins_authoritative: Vec::new(),
+            pending_remote_pin_ops: Vec::new(),
+            local_transcript_loading_thread_id: initial_local_transcript_loading_thread_id,
+            local_transcript_load_error: initial_local_transcript_load_error,
             remote_mention_loading_dirs: BTreeSet::new(),
+            remote_mention_failed_dirs: HashSet::new(),
+            remote_mention_last_query: None,
             context_facts_tab: crate::composer::ContextFactsPopoverTab::default(),
             pending_paste_guard: None,
             proposal_trays: BTreeMap::new(),
@@ -4346,10 +4444,11 @@ impl WorkbenchShell {
         self.store.active_thread_id = Some(thread_id.clone());
         self.store.bump_transcript_revision();
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::SelectThread {
-                thread_id: thread_id.clone(),
-                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            });
+            let _ = self.dispatch_select_thread_command(
+                thread_id.clone(),
+                None,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            );
         }
         self.layout
             .close_drawer_if_narrow(f32::from(window.viewport_size().width));
@@ -4730,30 +4829,61 @@ impl WorkbenchShell {
         view_generation.is_none_or(|g| g == remote.view_generation)
     }
 
-    pub(super) fn rollback_pending_remote_pinned_op(
+    pub(super) fn remove_pending_remote_pin_op(
+        &mut self,
+        operation_id: &str,
+    ) -> Option<PendingRemotePinOp> {
+        let pos = self
+            .pending_remote_pin_ops
+            .iter()
+            .position(|op| op.operation_id == operation_id)?;
+        Some(self.pending_remote_pin_ops.remove(pos))
+    }
+
+    pub(super) fn recompute_active_remote_pinned_outputs(
         &mut self,
         host_id: &str,
         thread_id: &str,
-        op: PendingRemotePinnedOp,
-    ) {
-        if !self.active_remote_matches(host_id, thread_id, Some(op.view_generation)) {
-            return;
-        }
-        if self.remote_pins_applied_version > op.base_pins_version {
-            return;
-        }
-        let restored = op.prev_pinned_outputs;
-        let restored_empty = restored.is_empty();
-        self.store
-            .apply_remote_pinned_outputs_updated(host_id, thread_id, restored.clone());
-        self.pinned_capsule.active_index = if restored_empty {
-            0
-        } else {
-            op.prev_capsule_active_index.min(restored.len() - 1)
+        restore_capsule_from: Option<(usize, bool)>,
+    ) -> Vec<workbench_core::model::ThreadPinnedOutput> {
+        let Some((remote_key, view_generation)) = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+            .map(|r| (r.draft_key(), r.view_generation))
+        else {
+            return Vec::new();
         };
-        self.pinned_capsule.list_open = !restored_empty && op.prev_capsule_list_open;
+        let projected = replay_remote_pinned_outputs(
+            &self.remote_pins_authoritative,
+            &self.pending_remote_pin_ops,
+            &remote_key,
+            view_generation,
+        );
+        self.store
+            .apply_remote_pinned_outputs_updated(host_id, thread_id, projected.clone());
+        let has_remaining_for_view = self
+            .pending_remote_pin_ops
+            .iter()
+            .any(|op| op.remote_key == remote_key && op.view_generation == view_generation);
+        if let Some((prev_idx, prev_open)) = restore_capsule_from {
+            if projected.is_empty() {
+                self.pinned_capsule.active_index = 0;
+                self.pinned_capsule.list_open = false;
+            } else if !has_remaining_for_view {
+                self.pinned_capsule.active_index = prev_idx.min(projected.len() - 1);
+                self.pinned_capsule.list_open = prev_open;
+            }
+        }
         self.sync_pinned_capsule_with_viewport();
         self.sync_prompt_nav_preview_top_clearance();
+        projected
+    }
+
+    pub(super) fn clear_remote_mention_failed_dirs(&mut self) {
+        self.remote_mention_failed_dirs.clear();
+        self.remote_mention_last_query = None;
     }
 
     pub(super) fn dispatch_select_thread_command(
@@ -4761,7 +4891,7 @@ impl WorkbenchShell {
         thread_id: String,
         target_seq: Option<i64>,
         tail_limit: usize,
-    ) {
+    ) -> bool {
         self.local_transcript_load_error = None;
         self.local_transcript_loading_thread_id = Some(thread_id.clone());
         let cmd = match target_seq {
@@ -4778,6 +4908,9 @@ impl WorkbenchShell {
         if let Err(err) = self.try_dispatch_core_command(cmd) {
             self.local_transcript_loading_thread_id = None;
             self.local_transcript_load_error = Some((thread_id, err));
+            false
+        } else {
+            true
         }
     }
 

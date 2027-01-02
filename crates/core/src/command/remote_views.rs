@@ -29,6 +29,11 @@ impl CoreWorker {
                 return;
             }
         };
+        let capabilities_refresh_epoch = self
+            .capabilities_refresh_epoch
+            .get(&host)
+            .copied()
+            .unwrap_or(0);
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let search_text = search.clone().unwrap_or_default();
@@ -89,6 +94,7 @@ impl CoreWorker {
                     {
                         let _ = tx.send(WorkerAsyncResult::PeerHostProbed {
                             host_id: host,
+                            capabilities_refresh_epoch,
                             result: Ok(PeerHostProbeSuccess {
                                 transport,
                                 shared_workspaces: ws_resp.workspaces,
@@ -497,6 +503,22 @@ impl CoreWorker {
                 return;
             }
         };
+        let is_host_level = shared_workspace_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+        let refresh_epoch = if is_host_level || refresh {
+            let entry = self
+                .capabilities_refresh_epoch
+                .entry(host.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        } else {
+            self.capabilities_refresh_epoch
+                .get(&host)
+                .copied()
+                .unwrap_or(0)
+        };
         let params = RemoteGetCapabilitiesParams {
             shared_workspace_id,
             refresh,
@@ -532,6 +554,7 @@ impl CoreWorker {
             .await;
             let _ = tx.send(WorkerAsyncResult::RemoteCapabilitiesLoaded {
                 host_id: host,
+                refresh_epoch,
                 result,
             });
         });
@@ -1218,8 +1241,7 @@ impl CoreWorker {
     }
 
     pub(super) fn alloc_remote_ext_seq(&mut self, caller_seq: u64) -> u64 {
-        self.remote_ext_op_seq = self.remote_ext_op_seq.max(caller_seq).saturating_add(1);
-        self.remote_ext_op_seq
+        alloc_atomic_remote_ext_seq(&self.remote_ext_op_seq, caller_seq)
     }
 
     pub(super) fn dispatch_open_remote_thread(
@@ -1256,6 +1278,7 @@ impl CoreWorker {
         let handle = spawn_remote_thread_stream_task(
             &rt,
             stream_gen,
+            Arc::clone(&self.remote_ext_op_seq),
             connector,
             dial_target,
             shared_workspace_id,
@@ -1470,19 +1493,23 @@ impl CoreWorker {
                 thread_id,
                 pending_proposals,
                 supported,
+                sync_seq,
             } => {
                 if active_gen != Some(generation) {
                     return;
                 }
-                let seq = self.alloc_remote_ext_seq(0);
-                self.remote_proposals_latest_seq = self.remote_proposals_latest_seq.max(seq);
+                if sync_seq < self.remote_proposals_latest_seq {
+                    return;
+                }
+                self.remote_proposals_latest_seq =
+                    self.remote_proposals_latest_seq.max(sync_seq);
                 self.emit(CoreEvent::RemoteContextProposalsLoaded {
                     host_id,
                     thread_id,
                     pending_proposals,
                     supported,
                     view_generation: Some(generation),
-                    request_seq: seq,
+                    request_seq: sync_seq,
                 });
             }
             RemoteViewStreamSignal::PinnedOutputsSynced {
@@ -1491,19 +1518,22 @@ impl CoreWorker {
                 thread_id,
                 pinned_outputs,
                 supported,
+                sync_seq,
             } => {
                 if active_gen != Some(generation) {
                     return;
                 }
-                let seq = self.alloc_remote_ext_seq(0);
-                self.remote_pins_latest_seq = self.remote_pins_latest_seq.max(seq);
+                if sync_seq < self.remote_pins_latest_seq {
+                    return;
+                }
+                self.remote_pins_latest_seq = self.remote_pins_latest_seq.max(sync_seq);
                 self.emit(CoreEvent::RemotePinnedOutputsLoaded {
                     host_id,
                     thread_id,
                     pinned_outputs,
                     supported,
                     view_generation: Some(generation),
-                    request_seq: seq,
+                    request_seq: sync_seq,
                 });
             }
         }
@@ -2933,8 +2963,23 @@ pub(crate) async fn send_remote_thread_prompt_with_fallback(
     client: &PeerRpcClient,
     params: &RemoteThreadSendParams,
 ) -> Result<serde_json::Value, PeerRpcError> {
+    let verify_steer_reply = |resp: serde_json::Value| -> Result<serde_json::Value, PeerRpcError> {
+        if params.steer
+            && resp
+                .get("steered")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        {
+            return Err(PeerRpcError::new(
+                409,
+                "steer_failed",
+                "对端主机未能向运行中的回合注入插话（steered != true），已保留当前消息草稿",
+            ));
+        }
+        Ok(resp)
+    };
     match client.thread_send(params).await {
-        Ok(resp) => Ok(resp),
+        Ok(resp) => verify_steer_reply(resp),
         Err(err) if params.steer && is_legacy_unknown_steer_field_error(&err) => {
             Err(PeerRpcError::new(
                 501,
@@ -2948,7 +2993,7 @@ pub(crate) async fn send_remote_thread_prompt_with_fallback(
         {
             let fallback = build_legacy_thread_send_params_with_inlined_references(params);
             match client.thread_send(&fallback).await {
-                Ok(resp) => Ok(resp),
+                Ok(resp) => verify_steer_reply(resp),
                 Err(e2) if fallback.steer && is_legacy_unknown_steer_field_error(&e2) => {
                     Err(PeerRpcError::new(
                         501,

@@ -3438,6 +3438,9 @@ pub struct WorkbenchStore {
     pub remote_new_thread_draft: Option<RemoteNewThreadDraft>,
     /// Cached caller-scoped capabilities from paired remote hosts keyed by `(host_id, shared_workspace_id_or_empty)` (`WO-119C-1`).
     pub remote_capabilities_cache: BTreeMap<(String, String), RemoteCapabilitiesResponse>,
+    /// Per-host monotonic capability refresh epoch; host-level refreshes advance the epoch and
+    /// drop late workspace-scoped receipts initiated before the refresh (`WO-211B` R2-P2-04).
+    pub capabilities_refresh_epoch: BTreeMap<String, u64>,
     /// Persisted archived local threads displayed in the Settings "已归档" page (`WO-007`).
     pub archived_threads: Vec<ArchivedThreadRecord>,
     /// Currently previewed archived thread opened from Settings without returning it to the sidebar (`WO-007`).
@@ -3571,6 +3574,7 @@ impl WorkbenchStore {
             next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -3676,6 +3680,7 @@ impl WorkbenchStore {
             next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -4402,6 +4407,7 @@ impl WorkbenchStore {
             next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -7693,15 +7699,51 @@ impl WorkbenchStore {
         updated
     }
 
+    /// Returns the current capability refresh epoch for `host_id` (`WO-211B` R2-P2-04).
+    pub fn capabilities_refresh_epoch_for(&self, host_id: &str) -> u64 {
+        self.capabilities_refresh_epoch
+            .get(host_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Records caller-scoped effective capabilities from a remote paired host and aligns any
     /// matching remote new-thread draft to permitted harness/model options (`WO-119C-1`).
     pub fn apply_remote_capabilities_loaded(&mut self, caps: RemoteCapabilitiesResponse) {
+        let _ = self.apply_remote_capabilities_loaded_with_epoch(caps, None);
+    }
+
+    /// Records caller-scoped effective capabilities guarded by per-host `capabilities_refresh_epoch`
+    /// (`WO-211B` R2-P2-04). Host-level refreshes advance the epoch and invalidate stale workspace
+    /// caches; late workspace-scoped receipts carrying an older epoch are dropped (`returns false`).
+    pub fn apply_remote_capabilities_loaded_with_epoch(
+        &mut self,
+        caps: RemoteCapabilitiesResponse,
+        refresh_epoch: Option<u64>,
+    ) -> bool {
         let key_sw = caps.shared_workspace_id.clone().unwrap_or_default();
+        let current_epoch = self.capabilities_refresh_epoch_for(&caps.host_id);
+        if let Some(ep) = refresh_epoch
+            && ep < current_epoch
+        {
+            return false;
+        }
         if key_sw.is_empty() {
+            let next_epoch = match refresh_epoch {
+                Some(ep) => current_epoch.max(ep).max(current_epoch.saturating_add(1)),
+                None => current_epoch.saturating_add(1),
+            };
+            self.capabilities_refresh_epoch
+                .insert(caps.host_id.clone(), next_epoch);
             // Host-level capability refresh invalidates stale workspace-scoped caches for this
             // host so subsequent lookups immediately observe updated catalogs/features (`WO-211B` P2-03).
             self.remote_capabilities_cache
                 .retain(|(h, sw), _| h != &caps.host_id || sw.is_empty());
+        } else if let Some(ep) = refresh_epoch
+            && ep > current_epoch
+        {
+            self.capabilities_refresh_epoch
+                .insert(caps.host_id.clone(), ep);
         }
         self.remote_capabilities_cache
             .insert((caps.host_id.clone(), key_sw.clone()), caps.clone());
@@ -7731,6 +7773,7 @@ impl WorkbenchStore {
                 }
             }
         }
+        true
     }
 
     pub fn extract_cached_remote_excerpt(

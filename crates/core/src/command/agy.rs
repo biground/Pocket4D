@@ -3290,26 +3290,30 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.acp_factory_for(thread.harness).is_none() {
-            return false;
+            return (
+                false,
+                Some(format!("{} 客户端工厂未配置", thread.harness.label())),
+            );
         }
         let is_agy_native = thread.harness.is_agy_native();
         let harness_label = thread.harness.label();
         let now = unix_epoch_ms();
         if content.trim().is_empty() && images.is_empty() {
+            let reason = format!("{harness_label} prompt 不能为空（既无正文也无图片附件）");
             self.emit(CoreEvent::Error {
                 operation: "AgySubmitPrompt".into(),
-                message: format!("{harness_label} prompt 不能为空（既无正文也无图片附件）"),
+                message: reason.clone(),
             });
-            return false;
+            return (false, Some(reason));
         }
         if steer_policy == PromptSteerPolicy::ForbidSteer
             && self.active_agy_turns.contains_key(&thread.id)
         {
-            return false;
+            return (false, None);
         }
         self.touch_agy_activity(&thread.id);
         if self.active_agy_turns.contains_key(&thread.id) {
@@ -3337,7 +3341,7 @@ impl CoreWorker {
                     submitted_at,
                     prediction: None,
                 });
-                return true;
+                return (true, None);
             }
         }
 
@@ -3390,20 +3394,21 @@ impl CoreWorker {
             let agy_images = match agy_images_res {
                 Ok(imgs) => imgs,
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     self.persist_and_emit_notice(
                         &thread.id,
                         "agy-err",
-                        format!("agy 图像引导被拒绝：{}", clean_diagnostic(&err.message)),
+                        format!("agy 图像引导被拒绝：{err_msg}"),
                         now,
                     );
                     self.emit(CoreEvent::Error {
                         operation: "AgySteer".into(),
-                        message: clean_diagnostic(&err.message),
+                        message: err_msg.clone(),
                     });
-                    return false;
+                    return (false, Some(err_msg));
                 }
             };
-            let steered = match client.session_prompt_with_images_async(
+            let steer_result = match client.session_prompt_with_images_async(
                 &sid,
                 &effective_content,
                 &agy_images,
@@ -3436,20 +3441,24 @@ impl CoreWorker {
                         "已向 agy 运行中回合注入并发引导…".to_string(),
                         now,
                     );
-                    true
+                    (true, None)
                 }
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     self.emit(CoreEvent::Error {
                         operation: "AgySteer".into(),
-                        message: clean_diagnostic(&err.message),
+                        message: err_msg.clone(),
                     });
-                    false
+                    (false, Some(err_msg))
                 }
             };
-            return steered;
+            return steer_result;
         }
         if steer_policy == PromptSteerPolicy::RequireSteer {
-            return false;
+            return (
+                false,
+                Some(format!("当前 {harness_label} 会话没有可插话的运行中回合")),
+            );
         }
 
         let setup_res: Result<(String, i64, String, Option<String>), (HarnessError, bool)> = (|| {
@@ -3894,7 +3903,7 @@ impl CoreWorker {
                         format!("agy 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
                         now,
                     );
-                    return false;
+                    return (false, None);
                 }
                 if !attempted
                     && (message.contains("超出")
@@ -3932,7 +3941,7 @@ impl CoreWorker {
                 });
             }
         }
-        false
+        (false, None)
     }
 
     pub(super) fn update_agy_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {

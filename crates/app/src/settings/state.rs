@@ -1463,7 +1463,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::PeerPaired { .. }
         | CoreEvent::PermissionedPairingFinished { .. }
         | CoreEvent::PeerHostStatusUpdated { .. }
-        | CoreEvent::RemoteCapabilitiesLoaded(_)
+        | CoreEvent::RemoteCapabilitiesLoaded { .. }
         | CoreEvent::PairedPeersLoaded(_)
         | CoreEvent::PairedPeerRevocationUpdated { .. }
         | CoreEvent::PairedPeerRemoved { .. }
@@ -1637,9 +1637,9 @@ pub fn filter_core_event_for_settings(
             status: *status,
             last_error: last_error.clone(),
         }),
-        CoreEvent::RemoteCapabilitiesLoaded(caps) => {
-            Some(SettingsEvent::RemoteCapabilitiesLoaded(caps.clone()))
-        }
+        CoreEvent::RemoteCapabilitiesLoaded {
+            capabilities: caps, ..
+        } => Some(SettingsEvent::RemoteCapabilitiesLoaded(caps.clone())),
         CoreEvent::PairedPeersLoaded(peers)
         | CoreEvent::PairedPeerRevocationUpdated { peers, .. }
         | CoreEvent::PairedPeerRemoved { peers, .. } => {
@@ -3171,7 +3171,10 @@ mod tests {
             capabilities: caps_no_lt,
             features: Vec::new(),
         };
-        let caps_ev = CoreEvent::RemoteCapabilitiesLoaded(caps_resp.clone());
+        let caps_ev = CoreEvent::RemoteCapabilitiesLoaded {
+            capabilities: caps_resp.clone(),
+            refresh_epoch: 1,
+        };
         assert!(should_forward_core_event(&caps_ev));
         let mapped_caps = filter_core_event_for_settings(&caps_ev, &store, ThemeMode::Dark)
             .expect("RemoteCapabilitiesLoaded forwards");

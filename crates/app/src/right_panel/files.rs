@@ -4964,11 +4964,14 @@ impl RemoteFileBrowserState {
         if !self.matches_scope(host_id, shared_workspace_id) {
             return false;
         }
-        let was_panel_loading = self.loading_dir.as_deref() == Some(relative_path.as_str());
-        if was_panel_loading {
-            self.loading_dir = None;
-        }
+        // R2-P2-02 (`WO-211B`): Only `RightPanel` responses may clear the right panel's
+        // `loading_dir`, `dir_error`, or navigate `current_dir`; `MentionAutocomplete` responses
+        // populate the shared `loaded_dirs` cache without ending an in-flight panel load.
         if source == workbench_core::command::RemoteWorkspaceDirSource::RightPanel {
+            let was_panel_loading = self.loading_dir.as_deref() == Some(relative_path.as_str());
+            if was_panel_loading {
+                self.loading_dir = None;
+            }
             if self.current_dir == relative_path || was_panel_loading {
                 self.dir_error = None;
             }
@@ -4976,9 +4979,6 @@ impl RemoteFileBrowserState {
             if was_panel_loading || (relative_path.is_empty() && self.loaded_dirs.is_empty()) {
                 self.current_dir = relative_path.clone();
             }
-        } else if self.current_dir == relative_path {
-            self.dir_error = None;
-            self.permission_denied = false;
         }
         self.loaded_dirs.insert(relative_path, entries);
         true

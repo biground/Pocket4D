@@ -2159,8 +2159,11 @@ pub enum CoreEvent {
         host_id: String,
         thread_id: String,
     },
-    /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`).
-    RemoteCapabilitiesLoaded(RemoteCapabilitiesResponse),
+    /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`, `WO-211B` R2-P2-04).
+    RemoteCapabilitiesLoaded {
+        capabilities: RemoteCapabilitiesResponse,
+        refresh_epoch: u64,
+    },
     /// Remote thread model/thinking/permission configuration updated authoritatively on the callee (`WO-119C-1`, `WO-211A`).
     RemoteThreadConfigUpdated {
         host_id: String,

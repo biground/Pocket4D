@@ -615,6 +615,7 @@ impl WorkbenchShell {
             shared_workspace_id.clone(),
             workspace_name,
         );
+        self.clear_remote_mention_failed_dirs();
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
@@ -820,12 +821,24 @@ impl WorkbenchShell {
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
         self.remote_pinned_outputs_supported
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
-        self.pending_remote_pinned_ops
-            .retain(|_, op| !op.remote_key.starts_with(&remote_draft_prefix));
+        self.pending_remote_pin_ops
+            .retain(|op| !op.remote_key.starts_with(&remote_draft_prefix));
+        if was_viewing {
+            self.remote_pins_authoritative.clear();
+        }
         self.proposal_trays
             .retain(|k, _| !k.starts_with(&remote_draft_prefix));
         self.remote_mention_loading_dirs
             .retain(|(h, _, _)| h != peer_id);
+        self.remote_mention_failed_dirs
+            .retain(|(h, _, _)| h != peer_id);
+        if self
+            .remote_mention_last_query
+            .as_ref()
+            .is_some_and(|(h, _, _)| h == peer_id)
+        {
+            self.remote_mention_last_query = None;
+        }
         self.right_files.clear_remote_for_host(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
         let collapse_prefix =

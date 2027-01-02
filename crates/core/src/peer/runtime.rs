@@ -836,6 +836,7 @@ pub enum RemoteViewStreamSignal {
         thread_id: String,
         pending_proposals: Vec<crate::context::ContextProposal>,
         supported: bool,
+        sync_seq: u64,
     },
     /// Initial / reconnected remote pinned output bookmarks fetched over the active stream
     /// connection (`WO-209` / `WO-211B`), simultaneously opting the stream into live
@@ -846,6 +847,7 @@ pub enum RemoteViewStreamSignal {
         thread_id: String,
         pinned_outputs: Vec<crate::model::ThreadPinnedOutput>,
         supported: bool,
+        sync_seq: u64,
     },
 }
 
@@ -880,11 +882,26 @@ pub(crate) fn compute_resync_after_seq(last_seen_seq: Option<i64>) -> Option<i64
     last_seen_seq.map(|seq| seq.saturating_sub(1).max(0))
 }
 
+/// Atomically allocates the next monotonic remote extension sequence number strictly above
+/// `caller_seq` (`WO-211B` P1-03 / R2-P2-01), shared between `CoreWorker` and the live stream
+/// resync task so slow stream extension resyncs capture a pre-RPC version baseline.
+pub fn alloc_atomic_remote_ext_seq(counter: &AtomicU64, caller_seq: u64) -> u64 {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.max(caller_seq).saturating_add(1);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 const MAX_LAGGED_RESYNC_PAGES: usize = 16;
 
 async fn sync_remote_view_stream_extensions<F>(
     client: &PeerRpcClient,
     generation: u64,
+    ext_seq_counter: &AtomicU64,
     host_id: &str,
     shared_workspace_id: Option<&str>,
     thread_id: &str,
@@ -892,6 +909,10 @@ async fn sync_remote_view_stream_extensions<F>(
 ) where
     F: Fn(RemoteViewStreamSignal) + Send + Sync,
 {
+    // R2-P2-01 (`WO-211B`): Capture the sequence baseline BEFORE sending async capabilities /
+    // list RPCs so a slow resync snapshot can never clobber an independent proposal resolution,
+    // pin mutation, or live push that arrived while this resync was in flight.
+    let sync_seq = alloc_atomic_remote_ext_seq(ext_seq_counter, 0);
     let sw_opt = shared_workspace_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -926,6 +947,7 @@ async fn sync_remote_view_stream_extensions<F>(
                 thread_id: thread_id.to_string(),
                 pending_proposals: resp.pending_proposals,
                 supported: true,
+                sync_seq,
             }),
             Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
                 emit_signal(RemoteViewStreamSignal::ContextProposalsSynced {
@@ -934,6 +956,7 @@ async fn sync_remote_view_stream_extensions<F>(
                     thread_id: thread_id.to_string(),
                     pending_proposals: Vec::new(),
                     supported: false,
+                    sync_seq,
                 });
             }
             Err(_) => {}
@@ -945,6 +968,7 @@ async fn sync_remote_view_stream_extensions<F>(
             thread_id: thread_id.to_string(),
             pending_proposals: Vec::new(),
             supported: false,
+            sync_seq,
         });
     }
 
@@ -962,6 +986,7 @@ async fn sync_remote_view_stream_extensions<F>(
                 thread_id: thread_id.to_string(),
                 pinned_outputs: resp.pinned_outputs,
                 supported: true,
+                sync_seq,
             }),
             Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
                 emit_signal(RemoteViewStreamSignal::PinnedOutputsSynced {
@@ -970,6 +995,7 @@ async fn sync_remote_view_stream_extensions<F>(
                     thread_id: thread_id.to_string(),
                     pinned_outputs: Vec::new(),
                     supported: false,
+                    sync_seq,
                 });
             }
             Err(_) => {}
@@ -981,6 +1007,7 @@ async fn sync_remote_view_stream_extensions<F>(
             thread_id: thread_id.to_string(),
             pinned_outputs: Vec::new(),
             supported: false,
+            sync_seq,
         });
     }
 }
@@ -995,6 +1022,7 @@ async fn sync_remote_view_stream_extensions<F>(
 pub fn spawn_remote_thread_stream_task<F>(
     rt: &tokio::runtime::Handle,
     generation: u64,
+    ext_seq_counter: Arc<AtomicU64>,
     connector: PeerMtlsConnector,
     target: PeerDialTarget,
     shared_workspace_id: Option<String>,
@@ -1128,6 +1156,7 @@ where
         sync_remote_view_stream_extensions(
             &client,
             generation,
+            &ext_seq_counter,
             &host_id,
             shared_workspace_id.as_deref().or(opened_sw_id.as_deref()),
             &thread_id,
@@ -1247,6 +1276,7 @@ where
                                 sync_remote_view_stream_extensions(
                                     &client,
                                     generation,
+                                    &ext_seq_counter,
                                     &host_id,
                                     shared_workspace_id.as_deref().or(opened_sw_id.as_deref()),
                                     &thread_id,
@@ -1320,6 +1350,7 @@ where
                                     sync_remote_view_stream_extensions(
                                         &client,
                                         generation,
+                                        &ext_seq_counter,
                                         &host_id,
                                         shared_workspace_id
                                             .as_deref()

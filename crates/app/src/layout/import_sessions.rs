@@ -420,6 +420,8 @@ impl WorkbenchShell {
                         self.store.bump_transcript_revision();
                     }
                     self.cold_start_ignition.interrupt();
+                    self.local_transcript_load_error = None;
+                    self.local_transcript_loading_thread_id = Some(thread_id.clone());
                     self.store.active_thread_id = Some(thread_id);
                     self.store.focused_interaction_id = None;
                 }

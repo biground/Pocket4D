@@ -6829,8 +6829,11 @@ impl WorkbenchShell {
         shared_workspace_id: &str,
         dir_rel: &str,
     ) {
-        self.right_files
-            .sync_remote_scope(Some((host_id.to_string(), shared_workspace_id.to_string())));
+        let next_scope = Some((host_id.to_string(), shared_workspace_id.to_string()));
+        if self.right_files.remote_files.scope != next_scope {
+            self.clear_remote_mention_failed_dirs();
+        }
+        self.right_files.sync_remote_scope(next_scope);
         if let Some(caps) = self
             .store
             .remote_capabilities_for(host_id, Some(shared_workspace_id))
@@ -6853,7 +6856,9 @@ impl WorkbenchShell {
             shared_workspace_id.to_string(),
             dir_rel.to_string(),
         );
-        if self.remote_mention_loading_dirs.contains(&key) {
+        if self.remote_mention_loading_dirs.contains(&key)
+            || self.remote_mention_failed_dirs.contains(&key)
+        {
             return;
         }
         if self.core_handle.is_some() {
@@ -6868,6 +6873,7 @@ impl WorkbenchShell {
                 .is_err()
             {
                 self.remote_mention_loading_dirs.remove(&key);
+                self.remote_mention_failed_dirs.insert(key);
             }
         }
     }
@@ -6973,6 +6979,7 @@ impl WorkbenchShell {
                 self.expanded_composer.mode,
             )
         {
+            self.clear_remote_mention_failed_dirs();
             return MentionMenuOverlayState::default();
         }
         let snapshot = self.active_composer_textarea().read(cx);
@@ -6994,10 +7001,20 @@ impl WorkbenchShell {
         };
 
         if !open {
+            self.clear_remote_mention_failed_dirs();
             return MentionMenuOverlayState::default();
         }
 
         let projection = if let Some((host_id, sw_id)) = self.active_remote_files_scope() {
+            let current_query_key = (host_id.clone(), sw_id.clone(), query.clone());
+            if self
+                .remote_mention_last_query
+                .as_ref()
+                .is_some_and(|prev| prev != &current_query_key)
+            {
+                self.remote_mention_failed_dirs.clear();
+            }
+            self.remote_mention_last_query = Some(current_query_key);
             self.ensure_remote_mention_dir_loaded(&host_id, &sw_id, "");
             // If user types a subdirectory path like `src/app/m`, opportunistically load known
             // cached directory prefixes via `list_dir` without touching local disk (`WO-211B`).
@@ -7031,6 +7048,7 @@ impl WorkbenchShell {
             self.store
                 .build_mention_menu_projection(&query, &remote_files, is_scanning, false)
         } else {
+            self.clear_remote_mention_failed_dirs();
             let files: &[String] = &self.mention_scanned_files;
             let is_scanning = self.mention_file_scan_in_flight;
             let truncated = self.mention_files_truncated;
@@ -7069,6 +7087,7 @@ impl WorkbenchShell {
 
     pub(super) fn dismiss_mention_menu(&mut self, cx: &mut Context<Self>) {
         self.mention_menu_manual_open = false;
+        self.clear_remote_mention_failed_dirs();
         let text = self.active_composer_textarea().read(cx).value().to_string();
         self.mention_menu_dismissed_text = Some(text);
         cx.notify();
@@ -7080,6 +7099,7 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         self.slash_menu_manual_open = false;
+        self.clear_remote_mention_failed_dirs();
         if self.mention_menu_manual_open {
             self.mention_menu_manual_open = false;
         } else {

@@ -307,7 +307,7 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         self.cancel_prediction(&thread.id);
         let now = unix_epoch_ms();
         let client_role = match self.try_codex_role_for_thread(&thread.id) {
@@ -321,7 +321,7 @@ impl CoreWorker {
                     true,
                     now,
                 );
-                return false;
+                return (false, Some(reason));
             }
         };
         if !self.has_codex_factory_for_role(client_role) {
@@ -336,13 +336,15 @@ impl CoreWorker {
                     true,
                     now,
                 );
+                return (false, Some(reason.to_string()));
             }
-            return false;
+            return (false, Some("Codex 客户端工厂未配置".to_string()));
         }
         self.prune_finished_dispatch_workers();
         let has_active_turn = self.active_turns.contains_key(&thread.id);
         if content.trim().is_empty() && images.is_empty() {
             let err = HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）");
+            let err_msg = clean_diagnostic(&err.message);
             if has_active_turn {
                 self.handle_codex_steer_error(thread, err, now);
             } else {
@@ -358,7 +360,7 @@ impl CoreWorker {
                     now,
                 );
             }
-            return false;
+            return (false, Some(err_msg));
         }
         let cwd = self
             .db
@@ -388,7 +390,7 @@ impl CoreWorker {
                             true,
                             now,
                         );
-                        return false;
+                        return (false, Some(reason));
                     }
                 }
                 Ok(None) => {}
@@ -404,7 +406,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return false;
+                    return (false, Some(reason));
                 }
             }
         }
@@ -417,6 +419,7 @@ impl CoreWorker {
         ) {
             Ok(pair) => pair,
             Err(err) => {
+                let err_msg = clean_diagnostic(&err.message);
                 if has_active_turn {
                     self.handle_codex_steer_error(thread, err, now);
                 } else {
@@ -432,7 +435,7 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return false;
+                return (false, Some(err_msg));
             }
         };
         let mut prevalidated_local_images: Vec<String> = Vec::new();
@@ -441,6 +444,7 @@ impl CoreWorker {
                 &self.codex_catalog,
                 effective_model.as_deref(),
             ) {
+                let err_msg = clean_diagnostic(&err.message);
                 if has_active_turn {
                     self.handle_codex_steer_error(thread, err, now);
                 } else {
@@ -456,13 +460,14 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return false;
+                return (false, Some(err_msg));
             }
             match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                 Ok(paths) => {
                     prevalidated_local_images = paths;
                 }
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     if has_active_turn {
                         self.handle_codex_steer_error(thread, err, now);
                     } else {
@@ -478,7 +483,7 @@ impl CoreWorker {
                             now,
                         );
                     }
-                    return false;
+                    return (false, Some(err_msg));
                 }
             }
         }
@@ -504,11 +509,16 @@ impl CoreWorker {
                     now,
                 );
             }
-            return false;
+            return (
+                false,
+                Some("当前会话已有正在启动的 Codex 回合，暂无法插话".to_string()),
+            );
         }
 
-        // P1-1 (`C-02`): if this Codex thread already has an active, non-interrupting turn,
-        // steer it in place via `turn/steer` (or queue cleanly while compacting / pre-turn-id).
+        // P1-1 (`C-02`, `WO-211B` R2-P1-01): if this Codex thread already has an active,
+        // non-interrupting turn, steer it in place via `turn/steer` (or queue cleanly while
+        // compacting / pre-turn-id — EXCEPT under `PromptSteerPolicy::RequireSteer`, which
+        // must fail explicitly rather than enqueueing into the deferred new-turn queue).
         if steer_policy != PromptSteerPolicy::ForbidSteer
             && let Some((native_tid, expected_turn_id)) = self
                 .active_turns
@@ -517,6 +527,15 @@ impl CoreWorker {
             && !self.interrupting_turns.contains_key(&thread.id)
         {
             if self.compacting_threads.contains(&thread.id) || expected_turn_id.trim().is_empty() {
+                if steer_policy == PromptSteerPolicy::RequireSteer {
+                    let reason = if self.compacting_threads.contains(&thread.id) {
+                        "当前 Codex 会话正在压缩上下文，无法执行显式插话"
+                    } else {
+                        "当前 Codex 回合尚未确认 turn_id，无法执行显式插话"
+                    };
+                    self.handle_codex_steer_error(thread, HarnessError::new(reason), now);
+                    return (false, Some(reason.to_string()));
+                }
                 self.shared.enqueue_deferred_codex_prompt(
                     thread.id.clone(),
                     QueuedCodexPrompt {
@@ -529,7 +548,7 @@ impl CoreWorker {
                         submitted_at,
                     },
                 );
-                return true;
+                return (true, None);
             }
             // P2-R3-01 (WO-211A): Reuse the validated local image paths from the synchronous
             // preflight check above instead of re-reading and re-hashing every file a second time.
@@ -537,8 +556,9 @@ impl CoreWorker {
             let input_items = match build_codex_turn_input_items(content, &local_images) {
                 Ok(items) => items,
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     self.handle_codex_steer_error(thread, err, now);
-                    return false;
+                    return (false, Some(err_msg));
                 }
             };
             let rpc = match self
@@ -547,6 +567,7 @@ impl CoreWorker {
             {
                 Ok(rpc) => rpc,
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     if is_transport_disconnect_error(&err) {
                         self.handle_codex_dispatch_error(
                             thread,
@@ -562,7 +583,7 @@ impl CoreWorker {
                     } else {
                         self.handle_codex_steer_error(thread, err, now);
                     }
-                    return false;
+                    return (false, Some(err_msg));
                 }
             };
             let result_tx = self.async_result_tx.clone();
@@ -581,20 +602,24 @@ impl CoreWorker {
                         effective_model,
                         effective_thinking,
                         submitted_at,
+                        steer_policy,
                         result: res,
                     });
                 })
                 .expect("failed to spawn codex-turn-steer worker");
             self.codex_dispatch_workers.push(handle);
-            return true;
+            return (true, None);
         }
         if steer_policy == PromptSteerPolicy::RequireSteer {
-            return false;
+            return (
+                false,
+                Some("当前 Codex 会话没有可插话的运行中回合".to_string()),
+            );
         }
         if steer_policy == PromptSteerPolicy::ForbidSteer
             && self.active_turns.contains_key(&thread.id)
         {
-            return false;
+            return (false, None);
         }
 
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
@@ -613,7 +638,7 @@ impl CoreWorker {
                     now,
                 );
             }
-            return false;
+            return (false, None);
         }
 
         let rpc = match self
@@ -638,7 +663,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return false;
+                    return (false, None);
                 }
                 self.handle_codex_dispatch_error(
                     thread,
@@ -651,7 +676,7 @@ impl CoreWorker {
                     err,
                     now,
                 );
-                return false;
+                return (false, None);
             }
         };
 
@@ -674,7 +699,7 @@ impl CoreWorker {
                         now,
                     );
                 }
-                return false;
+                return (false, None);
             }
         };
         if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
@@ -740,7 +765,7 @@ impl CoreWorker {
                 launch,
                 prediction,
             );
-            return false;
+            return (false, None);
         }
 
         // Compute frozen `developerInstructions` ONLY for brand-new `thread/start` (`T-04`);
@@ -774,7 +799,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return false;
+                    return (false, None);
                 }
             }
         } else {
@@ -936,7 +961,7 @@ impl CoreWorker {
             })
             .expect("failed to spawn codex-thread-prepare worker");
         self.codex_dispatch_workers.push(handle);
-        false
+        (false, None)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -61,6 +61,7 @@ impl CoreWorker {
                         .get(thread_id)
                         .is_some_and(|active| !active.turn_id.trim().is_empty())
                     && !self.interrupting_turns.contains_key(thread_id)
+                    && !self.compacting_threads.contains(thread_id)
             }
             HarnessKind::Pi => {
                 self.pi_factory.is_some()
@@ -128,7 +129,7 @@ impl CoreWorker {
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
         now: i64,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         let effective_harness = submitted_thread.harness;
         // WO-160: Context envelope assembly, pinned facts, handoff Band 0, and relay excerpts
         // are deferred strictly to each engine's final send point (never consumed prematurely here).
@@ -149,7 +150,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return false;
+                    return (false, Some(reason));
                 }
             };
             if self.has_codex_factory_for_role(codex_role) {
@@ -200,7 +201,7 @@ impl CoreWorker {
                         );
                     }
                 }
-                return false;
+                return (false, Some("Codex 空闲进程正在回收中，暂无法插话".to_string()));
             }
             if codex_role == CodexClientRole::ReadOnlyReview {
                 let reason =
@@ -213,7 +214,7 @@ impl CoreWorker {
                     true,
                     now,
                 );
-                return false;
+                return (false, Some(reason.to_string()));
             }
         } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
             let queued_prompt = QueuedPiPrompt {
@@ -335,7 +336,7 @@ impl CoreWorker {
                 }
             }
         }
-        false
+        (false, None)
     }
 
     pub(super) fn settle_thread_pending_interactions(
@@ -878,7 +879,7 @@ impl CoreWorker {
                     created_new_thread,
                     origin,
                 });
-                let steered = self.enqueue_and_dispatch_prompt_with_images_and_policy(
+                let (steered, steer_error) = self.enqueue_and_dispatch_prompt_with_images_and_policy(
                     submitted_thread,
                     harness_prompt,
                     images,
@@ -891,6 +892,7 @@ impl CoreWorker {
                 SubmitPromptOutcome {
                     submitted: true,
                     steered,
+                    steer_error,
                 }
             }
             Err(err) => {
@@ -2278,12 +2280,37 @@ impl CoreWorker {
             UiCommand::SelectThread {
                 thread_id,
                 tail_limit,
-            } => self.handle_select_thread_command(thread_id, None, tail_limit, now),
+            } => {
+                let target_tid = thread_id.clone();
+                match self.handle_select_thread_command(thread_id, None, tail_limit, now) {
+                    Ok(ev) => Ok(ev),
+                    Err(message) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("SelectThread({target_tid})"),
+                            message,
+                        });
+                        Ok(None)
+                    }
+                }
+            }
             UiCommand::SelectThreadAtSeq {
                 thread_id,
                 target_seq,
                 tail_limit,
-            } => self.handle_select_thread_command(thread_id, Some(target_seq), tail_limit, now),
+            } => {
+                let target_tid = thread_id.clone();
+                match self.handle_select_thread_command(thread_id, Some(target_seq), tail_limit, now)
+                {
+                    Ok(ev) => Ok(ev),
+                    Err(message) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("SelectThreadAtSeq({target_tid})"),
+                            message,
+                        });
+                        Ok(None)
+                    }
+                }
+            }
             UiCommand::SearchThreads {
                 query,
                 inbox_only,

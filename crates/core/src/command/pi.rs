@@ -764,19 +764,20 @@ impl CoreWorker {
         submitted_at: Instant,
         prediction: Option<PredictionRequest>,
         steer_policy: PromptSteerPolicy,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         self.cancel_prediction(&thread.id);
         let prediction = prediction.filter(|req| self.prediction_is_current(&thread.id, req));
         if self.pi_factory.is_none() {
-            return false;
+            return (false, Some("Pi 客户端工厂未配置".to_string()));
         }
         let now = unix_epoch_ms();
         if content.trim().is_empty() && images.is_empty() {
+            let reason = "Pi prompt 不能为空（既无正文也无图片附件）".to_string();
             self.emit(CoreEvent::Error {
                 operation: "PiSubmitPrompt".into(),
-                message: "Pi prompt 不能为空（既无正文也无图片附件）".to_string(),
+                message: reason.clone(),
             });
-            return false;
+            return (false, Some(reason));
         }
 
         let effective_content = content.to_string();
@@ -809,20 +810,21 @@ impl CoreWorker {
             let pi_images = match pi_images_res {
                 Ok(imgs) => imgs,
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     self.persist_and_emit_notice(
                         &thread.id,
                         "pi-err",
-                        format!("Pi 图像引导被拒绝：{}", clean_diagnostic(&err.message)),
+                        format!("Pi 图像引导被拒绝：{err_msg}"),
                         now,
                     );
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: clean_diagnostic(&err.message),
+                        message: err_msg.clone(),
                     });
-                    return false;
+                    return (false, Some(err_msg));
                 }
             };
-            let steered = match client.steer_with_images(&effective_content, &pi_images) {
+            let steer_result = match client.steer_with_images(&effective_content, &pi_images) {
                 Ok(res) => {
                     self.touch_pi_activity(&thread.id);
                     self.record_child_turn_activity(&thread.id);
@@ -837,25 +839,29 @@ impl CoreWorker {
                         "已向 Pi 运行中回合注入引导消息…".to_string(),
                         now,
                     );
-                    true
+                    (true, None)
                 }
                 Err(err) => {
+                    let err_msg = clean_diagnostic(&err.message);
                     self.emit(CoreEvent::Error {
                         operation: "PiSteer".into(),
-                        message: clean_diagnostic(&err.message),
+                        message: err_msg.clone(),
                     });
-                    false
+                    (false, Some(err_msg))
                 }
             };
-            return steered;
+            return steer_result;
         }
         if steer_policy == PromptSteerPolicy::RequireSteer {
-            return false;
+            return (
+                false,
+                Some("当前 Pi 会话没有可插话的运行中回合".to_string()),
+            );
         }
         if steer_policy == PromptSteerPolicy::ForbidSteer
             && self.active_pi_turns.contains_key(&thread.id)
         {
-            return false;
+            return (false, None);
         }
 
         let explicit_model = model_id.clone();
@@ -1129,7 +1135,7 @@ impl CoreWorker {
                         format!("Pi 派发后受理状态未知（{message}），已禁止自动重发与误结失败。"),
                         now,
                     );
-                    return false;
+                    return (false, None);
                 }
                 if !attempted
                     && (message.contains("超出")
@@ -1166,7 +1172,7 @@ impl CoreWorker {
             }
         }
         config_events.replay(self, &thread.id);
-        false
+        (false, None)
     }
 
     pub(super) fn update_pi_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {

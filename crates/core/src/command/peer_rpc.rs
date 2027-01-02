@@ -4094,6 +4094,15 @@ impl CoreWorker {
                         "host rejected message submission (check model vision support or thread state)",
                     );
                 }
+                if req.steer && !outcome.steered {
+                    return PeerRpcControlReply::err(
+                        409,
+                        "steer_failed",
+                        outcome
+                            .steer_error
+                            .unwrap_or_else(|| "host failed to steer active turn".to_string()),
+                    );
+                }
                 let latest_seq = self
                     .db
                     .load_transcript_tail(&meta.id, 1)
@@ -7005,6 +7014,14 @@ impl CoreWorker {
             }
         };
 
+        let capabilities_refresh_epoch = {
+            let entry = self
+                .capabilities_refresh_epoch
+                .entry(host.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let expected_host = host.clone();
@@ -7071,6 +7088,7 @@ impl CoreWorker {
 
             let _ = tx.send(WorkerAsyncResult::PeerHostProbed {
                 host_id: host,
+                capabilities_refresh_epoch,
                 result: probe_res,
             });
         });
@@ -7079,6 +7097,7 @@ impl CoreWorker {
     pub(super) fn finish_peer_host_probed(
         &mut self,
         host_id: String,
+        capabilities_refresh_epoch: u64,
         result: Result<PeerHostProbeSuccess, PeerRpcError>,
     ) {
         let is_active = self
@@ -7103,7 +7122,17 @@ impl CoreWorker {
                     });
                 }
 
-                self.emit(CoreEvent::RemoteCapabilitiesLoaded(probe.capabilities));
+                let current_caps_epoch = self
+                    .capabilities_refresh_epoch
+                    .get(&host_id)
+                    .copied()
+                    .unwrap_or(0);
+                if capabilities_refresh_epoch >= current_caps_epoch {
+                    self.emit(CoreEvent::RemoteCapabilitiesLoaded {
+                        capabilities: probe.capabilities,
+                        refresh_epoch: capabilities_refresh_epoch,
+                    });
+                }
 
                 if let Some(threads_resp) = probe.threads_page {
                     let resp_host_id = threads_resp.host_id;
