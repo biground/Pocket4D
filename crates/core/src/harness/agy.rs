@@ -1860,6 +1860,10 @@ pub struct AgyClient {
     /// Scoped suppression counter for asynchronous `session/update(current_mode_update)`
     /// notifications during synchronous `session/set_mode` updates (`P1-R7-02`, `P1-R8-03`).
     suppress_mode_updates: Arc<AtomicUsize>,
+    #[cfg(test)]
+    suppress_config_activation_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    suppress_mode_activation_count: Arc<AtomicUsize>,
     /// Set by [`AgyClient::shutdown_and_join_reader`] so the reader loop does not synthesize a
     /// spurious `TransportClosed` event when an idle client is intentionally recycled (`P1-R11-03`).
     suppress_transport_closed: Arc<std::sync::atomic::AtomicBool>,
@@ -2066,6 +2070,10 @@ impl AgyClient {
             active_session_load_events,
             suppress_config_updates,
             suppress_mode_updates,
+            #[cfg(test)]
+            suppress_config_activation_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            suppress_mode_activation_count: Arc::new(AtomicUsize::new(0)),
             suppress_transport_closed,
             next_id: AtomicI64::new(1),
             stderr_lines,
@@ -2159,6 +2167,9 @@ impl AgyClient {
     /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R6-02`,
     /// `P1-R7-01`, `P1-R8-03`). Independent `current_mode_update` notifications are NOT dropped.
     pub fn suppress_config_option_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        #[cfg(test)]
+        self.suppress_config_activation_count
+            .fetch_add(1, Ordering::AcqRel);
         self.suppress_config_updates.fetch_add(1, Ordering::AcqRel);
         AgyConfigUpdateSuppressionGuard {
             counter: Arc::clone(&self.suppress_config_updates),
@@ -2169,10 +2180,39 @@ impl AgyClient {
     /// client until the returned [`AgyConfigUpdateSuppressionGuard`] is dropped (`P1-R7-02`,
     /// `P1-R8-03`). Independent `config_option_update` notifications are NOT dropped.
     pub fn suppress_mode_updates(&self) -> AgyConfigUpdateSuppressionGuard {
+        #[cfg(test)]
+        self.suppress_mode_activation_count
+            .fetch_add(1, Ordering::AcqRel);
         self.suppress_mode_updates.fetch_add(1, Ordering::AcqRel);
         AgyConfigUpdateSuppressionGuard {
             counter: Arc::clone(&self.suppress_mode_updates),
         }
+    }
+
+    /// Non-blockingly drains events already queued in `event_rx`, discarding stale `ModeUpdate`
+    /// notifications while preserving every non-`ModeUpdate` event in FIFO order (`P1-R16-01`).
+    pub fn drain_queued_events_excluding_mode_updates(&self) -> Vec<AgyEvent> {
+        let mut kept = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            if !matches!(
+                ev,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ModeUpdate { .. },
+                    ..
+                }
+            ) {
+                kept.push(ev);
+            }
+        }
+        kept
+    }
+
+    #[cfg(test)]
+    pub fn test_suppression_activation_handles(&self) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        (
+            Arc::clone(&self.suppress_config_activation_count),
+            Arc::clone(&self.suppress_mode_activation_count),
+        )
     }
 
     fn record_acp_open_state(&self, parsed: &AgySessionOpenResult) {
@@ -9727,6 +9767,92 @@ mod tests {
                 ..
             } if current_mode_id == "plan"
         ));
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn drain_queued_events_excluding_mode_updates_drops_only_mode_updates() {
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, mut s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let server_thread = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/load") {
+                    let id = msg["id"].clone();
+                    let sid = msg["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("sess-r16-01")
+                        .to_string();
+                    let burst = [
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": { "currentModeId": "plan" }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": "plan"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "title": "Preserved Non-Mode Event"
+                                }
+                            }
+                        }),
+                    ];
+                    for frame in burst {
+                        writeln!(s2c_write, "{frame}").unwrap();
+                    }
+                    s2c_write.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let _ = client
+            .session_load("sess-r16-01", "D:\\ws", &[])
+            .expect("session/load must succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.event_receiver().len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.event_receiver().len(), 2);
+
+        let kept = client.drain_queued_events_excluding_mode_updates();
+        assert_eq!(kept.len(), 1, "only non-ModeUpdate event must be kept: {kept:?}");
+        assert!(matches!(
+            &kept[0],
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::SessionInfo { title: Some(t) },
+                ..
+            } if t == "Preserved Non-Mode Event"
+        ));
+        assert!(client.event_receiver().is_empty());
 
         client.shutdown(Duration::from_secs(2)).expect("shutdown");
         let _ = server_thread.join();

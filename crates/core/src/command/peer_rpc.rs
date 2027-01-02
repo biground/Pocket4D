@@ -1785,6 +1785,7 @@ impl CoreWorker {
                         }
                     }
                 }
+                let prev_committed_mode = meta.permission_mode.clone();
                 let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
                 let prev_agy_config_options = self.agy_config_options.get(&meta.id).cloned();
                 let prev_agy_available_models = self.agy_available_models.get(&meta.id).cloned();
@@ -1812,16 +1813,25 @@ impl CoreWorker {
                             || this.has_queued_agy_events(&meta.id));
                     if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg) {
                         this.shutdown_agy_client_for_permission_restart(&meta.id);
-                        // P1-R15-03: Whenever `session/set_mode` mutated the preserved native
-                        // session (reused client OR cold-resumed persisted SID) and this update
-                        // failed without committing, record the committed SQLite mode in
-                        // `agy_pending_mode_restore` even on immediate teardown so the next cold
-                        // resume explicitly switches the native session back before side effects.
+                        // P1-R15-03 / P1-R16-03: Whenever `session/set_mode` mutated the preserved
+                        // native session (reused client OR cold-resumed persisted SID) and this
+                        // update failed without committing, record the pre-request committed mode
+                        // snapshot directly in `agy_pending_mode_restore` without re-querying
+                        // SQLite.
                         if mutated_live_mode && (!spawned_new_client || cold_resumed_client) {
-                            this.record_agy_pending_mode_restore_from_db(&meta.id, now);
+                            this.record_agy_pending_mode_restore(
+                                &meta.id,
+                                prev_committed_mode.as_deref(),
+                                Some(meta.harness),
+                                now,
+                            );
                         }
                     } else if mutated_live_client && keep_reused_client_for_bg {
-                        this.mark_agy_pending_recycle(&meta.id, mutated_live_mode);
+                        this.mark_agy_pending_recycle_with_committed_mode(
+                            &meta.id,
+                            mutated_live_mode,
+                            prev_committed_mode.clone(),
+                        );
                     }
                     this.restore_agy_memory_snapshot(
                         &meta.id,
@@ -2218,12 +2228,18 @@ impl CoreWorker {
                         // or queued ACP events.
                         if !spawned_new && (has_active_background || has_queued_events) {
                             if sent_live_acp_mutation && self.agy_clients.contains_key(&meta.id) {
-                                self.mark_agy_pending_recycle(
+                                self.mark_agy_pending_recycle_with_committed_mode(
                                     &meta.id,
                                     sent_live_acp_mode_mutation,
+                                    prev_committed_mode.clone(),
                                 );
                             } else if sent_live_acp_mode_mutation {
-                                self.record_agy_pending_mode_restore_from_db(&meta.id, now);
+                                self.record_agy_pending_mode_restore(
+                                    &meta.id,
+                                    prev_committed_mode.as_deref(),
+                                    Some(meta.harness),
+                                    now,
+                                );
                             }
                             rollback_acp_on_failure(self, false, false, false, false);
                         } else {
@@ -2414,10 +2430,15 @@ impl CoreWorker {
                         now,
                     );
                     if !recycled_idle_client && self.agy_clients.contains_key(&meta.id) {
-                        // P1-R13-02 (Path B) / P1-R13-04: Always mark pending recycle if post-commit
-                        // recycle returned `false` on a still-live client so late step-1/mode
-                        // notifications never overwrite committed SQLite state.
-                        self.mark_agy_pending_recycle(&meta.id, sent_live_acp_mode_mutation);
+                        // P1-R13-02 (Path B) / P1-R13-04 / P1-R16-03: Always mark pending recycle
+                        // if post-commit recycle returned `false` on a still-live client, storing
+                        // the newly committed mode snapshot so late notifications never overwrite
+                        // committed SQLite state.
+                        self.mark_agy_pending_recycle_with_committed_mode(
+                            &meta.id,
+                            sent_live_acp_mode_mutation,
+                            effective_permission_mode.clone(),
+                        );
                     }
                     if requested_permission_mode.is_none()
                         && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)

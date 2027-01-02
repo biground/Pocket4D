@@ -1819,13 +1819,17 @@ struct AgyEnsureOutcome {
 
 /// Per-thread pending-recycle isolation flags for ACP clients kept alive while background work
 /// or queued ACP events drain (`P1-R12-01..03`, `P1-R13-04`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AgyPendingRecycleState {
     /// Set when a rolled-back or post-commit unrecycled request dispatched `session/set_mode`, so
     /// late `ModeUpdate` notifications from the surviving client are ignored until idle recycle
     /// (`P1-R13-04`). Pure model/thinking updates leave this `false` so independent external
     /// `ModeUpdate` notifications still apply normally.
     pub isolate_mode_updates: bool,
+    /// Snapshot of the committed SQLite `permission_mode` captured before the request (or after a
+    /// committed update) when `isolate_mode_updates` is set (`P1-R16-03`). `None` means SQLite was
+    /// explicitly confirmed unset before the request.
+    pub committed_mode: Option<String>,
 }
 
 /// Controls catalog deferral, strict model-switch verification, and live-RPC failure teardown
