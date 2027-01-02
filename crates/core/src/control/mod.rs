@@ -213,6 +213,11 @@ pub enum ControlRequest {
     InspectAgyCurrentMode {
         thread_id: String,
     },
+    /// Test-only direct read of in-memory `CoreRuntime::agy_config_options` (`P2-R7-01`).
+    #[cfg(test)]
+    InspectAgyConfigOptions {
+        thread_id: String,
+    },
     /// Test-only direct check of whether `CoreRuntime::agy_clients` has a live client (`P1-R3-01`).
     #[cfg(test)]
     InspectAgyHasLiveClient {
@@ -327,6 +332,8 @@ pub enum ControlResponse {
     McpBridgeResult(crate::mcp_bridge::McpBridgeActionReply),
     #[cfg(test)]
     AgyCurrentMode(Option<String>),
+    #[cfg(test)]
+    AgyConfigOptions(Option<Vec<crate::harness::agy::AgyConfigOption>>),
     #[cfg(test)]
     AgyHasLiveClient(bool),
     #[cfg(test)]

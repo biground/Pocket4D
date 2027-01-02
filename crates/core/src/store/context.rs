@@ -2182,6 +2182,17 @@ impl WorkbenchDb {
             if rows == 0 {
                 return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
             }
+        } else if commit.reset_model_family {
+            let rows = tx.execute(
+                "UPDATE threads
+                 SET native_session_id = NULL,
+                     updated_at_ms = MAX(updated_at_ms, ?1)
+                 WHERE id = ?2",
+                params![now_ms, commit.thread_id],
+            )?;
+            if rows == 0 {
+                return Err(StoreError::NotFound(format!("thread '{}'", commit.thread_id)));
+            }
         }
 
         tx.commit()?;

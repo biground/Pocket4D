@@ -1705,19 +1705,21 @@ impl CoreWorker {
                     }
                 }
 
-                // P1-R2-02 + P1-R3-01 + P1-R4-01/02/03 + P1-R6-01..04 (WO-211A):
+                // P1-R2-02 + P1-R3-01 + P1-R4-01/02/03 + P1-R6-01..04 + P1-R7-01..05 + P2-R7-01 (WO-211A):
                 // 1) Under strict model confirmation, immediately reject ACP `model_id` switches
                 //    when a foreground turn or pending user interaction is active (Path A).
-                // 2) Suppress async `session/update(config_option_update)` notifications across
-                //    combined updates and rollback compensation (`P1-R6-02`).
-                // 3) Execute fallible live ACP `session/set_mode` + model/thinking overrides BEFORE
-                //    mutating SQLite, then commit ALL fields (`model_id`, `thinking_level`,
-                //    `permission_mode`, `native_epoch`, `native_session_id`) in ONE SQLite
-                //    `IMMEDIATE` transaction (`P1-R6-04`).
+                // 2) Capture the REAL original in-memory snapshot BEFORE any ACP operation so
+                //    mode-only or config failures restore exact pre-request memory (`P2-R7-01`).
+                // 3) Hold `AgyConfigUpdateSuppressionGuard` across the entire synchronous update
+                //    window to suppress BOTH `ConfigUpdate` and `ModeUpdate` notifications at the
+                //    reader layer (`P1-R7-01`, `P1-R7-02`).
+                // 4) If ANY live mutating ACP RPC (`session/set_mode` or `session/set_config_option`)
+                //    was dispatched and a later confirmation/override/DB step fails, tear down the
+                //    ACP client directly instead of issuing compensating RPCs (`P1-R7-03`, `P1-R7-04`).
+                // 5) Commit ALL fields (`model_id`, `thinking_level`, `permission_mode`, cross-family
+                //    `native_epoch` advance & `native_session_id` reset/binding — even when
+                //    `permission_mode` is omitted!) in ONE SQLite `IMMEDIATE` transaction (`P1-R7-05`).
                 struct AcpModeSwitchGuard {
-                    session_id: String,
-                    prev_live_mode: Option<String>,
-                    prev_agy_current_mode: Option<String>,
                     spawned_new_client: bool,
                     cold_resumed: bool,
                     deferred_commit: Option<DeferredAgyEnsureCommit>,
@@ -1744,6 +1746,38 @@ impl CoreWorker {
                         );
                     }
                 }
+                let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
+                let prev_agy_config_options = self.agy_config_options.get(&meta.id).cloned();
+                let prev_agy_available_models = self.agy_available_models.get(&meta.id).cloned();
+                let prev_agy_reported_model = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::acp_reported_model);
+                let prev_agy_reported_mode = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::acp_reported_mode);
+                let prev_agy_opened_family = self
+                    .agy_clients
+                    .get(&meta.id)
+                    .and_then(AgyClient::opened_model_family);
+
+                let rollback_acp_on_failure =
+                    |this: &mut Self, spawned_new_client: bool, mutated_live_client: bool| {
+                        if spawned_new_client || mutated_live_client {
+                            this.shutdown_agy_client_for_permission_restart(&meta.id);
+                        }
+                        this.restore_agy_memory_snapshot(
+                            &meta.id,
+                            prev_agy_current_mode.clone(),
+                            prev_agy_config_options.clone(),
+                            prev_agy_available_models.clone(),
+                            prev_agy_reported_model.as_deref(),
+                            prev_agy_reported_mode.as_deref(),
+                            prev_agy_opened_family,
+                        );
+                    };
+
                 let mut _acp_config_update_suppress_guards: Vec<AgyConfigUpdateSuppressionGuard> =
                     Vec::new();
                 if meta.harness.is_acp()
@@ -1754,18 +1788,10 @@ impl CoreWorker {
                 }
                 let will_update_config = req.model_id.is_some() || req.thinking_level.is_some();
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
+                let mut sent_live_acp_mutation = false;
                 if let Some(ref next_mode) = requested_permission_mode
                     && meta.harness.is_acp()
                 {
-                    let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
-                    let prev_live_mode = prev_agy_current_mode
-                        .clone()
-                        .or_else(|| {
-                            self.agy_clients
-                                .get(&meta.id)
-                                .and_then(AgyClient::acp_reported_mode)
-                        })
-                        .or_else(|| meta.permission_mode.clone());
                     let wants_skip = meta.harness.is_agy_native()
                         && crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
                             next_mode,
@@ -1785,14 +1811,7 @@ impl CoreWorker {
                     ) {
                         Ok(ensure) => ensure,
                         Err(err) => {
-                            match prev_agy_current_mode {
-                                Some(prev) => {
-                                    self.agy_current_modes.insert(meta.id.clone(), prev);
-                                }
-                                None => {
-                                    self.agy_current_modes.remove(&meta.id);
-                                }
-                            }
+                            rollback_acp_on_failure(self, false, false);
                             return PeerRpcControlReply::err(
                                 400,
                                 "config_update_failed",
@@ -1806,6 +1825,9 @@ impl CoreWorker {
                         _acp_config_update_suppress_guards
                             .push(client.suppress_config_option_updates());
                     }
+                    if self.agy_clients.contains_key(&meta.id) {
+                        sent_live_acp_mutation = true;
+                    }
                     let set_mode_res = self
                         .agy_clients
                         .get(&meta.id)
@@ -1817,19 +1839,11 @@ impl CoreWorker {
                         })
                         .and_then(|client| client.session_set_mode(&ensure.session_id, next_mode));
                     if let Err(err) = set_mode_res {
-                        if ensure.spawned_new_client {
-                            // Tears down temporary client, cancels any pending server requests
-                            // (PermissionRequested/ElicitationRequested), and drops deferred_commit.
-                            self.shutdown_agy_client_for_permission_restart(&meta.id);
-                        }
-                        match prev_agy_current_mode {
-                            Some(prev) => {
-                                self.agy_current_modes.insert(meta.id.clone(), prev);
-                            }
-                            None => {
-                                self.agy_current_modes.remove(&meta.id);
-                            }
-                        }
+                        rollback_acp_on_failure(
+                            self,
+                            ensure.spawned_new_client,
+                            sent_live_acp_mutation,
+                        );
                         return PeerRpcControlReply::err(
                             400,
                             "config_update_failed",
@@ -1837,9 +1851,6 @@ impl CoreWorker {
                         );
                     }
                     acp_mode_guard = Some(AcpModeSwitchGuard {
-                        session_id: ensure.session_id,
-                        prev_live_mode,
-                        prev_agy_current_mode,
                         spawned_new_client: ensure.spawned_new_client,
                         cold_resumed: ensure.cold_resumed,
                         deferred_commit: ensure.deferred_commit,
@@ -1849,13 +1860,7 @@ impl CoreWorker {
                 let mut pending_config_event: Option<CoreEvent> = None;
                 let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
                 let mut pending_agy_catalog_model: Option<String> = None;
-                let mut agy_live_sid: Option<String> = None;
-                let mut agy_switched_from_model: Option<(String, String)> = None;
-                let mut agy_switched_from_thinking: Option<(String, String)> = None;
-                let mut agy_unrecoverable_override = false;
-                let mut prev_agy_config_options: Option<Vec<AgyConfigOption>> = None;
-                let mut prev_agy_reported_model: Option<String> = None;
-                let mut prev_agy_opened_family: Option<AgyModelFamily> = None;
+                let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
                 if will_update_config {
                     let spawned_temp_acp = acp_mode_guard
                         .as_ref()
@@ -1865,7 +1870,8 @@ impl CoreWorker {
                         .is_some_and(|g| g.cold_resumed);
                     let apply_options = ApplyThreadConfigOptions {
                         acp_fresh_session_for_target_family: spawned_temp_acp && !cold_resumed_acp,
-                        forbid_immediate_family_reset: acp_mode_guard.is_some(),
+                        forbid_immediate_family_reset: true,
+                        defer_model_family_reset: acp_mode_guard.is_none(),
                         defer_db_write: true,
                         agy_overrides: AgyConfigOverrideOptions {
                             defer_catalog_emit: true,
@@ -1875,7 +1881,7 @@ impl CoreWorker {
                             } else {
                                 true
                             },
-                            restore_model_on_failure: !spawned_temp_acp,
+                            teardown_on_live_rpc_failure: true,
                         },
                     };
                     match self.apply_thread_config_update_with_options(
@@ -1887,16 +1893,9 @@ impl CoreWorker {
                     ) {
                         Ok(mut outcome) => {
                             pending_config_event = outcome.event;
-                            agy_live_sid = outcome.agy_live_sid;
-                            agy_switched_from_model =
-                                outcome.agy_override.switched_from_model.take();
-                            agy_switched_from_thinking =
-                                outcome.agy_override.switched_from_thinking.take();
-                            agy_unrecoverable_override =
-                                outcome.agy_override.unrecoverable_override_applied;
-                            prev_agy_config_options = outcome.prev_agy_config_options;
-                            prev_agy_reported_model = outcome.prev_agy_reported_model;
-                            prev_agy_opened_family = outcome.prev_agy_opened_family;
+                            sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
+                            deferred_config_family_reset =
+                                outcome.deferred_model_family_reset.take();
                             // P1-R5-02: Merge updated catalog into deferred ensure commit so we
                             // publish once with the latest post-switch options (never overwritten
                             // by the stale open-session catalog).
@@ -1921,91 +1920,25 @@ impl CoreWorker {
                             }
                         }
                         Err(err) => {
-                            if let Some(guard) = acp_mode_guard.take() {
-                                if guard.spawned_new_client {
-                                    self.shutdown_agy_client_for_permission_restart(&meta.id);
-                                    match guard.prev_agy_current_mode {
-                                        Some(prev) => {
-                                            self.agy_current_modes.insert(meta.id.clone(), prev);
-                                        }
-                                        None => {
-                                            self.agy_current_modes.remove(&meta.id);
-                                        }
-                                    }
-                                } else {
-                                    self.rollback_reused_agy_client_config(
-                                        &meta.id,
-                                        &guard.session_id,
-                                        Some(guard.prev_live_mode.as_deref()),
-                                        None,
-                                        None,
-                                        false,
-                                        None,
-                                        guard.prev_agy_current_mode,
-                                    );
-                                }
-                            }
+                            let spawned_new =
+                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                             return PeerRpcControlReply::err(400, "config_update_failed", err);
                         }
                     }
                 }
 
-                let rollback_acp_on_commit_failure =
-                    |this: &mut Self, guard: Option<AcpModeSwitchGuard>| {
-                        if let Some(guard) = guard {
-                            if guard.spawned_new_client {
-                                this.shutdown_agy_client_for_permission_restart(&meta.id);
-                                match guard.prev_agy_current_mode {
-                                    Some(prev) => {
-                                        this.agy_current_modes.insert(meta.id.clone(), prev);
-                                    }
-                                    None => {
-                                        this.agy_current_modes.remove(&meta.id);
-                                    }
-                                }
-                            } else {
-                                this.rollback_reused_agy_client_config(
-                                    &meta.id,
-                                    &guard.session_id,
-                                    Some(guard.prev_live_mode.as_deref()),
-                                    agy_switched_from_model.as_ref(),
-                                    agy_switched_from_thinking.as_ref(),
-                                    agy_unrecoverable_override,
-                                    Some((
-                                        prev_agy_config_options.clone(),
-                                        prev_agy_reported_model.as_deref(),
-                                        prev_agy_opened_family,
-                                    )),
-                                    guard.prev_agy_current_mode,
-                                );
-                            }
-                        } else if let Some(ref sid) = agy_live_sid {
-                            this.rollback_reused_agy_client_config(
-                                &meta.id,
-                                sid,
-                                None,
-                                agy_switched_from_model.as_ref(),
-                                agy_switched_from_thinking.as_ref(),
-                                agy_unrecoverable_override,
-                                Some((
-                                    prev_agy_config_options.clone(),
-                                    prev_agy_reported_model.as_deref(),
-                                    prev_agy_opened_family,
-                                )),
-                                None,
-                            );
-                        }
-                    };
-
-                // P1-R5-03 + P1-R6-04: Verify newly spawned ACP client is still live on the same
-                // session BEFORE starting the single atomic SQLite transaction so a stale session
-                // never touches SQLite at all.
-                let (bind_native_session_id, reset_model_family) =
+                // P1-R5-03 + P1-R6-04 + P1-R7-05: Verify newly spawned ACP client is still live on
+                // the same session BEFORE starting the single atomic SQLite transaction so a stale
+                // session never touches SQLite at all.
+                let (bind_native_session_id, ensure_reset_model_family) =
                     if let Some(ref guard) = acp_mode_guard
                         && guard.spawned_new_client
                     {
                         let Some(commit) = guard.deferred_commit.as_ref() else {
-                            rollback_acp_on_commit_failure(self, acp_mode_guard.take());
+                            let spawned_new =
+                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -2016,7 +1949,9 @@ impl CoreWorker {
                             );
                         };
                         if !self.deferred_agy_ensure_is_live(&meta.id, commit) {
-                            rollback_acp_on_commit_failure(self, acp_mode_guard.take());
+                            let spawned_new =
+                                acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                             return PeerRpcControlReply::err(
                                 409,
                                 "config_update_failed",
@@ -2033,10 +1968,13 @@ impl CoreWorker {
                     } else {
                         (None, false)
                     };
+                let reset_model_family =
+                    ensure_reset_model_family || deferred_config_family_reset.is_some();
 
-                // P1-R6-04: Commit `model_id`, `thinking_level`, `permission_mode`, cross-family
-                // `native_epoch` advance, and `native_session_id` binding in ONE SQLite `IMMEDIATE`
-                // transaction — zero partial writes and zero best-effort compensating DB rollbacks.
+                // P1-R6-04 + P1-R7-05: Commit `model_id`, `thinking_level`, `permission_mode`,
+                // cross-family `native_epoch` advance, and `native_session_id` reset/binding in ONE
+                // SQLite `IMMEDIATE` transaction — zero partial writes and zero compensating DB
+                // rollbacks.
                 if let Err(err) = self.db.commit_thread_config_atomically(
                     crate::store::AtomicThreadConfigCommit {
                         thread_id: &meta.id,
@@ -2049,7 +1987,9 @@ impl CoreWorker {
                     },
                     now,
                 ) {
-                    rollback_acp_on_commit_failure(self, acp_mode_guard.take());
+                    let spawned_new =
+                        acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
+                    rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                     return PeerRpcControlReply::err(500, "store_error", err.to_string());
                 }
 
@@ -2093,6 +2033,13 @@ impl CoreWorker {
                                 self.touch_agy_activity(&meta.id);
                                 self.agy_current_modes
                                     .insert(meta.id.clone(), next_mode.clone());
+                                if let Some(opts) = self.agy_config_options.get_mut(&meta.id)
+                                    && let Some(mode_opt) = opts.iter_mut().find(|opt| {
+                                        opt.category.as_deref() == Some("mode") || opt.id == "mode"
+                                    })
+                                {
+                                    mode_opt.current_value = next_mode.clone();
+                                }
                             }
                             let _ = self.db.append_journal_event(
                                 Some(&meta.id),
@@ -2114,6 +2061,13 @@ impl CoreWorker {
                             );
                         }
                     }
+                }
+
+                // P1-R7-05: Only after the single SQLite `IMMEDIATE` transaction succeeds, close
+                // the old-family client, write `agy.session.model_family_reset` journal, and emit
+                // `NativeSessionUpdated(None)` for omitted-`permission_mode` cross-family updates.
+                if let Some(reset) = deferred_config_family_reset.take() {
+                    self.finalize_committed_deferred_agy_model_family_reset(&meta.id, reset, now);
                 }
 
                 // P1-R5-02: Emit deferred catalog once for reused-client / non-mode ACP updates

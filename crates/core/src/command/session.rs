@@ -220,6 +220,12 @@ impl CoreWorker {
                 ControlResponse::AgyCurrentMode(self.agy_current_modes.get(&thread_id).cloned()),
             ),
             #[cfg(test)]
+            ControlRequest::InspectAgyConfigOptions { thread_id } => Ok(
+                ControlResponse::AgyConfigOptions(
+                    self.agy_config_options.get(&thread_id).cloned(),
+                ),
+            ),
+            #[cfg(test)]
             ControlRequest::InspectAgyHasLiveClient { thread_id } => Ok(
                 ControlResponse::AgyHasLiveClient(self.agy_clients.contains_key(&thread_id)),
             ),

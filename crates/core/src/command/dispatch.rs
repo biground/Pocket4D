@@ -813,17 +813,23 @@ impl CoreWorker {
         now: i64,
     ) -> Result<ApplyThreadConfigOutcome, String> {
         let existing_meta = self.db.get_thread_metadata(thread_id, now).ok().flatten();
+        let prev_agy_current_mode = self.agy_current_modes.get(thread_id).cloned();
         let prev_agy_config_options = self.agy_config_options.get(thread_id).cloned();
+        let prev_agy_available_models = self.agy_available_models.get(thread_id).cloned();
         let prev_agy_reported_model = self
             .agy_clients
             .get(thread_id)
             .and_then(AgyClient::acp_reported_model);
+        let prev_agy_reported_mode = self
+            .agy_clients
+            .get(thread_id)
+            .and_then(AgyClient::acp_reported_mode);
         let prev_agy_opened_family = self
             .agy_clients
             .get(thread_id)
             .and_then(AgyClient::opened_model_family);
         let mut agy_override = AgyConfigOverrideOutcome::default();
-        let mut agy_live_sid: Option<String> = None;
+        let mut deferred_model_family_reset: Option<DeferredAgyModelFamilyReset> = None;
         let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
@@ -912,17 +918,41 @@ impl CoreWorker {
                                 agy_model_family_for_model(Some(next)) != prev_family
                             });
                         if crosses_family {
-                            // P1-R6-03: Never run immediate side-effecting `reset_agy_native_session_for_model_family_switch`
-                            // during deferred remote combined updates.
+                            // P1-R6-03 / P1-R7-05: Never run immediate side-effecting
+                            // `reset_agy_native_session_for_model_family_switch` during deferred
+                            // remote updates. When `defer_model_family_reset` is enabled (omitted
+                            // `permission_mode`), validate against the live catalog and return the
+                            // reset payload so the caller commits config + reset in ONE SQLite
+                            // `IMMEDIATE` transaction before shutting down the old client.
                             if options.forbid_immediate_family_reset {
-                                return Err(format!(
-                                    "{} ACP 会话实际模型族（{}）与目标模型 '{}' 冲突，已中止更新以保持原会话状态",
-                                    self.acp_harness_for_thread(thread_id, now).label(),
-                                    prev_family.code(),
-                                    next_model.unwrap_or("unknown"),
-                                ));
-                            }
-                            if let Some(next_mid) = next_model {
+                                if options.defer_model_family_reset
+                                    && let Some(next_mid) = next_model
+                                {
+                                    self.validate_agy_model_against_live_catalog(
+                                        thread_id, next_mid,
+                                    )
+                                    .map_err(|err| err.to_string())?;
+                                    let prev_model = self
+                                        .live_agy_current_model(thread_id)
+                                        .or_else(|| saved_model.map(str::to_string));
+                                    let next_family = agy_model_family_for_model(Some(next_mid));
+                                    deferred_model_family_reset =
+                                        Some(DeferredAgyModelFamilyReset {
+                                            previous_family: prev_family,
+                                            next_family,
+                                            previous_model: prev_model,
+                                            next_model: Some(next_mid.to_string()),
+                                            previous_native_sid: Some(sid),
+                                        });
+                                } else {
+                                    return Err(format!(
+                                        "{} ACP 会话实际模型族（{}）与目标模型 '{}' 冲突，已中止更新以保持原会话状态",
+                                        self.acp_harness_for_thread(thread_id, now).label(),
+                                        prev_family.code(),
+                                        next_model.unwrap_or("unknown"),
+                                    ));
+                                }
+                            } else if let Some(next_mid) = next_model {
                                 self.validate_agy_model_against_live_catalog(thread_id, next_mid)
                                     .map_err(|err| err.to_string())?;
                                 let prev_model = self
@@ -940,7 +970,6 @@ impl CoreWorker {
                                 );
                             }
                         } else {
-                            agy_live_sid = Some(sid.clone());
                             agy_override = self
                                 .apply_agy_config_overrides_with_options(
                                     thread_id,
@@ -960,24 +989,35 @@ impl CoreWorker {
                             .filter(|s| !s.is_empty())
                         && agy_model_switch_crosses_family(saved_model, next_model)
                     {
-                        if options.forbid_immediate_family_reset {
-                            return Err(format!(
-                                "{} ACP 持久化会话模型族与目标模型 '{}' 冲突，禁止在延迟提交前直接重置原生会话",
-                                self.acp_harness_for_thread(thread_id, now).label(),
-                                next_model.unwrap_or("unknown"),
-                            ));
-                        }
                         let prev_family = agy_model_family_for_model(saved_model);
                         let next_family = agy_model_family_for_model(next_model);
-                        self.reset_agy_native_session_for_model_family_switch(
-                            thread_id,
-                            prev_family,
-                            next_family,
-                            saved_model,
-                            next_model,
-                            Some(persisted_sid),
-                            now,
-                        );
+                        if options.forbid_immediate_family_reset {
+                            if options.defer_model_family_reset {
+                                deferred_model_family_reset = Some(DeferredAgyModelFamilyReset {
+                                    previous_family: prev_family,
+                                    next_family,
+                                    previous_model: saved_model.map(str::to_string),
+                                    next_model: next_model.map(str::to_string),
+                                    previous_native_sid: Some(persisted_sid.to_string()),
+                                });
+                            } else {
+                                return Err(format!(
+                                    "{} ACP 持久化会话模型族与目标模型 '{}' 冲突，禁止在延迟提交前直接重置原生会话",
+                                    self.acp_harness_for_thread(thread_id, now).label(),
+                                    next_model.unwrap_or("unknown"),
+                                ));
+                            }
+                        } else {
+                            self.reset_agy_native_session_for_model_family_switch(
+                                thread_id,
+                                prev_family,
+                                next_family,
+                                saved_model,
+                                next_model,
+                                Some(persisted_sid),
+                                now,
+                            );
+                        }
                     }
                 }
             }
@@ -993,11 +1033,8 @@ impl CoreWorker {
                             model_id,
                             thinking_level,
                         }),
-                        agy_live_sid,
                         agy_override,
-                        prev_agy_config_options,
-                        prev_agy_reported_model,
-                        prev_agy_opened_family,
+                        deferred_model_family_reset,
                     });
                 }
                 match self
@@ -1014,46 +1051,24 @@ impl CoreWorker {
                         } else {
                             None
                         },
-                        agy_live_sid,
                         agy_override,
-                        prev_agy_config_options,
-                        prev_agy_reported_model,
-                        prev_agy_opened_family,
+                        deferred_model_family_reset,
                     }),
                     Err(err) => {
-                        if options.agy_overrides.restore_model_on_failure {
-                            if let Some(sid) = agy_live_sid.as_deref() {
-                                self.rollback_reused_agy_client_config(
-                                    thread_id,
-                                    sid,
-                                    None,
-                                    agy_override.switched_from_model.as_ref(),
-                                    agy_override.switched_from_thinking.as_ref(),
-                                    agy_override.unrecoverable_override_applied,
-                                    Some((
-                                        prev_agy_config_options,
-                                        prev_agy_reported_model.as_deref(),
-                                        prev_agy_opened_family,
-                                    )),
-                                    None,
-                                );
-                            } else {
-                                match prev_agy_config_options {
-                                    Some(opts) => {
-                                        self.agy_config_options
-                                            .insert(thread_id.to_string(), opts);
-                                    }
-                                    None => {
-                                        self.agy_config_options.remove(thread_id);
-                                    }
-                                }
-                                if let Some(client) = self.agy_clients.get(thread_id) {
-                                    client
-                                        .set_acp_reported_model(prev_agy_reported_model.as_deref());
-                                    client.restore_opened_model_family(prev_agy_opened_family);
-                                }
-                            }
+                        if options.agy_overrides.teardown_on_live_rpc_failure
+                            && agy_override.sent_live_mutation_rpc
+                        {
+                            self.shutdown_agy_client_for_permission_restart(thread_id);
                         }
+                        self.restore_agy_memory_snapshot(
+                            thread_id,
+                            prev_agy_current_mode,
+                            prev_agy_config_options,
+                            prev_agy_available_models,
+                            prev_agy_reported_model.as_deref(),
+                            prev_agy_reported_mode.as_deref(),
+                            prev_agy_opened_family,
+                        );
                         Err(err.to_string())
                     }
                 }
